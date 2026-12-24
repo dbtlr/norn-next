@@ -77,7 +77,7 @@ pub struct RepairParams {
     /// `[[gone` or `a](b`, names no link and is refused.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub targets: Vec<String>,
-    /// The severity to repair at or above. `null` repairs every severity.
+    /// The one severity to repair. `null` repairs every severity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub severity: Option<Severity>,
     /// The one schema rule whose findings to repair: those citing it. `null`
@@ -154,7 +154,7 @@ impl RepairParams {
         self
     }
 
-    /// The request repairing at `severity` and above.
+    /// The request repairing the findings at `severity` alone.
     #[must_use]
     pub const fn with_severity(mut self, severity: Severity) -> Self {
         self.severity = Some(severity);

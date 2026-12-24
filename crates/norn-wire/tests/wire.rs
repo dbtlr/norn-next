@@ -1611,20 +1611,6 @@ mod schema {
                 "the referenced definition holds no name to being named once: {problem}"
             );
         }
-        // a_severity_floor_admits_itself_and_what_is_more_urgent
-        {
-            let admitted = |floor: Severity| -> Vec<Severity> {
-                Severity::ALL
-                    .into_iter()
-                    .filter(|severity| severity.is_at_least(floor))
-                    .collect()
-            };
-            assert_eq!(admitted(Severity::Error), vec![Severity::Error]);
-            assert_eq!(
-                admitted(Severity::Warning),
-                vec![Severity::Error, Severity::Warning]
-            );
-        }
     }
 
     /// Hand-written string and opaque schemas match their parser grammars.

@@ -95,6 +95,18 @@ fn the_filtered_verdict_decides_exits_zero_three_and_four_with_both_facts_kept()
             false,
         ),
         (
+            vec!["validate", "--severity", "warning"],
+            with(json!({"severity":"warning"})),
+            0,
+            false,
+        ),
+        (
+            vec!["validate", "--severity", "warning", "--summary"],
+            with(json!({"severity":"warning","summary":true})),
+            0,
+            false,
+        ),
+        (
             vec!["validate", "--path", "none/**"],
             validating(json!([{"op":"path","glob":"none/**"}])),
             0,
@@ -1082,8 +1094,8 @@ fn a_wrong_target_type_answers_alike_on_every_surface() {
         (
             vec!["--severity", "warning", "--kind", kind],
             json!({"severity":"warning","kinds":[kind]}),
-            4,
-            &all[..],
+            0,
+            &of_x[..],
         ),
         (
             vec!["--has-finding", kind, "--kind", kind],
@@ -1430,5 +1442,169 @@ fn findings_are_selected_by_field_and_link_target_alike_on_every_surface() {
     run(&["vault", "rebuild"], 0);
     settled();
     assert_eq!(everything(0), left);
+    assert_eq!(served.terminate().0.code(), Some(0));
+}
+
+/// **`--severity` selects one severity and no other, alike on the CLI, MCP and
+/// the wire**: `warning` leaves out an error of the same kind on the same note,
+/// from the rows, the summary, the verdict and the repair. `error` still exits
+/// 4, and no severity selects both. A repair writes the fixes of the severity
+/// it names and leaves the other finding standing.
+#[test]
+fn a_severity_selects_itself_alone_on_every_surface() {
+    const NOTE: &str = "---\ntype: task\n---\n[[gone]]\n";
+    let (fixture, served, port, bearer) = host("cli-exact-severity", "");
+    let root = fixture.sandbox.work_dir().join("notes");
+    std::fs::create_dir_all(root.join(".norn")).unwrap();
+    std::fs::write(
+        root.join(".norn/schema.yaml"),
+        "version: 1\nrules:\n  owned:\n    severity: error\n    match: {frontmatter: {type: task}}\n    \
+         required:\n      owner: {default: sam}\n  states:\n    severity: warning\n    match: \
+         {frontmatter: {type: task}}\n    required:\n      status: {default: todo}\n",
+    )
+    .unwrap();
+    for name in ["a.md", "b.md", "c.md"] {
+        std::fs::write(root.join(name), NOTE).unwrap();
+    }
+    assert_eq!(register(port, &bearer, "notes", &root).status, 200);
+    let standing = |count: usize| {
+        support::eventually("the findings to stand on a Ready vault", || {
+            let answer = json_of(&call::<ValidateParams>(
+                port,
+                &bearer,
+                Verb::Validate,
+                &validating(json!([])),
+            ));
+            answer["reading"]["trust"]["state"] == "ready"
+                && answer["report"]["page"]["rows"].as_array().map(Vec::len) == Some(count)
+        });
+    };
+    standing(9);
+    let run = |args: &[&str], exit| {
+        let argv = [&["--vault", "notes", "--format", "json"], args].concat();
+        cli(&fixture, port, &argv, exit)
+    };
+    let rows = |answer: &Value| -> Vec<(String, String)> {
+        let text = |value: &Value| value.as_str().unwrap().to_owned();
+        answer["report"]["page"]["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| (text(&row["target"]), text(&row["severity"])))
+            .collect()
+    };
+    let field = ["--kind", "field/required-missing"];
+    // The flags, the severity they send, the fields found missing on each of
+    // the three notes, and the exit.
+    for (flags, severity, missing, exit) in [
+        (
+            &["--severity", "warning"][..],
+            json!("warning"),
+            vec![("status", "warning")],
+            0,
+        ),
+        (
+            &["--severity", "error"],
+            json!("error"),
+            vec![("owner", "error")],
+            4,
+        ),
+        (
+            &[],
+            Value::Null,
+            vec![("owner", "error"), ("status", "warning")],
+            4,
+        ),
+    ] {
+        let mut body = validating(json!([]));
+        body["severity"] = severity.clone();
+        body["kinds"] = json!(["field/required-missing"]);
+        let validate = [&["validate"], flags, &field].concat();
+        let native = json_of(&call::<ValidateParams>(
+            port,
+            &bearer,
+            Verb::Validate,
+            &body,
+        ));
+        assert_eq!(json_out(&run(&validate, exit)), native, "{flags:?}");
+        assert_eq!(mcp(port, &bearer, "validate", &body), native, "{flags:?}");
+        let expected: Vec<(String, String)> = std::iter::repeat_n(&missing, 3)
+            .flatten()
+            .map(|(target, severity)| (target.to_string(), severity.to_string()))
+            .collect();
+        assert_eq!(rows(&native), expected, "{flags:?}");
+
+        // Every page carries the whole selection's verdict, and none names a
+        // finding of the other severity.
+        let (mut paged, mut cursor) = (Vec::new(), None::<String>);
+        loop {
+            let mut args = [&validate[..], &["--limit", "1"]].concat();
+            if let Some(cursor) = &cursor {
+                args.extend(["--cursor", cursor.as_str()]);
+            }
+            let page = json_out(&run(&args, exit));
+            paged.extend(rows(&page));
+            cursor = page["report"]["page"]["next"].as_str().map(str::to_owned);
+            if cursor.is_none() {
+                break;
+            }
+        }
+        assert_eq!(paged, expected, "{flags:?} paged");
+
+        let summary = json_out(&run(&[&validate[..], &["--summary"]].concat(), exit));
+        let tallies: Vec<Value> = missing
+            .iter()
+            .map(|(_, severity)| json!({"kind":"field/required-missing","severity":severity,"count":3}))
+            .collect();
+        assert_eq!(summary["report"]["by_kind"], json!(tallies), "{flags:?}");
+
+        let preview = json_out(&run(
+            &[&["repair"], flags, &field, &["--dry-run"]].concat(),
+            0,
+        ));
+        let called = mcp(
+            port,
+            &bearer,
+            "repair_preview",
+            &json!({"vault":address("notes"),"severity":severity,"kinds":["field/required-missing"]}),
+        );
+        assert_eq!(
+            called["report"]["plan"], preview["report"]["plan"],
+            "{flags:?}"
+        );
+        assert_eq!(std::fs::read_to_string(root.join("a.md")).unwrap(), NOTE);
+    }
+
+    // An unsatisfied part still takes precedence over the verdict.
+    run(&["validate", "--severity", "error", "--resolves", "a"], 3);
+    run(&["validate", "--severity", "warning", "--resolves", "a"], 3);
+
+    let repair = |severity: &str, note: &str| {
+        run(
+            &["repair", "--severity", severity, "--path", note, "--yes"],
+            0,
+        );
+        std::fs::read_to_string(root.join(note)).unwrap()
+    };
+    assert_eq!(
+        repair("warning", "a.md"),
+        NOTE.replace("type: task\n", "type: task\nstatus: todo\n")
+    );
+    assert_eq!(
+        repair("error", "b.md"),
+        NOTE.replace("type: task\n", "type: task\nowner: sam\n")
+    );
+    run(&["repair", "--path", "c.md", "--yes"], 0);
+    assert_eq!(
+        std::fs::read_to_string(root.join("c.md")).unwrap(),
+        NOTE.replace("type: task\n", "type: task\nowner: sam\nstatus: todo\n")
+    );
+    standing(5);
+    let left = rows(&json_out(&run(&["validate", field[0], field[1]], 4)));
+    let finding = |target: &str, severity: &str| (target.to_owned(), severity.to_owned());
+    assert_eq!(
+        left,
+        [finding("owner", "error"), finding("status", "warning")]
+    );
     assert_eq!(served.terminate().0.code(), Some(0));
 }

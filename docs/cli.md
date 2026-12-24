@@ -660,6 +660,15 @@ matching error was found. If the host could only honor part of the request,
 the command exits 3 and keeps both the verdict and the unsatisfied parts in
 the report. A successful check with no matching errors exits 0.
 
+`--severity` selects one severity and no other: `error` selects errors alone and
+`warning` warnings alone. Leave it out to select both. A check of warnings
+reports no error, so it exits 0 even where errors stand. To fail on errors, run
+`validate` without `--severity` or with `--severity error`.
+
+```sh
+norn --vault notes validate --severity warning --summary
+```
+
 ### Select a whole family of findings
 
 A finding's kind is a family and a name, such as `link/broken`. To select every
@@ -981,9 +990,10 @@ ambiguous or retargeted, including in files the plan did not write.
 `repair` plans one batch of fixes. Narrow the selection with the same
 explicit document filters, `--kind`, `--field`, `--target`, `--severity` and
 `--rule` as `validate`. The host refuses an unsupported selection before planning
-any changes. A repair of
-`--kind link/missing-anchor` covers missing headings and missing blocks. Only a
-missing heading has a suggested fix.
+any changes. `--severity warning` plans fixes for warnings alone, though a fix can
+also settle an error on the same note. It chooses findings, while `--threshold`
+chooses how sure a fix must be. A repair of `--kind link/missing-anchor` covers
+missing headings and missing blocks. Only a missing heading has a suggested fix.
 
 A [family](#select-a-whole-family-of-findings) such as `--kind 'link/*'` repairs
 every kind in it, at the same threshold and with the same skips as naming each

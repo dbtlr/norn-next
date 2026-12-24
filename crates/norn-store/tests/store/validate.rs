@@ -323,8 +323,8 @@ fn names(rows: &[FindingRow]) -> Vec<(FindingKind, String, Option<String>)> {
 
 /// **Core validate behavior on one shared fixture**: unnarrowed ordering by
 /// `(kind, path, position, id)`, path parts vs document parts, kind & severity
-/// floor narrowing, page-by-page drain equivalence and cursor/rows_read bounds,
-/// and summary tally equivalence.
+/// narrowing, page-by-page drain equivalence and cursor/rows_read bounds, and
+/// summary tally equivalence.
 #[test]
 fn validate_ordering_narrowing_drain_and_summary() {
     let validating_store = Validating::new("validate-core");
@@ -401,7 +401,7 @@ fn validate_ordering_narrowing_drain_and_summary() {
         vec![every[2].clone(), every[4].clone(), every[5].clone()]
     );
 
-    // 3. Kinds and severity floor narrowing.
+    // 3. Kinds and severity narrowing: each severity selects itself alone.
     assert_eq!(
         names(&validating_store.rows(&validating().with_kinds([FindingKind::UndeclaredTag]))),
         every[4..].to_vec()
@@ -427,7 +427,7 @@ fn validate_ordering_narrowing_drain_and_summary() {
     );
     assert_eq!(
         names(&validating_store.rows(&validating().with_severity(Severity::Warning))),
-        every
+        every[2..].to_vec()
     );
     assert_eq!(
         names(
@@ -598,6 +598,7 @@ fn requests() -> Vec<ValidateParams> {
         validating(),
         validating().with_kinds([FindingKind::UndeclaredTag, FindingKind::PathNamesNoDocument]),
         validating().with_severity(Severity::Error),
+        validating().with_severity(Severity::Warning),
         validating().with_predicates([Predicate::path("*.md")]),
         validating().with_predicates([Predicate::path("notes/**")]),
         validating().with_predicates([Predicate::path("notes/*.md")]),
@@ -1495,17 +1496,25 @@ fn a_kind_page_seeks_its_kind_from_the_pages_position(validating_store: &Validat
     for page in &driven {
         judge_ordered(page, "f");
     }
-    for params in [
-        validating().with_predicates([Predicate::equal_to("status", "open")]),
+    // A severity can be rare, so a part beside one never drives from its source.
+    let severe = |glob: &str| {
         validating()
             .with_severity(Severity::Error)
-            .with_predicates([Predicate::tag("draft"), Predicate::path("*.md")]),
-        validating()
-            .with_severity(Severity::Error)
-            .with_predicates([Predicate::tag("draft"), Predicate::path("*.MD")]),
+            .with_predicates([Predicate::tag("draft"), Predicate::path(glob)])
+    };
+    for (params, sourced) in [
+        (
+            validating().with_predicates([Predicate::equal_to("status", "open")]),
+            true,
+        ),
+        (severe("*.md"), false),
+        (severe("*.MD"), false),
     ] {
         for page in pages(validating_store, &params) {
-            judge_ordered(&page, "f");
+            match sourced {
+                true => judge_ordered(&page, "f"),
+                false => judge_driven(&page),
+            }
         }
         let summary = plans_of(
             &validating_store.plans(&params.summarized()),
@@ -1772,9 +1781,11 @@ fn validate_narrowing_and_every_driving_part_work_bars() {
             assert_eq!(
                 large
                     .validate(&whole.clone().with_severity(Severity::Warning))
-                    .work,
-                large.validate(&whole).work,
-                "a warning floor read other than no floor does: {whole:?}"
+                    .work
+                    .statements
+                    + 1,
+                large.validate(&whole).work.statements,
+                "a selection of warnings alone ran an error verdict: {whole:?}"
             );
         }
         let whole = validating();
@@ -2850,7 +2861,7 @@ fn a_rule_page_seeks_the_rules_rows_from_the_pages_position(validating_store: &V
             .clone()
             .with_predicates([Predicate::tag("draft"), Predicate::path("*.md")]),
     ) {
-        judge_ordered(&page, "fr");
+        judge_rule_driven(&page);
     }
     // An excluding part alone drives nothing: the section seeks the rule's
     // kind and tests each finding's document by its path.

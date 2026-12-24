@@ -34,15 +34,15 @@ fn repairing() -> RepairParams {
 }
 
 /// The repair that selects what `selection` validates: the same predicates,
-/// kinds, fields, targets, severity floor and rule.
+/// kinds, fields, targets, severity and rule.
 pub(super) fn selecting(selection: &ValidateParams) -> RepairParams {
     let mut params = repairing()
         .with_predicates(selection.predicates.clone())
         .with_kinds(selection.kinds.clone())
         .with_fields(selection.fields.clone())
         .with_targets(selection.targets.clone());
-    if let Some(floor) = selection.severity {
-        params = params.with_severity(floor);
+    if let Some(severity) = selection.severity {
+        params = params.with_severity(severity);
     }
     if let Some(rule) = &selection.rule {
         params = params.with_rule(rule.clone());
@@ -156,7 +156,10 @@ fn batch_order_narrowing_and_work_counters() {
         rows(repairing().with_severity(Severity::Error)),
         vec![all[4].clone(), all[6].clone()]
     );
-    assert_eq!(rows(repairing().with_severity(Severity::Warning)), all);
+    assert_eq!(
+        rows(repairing().with_severity(Severity::Warning)),
+        [&all[..4], &all[5..6], &all[7..]].concat()
+    );
     assert_eq!(
         rows(repairing().with_kinds([FindingKind::UndeclaredTag])),
         all[1..4].to_vec()
@@ -950,9 +953,9 @@ const RULES: (&str, &str) = ("finding_rules", "fr");
 
 /// The requests the bars judge, each reading a document of several findings
 /// first so that a batch of one is cut inside it: no narrowing and each
-/// severity floor, a rule alone and with a floor, and one kind, which is one
-/// arm and no merge. A request admitting every severity names none, so the
-/// severity list is never several: one severity is the narrowest floor.
+/// severity, a rule alone and with a severity, and one kind, which is one arm
+/// and no merge. A request names one severity or none, so the severity list is
+/// never several.
 fn seeks() -> Vec<Seeks> {
     let unnarrowed = |params: RepairParams, index, page, tail| Seeks {
         params,
@@ -978,9 +981,9 @@ fn seeks() -> Vec<Seeks> {
         ),
         unnarrowed(
             repairing().with_severity(Severity::Warning),
-            KIND_INDEX,
-            KIND_SEEK,
-            TAIL_SEEK,
+            SEVERITY_INDEX,
+            SEVERITY_SEEK,
+            TAIL_SEVERITY_SEEK,
         ),
         unnarrowed(
             repairing().with_kinds([FindingKind::UndeclaredTag]),

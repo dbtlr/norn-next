@@ -34,7 +34,7 @@
 //!
 //! **Both shapes carry the selection's error verdict.** `has_errors` answers
 //! whether an error-severity finding stands anywhere the request selects —
-//! every predicate, kind, field, target, severity floor and rule applied —
+//! every predicate, kind, field, target, severity and rule applied —
 //! independently of
 //! the page's bound and cursor: every page of one selection and its summary
 //! answer the same verdict, read on the snapshot the report was answered
@@ -304,7 +304,7 @@ pub struct ValidateParams {
     /// `[[gone` or `a](b`, names no link and is refused.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub targets: Vec<String>,
-    /// The severity to report at or above. `null` reports every severity.
+    /// The one severity to report. `null` reports every severity.
     pub severity: Option<Severity>,
     /// The one schema rule whose findings to report: those citing it. `null`
     /// reports findings whatever rules they cite, and those citing none. A
@@ -372,7 +372,7 @@ impl ValidateParams {
         self
     }
 
-    /// The request reporting at `severity` and above.
+    /// The request reporting the findings at `severity` alone.
     #[must_use]
     pub const fn with_severity(mut self, severity: Severity) -> Self {
         self.severity = Some(severity);
