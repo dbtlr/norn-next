@@ -350,7 +350,9 @@ fn guarded(
     let written: BTreeSet<&DocumentPath> = plan
         .transitions
         .iter()
-        .filter(|transition| transition.after.is_document())
+        .filter(|transition| {
+            transition.after.is_document() && !transition.after.same_content(&transition.before)
+        })
         .map(|transition| &transition.path)
         .collect();
     if let Some(whole) = whole
@@ -379,11 +381,15 @@ fn guarded(
 /// Where the applier's judgment of a repair plan, `whole`, breaks what its
 /// planning claims, `claims`, in words; `None` where it keeps every claim.
 /// `cited` says which findings an operation fixes, and `written` names each
-/// document the plan writes.
+/// document whose bytes the plan changes.
 ///
-/// A claim on a document the plan does not write is kept by construction:
-/// the document stands as planning read it. Every document the plan writes
-/// is judged whole, so a claim on one always finds what it holds.
+/// A claim on a document the plan does not change is kept by construction:
+/// the document stands as planning read it. That holds for one the plan
+/// names without changing too, such as the holder of a link a move's cascade
+/// leaves as written. A document the plan changes is judged whole, except
+/// that one a move carries byte for byte may be judged on its frontmatter
+/// block alone; a claim that judgment says nothing of is passed over
+/// (`Holding::judges`).
 fn defect(
     whole: &applier::Whole,
     claims: &[repair::Claim],

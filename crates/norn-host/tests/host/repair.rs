@@ -2740,3 +2740,154 @@ fn an_empty_field_or_target_repair_writes_nothing_and_an_unknown_one_is_refused(
     }
     assert_eq!(tree_bytes(vault.path()), bytes);
 }
+
+/// The plan `host` previews for a repair of every document beneath
+/// [`FOLDER`] down to `threshold`, then the one it applies, which must be the
+/// same whole plan, whether or not it writes.
+fn answered_alike(
+    host: &attach::ServingHost,
+    vault: &attach::Vault,
+    threshold: Confidence,
+) -> ResolvedPlan {
+    let preview = previewed(
+        host.repair(repairing_beneath(vault, ApplyMode::Preview).with_threshold(threshold)),
+    );
+    let ApplyReport::Applied { plan, .. } =
+        planned(host.repair(repairing_beneath(vault, ApplyMode::Apply).with_threshold(threshold)))
+    else {
+        panic!("the repair applies");
+    };
+    assert_eq!(plan, preview, "an apply plans what its preview did");
+    preview
+}
+
+/// Each skip of `plan`: the note, the finding's kind and why it was skipped.
+fn skips(plan: &ResolvedPlan) -> Vec<(DocumentPath, FindingKind, SkipReason)> {
+    provenance(plan)
+        .skipped
+        .iter()
+        .map(|skip| {
+            (
+                skip.path.clone().expect("a note"),
+                skip.kind.expect("a kind"),
+                skip.reason,
+            )
+        })
+        .collect()
+}
+
+/// **A route whose cascade cannot respell a link leaves the note holding it
+/// as it stands**, and that note's own finding is skipped beside the move.
+#[test]
+fn a_route_leaving_a_link_it_cannot_respell_answers_beside_the_holders_own_finding() {
+    let schema = "version: 1\nrules:\n  t:\n    match: {frontmatter: {kind: template}}\n    allowed_paths: {paths: ['zz-repair/tmpl/**'], route: 'zz-repair/tmpl/'}\n  cats:\n    match: {path: 'zz-repair/cats/**'}\n    required: {status: }\n";
+    let holder = b"---\nsee: [\"[[/zz-repair/people/a]]\"]\n---\n";
+    let (_sandbox, vault, host) = a_vault_under(
+        "repair-route-unrespelled-link",
+        schema,
+        &[
+            ("cats/n.md", holder),
+            ("people/a.md", b"---\nkind: template\n---\n"),
+        ],
+    );
+    let _lease = attach::attach_and_wait(&host, vault.name());
+    let plan = answered_alike(&host, &vault, Confidence::Declared);
+    assert_eq!(
+        kinds(&plan),
+        [OperationKind::move_document(
+            at("people/a.md"),
+            at("tmpl/a.md")
+        )]
+    );
+    assert_eq!(
+        skips(&plan),
+        [(
+            at("cats/n.md"),
+            FindingKind::RequiredMissing,
+            SkipReason::NoDeclaredFix
+        )]
+    );
+    let named = plan
+        .transitions
+        .iter()
+        .find(|transition| transition.path == at("cats/n.md"))
+        .expect("the plan names the holder");
+    assert_eq!(named.before, named.after);
+    assert_eq!(written(&vault, "cats/n.md").as_bytes(), holder);
+    assert!(stands(&vault, "tmpl/a.md") && !stands(&vault, "people/a.md"));
+}
+
+/// **A misplaced note no route moves stays reported beside a fix below the
+/// threshold**: what lowering the threshold would write is composed with the
+/// note's route already decided.
+#[test]
+fn a_misplaced_note_with_no_route_is_skipped_beside_a_fix_below_the_threshold() {
+    let schema = "version: 1\ntags: {declared: [draft], undeclared: report}\nrules:\n  tasks:\n    match: {frontmatter: {type: task}}\n    allowed_paths: {paths: ['zz-repair/tasks/**']}\n";
+    let note = b"---\ntype: task\n---\nx #darft\n";
+    let (_sandbox, vault, host) =
+        a_vault_under("repair-misplaced-unrouted", schema, &[("t.md", note)]);
+    let _lease = attach::attach_and_wait(&host, vault.name());
+    let plan = answered_alike(&host, &vault, Confidence::Declared);
+    assert!(plan.operations.is_empty());
+    let mut skipped = skips(&plan);
+    skipped.sort_by_key(|(_, kind, _)| kind.as_str());
+    assert_eq!(
+        skipped,
+        [
+            (
+                at("t.md"),
+                FindingKind::Misplaced,
+                SkipReason::NoDeclaredFix
+            ),
+            (
+                at("t.md"),
+                FindingKind::UndeclaredTag,
+                SkipReason::BelowThreshold
+            ),
+        ]
+    );
+    assert_eq!(written(&vault, "t.md").as_bytes(), note);
+}
+
+/// **A route the batch refuses leaves its note misplaced and reported** at
+/// every threshold, however its other fixes compose.
+#[test]
+fn a_route_skipped_in_a_batch_of_renames_and_defaults_answers_a_plan() {
+    let schema = "version: 1\nfields: {up: {type: link, shape: list}}\npaths: {validation_exempt: ['zz-repair/x/**']}\nrules:\n  task:\n    match: {frontmatter: {type: task}}\n    forbidden: {old: remove, was: {rename_to: project}}\n    allowed_paths: {paths: ['zz-repair/a/**'], route: 'zz-repair/a/'}\n  proj:\n    severity: error\n    match: {frontmatter: {type: project}}\n    allowed_paths: {paths: ['zz-repair/proj/**'], route: 'zz-repair/proj/'}\n  tmpl:\n    match: {frontmatter: {type: tmpl}}\n    allowed_paths: {paths: ['zz-repair/x/**'], route: 'zz-repair/x/'}\n  area:\n    match: {path: 'zz-repair/b/**'}\n    required: {type: {default: project}}\n    one_of: {type: {values: [project, phase, task, tmpl, goal], synonyms: {proj: project, ph: phase}}}\n  every:\n    forbidden: {kind: {rename_to: type}}\n";
+    let (_sandbox, vault, host) = a_vault_under(
+        "repair-route-skipped-batch",
+        schema,
+        &[
+            (
+                "n3.md",
+                b"---\ntype: task\nwas: \"[[zz-repair/inbox/n16]]\"\n---\n",
+            ),
+            ("b/n10.md", b"---\n---\n"),
+            (
+                "inbox/n16.md",
+                b"---\ntype: project\nold: \"[[n1]]\"\n---\n# Head One\n\npara ^b\n\n[[proj/n10]] [[n8#Haed Onee]]\n",
+            ),
+        ],
+    );
+    let _lease = attach::attach_and_wait(&host, vault.name());
+    for threshold in [
+        Confidence::Declared,
+        Confidence::Derived,
+        Confidence::Suggested,
+    ] {
+        let plan = previewed(
+            host.repair(repairing_beneath(&vault, ApplyMode::Preview).with_threshold(threshold)),
+        );
+        assert!(!plan.operations.is_empty(), "{threshold:?}");
+    }
+    let plan = answered_alike(&host, &vault, Confidence::Derived);
+    let standing: BTreeSet<_> = findings_beneath(&host, &vault)
+        .into_iter()
+        .map(|row| row.kind.as_str())
+        .collect();
+    let skipped: BTreeSet<_> = skips(&plan)
+        .into_iter()
+        .map(|(_, kind, _)| kind.as_str())
+        .collect();
+    assert_eq!(standing, skipped, "every finding left standing is reported");
+}
