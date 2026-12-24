@@ -460,9 +460,10 @@ impl Filter {
     }
 
     /// How many documents this filter's source hands back over `reach`, which it
-    /// keeps an order for ([`Filter::source`]). Where one seek is the source,
-    /// its rows are counted ungrouped, so a document holding several of them,
-    /// which a list naming one value twice does, counts once for each.
+    /// keeps an order for ([`Filter::source`]). An equality's, a tag's or a
+    /// finding's rows are counted ungrouped, so a document holding several of
+    /// them, which a list naming one value twice does, counts once for each.
+    /// Every other source is counted as it hands its documents back, each once.
     pub(crate) fn source_count(&self, reach: &Reach) -> (String, Vec<Value>) {
         let mut binder = Binder::default();
         let source = match self {
@@ -874,9 +875,14 @@ impl Reach {
     /// Several arms' rows merged into one order, each document once: what a
     /// membership's values and a presence's containers drive. SQLite merges
     /// the arms' own orders, which it reuses past the merge only ascending,
-    /// so a descending reach has no merged source.
+    /// so a descending reach has no merged source. The merge is what makes a
+    /// document holding several of the rows stand once, so an arm alone is
+    /// grouped by the path, as [`Reach::arm`] groups an equality's rows.
     fn merged(&self, arms: Vec<String>) -> String {
         debug_assert!(!self.descending, "a merged source runs ascending");
+        if let [arm] = arms.as_slice() {
+            return format!("{arm} GROUP BY 1, 2 ORDER BY {}", self.ordering());
+        }
         format!(
             "{}\n                     ORDER BY {}",
             arms.join("\n                     UNION\n                     "),
