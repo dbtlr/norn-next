@@ -62,6 +62,9 @@ const ROOT_KEY: &str = "root";
 const SCHEMA_SOURCE_KEY: &str = "schema_source";
 const POLL_BACKEND_KEY: &str = "poll_backend";
 
+/// Every key of an entry [`Registry::load`] reads.
+const READ_KEYS: [&str; 3] = [ROOT_KEY, SCHEMA_SOURCE_KEY, POLL_BACKEND_KEY];
+
 /// A vault's root directory, as recorded.
 ///
 /// The grammar is `norn-wire`'s and is re-exported here: a root crosses the
@@ -128,6 +131,19 @@ impl Registry {
     /// Every entry, in name order.
     pub fn entries(&self) -> impl Iterator<Item = &Entry> {
         self.entries.values()
+    }
+
+    /// The keys of the entry registered under `name` that this build does not
+    /// read, ascending: kept through a rewrite as a later build's, and what an
+    /// installation check reports as ignored.
+    pub fn unread_keys(&self, name: &VaultName) -> Vec<String> {
+        self.raw
+            .get(name)
+            .into_iter()
+            .flat_map(Table::keys)
+            .filter(|key| !READ_KEYS.contains(&key.as_str()))
+            .cloned()
+            .collect()
     }
 
     /// Register `entry`, replacing whatever was registered under its name.

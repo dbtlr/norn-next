@@ -83,9 +83,13 @@ fn judge_installation(
             TokenFileState::Refused
         }
     };
-    let (registry, registrations) = match crate::RegistryRead::load(dirs) {
+    // The file itself and not [`crate::RegistryRead`], which drops the keys
+    // this build does not read.
+    #[allow(clippy::disallowed_methods)] // The registry surface is this crate's.
+    let read_registry = norn_config::registry::read(dirs);
+    let (registry, registrations) = match &read_registry {
         Ok(registry) => {
-            let entries: Vec<Registration> = registry.into_entries().collect();
+            let entries: Vec<Registration> = registry.entries().cloned().collect();
             (
                 RegistryFileState::Read {
                     registrations: entries.len() as u64,
@@ -94,7 +98,7 @@ fn judge_installation(
             )
         }
         Err(error) => {
-            findings.push(machine_refusal("registry", &error));
+            findings.push(machine_refusal(REGISTRY_SUBJECT, error));
             (RegistryFileState::Refused, Vec::new())
         }
     };
@@ -142,11 +146,22 @@ fn judge_installation(
             InstallationsFileState::Refused
         }
     };
+    let registry_path = path_text(&dirs.config_dir().join(REGISTRY_FILE));
     let (checks, identities): (Vec<RegistrationCheck>, Vec<_>) = registrations
         .iter()
         .map(|registration| {
             let (mut check, identity) = judge_registration(dirs, registration, &mut cost);
             check.activated = activated(&registration.name);
+            let unread = read_registry
+                .iter()
+                .flat_map(|registry| registry.unread_keys(&registration.name));
+            check.findings.extend(unread.map(|key| {
+                ignored(
+                    REGISTRY_SUBJECT,
+                    &registry_path,
+                    &format!("`{key}` is a key this build does not read"),
+                )
+            }));
             (check, identity)
         })
         .unzip();
@@ -166,6 +181,13 @@ fn judge_installation(
     );
     (report, identities)
 }
+
+/// The subject of a finding about the registry file or an entry in it.
+const REGISTRY_SUBJECT: &str = "registry";
+
+/// The registry file's name in the config directory, for a finding that names
+/// it.
+const REGISTRY_FILE: &str = "registry.toml";
 
 /// The subject of a finding about the installations file.
 pub(crate) const INSTALLATIONS_SUBJECT: &str = "installations";
@@ -191,7 +213,7 @@ pub(crate) fn machine_refusal(subject: &str, error: &ConfigError) -> CheckFindin
             "repair the file, or move it aside: the copies it recorded are then unmanaged, \
              and the installer can enroll each again"
         }
-        _ if subject == "registry" => {
+        _ if subject == REGISTRY_SUBJECT => {
             "repair the registry file, or move it aside to start with no vaults"
         }
         _ => "repair or restore the file; this check never rewrites it",
@@ -225,7 +247,9 @@ impl Judgment {
 /// every registration; the first-use guard runs it over the one registration
 /// an attach is about to open, under that vault's maintainer lock, so a
 /// judgment made before an executable was replaced is never what the open
-/// trusts.
+/// trusts. The installation check alone then adds what it read beside the
+/// registration: the build that last opened it, and the keys of its registry
+/// entry this build does not read.
 pub(crate) fn judge_registration(
     dirs: &ConfigDirs,
     registration: &Registration,
@@ -342,6 +366,7 @@ fn judge_inputs(
     let config_path = path_text(&root.join(norn_config::IN_VAULT_CONFIG_PATH));
     for key in candidate.ignored_config_keys() {
         judgment.findings.push(ignored(
+            "config",
             &config_path,
             &format!("`{key}` is a key this build does not read"),
         ));
@@ -349,6 +374,7 @@ fn judge_inputs(
     for name in candidate.config().engine_names() {
         if name != SEMANTIC_ENGINE {
             judgment.findings.push(ignored(
+                "config",
                 &config_path,
                 &format!("`engine.{name}` names no engine this build runs"),
             ));
@@ -359,6 +385,7 @@ fn judge_inputs(
     };
     for key in norn_semantic::Settings::unread_keys(section.table()) {
         judgment.findings.push(ignored(
+            "config",
             &config_path,
             &format!("`engine.{SEMANTIC_ENGINE}.{key}` is a key this build does not read"),
         ));
@@ -386,8 +413,8 @@ fn judge_inputs(
     (setting, Some(identity))
 }
 
-fn ignored(path: &str, message: &str) -> CheckFinding {
-    CheckFinding::new(CheckLevel::Ignored, "config", message)
+fn ignored(subject: &str, path: &str, message: &str) -> CheckFinding {
+    CheckFinding::new(CheckLevel::Ignored, subject, message)
         .at(path)
         .remedy("a later build may read it; remove it if it is not meant for one")
 }
@@ -1008,6 +1035,52 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    /// A key of a vault's registry entry this build does not read is named on
+    /// that vault alone, never with its value, and blocks nothing.
+    #[test]
+    fn an_unread_registry_key_is_ignored_and_named_on_its_own_vault() {
+        let installation = Installation::new("registry-keys");
+        installation.vault("a", 1, None, None);
+        installation.vault("b", 1, None, None);
+        let registry = installation.dirs.config_dir().join("registry.toml");
+        let written = std::fs::read_to_string(&registry).unwrap();
+        assert!(written.contains("[vaults.b]"), "{written}");
+        let named = |report: &CompatibilityReport| {
+            report
+                .registrations
+                .iter()
+                .map(|check| (check.name.as_str().to_owned(), check.findings.clone()))
+                .collect::<Vec<_>>()
+        };
+        let before = installation.check();
+        assert_eq!(named(&before), [("a".into(), vec![]), ("b".into(), vec![])]);
+
+        let entry = "[vaults.b]\nschema_sorce = \"/elsewhere.yaml\"\nfuture_field = 1\n";
+        std::fs::write(&registry, written.replace("[vaults.b]\n", entry)).unwrap();
+        let report = installation.check();
+        let ignored = |key: &str| {
+            CheckFinding::new(
+                CheckLevel::Ignored,
+                "registry",
+                format!("`{key}` is a key this build does not read"),
+            )
+            .at(registry.to_string_lossy().into_owned())
+            .remedy("a later build may read it; remove it if it is not meant for one")
+        };
+        assert_eq!(
+            named(&report),
+            [
+                ("a".into(), vec![]),
+                (
+                    "b".into(),
+                    vec![ignored("future_field"), ignored("schema_sorce")]
+                ),
+            ]
+        );
+        assert_eq!(report.verdict, before.verdict);
+        assert_eq!(report.machine, before.machine);
     }
 
     /// Only an absent root is offline; a root that stands and is not a
