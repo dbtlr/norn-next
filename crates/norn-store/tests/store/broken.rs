@@ -229,8 +229,10 @@ fn anchors_on_broken_vs_empty_readable_documents() {
         .begin_request()
         .stored_findings(&path("ref2.md"))
         .unwrap();
-    assert_eq!(findings.len(), 2);
-    assert!(findings.iter().all(|f| f.kind == "link/missing-anchor"));
+    assert_eq!(
+        findings.iter().map(|f| f.kind.as_str()).collect::<Vec<_>>(),
+        ["link/missing-heading", "link/missing-block"]
+    );
 }
 
 #[test]

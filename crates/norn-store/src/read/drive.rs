@@ -1227,7 +1227,7 @@ const TREE_RANK: u8 = 3;
 fn ordered_selectivity(part: &Filter) -> u8 {
     match part {
         Filter::Bound { shape, .. } => match shape {
-            crate::read::ReadFilter::Finding => 0,
+            crate::read::ReadFilter::Finding | crate::read::ReadFilter::AnyFinding => 0,
             crate::read::ReadFilter::Equal(_) => 1,
             crate::read::ReadFilter::Tag => 2,
             crate::read::ReadFilter::Member(_) | crate::read::ReadFilter::TagTree => TREE_RANK,

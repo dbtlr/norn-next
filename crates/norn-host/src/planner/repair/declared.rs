@@ -239,7 +239,9 @@ pub(super) fn has_fix(row: &FindingRow, repairing: &Repairing<'_>) -> bool {
             derived::is_boolean(repairing.declared.schema(), field)
                 || bare_link::is_link_mismatch(repairing.declared.schema(), row)
         }),
-        FindingKind::MissingAnchor => {
+        FindingKind::MissingHeading => {
+            // An anchor written `#%5Eid` is a heading's that reads as a
+            // block's, and no heading is suggested for it.
             row.head.total() == 1
                 && row.head.candidates().len() == 1
                 && row
@@ -2382,16 +2384,16 @@ mod tests {
         assert_eq!(planned, Planned::default());
     }
 
-    /// **A missing anchor on a holder whose bytes no longer decode has no
+    /// **A missing heading on a holder whose bytes no longer decode has no
     /// fix**: no link is read from it, as for a link the holder no longer
     /// holds.
     #[test]
-    fn a_missing_anchor_on_a_holder_that_no_longer_decodes_has_no_fix() {
+    fn a_missing_heading_on_a_holder_that_no_longer_decodes_has_no_fix() {
         let mut vault = Vault::of("version: 1\n", &[]);
         vault
             .documents
             .insert("h.md".to_string(), Arc::from(&b"\xff [[t#Headin]]\n"[..]));
-        let mut row = finding(1, FindingKind::MissingAnchor, "h.md", "t#Headin");
+        let mut row = finding(1, FindingKind::MissingHeading, "h.md", "t#Headin");
         row.head = CandidateHead::new([], 1).expect("one candidate");
 
         let planned = vault.plan(&[row]);
@@ -2400,12 +2402,12 @@ mod tests {
         assert_eq!(reasons(&planned), vec![(1, SkipReason::NoDeclaredFix)]);
     }
 
-    /// **A missing anchor whose row names no resolved document has no fix**:
+    /// **A missing heading whose row names no resolved document has no fix**:
     /// a head counting one candidate but holding none reads no holder.
     #[test]
-    fn a_missing_anchor_whose_head_holds_no_candidate_has_no_fix() {
+    fn a_missing_heading_whose_head_holds_no_candidate_has_no_fix() {
         let vault = Vault::of("version: 1\n", &[("h.md", "[[t#Headin]]\n")]);
-        let mut row = finding(1, FindingKind::MissingAnchor, "h.md", "t#Headin");
+        let mut row = finding(1, FindingKind::MissingHeading, "h.md", "t#Headin");
         row.head = CandidateHead::new([], 1).expect("a head counting one");
         row.span = Some(norn_wire::Span::new(1, 1, 0));
 

@@ -32,7 +32,8 @@
 //! finding past its bound to learn a next page exists, and the cursor it mints
 //! names the last finding's kind, path, ordinal and id, where the next page
 //! resumes.
-//! The kinds are the request's, or every kind where it names none; a severity
+//! The kinds are those the request's selectors cover, each once however many
+//! cover it, or every kind where it names no selector; a severity
 //! floor admits the severities at it or above, and where that is one severity
 //! the section seeks the findings of that severity alone. [`ValidateStatement`]
 //! names what each statement reads.
@@ -126,8 +127,8 @@ mod verdict;
 
 use norn_db::EmittedPlan;
 use norn_wire::{
-    AnswerAdvisory, Cursor, CursorKey, FindingKind, FindingRow, KindTally, Moved, Page, PagedRows,
-    Predicate, RuleSet, Severity, Unsatisfied, ValidateParams, ValidateReport,
+    AnswerAdvisory, Cursor, CursorKey, FindingKind, FindingRow, FindingSelector, KindTally, Moved,
+    Page, PagedRows, Predicate, RuleSet, Severity, Unsatisfied, ValidateParams, ValidateReport,
 };
 
 use crate::error::{self, StoreError};
@@ -323,7 +324,7 @@ impl Narrowing {
 /// What a request selects findings by, before it is compiled.
 struct Selected<'a> {
     predicates: &'a [Predicate],
-    kinds: &'a [FindingKind],
+    kinds: &'a [FindingSelector],
     severity: Option<Severity>,
     rule: Option<&'a str>,
 }
@@ -671,14 +672,18 @@ impl Snapshot {
 }
 
 /// The kinds a validate reads, as stored, each once in the order a page reads
-/// them: the request's, or every kind the registry holds where it names none.
-fn kinds_read(requested: &[FindingKind]) -> Vec<&'static str> {
-    let named: &[FindingKind] = if requested.is_empty() {
-        &FindingKind::ALL
+/// them: those `requested` covers, or every kind the registry holds where it
+/// names no selector.
+fn kinds_read(requested: &[FindingSelector]) -> Vec<&'static str> {
+    let mut kinds: Vec<&'static str> = if requested.is_empty() {
+        FindingKind::ALL.iter().map(FindingKind::as_str).collect()
     } else {
         requested
+            .iter()
+            .flat_map(FindingSelector::kinds)
+            .map(FindingKind::as_str)
+            .collect()
     };
-    let mut kinds: Vec<&'static str> = named.iter().map(FindingKind::as_str).collect();
     kinds.sort_unstable();
     kinds.dedup();
     kinds

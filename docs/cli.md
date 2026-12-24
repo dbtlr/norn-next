@@ -652,6 +652,33 @@ matching error was found. If the host could only honor part of the request,
 the command exits 3 and keeps both the verdict and the unsatisfied parts in
 the report. A successful check with no matching errors exits 0.
 
+A link whose note exists but lacks the heading or the block it names is one of
+two kinds. `[[note#Heading]]` files `link/missing-heading`, and `[[note#^id]]`
+files `link/missing-block`. Wherever you select findings by kind,
+`link/missing-anchor` stands for both. That covers `--kind` on `validate` and
+`repair` and `--has-finding` on any command that filters documents. Naming it
+beside either kind counts nothing twice. Findings and summaries always name the
+kind itself.
+
+```sh
+norn --vault notes validate --kind link/missing-anchor --summary
+norn --vault notes find --has-finding link/missing-block
+```
+
+If you filtered these links in norn 0.48, use the kind in place of the code or
+reason:
+
+| norn 0.48 | Now |
+|---|---|
+| `--code link-anchor-missing`, `--reason anchor-missing` | `--kind link/missing-heading` |
+| `--code link-block-missing`, `--reason block-ref-missing` | `--kind link/missing-block` |
+
+Norn 0.48 also filed a Markdown link's missing block, such as `[text](note.md#^id)`,
+under `link-anchor-missing`. It is now `link/missing-block`, so use
+`--kind link/missing-anchor` to keep everything that filter found. Norn 0.48
+answered `--reason block-missing` with no findings, since that is not a reason it
+reports.
+
 ## Preview and approve changes
 
 `new`, `set`, `edit`, `move`, `delete`, `rewrite-wikilink`, `repair`, `apply`,
@@ -788,7 +815,9 @@ ambiguous or retargeted, including in files the plan did not write.
 
 `repair` plans one batch of fixes. Narrow the selection with the same
 explicit document filters, `--kind`, `--severity` and `--rule` as `validate`. The
-host refuses an unsupported selection before planning any changes.
+host refuses an unsupported selection before planning any changes. A repair of
+`--kind link/missing-anchor` covers missing headings and missing blocks. Only a
+missing heading has a suggested fix.
 
 ```sh
 norn --vault notes repair --rule tasks --threshold declared --limit 20 --dry-run

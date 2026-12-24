@@ -187,13 +187,16 @@ fn ambiguous(ordinal: u64, head: &[&str], total: u64) -> Filed {
     )
 }
 
-fn missing_anchor(ordinal: u64, at: &str) -> Filed {
-    (
-        FindingKind::MissingAnchor.as_str().to_string(),
-        ordinal,
-        vec![at.to_string()],
-        1,
-    )
+fn missing_heading(ordinal: u64, at: &str) -> Filed {
+    missing(FindingKind::MissingHeading, ordinal, at)
+}
+
+fn missing_block(ordinal: u64, at: &str) -> Filed {
+    missing(FindingKind::MissingBlock, ordinal, at)
+}
+
+fn missing(kind: FindingKind, ordinal: u64, at: &str) -> Filed {
+    (kind.as_str().to_string(), ordinal, vec![at.to_string()], 1)
 }
 
 fn vault_scheme(ordinal: u64, at: &str) -> Filed {
@@ -425,7 +428,8 @@ fn store_judged(at: &str) -> Vec<(FindingFacts, &'static str)> {
     let mut judged: Vec<(FindingFacts, &'static str)> = [
         FindingKind::Broken,
         FindingKind::Ambiguous,
-        FindingKind::MissingAnchor,
+        FindingKind::MissingHeading,
+        FindingKind::MissingBlock,
     ]
     .into_iter()
     .map(|kind| {
@@ -442,11 +446,12 @@ fn store_judged(at: &str) -> Vec<(FindingFacts, &'static str)> {
 
 /// The discard scopes a caller could name that reach a link-health finding:
 /// every kind, each link-health kind alone, and one beside a caller's kind.
-const REACHING_LINK_HEALTH: [DiscardScope<'static>; 5] = [
+const REACHING_LINK_HEALTH: [DiscardScope<'static>; 6] = [
     DiscardScope::EveryKind,
     DiscardScope::Kinds(&[FindingKind::Broken]),
     DiscardScope::Kinds(&[FindingKind::Ambiguous]),
-    DiscardScope::Kinds(&[FindingKind::MissingAnchor]),
+    DiscardScope::Kinds(&[FindingKind::MissingHeading]),
+    DiscardScope::Kinds(&[FindingKind::MissingBlock]),
     DiscardScope::Kinds(&[FindingKind::FrontmatterUnreadable, FindingKind::Broken]),
 ];
 
@@ -538,7 +543,7 @@ fn anchor_edits_renames_and_markdown_destination_decoding_redecide_links() {
         vault.write(&[("t.md", "# Other\n\nA paragraph.\n")]);
         assert_eq!(
             vault.findings("h.md"),
-            [missing_anchor(0, "t.md"), missing_anchor(1, "t.md")],
+            [missing_heading(0, "t.md"), missing_block(1, "t.md")],
             "{order:?}"
         );
 
@@ -572,6 +577,110 @@ fn anchor_edits_renames_and_markdown_destination_decoding_redecide_links() {
     }
 }
 
+/// **A missing anchor is filed under what the link names now**, after every
+/// edit that can move it: a heading and a block added to, renamed in and
+/// removed from the target, a link rewritten from a heading to a block and
+/// back, and the target moved. After each, the findings a build from zero files
+/// stand, one per link, under both case orders.
+#[test]
+fn a_missing_heading_and_a_missing_block_follow_every_edit_as_a_rebuild_files_them() {
+    const LINKS: &str = "[[t#Here]] [[t#Nope]] [[t#^here]] [[t#^nope]]\n";
+    let body = |heading: &str, block: &str| format!("# {heading}\n\nA paragraph. ^{block}\n");
+    let missing = |headings: &[u64], blocks: &[u64], at: &str| {
+        let mut filed: Vec<Filed> = headings
+            .iter()
+            .map(|ordinal| missing_heading(*ordinal, at))
+            .chain(blocks.iter().map(|ordinal| missing_block(*ordinal, at)))
+            .collect();
+        filed.sort_by_key(|(_, ordinal, ..)| *ordinal);
+        filed
+    };
+    let standing = missing(&[1], &[3], "t.md");
+    let write = |at: &str, body: String| (at.to_string(), Some(body));
+    type Edits = Vec<(String, Option<String>)>;
+    let script: Vec<(&str, Edits, Vec<Filed>)> = vec![
+        (
+            "a heading added",
+            vec![write("t.md", body("Here", "here") + "\n## Nope\n")],
+            missing(&[], &[3], "t.md"),
+        ),
+        (
+            "a heading renamed",
+            vec![write("t.md", body("There", "here"))],
+            missing(&[0, 1], &[3], "t.md"),
+        ),
+        (
+            "a heading restored and the block renamed",
+            vec![write("t.md", body("Here", "nope"))],
+            missing(&[1], &[2], "t.md"),
+        ),
+        (
+            "every heading and block removed",
+            vec![write("t.md", "A paragraph.\n".to_string())],
+            missing(&[0, 1], &[2, 3], "t.md"),
+        ),
+        (
+            "the heading and the block added",
+            vec![write("t.md", body("Here", "here"))],
+            standing.clone(),
+        ),
+        (
+            "the heading links rewritten to blocks and the block links to headings",
+            vec![write(
+                "h.md",
+                "[[t#^Here]] [[t#^nope]] [[t#here]] [[t#nope]]\n".to_string(),
+            )],
+            missing(&[3], &[0, 1], "t.md"),
+        ),
+        (
+            "the links restored",
+            vec![write("h.md", LINKS.to_string())],
+            standing.clone(),
+        ),
+        (
+            "the target moved",
+            vec![
+                ("t.md".to_string(), None),
+                write("moved/t.md", body("Here", "here")),
+            ],
+            missing(&[1], &[3], "moved/t.md"),
+        ),
+        (
+            "the target removed",
+            vec![("moved/t.md".to_string(), None)],
+            (0..4).map(broken).collect(),
+        ),
+    ];
+    for order in [Sensitive, Folding] {
+        let label = format!("redecide-missing-kinds-{order:?}");
+        let mut vault = Vault::new(&label, order);
+        let mut held = BTreeMap::from([
+            ("h.md".to_string(), LINKS.to_string()),
+            ("t.md".to_string(), body("Here", "here")),
+        ]);
+        vault.write(&[("h.md", LINKS), ("t.md", &held["t.md"])]);
+        assert_eq!(vault.findings("h.md"), standing, "{order:?}");
+        for (at, (said, edits, expected)) in script.iter().enumerate() {
+            let changes: Vec<Change> = edits
+                .iter()
+                .map(|(path, body)| match body {
+                    Some(body) => Change::Upsert(derived(path, body)),
+                    None => death(path),
+                })
+                .collect();
+            for (path, body) in edits {
+                match body {
+                    Some(body) => held.insert(path.clone(), body.clone()),
+                    None => held.remove(path),
+                };
+            }
+            vault.apply(changes);
+            assert_eq!(&vault.findings("h.md"), expected, "{order:?}: {said}");
+            assert_rebuilds(&mut vault.store, order, &held, &format!("{label}-{at}"));
+        }
+    }
+}
+
 /// **Dotted `.md`, rooted, and `vault://` links re-decide across both
 /// document-name classes and paths** on both case orders.
 #[test]
@@ -599,7 +708,7 @@ fn dotted_md_rooted_and_vault_scheme_links_redecide_across_classes_and_paths() {
         vault.write(&[("h.md", "[[v1.md#Intro]]\n"), ("a/v1.md", "one\n")]);
         assert_eq!(
             vault.findings("h.md"),
-            [missing_anchor(0, "a/v1.md")],
+            [missing_heading(0, "a/v1.md")],
             "{order:?}"
         );
 
@@ -612,7 +721,7 @@ fn dotted_md_rooted_and_vault_scheme_links_redecide_across_classes_and_paths() {
         vault.kill("x/v1.md.md");
         assert_eq!(
             vault.findings("h.md"),
-            [missing_anchor(0, "a/v1.md")],
+            [missing_heading(0, "a/v1.md")],
             "{order:?}"
         );
         vault.write(&[("a/v1.md", "# Intro\n")]);
@@ -677,7 +786,7 @@ fn dotted_md_rooted_and_vault_scheme_links_redecide_across_classes_and_paths() {
             [
                 vault_scheme(0, "dir/t.md"),
                 vault_scheme(1, "dir/t.md"),
-                missing_anchor(2, "dir/t.md"),
+                missing_heading(2, "dir/t.md"),
             ],
             "{order:?}"
         );
@@ -719,7 +828,7 @@ fn written_and_path_key_links_past_a_page_are_each_redecided_once() {
 
         let counters = vault.write(&[("t.md", "# Other\n")]);
         let expected: Vec<Filed> = (0..=PAGE as u64)
-            .map(|ordinal| missing_anchor(ordinal, "t.md"))
+            .map(|ordinal| missing_heading(ordinal, "t.md"))
             .collect();
         assert_eq!(vault.findings("p.md"), expected, "{order:?}");
         assert_eq!(
@@ -1258,7 +1367,8 @@ fn incremental_equals_rebuild_including_finding_order() {
     for kind in [
         FindingKind::Broken,
         FindingKind::Ambiguous,
-        FindingKind::MissingAnchor,
+        FindingKind::MissingHeading,
+        FindingKind::MissingBlock,
         FindingKind::VaultScheme,
     ] {
         assert!(
@@ -1776,7 +1886,7 @@ fn in_place_rewrite_work_follows_only_own_and_moved_anchor_links() {
             assert!(
                 before.iter().any(|finding| {
                     finding.path == "h/000.md"
-                        && finding.kind == FindingKind::MissingAnchor.as_str()
+                        && finding.kind == FindingKind::MissingHeading.as_str()
                         && finding.path_keys.contains("hub.md")
                         && finding.class_keys.contains("hub/")
                 }),
@@ -1890,7 +2000,10 @@ fn in_place_anchor_moves_and_multi_arm_reach_redecide_once() {
         ordinals.sort();
         ordinals
             .into_iter()
-            .map(|ordinal| missing_anchor(ordinal, "hub.md"))
+            .map(|ordinal| match ordinal {
+                3 => missing_block(ordinal, "hub.md"),
+                _ => missing_heading(ordinal, "hub.md"),
+            })
             .collect::<Vec<Filed>>()
     };
     let standing = holder_with(false, &[]);
@@ -1994,7 +2107,7 @@ fn in_place_anchor_moves_and_multi_arm_reach_redecide_once() {
         );
         assert_eq!(
             vault.findings("h.md"),
-            [missing_anchor(0, "a/note.md")],
+            [missing_heading(0, "a/note.md")],
             "{at}"
         );
         held.insert("a/note.md".to_string(), "# Gone\n".to_string());
@@ -2013,7 +2126,7 @@ fn in_place_anchor_moves_and_multi_arm_reach_redecide_once() {
         ]);
         assert_eq!(
             vault.findings("h.md"),
-            [missing_anchor(0, "a/note.md")],
+            [missing_heading(0, "a/note.md")],
             "{at}"
         );
         assert_rebuilds(&mut vault.store, order, &held, &at);
@@ -2027,12 +2140,12 @@ fn in_place_anchor_moves_and_multi_arm_reach_redecide_once() {
         vault.write(&[("t.md", "# Other\n"), ("h.md", "[[t### Intro]]\n")]);
         assert_eq!(
             vault.findings("h.md"),
-            [missing_anchor(0, "t.md")],
+            [missing_heading(0, "t.md")],
             "{order:?}"
         );
         for (body, expected) in [
             ("# Intro\n", vec![]),
-            ("# Other\n", vec![missing_anchor(0, "t.md")]),
+            ("# Other\n", vec![missing_heading(0, "t.md")]),
         ] {
             let at = format!("{order:?}: t.md as {body:?}");
             held.insert("t.md".to_string(), body.to_string());
@@ -2052,7 +2165,7 @@ fn in_place_anchor_moves_and_multi_arm_reach_redecide_once() {
         vault.write(&[("t.md", "# Other\n"), ("h.md", "[[t#nope]]\n")]);
         assert_eq!(
             vault.findings("h.md"),
-            [missing_anchor(0, "t.md")],
+            [missing_heading(0, "t.md")],
             "{order:?}"
         );
         let redecided = redecided_by(&mut vault, upserts(&[("t.md", "# nope\n")]), &[]);
@@ -2091,7 +2204,7 @@ fn in_place_anchor_moves_and_multi_arm_reach_redecide_once() {
         vault.write(&[("x/t.md", "# Other\n"), ("h.md", "[p](/x/t.md#Nope)\n")]);
         assert_eq!(
             vault.findings("h.md"),
-            [missing_anchor(0, "x/t.md")],
+            [missing_heading(0, "x/t.md")],
             "{order:?}"
         );
         let redecided = redecided_by(
@@ -2218,7 +2331,7 @@ fn multi_page_hub_rewrites_and_multi_chunk_key_changesets_equal_rebuild() {
         );
         assert_eq!(
             vault.findings("a.md"),
-            [missing_anchor(0, "x/zzz.md")],
+            [missing_heading(0, "x/zzz.md")],
             "{order:?}"
         );
         assert_eq!(named(&mut vault.store, "a.md"), [vec!["zzz".to_string()]]);
@@ -2236,7 +2349,7 @@ fn multi_page_hub_rewrites_and_multi_chunk_key_changesets_equal_rebuild() {
 
         assert_eq!(
             vault.findings("a.md"),
-            [missing_anchor(0, "x/zzz.md"), broken(1), broken(2)],
+            [missing_heading(0, "x/zzz.md"), broken(1), broken(2)],
             "{order:?}"
         );
         assert_eq!(

@@ -1531,13 +1531,13 @@ fn findings_ordering_by_link_position_and_document_precedence() {
         for finding in [
             about_link("linked.md", FindingKind::Broken, 0, "link-0"),
             about_document("linked.md", FindingKind::Broken, "document-broken"),
-            about_document("linked.md", FindingKind::MissingAnchor, "document-anchor"),
+            about_document("linked.md", FindingKind::MissingHeading, "document-anchor"),
         ] {
             prec.stand(&finding);
         }
         let prec_per_path = ["document-broken", "document-anchor", "link-0"];
         let validating = ValidateParams::new(address())
-            .with_kinds([FindingKind::Broken, FindingKind::MissingAnchor]);
+            .with_kinds([FindingKind::Broken, FindingKind::MissingHeading]);
         let validate_page = |params: &ValidateParams| {
             let validated = prec
                 .snapshot()

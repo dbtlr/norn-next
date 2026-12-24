@@ -23,8 +23,8 @@ use std::path::{Path, PathBuf};
 
 use norn_testkit::process::Sandbox;
 use norn_wire::{
-    Column, FindParams, FindingKind, LinkHealth, LinkRow, Predicate, ValidateParams,
-    ValidateReport, VaultAddress,
+    Column, FindParams, FindingKind, FindingSelector, LinkHealth, LinkRow, Predicate,
+    ValidateParams, ValidateReport, VaultAddress,
 };
 use serde_json::Value;
 
@@ -123,7 +123,8 @@ fn observations() -> BTreeMap<String, Observed> {
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum Answer {
     Healthy(String),
-    MissingAnchor(String),
+    MissingHeading(String),
+    MissingBlock(String),
     Ambiguous(BTreeSet<String>),
     Broken,
     NotJudged,
@@ -133,8 +134,12 @@ fn healthy(path: &str) -> Answer {
     Answer::Healthy(under_the_key(path))
 }
 
-fn missing_anchor(path: &str) -> Answer {
-    Answer::MissingAnchor(under_the_key(path))
+fn missing_heading(path: &str) -> Answer {
+    Answer::MissingHeading(under_the_key(path))
+}
+
+fn missing_block(path: &str) -> Answer {
+    Answer::MissingBlock(under_the_key(path))
 }
 
 fn ambiguous(paths: &[&str]) -> Answer {
@@ -195,7 +200,8 @@ fn expectations() -> BTreeMap<&'static str, Answer> {
     expect(&["M16", "W10"], healthy(&cafe));
     expect(&["M17", "W11"], healthy(&the));
     expect(&["M18", "M19", "W19", "W20"], healthy(&anchors));
-    expect(&["M20", "M21", "W21", "W22"], missing_anchor(&anchors));
+    expect(&["M20", "W21"], missing_heading(&anchors));
+    expect(&["M21", "W22"], missing_block(&anchors));
     expect(&["M22"], Answer::Broken);
     expect(&["M23", "W07"], healthy(&exact));
     expect(&["M24", "W15"], healthy(&dotted));
@@ -220,8 +226,8 @@ fn expectations() -> BTreeMap<&'static str, Answer> {
 /// or the reason it is not.
 ///
 /// A healthy link names the document Obsidian opened with nothing missing; a
-/// link with a missing anchor names it too, and Obsidian reported the anchor
-/// missing; an ambiguity holds it among its candidates; a broken link is one
+/// link with a missing heading or block names it too, Obsidian reported the
+/// anchor missing, and the link is written with a `#` or a `#^`; an ambiguity holds it among its candidates; a broken link is one
 /// Obsidian opened nothing for; and a link not judged names a file that is not
 /// a Markdown document.
 fn compatible(expected: &Answer, observed: &Observed) -> Result<(), String> {
@@ -232,9 +238,10 @@ fn compatible(expected: &Answer, observed: &Observed) -> Result<(), String> {
         {
             Ok(())
         }
-        Answer::MissingAnchor(target)
+        Answer::MissingHeading(target) | Answer::MissingBlock(target)
             if observed.outcome == "opened_document_with_missing_anchor"
-                && destination.as_ref() == Some(target) =>
+                && destination.as_ref() == Some(target)
+                && observed.link.contains("#^") == matches!(expected, Answer::MissingBlock(_)) =>
         {
             Ok(())
         }
@@ -254,7 +261,7 @@ fn compatible(expected: &Answer, observed: &Observed) -> Result<(), String> {
 
 /// **A healthy expectation needs Obsidian to have opened the document with
 /// nothing missing**: over a recorded missing anchor at the same destination
-/// it is incompatible, and only the missing-anchor answer is.
+/// it is incompatible, and only the answer naming what is missing is.
 #[test]
 fn a_healthy_expectation_is_incompatible_with_a_recorded_missing_anchor() {
     let observed = |outcome: &str| Observed {
@@ -265,10 +272,11 @@ fn a_healthy_expectation_is_incompatible_with_a_recorded_missing_anchor() {
     let target = under_the_key("artifacts/scratch/norn-422/n422-anchors.md");
     let missing = observed("opened_document_with_missing_anchor");
     assert!(compatible(&Answer::Healthy(target.clone()), &missing).is_err());
-    assert!(compatible(&Answer::MissingAnchor(target.clone()), &missing).is_ok());
+    assert!(compatible(&Answer::MissingHeading(target.clone()), &missing).is_ok());
+    assert!(compatible(&Answer::MissingBlock(target.clone()), &missing).is_err());
     let opened = observed("opened");
     assert!(compatible(&Answer::Healthy(target.clone()), &opened).is_ok());
-    assert!(compatible(&Answer::MissingAnchor(target), &opened).is_err());
+    assert!(compatible(&Answer::MissingHeading(target), &opened).is_err());
 }
 
 #[test]
@@ -355,16 +363,16 @@ fn links_of(host: &attach::ServingHost, address: &VaultAddress, source: &str) ->
     links.items.clone()
 }
 
-/// The spans of the links in each document that a missing-anchor finding
-/// stands about.
-fn missing_anchor_spans(
-    host: &attach::ServingHost,
-    address: &VaultAddress,
-) -> BTreeSet<(String, Option<(u64, u64)>)> {
+/// The kind of each finding of a missing heading or block, by the document
+/// holding the link it is about and that link's line and column.
+type AnchorsMissing = BTreeMap<(String, Option<(u64, u64)>), FindingKind>;
+
+/// The findings of a missing heading or block standing over the vault.
+fn missing_anchor_spans(host: &attach::ServingHost, address: &VaultAddress) -> AnchorsMissing {
     let answered = host
         .validate(
             &ValidateParams::new(address.clone())
-                .with_kinds([FindingKind::MissingAnchor])
+                .with_kinds([FindingSelector::MissingAnchor])
                 .with_limit(1000),
         )
         .expect("an attached vault answers a validate");
@@ -375,20 +383,14 @@ fn missing_anchor_spans(
     page.rows
         .iter()
         .map(|row| {
-            (
-                row.path.as_str().to_string(),
-                row.span.map(|span| (span.line, span.column)),
-            )
+            let at = row.span.map(|span| (span.line, span.column));
+            ((row.path.as_str().to_string(), at), row.kind)
         })
         .collect()
 }
 
 /// What norn answers for `link`, held by the document at `source`.
-fn answer_of(
-    link: &LinkRow,
-    source: &str,
-    anchor_missing: &BTreeSet<(String, Option<(u64, u64)>)>,
-) -> Answer {
+fn answer_of(link: &LinkRow, source: &str, anchor_missing: &AnchorsMissing) -> Answer {
     let heads: Vec<String> = link
         .targets
         .as_ref()
@@ -405,10 +407,11 @@ fn answer_of(
     match (link.health(), &heads[..]) {
         (LinkHealth::Healthy, [only]) => {
             let at = link.span.map(|span| (span.line, span.column));
-            if anchor_missing.contains(&(source.to_string(), at)) {
-                Answer::MissingAnchor(only.clone())
-            } else {
-                Answer::Healthy(only.clone())
+            match anchor_missing.get(&(source.to_string(), at)) {
+                Some(FindingKind::MissingHeading) => Answer::MissingHeading(only.clone()),
+                Some(FindingKind::MissingBlock) => Answer::MissingBlock(only.clone()),
+                Some(kind) => panic!("the shorthand answered `{kind}`"),
+                None => Answer::Healthy(only.clone()),
             }
         }
         (LinkHealth::Ambiguous, _) => Answer::Ambiguous(heads.into_iter().collect()),
@@ -542,7 +545,7 @@ fn norns_rename_keeps_authored_forms_and_resolves_to_obsidians_target() {
             .iter()
             .find(|link| link.title.as_deref() == Some(id))
             .expect("written link");
-        let answer = answer_of(link, &source, &BTreeSet::new());
+        let answer = answer_of(link, &source, &BTreeMap::new());
         assert_eq!(answer, healthy(new.as_str()));
         compatible(&answer, &observations[id]).unwrap_or_else(|why| panic!("{id}: {why}"));
     }

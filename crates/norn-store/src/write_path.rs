@@ -357,13 +357,13 @@ impl WriteStatement {
                 "SELECT EXISTS (SELECT 1 FROM links WHERE document = ?1 AND field IS NOT NULL)"
             }
             Self::HasLinkFindings => {
-                "SELECT EXISTS (SELECT 1 FROM findings WHERE path = ?1 AND kind IN (?2, ?3, ?4, ?5))"
+                "SELECT EXISTS (SELECT 1 FROM findings WHERE path = ?1 AND kind IN (?2, ?3, ?4, ?5, ?6))"
             }
             Self::DiscardSubjectNonLink => {
-                "DELETE FROM findings WHERE path = ?1 AND kind NOT IN (?2, ?3, ?4, ?5) RETURNING kind, path"
+                "DELETE FROM findings WHERE path = ?1 AND kind NOT IN (?2, ?3, ?4, ?5, ?6) RETURNING kind, path"
             }
             Self::DiscardSubjectLinkOnly => {
-                "DELETE FROM findings WHERE path = ?1 AND kind IN (?2, ?3, ?4, ?5) RETURNING kind, path"
+                "DELETE FROM findings WHERE path = ?1 AND kind IN (?2, ?3, ?4, ?5, ?6) RETURNING kind, path"
             }
             Self::DiscardLinks => "DELETE FROM links WHERE document = ?1",
             Self::DiscardHeadings => "DELETE FROM headings WHERE document = ?1",
@@ -533,7 +533,8 @@ impl WriteStatement {
                    AND kind IN (
                        'link/broken',
                        'link/ambiguous',
-                       'link/missing-anchor',
+                       'link/missing-heading',
+                       'link/missing-block',
                        'link/vault-scheme'
                    )"
             }
@@ -561,7 +562,8 @@ impl WriteStatement {
                    AND kind IN (
                        'link/broken',
                        'link/ambiguous',
-                       'link/missing-anchor',
+                       'link/missing-heading',
+                       'link/missing-block',
                        'link/vault-scheme'
                    )"
             }
@@ -622,7 +624,8 @@ impl WriteStatement {
                    AND kind IN (
                        'link/broken',
                        'link/ambiguous',
-                       'link/missing-anchor',
+                       'link/missing-heading',
+                       'link/missing-block',
                        'link/vault-scheme'
                    )"
             }
@@ -726,7 +729,8 @@ mod tests {
                 | FindingKind::FrontmatterUnreadable => (false, false, true),
                 FindingKind::Broken
                 | FindingKind::Ambiguous
-                | FindingKind::MissingAnchor
+                | FindingKind::MissingHeading
+                | FindingKind::MissingBlock
                 | FindingKind::VaultScheme => (false, true, false),
                 FindingKind::UndeclaredTag
                 | FindingKind::Misplaced

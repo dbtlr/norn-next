@@ -32,6 +32,7 @@ mod find;
 mod find_advisory;
 mod find_link_key;
 mod find_rows;
+mod finding_selector;
 mod get;
 mod health;
 mod held_frontmatter;

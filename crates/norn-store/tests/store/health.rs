@@ -254,7 +254,7 @@ fn targets() -> Vec<DocumentFacts> {
 /// Each link `src/a.md` holds, in order, beside the kind of finding it raises
 /// on a root that tells spellings apart and on one that folds ASCII case.
 const SOURCE: &[(&str, Option<FindingKind>, Option<FindingKind>)] = {
-    use FindingKind::{Ambiguous, Broken, MissingAnchor, VaultScheme};
+    use FindingKind::{Ambiguous, Broken, MissingBlock, MissingHeading, VaultScheme};
     &[
         ("[[glossary]]", None, None),
         ("[[dup]]", Some(Ambiguous), Some(Ambiguous)),
@@ -262,15 +262,11 @@ const SOURCE: &[(&str, Option<FindingKind>, Option<FindingKind>)] = {
         ("[[glossary#Heading]]", None, None),
         (
             "[[glossary#Nope]]",
-            Some(MissingAnchor),
-            Some(MissingAnchor),
+            Some(MissingHeading),
+            Some(MissingHeading),
         ),
         ("[[glossary#^blk]]", None, None),
-        (
-            "[[glossary#^nope]]",
-            Some(MissingAnchor),
-            Some(MissingAnchor),
-        ),
+        ("[[glossary#^nope]]", Some(MissingBlock), Some(MissingBlock)),
         ("[[notes/dup]]", None, None),
         ("[y](../x/y.md)", None, None),
         ("[note](../x/my%20note.md)", None, None),
@@ -281,7 +277,7 @@ const SOURCE: &[(&str, Option<FindingKind>, Option<FindingKind>)] = {
         ("[[picture.png]]", Some(Broken), Some(Broken)),
         ("[self](./a.md)", None, None),
         ("[[report.md]]", Some(Ambiguous), Some(Ambiguous)),
-        ("[[#Heading]]", Some(MissingAnchor), Some(MissingAnchor)),
+        ("[[#Heading]]", Some(MissingHeading), Some(MissingHeading)),
         ("[img](img/pic.png)", Some(Broken), Some(Broken)),
         ("[[photo.png]]", Some(Broken), Some(Broken)),
         ("[[crowd]]", Some(Ambiguous), Some(Ambiguous)),
@@ -308,8 +304,8 @@ const SOURCE: &[(&str, Option<FindingKind>, Option<FindingKind>)] = {
         ),
         (
             "[[vault://notes/glossary.md#Nope]]",
-            Some(MissingAnchor),
-            Some(MissingAnchor),
+            Some(MissingHeading),
+            Some(MissingHeading),
         ),
     ]
 };
@@ -394,7 +390,11 @@ fn judgment_agrees_with_the_links_column_health() {
                     LinkHealth::Healthy => assert!(
                         matches!(
                             kind,
-                            None | Some(FindingKind::MissingAnchor | FindingKind::VaultScheme)
+                            None | Some(
+                                FindingKind::MissingHeading
+                                    | FindingKind::MissingBlock
+                                    | FindingKind::VaultScheme
+                            )
                         ),
                         "{context}: {kind:?}"
                     ),
@@ -415,7 +415,8 @@ fn judgment_agrees_with_the_links_column_health() {
                         );
                     }
                     FindingKind::Ambiguous
-                    | FindingKind::MissingAnchor
+                    | FindingKind::MissingHeading
+                    | FindingKind::MissingBlock
                     | FindingKind::VaultScheme => {
                         assert_eq!(finding_head(finding), row_head(row), "{context}");
                         assert_eq!(
@@ -426,8 +427,18 @@ fn judgment_agrees_with_the_links_column_health() {
                     }
                     other => panic!("{context}: a finding of kind {other:?}"),
                 }
-                if finding.kind == FindingKind::MissingAnchor {
-                    assert!(row.anchor.is_some(), "{context}: no anchor to miss");
+                let names_a_block = row
+                    .anchor
+                    .as_ref()
+                    .map(|anchor| matches!(anchor, norn_wire::Anchor::Block { .. }));
+                match finding.kind {
+                    FindingKind::MissingHeading => {
+                        assert_eq!(names_a_block, Some(false), "{context}");
+                    }
+                    FindingKind::MissingBlock => {
+                        assert_eq!(names_a_block, Some(true), "{context}");
+                    }
+                    _ => {}
                 }
             }
         }
@@ -437,7 +448,8 @@ fn judgment_agrees_with_the_links_column_health() {
                 None,
                 Some(FindingKind::Broken.as_str()),
                 Some(FindingKind::Ambiguous.as_str()),
-                Some(FindingKind::MissingAnchor.as_str()),
+                Some(FindingKind::MissingHeading.as_str()),
+                Some(FindingKind::MissingBlock.as_str()),
                 Some(FindingKind::VaultScheme.as_str())
             ]
             .into_iter()
@@ -529,7 +541,7 @@ fn embeds_and_markdown_images_match_their_links() {
         [
             Some(FindingKind::Broken),
             Some(FindingKind::Ambiguous),
-            Some(FindingKind::MissingAnchor),
+            Some(FindingKind::MissingHeading),
             None
         ]
     );
@@ -561,7 +573,7 @@ fn embeds_and_markdown_images_match_their_links() {
         [
             Some(FindingKind::Broken),
             Some(FindingKind::Ambiguous),
-            Some(FindingKind::MissingAnchor),
+            Some(FindingKind::MissingHeading),
             None
         ]
     );
@@ -622,8 +634,8 @@ fn vault_scheme_heads_hints_and_unplaced_links() {
             Some(FindingKind::Broken),
             Some(FindingKind::VaultScheme),
             Some(FindingKind::Ambiguous),
-            Some(FindingKind::MissingAnchor),
-            Some(FindingKind::MissingAnchor),
+            Some(FindingKind::MissingHeading),
+            Some(FindingKind::MissingHeading),
             Some(FindingKind::VaultScheme),
         ]
     );
@@ -735,7 +747,7 @@ fn vault_scheme_heads_hints_and_unplaced_links() {
     assert_eq!(
         read_h("glossary#Nope"),
         (
-            FindingKind::MissingAnchor,
+            FindingKind::MissingHeading,
             vec!["notes/glossary.md".to_string()],
             1,
             None
@@ -1053,20 +1065,20 @@ fn the_exact_path_comes_first_across_a_links_keys() {
 /// **A missing anchor is judged by the readings the store holds.**
 #[test]
 fn a_missing_anchor_is_judged_by_the_stored_readings() {
-    let lines: &[(&str, bool)] = &[
-        ("[[t#My Heading]]", false),
-        ("[[t#my   HEADING]]", false),
-        ("[[t#my-heading]]", false),
-        ("[[t#Nope]]", true),
-        ("[[t#^blk]]", false),
-        ("[[t#^nope]]", true),
-        ("[[t#Top#Sub]]", false),
-        ("[[t#Top#Nope]]", true),
-        ("[x](t.md#My%20Heading)", false),
-        ("[x](t.md#Not%20Here)", true),
-        ("[x](t.md#top)", false),
-        ("[[t#]]", false),
-        ("[[t#^]]", false),
+    let lines: &[(&str, Option<FindingKind>)] = &[
+        ("[[t#My Heading]]", None),
+        ("[[t#my   HEADING]]", None),
+        ("[[t#my-heading]]", None),
+        ("[[t#Nope]]", Some(FindingKind::MissingHeading)),
+        ("[[t#^blk]]", None),
+        ("[[t#^nope]]", Some(FindingKind::MissingBlock)),
+        ("[[t#Top#Sub]]", None),
+        ("[[t#Top#Nope]]", Some(FindingKind::MissingHeading)),
+        ("[x](t.md#My%20Heading)", None),
+        ("[x](t.md#Not%20Here)", Some(FindingKind::MissingHeading)),
+        ("[x](t.md#top)", None),
+        ("[[t#]]", None),
+        ("[[t#^]]", None),
     ];
     for order in [Sensitive, Folding] {
         let mut judging = Judging::new(
@@ -1081,12 +1093,11 @@ fn a_missing_anchor_is_judged_by_the_stored_readings() {
             ],
         );
         let findings = judging.by_ordinal("h.md");
-        for (ordinal, (line, missing)) in lines.iter().enumerate() {
-            let expected = missing.then_some(FindingKind::MissingAnchor);
+        for (ordinal, (line, expected)) in lines.iter().enumerate() {
             let finding = findings.get(&(ordinal as u64));
             assert_eq!(
                 finding.map(|finding| finding.kind),
-                expected,
+                *expected,
                 "{order:?}: `{line}`"
             );
             if let Some(finding) = finding {
@@ -1307,7 +1318,7 @@ fn link_selections_and_chunked_key_summaries() {
             [
                 FindingKind::Broken,
                 FindingKind::Ambiguous,
-                FindingKind::MissingAnchor
+                FindingKind::MissingHeading
             ]
             .map(|kind| kind.as_str())
             .into_iter()
@@ -1328,8 +1339,8 @@ fn link_selections_and_chunked_key_summaries() {
                 .map(|finding| (finding.ordinal, finding.kind))
                 .collect::<Vec<_>>(),
             [
-                (Some(1), FindingKind::MissingAnchor),
-                (Some(2), FindingKind::MissingAnchor)
+                (Some(1), FindingKind::MissingHeading),
+                (Some(2), FindingKind::MissingBlock)
             ],
             "{order:?}"
         );

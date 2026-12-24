@@ -31,10 +31,10 @@ use norn_testkit::wait::{Observed, wait_until};
 use norn_wire::{
     ApplyMode, ApplyParams, ApplyReport, AuthoredValue, ChangesetOutcome, Citation, CitedFinding,
     Confidence, Cursor, DocumentPath, ErrorDetail, ErrorEnvelope, FieldChange, FindingKind,
-    Operation, OperationId, OperationKind, PagedRows, PlanDocument, Predicate, Provenance,
-    ReasonCode, RepairParams, RequiredField, RequiredFieldHead, ResolvedPlan, SetParams, Severity,
-    SkipReason, SkippedCandidates, SkippedFinding, Unsatisfied, ValidateParams, ValidateReport,
-    ValueCandidate, ValueCandidateHead, VaultAddress, WriteTarget,
+    FindingSelector, Operation, OperationId, OperationKind, PagedRows, PlanDocument, Predicate,
+    Provenance, ReasonCode, RepairParams, RequiredField, RequiredFieldHead, ResolvedPlan,
+    SetParams, Severity, SkipReason, SkippedCandidates, SkippedFinding, Unsatisfied,
+    ValidateParams, ValidateReport, ValueCandidate, ValueCandidateHead, VaultAddress, WriteTarget,
 };
 
 /// The generated profile every case here attaches.
@@ -1650,7 +1650,10 @@ fn link_findings_of(
             row.path == at(name)
                 && matches!(
                     row.kind,
-                    FindingKind::Broken | FindingKind::MissingAnchor | FindingKind::Ambiguous
+                    FindingKind::Broken
+                        | FindingKind::MissingHeading
+                        | FindingKind::MissingBlock
+                        | FindingKind::Ambiguous
                 )
         })
         .collect();
@@ -1797,6 +1800,83 @@ fn a_percent_encoded_markdown_anchor_gets_its_closest_heading_fix_and_resolves()
         "[x](zz-target.md#important-heading)\n"
     );
     assert!(standing(&host, &vault, |request| request).is_empty());
+}
+
+/// **A repair filtered by either kind, or by the shorthand for both, covers
+/// that selection and changes nothing else**: only a missing heading has a fix,
+/// so a repair of missing blocks writes nothing, and a finding two selectors
+/// cover is cited or skipped once.
+#[test]
+fn a_repair_of_a_missing_heading_a_block_or_both_changes_only_its_selection() {
+    const HOLDER: &str =
+        "[[zz-target#Importnt Heading]] [[zz-target#^importnt-block]] [[zz-nowhere]]\n";
+    let (_sandbox, vault, host) = a_vault_under(
+        "repair-missing-kinds",
+        "version: 1\n",
+        &[
+            ("zz-holder.md", HOLDER.as_bytes()),
+            (
+                "zz-target.md",
+                b"# Important Heading\n\nText. ^important-block\n",
+            ),
+        ],
+    );
+    let _lease = attach::attach_and_wait(&host, vault.name());
+    let id = |of: FindingKind| {
+        let found = standing(&host, &vault, |request| request.with_kinds([of]));
+        let ids: Vec<u64> = found.into_keys().collect();
+        let [id] = ids[..] else {
+            panic!("`{of}` stands {} times", ids.len());
+        };
+        id
+    };
+    let (heading, block) = (
+        id(FindingKind::MissingHeading),
+        id(FindingKind::MissingBlock),
+    );
+    let repairing = |mode, kinds: &[FindingSelector]| {
+        repairing(&vault, mode)
+            .with_kinds(kinds.to_vec())
+            .with_threshold(Confidence::Suggested)
+    };
+    let of_heading = FindingSelector::from(FindingKind::MissingHeading);
+    let of_block = FindingSelector::from(FindingKind::MissingBlock);
+    let both = FindingSelector::MissingAnchor;
+    for (kinds, fixed, skipped) in [
+        (vec![of_heading], vec![heading], vec![]),
+        (vec![of_block], vec![], vec![block]),
+        (vec![both], vec![heading], vec![block]),
+        (vec![of_heading, of_block], vec![heading], vec![block]),
+        (vec![both, of_heading, both], vec![heading], vec![block]),
+        (vec![of_block, both], vec![heading], vec![block]),
+    ] {
+        let plan = previewed(host.repair(repairing(ApplyMode::Preview, &kinds)));
+        let cited: Vec<u64> = provenance(&plan)
+            .citations
+            .iter()
+            .flat_map(|citation| &citation.findings)
+            .map(|cited| cited.finding)
+            .collect();
+        assert_eq!(cited, fixed, "{kinds:?}");
+        assert_eq!(skipped_ids(&plan), skipped, "{kinds:?}");
+        assert_eq!(plan.operations.len(), fixed.len(), "{kinds:?}");
+    }
+
+    let report = planned(host.repair(repairing(ApplyMode::Apply, &[of_block])));
+    assert!(matches!(report, ApplyReport::Applied { .. }), "{report:?}");
+    assert_eq!(written(&vault, "zz-holder.md"), HOLDER);
+    let report = planned(host.repair(repairing(ApplyMode::Apply, &[both])));
+    assert!(matches!(report, ApplyReport::Applied { .. }), "{report:?}");
+    assert_eq!(
+        written(&vault, "zz-holder.md"),
+        HOLDER.replace("Importnt", "Important")
+    );
+    let left: Vec<FindingKind> = standing(&host, &vault, |request| request)
+        .into_values()
+        .map(|(_, kind)| kind)
+        .collect();
+    assert_eq!(left.len(), 2, "{left:?}");
+    assert!(left.contains(&FindingKind::MissingBlock) && left.contains(&FindingKind::Broken));
 }
 
 /// Wait until the out-of-band move has been derived and the holder is broken.

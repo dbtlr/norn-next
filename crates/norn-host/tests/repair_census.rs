@@ -107,8 +107,8 @@ use norn_testkit::explain::{Access, PlanRow, QueryPlan};
 use norn_testkit::process::Sandbox;
 use norn_testkit::wait::{Observed, wait_until};
 use norn_wire::{
-    ApplyMode, ApplyReport, CalendarDay, Confidence, FindingKind, Predicate, Provenance,
-    ReasonCode, RepairParams, ResolutionTarget, ResolvedPlan, Severity, VaultAddress,
+    ApplyMode, ApplyReport, CalendarDay, Confidence, FindingKind, FindingSelector, Predicate,
+    Provenance, ReasonCode, RepairParams, ResolutionTarget, ResolvedPlan, Severity, VaultAddress,
 };
 
 /// The schema the census vault pins: a task rule with a default, a synonym
@@ -122,13 +122,14 @@ const FOLDER: &str = "zz-repair/";
 
 /// The document that sorts before every other the census selects: a task
 /// missing its `status`, outside its route's folder, holding two links nothing
-/// resolves, so it carries four findings of four sorts (a required field
-/// missing, a misplacement, and two broken links). A batch of one over any
+/// resolves and one naming a heading its target lacks, so it carries five
+/// findings of four sorts (a required field missing, a misplacement, two broken
+/// links and a missing heading). A batch of one over any
 /// narrowing that reaches it is cut inside it, which is what runs the
 /// document's tail and the probe for more past it.
 const CUT_DOCUMENT: (&str, &[u8]) = (
     "0-cut.md",
-    b"---\ntype: task\n---\nSee [[nowhere-a]] and [[nowhere-b]].\n",
+    b"---\ntype: task\n---\nSee [[nowhere-a]], [[nowhere-b]] and [[zz-repair/t/noise#Gone]].\n",
 );
 
 /// The documents the census arranges, beneath [`FOLDER`]:
@@ -837,6 +838,11 @@ fn every_part() -> (Vec<Part>, [usize; 2]) {
         Part {
             shape: ReadFilter::Finding,
             part: Predicate::has_finding(FindingKind::Broken),
+            reach: Reach::Ordered,
+        },
+        Part {
+            shape: ReadFilter::AnyFinding,
+            part: Predicate::has_finding(FindingSelector::MissingAnchor),
             reach: Reach::Ordered,
         },
         Part {

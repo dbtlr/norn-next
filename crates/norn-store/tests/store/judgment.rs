@@ -97,7 +97,7 @@ fn the_judgment_equals_per_changeset_redecision() {
             store,
             &[(
                 "ref.md",
-                "[[absent]] [[hub]] [[target#missing]] [[broken#missing]] [[vault://target]] [web](https://example.org) [[photo.png]] [gone](/locked/gone.md) [held](/locked/held.md) [[held]]\n",
+                "[[absent]] [[hub]] [[target#missing]] [[broken#missing]] [[vault://target]] [web](https://example.org) [[photo.png]] [gone](/locked/gone.md) [held](/locked/held.md) [[held]] [[target#^missing]]\n",
             )],
             &ContentModel::none(),
         );
@@ -153,8 +153,9 @@ fn the_judgment_equals_per_changeset_redecision() {
         [
             (0, "link/broken"),
             (1, "link/ambiguous"),
-            (2, "link/missing-anchor"),
-            (4, "link/vault-scheme")
+            (2, "link/missing-heading"),
+            (4, "link/vault-scheme"),
+            (10, "link/missing-block")
         ]
     );
     assert_eq!(findings[1].candidates_total, 6);

@@ -24,12 +24,12 @@ pub(super) fn fixes<R: Reading>(
 ) -> Result<(), R::Error> {
     let document = &reckoned.document;
     if !reckoned.rows.iter().any(|row| {
-        row.kind == FindingKind::MissingAnchor && super::has_fix(row, document.repairing)
+        row.kind == FindingKind::MissingHeading && super::has_fix(row, document.repairing)
     }) {
         return Ok(());
     }
     // A holder whose bytes no longer decode holds no link to rewrite, so its
-    // missing-anchor rows keep their plain skip.
+    // missing-heading rows keep their plain skip.
     let Ok(source) = crate::derivation::document_source(&reckoned.start.bytes) else {
         return Ok(());
     };
@@ -55,7 +55,7 @@ pub(super) fn fixes<R: Reading>(
     let mut groups = Vec::new();
     let mut by_link = std::collections::HashMap::new();
     for (at, row) in reckoned.rows.iter().enumerate().filter(|(_, row)| {
-        row.kind == FindingKind::MissingAnchor && super::has_fix(row, document.repairing)
+        row.kind == FindingKind::MissingHeading && super::has_fix(row, document.repairing)
     }) {
         let Some(link) = row.target.as_ref().and_then(|target| {
             links.get(&(
@@ -202,12 +202,12 @@ mod tests {
         FindingRow, LinkFamily, OperationKind, Severity, SkipReason, SkippedCandidates,
     };
 
-    /// Plan the holder's missing-anchor rows over its indexed target.
+    /// Plan the holder's missing-heading rows over its indexed target.
     fn planned(source: &str, target: &str, threshold: Confidence, own: bool) -> Planned {
         planned_under(source, target, threshold, own, "version: 1\n")
     }
 
-    /// Plan missing anchors under the declaration that judges their holder.
+    /// Plan missing headings under the declaration that judges their holder.
     fn planned_under(
         source: &str,
         target: &str,
@@ -231,7 +231,7 @@ mod tests {
                 let address = if own { "" } else { "target" };
                 FindingRow::new(
                     ordinal as u64 + 1,
-                    FindingKind::MissingAnchor,
+                    FindingKind::MissingHeading,
                     Severity::Warning,
                     DocumentPath::new("holder.md").unwrap(),
                     Some(format!("{address}#{}", link.anchor.as_ref().unwrap())),
@@ -249,7 +249,7 @@ mod tests {
                     )
                     .unwrap(),
                     None,
-                    "a missing anchor",
+                    "a missing heading",
                     1,
                 )
             })
@@ -380,7 +380,7 @@ mod tests {
 
     /// One anchor rewrite cites every identical broken link it respells.
     #[test]
-    fn identical_missing_anchor_links_share_one_operation_citing_both_findings() {
+    fn identical_missing_heading_links_share_one_operation_citing_both_findings() {
         let source = "[[target#Important Headinh]]\n[[target#Important Headinh]]\n";
         let fixed = planned(
             source,

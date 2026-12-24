@@ -6,7 +6,7 @@ license: MIT
 
 # Norn
 
-Use authorized MCP tools or the CLI. Confirm the vault and replace `notes` using `vault_list` (`{}`) or `norn vault list`. Read narrowly.
+Use authorized MCP tools or the CLI. Replace `notes` with your vault from `vault_list` (`{}`) or `norn vault list`. Read narrowly.
 
 ```sh
 norn get --vault notes projects/plan --col status --format json
@@ -22,9 +22,9 @@ Check MCP `isError`/`structuredContent` or CLI exit and JSON. Read `report.docum
 
 Preview with MCP `_preview` tools (omit `mode`) or CLI `--dry-run --format json`. Direct operations like MCP `repair` or CLI `set --yes` replan and write immediately.
 
-Review paths and `report.forecast.links` warnings. After approval submit the exact plan (`report.plan`) to `apply`. MCP control files use `expected`. Check `report.targets`, `report.links` and `incomplete_link_holders`. After a lost reply inspect state. Never retry blindly.
+Review paths and `report.forecast.links` warnings. After approval submit `report.plan` unchanged to `apply`. MCP control files use `expected`. Check `report.targets`, `report.links` and `incomplete_link_holders`. After a lost reply inspect state. Never retry blindly.
 
-MCP `help` `{}` lists topics to pass as `topic`.
+MCP `help` `{}` lists its `topic` values.
 
 ## Guides
 

@@ -114,10 +114,14 @@ pub enum ReadFilter {
     /// `(fingerprint, kind)`, which carries the path after them, each
     /// finding's path read back to its document on `documents_path`.
     Finding,
+    /// A finding of one of several kinds stands over the document under the
+    /// active fingerprint: the seek a [`ReadFilter::Finding`] is, once per
+    /// kind. A source merges them.
+    AnyFinding,
 }
 
 /// How many filter shapes [`ReadFilter::all`] holds.
-pub const READ_FILTERS: usize = 19;
+pub const READ_FILTERS: usize = 20;
 
 impl ReadFilter {
     /// Every filter shape, in slot order. A filter that compares values is
@@ -145,6 +149,7 @@ impl ReadFilter {
             Self::EndsWith(PartialText::Written),
             Self::Contains(PartialText::Written),
             Self::TagTree,
+            Self::AnyFinding,
         ]
     }
 
@@ -162,8 +167,8 @@ impl ReadFilter {
     /// Whether this filter hands the documents it keeps back in the answer's
     /// path order, running `descending` or not, from any place in it: an
     /// equality, a tag, a finding and a path part either way, and a
-    /// membership, a tag beside the tags under it and a presence ascending, each
-    /// merging several seeks. Such
+    /// membership, a tag beside the tags under it, a finding of several kinds
+    /// and a presence ascending, each merging several seeks. Such
     /// a filter drives a page from the place it resumes at, so a continuation
     /// costs its page, not what the filter keeps, unless a filter in another
     /// order keeps few and fewer and drives in its place
@@ -173,7 +178,7 @@ impl ReadFilter {
     pub fn is_path_ordered(self, descending: bool) -> bool {
         match self {
             Self::Equal(_) | Self::Tag | Self::Finding | Self::PathGlob(_) => true,
-            Self::Member(_) | Self::TagTree | Self::Present => !descending,
+            Self::Member(_) | Self::TagTree | Self::AnyFinding | Self::Present => !descending,
             Self::NotEqual(_)
             | Self::ExcludePathGlob(_)
             | Self::Absent
@@ -229,7 +234,8 @@ impl ReadFilter {
             | Self::Tag
             | Self::TagTree
             | Self::LinksTo(_)
-            | Self::Finding => true,
+            | Self::Finding
+            | Self::AnyFinding => true,
             Self::FullText | Self::NotEqual(_) | Self::Absent | Self::ExcludePathGlob(_) => false,
         }
     }
@@ -268,7 +274,8 @@ impl ReadFilter {
             | Self::Tag
             | Self::TagTree
             | Self::LinksTo(_)
-            | Self::Finding => false,
+            | Self::Finding
+            | Self::AnyFinding => false,
         }
     }
 
@@ -295,6 +302,7 @@ impl ReadFilter {
             Self::EndsWith(_) => 16,
             Self::Contains(_) => 17,
             Self::TagTree => 18,
+            Self::AnyFinding => 19,
         };
         assert!(
             slot < READ_FILTERS,
@@ -328,7 +336,8 @@ pub(crate) enum Filter {
         /// each of apart ([`Filter::source`]); `values` binds them as one list.
         /// For a [`ReadFilter::TagTree`], the tag's folded name and each the
         /// vault holds under it, or none where they are more than a source
-        /// merges. Empty for every other shape.
+        /// merges. For a [`ReadFilter::AnyFinding`], each kind. Empty for
+        /// every other shape.
         members: Vec<Value>,
         /// The documents the filter keeps, once a page's pass has read them.
         found: Found,
@@ -632,16 +641,16 @@ impl Filter {
             Filter::Path(part) => part.direct_path_test(&path, binder),
             Filter::ExcludedPath(part) => format!("NOT {}", part.direct_path_test(&path, binder)),
             Filter::Bound {
-                shape: ReadFilter::Finding,
+                shape: ReadFilter::Finding | ReadFilter::AnyFinding,
                 values,
                 ..
             } => {
                 let fingerprint = binder.bind(values[0].clone());
-                let kind = binder.bind(values[1].clone());
+                let kinds = one_of(values[1..].iter().map(|kind| binder.bind(kind.clone())));
                 format!(
                     "EXISTS (SELECT 1 FROM findings AS fg
                          WHERE fg.path = {path} AND fg.vault_schema_fingerprint = {fingerprint}
-                           AND +fg.kind = {kind})"
+                           AND +fg.kind {kinds})"
                 )
             }
             Filter::Bound {
@@ -723,8 +732,9 @@ impl Filter {
     /// rows, a key's presence rows in each container, a finding kind's rows,
     /// or the documents in a path part's folded range — grouped by the path
     /// where one document holds several of the rows. A membership merges one
-    /// seek per value it names, a tag tree one per name, so a document holding
-    /// several stands once, and a presence one per container, which
+    /// seek per value it names, a tag tree one per name and a finding of
+    /// several kinds one per kind, so a document holding several stands once,
+    /// and a presence one per container, which
     /// SQLite merges in either direction but hands back in order only
     /// ascending.
     pub(crate) fn source(&self, reach: &Reach, binder: &mut Binder) -> Option<String> {
@@ -796,11 +806,24 @@ impl Reach {
     /// folded path, path and id: what a merge of several arms joins before
     /// ordering them together.
     fn rows(&self, rows: &Rows, binder: &mut Binder) -> String {
+        let document = format!(", {} AS id", rows.document);
+        self.selected(rows, &document, binder)
+    }
+
+    /// `rows` bounded by this reach and unordered, each as its document's
+    /// folded path and path alone, which every index a source seeks orders by.
+    fn paths(&self, rows: &Rows, binder: &mut Binder) -> String {
+        self.selected(rows, "", binder)
+    }
+
+    /// `rows` bounded by this reach and unordered, each as its document's
+    /// folded path and path, and the columns `beside` lists after them.
+    fn selected(&self, rows: &Rows, beside: &str, binder: &mut Binder) -> String {
         let Rows {
             table,
-            document,
             path,
             condition,
+            ..
         } = rows;
         let mut conditions = vec![condition.clone()];
         let comparison = match (self.descending, self.inclusive) {
@@ -822,7 +845,7 @@ impl Reach {
             conditions.push(format!("{path} {comparison} {until} COLLATE NOCASE"));
         }
         format!(
-            "SELECT {path} COLLATE NOCASE AS folded, {path} AS path, {document} AS id FROM {table}
+            "SELECT {path} COLLATE NOCASE AS folded, {path} AS path{beside} FROM {table}
                      WHERE {}",
             conditions.join(" AND ")
         )
@@ -942,8 +965,8 @@ impl Rows {
 /// Every shape reads the same rows either way but three. A day's set is
 /// sought in the ranges its dates are written in, and one document's question
 /// is asked of its own rows under the key. The set of documents a
-/// finding kind stands over is its findings, each joined to the document at
-/// its path, and one document's question is whether one stands at its path,
+/// finding kind stands over, or several do, is its findings, each joined to the
+/// document at its path, and one document's question is whether one stands at its path,
 /// which a seek at that path answers. A presence and an absence ask one
 /// document for its presence row and first value row, and read the set off the
 /// key's non-null value rows and its list and map presence rows.
@@ -1257,20 +1280,21 @@ fn rows_of(shape: ReadFilter, values: &[Value], reached: Reached, binder: &mut B
                 ),
             )
         }
-        ReadFilter::Finding => {
-            let (fingerprint, kind) = (next(), next());
+        ReadFilter::Finding | ReadFilter::AnyFinding => {
+            let fingerprint = next();
+            let kinds = one_of(values[1..].iter().map(|_| next()));
             match reached {
-                // The kind's findings, off its index in the answer's path
-                // order, each joined to the document at its path: rows a
-                // reader can stop reading at any point, so a count of them
-                // bounded at a ceiling costs the ceiling.
+                // The kinds' findings, off their index, each kind's in the
+                // answer's path order, each joined to the document at its
+                // path: rows a reader can stop reading at any point, so a
+                // count of them bounded at a ceiling costs the ceiling.
                 Reached::Set => Rows {
                     table: "findings AS fg CROSS JOIN documents AS df ON df.path = fg.path"
                         .to_string(),
                     document: "df.id".to_string(),
                     path: "fg.path".to_string(),
                     condition: format!(
-                        "fg.vault_schema_fingerprint = {fingerprint} AND fg.kind = {kind}"
+                        "fg.vault_schema_fingerprint = {fingerprint} AND fg.kind {kinds}"
                     ),
                 },
                 Reached::OneDocument => Rows::new(
@@ -1279,21 +1303,31 @@ fn rows_of(shape: ReadFilter, values: &[Value], reached: Reached, binder: &mut B
                     format!(
                         "EXISTS (SELECT 1 FROM findings AS fg
                          WHERE fg.path = df.path AND fg.vault_schema_fingerprint = {fingerprint}
-                           AND {compared}fg.kind = {kind})"
+                           AND {compared}fg.kind {kinds})"
                     ),
                 ),
-                // The kind's findings alone, each named by its path, a
+                // The kinds' findings alone, each named by its path, a
                 // finding at a path no document stands at among them.
                 Reached::Seek => Rows {
                     table: "findings AS fg".to_string(),
                     document: "fg.path".to_string(),
                     path: "fg.path".to_string(),
                     condition: format!(
-                        "fg.vault_schema_fingerprint = {fingerprint} AND fg.kind = {kind}"
+                        "fg.vault_schema_fingerprint = {fingerprint} AND fg.kind {kinds}"
                     ),
                 },
             }
         }
+    }
+}
+
+/// The comparison that a column holds one of the values bound at
+/// `placeholders`: an equality where there is one, so it seeks as one.
+fn one_of(placeholders: impl Iterator<Item = String>) -> String {
+    let placeholders: Vec<String> = placeholders.collect();
+    match &placeholders[..] {
+        [one] => format!("= {one}"),
+        several => format!("IN ({})", several.join(", ")),
     }
 }
 
@@ -1335,7 +1369,8 @@ fn reading_conditions(reading: FieldMatch, next: &mut dyn FnMut() -> String) -> 
 /// ([`rows_of`]). A membership is one arm per member, each the equality its
 /// member is — a membership's values are an equality's with its list where the
 /// equality's value stands. A tag tree is one arm per name, each the tag that
-/// name is. A presence is one arm per container, merged, over
+/// name is, and a finding of several kinds one arm per kind, each the finding
+/// that kind is. A presence is one arm per container, merged, over
 /// the presence rows, which stand in path order where the value rows its set
 /// reads do not; the scalar arm leaves out the documents holding null.
 fn source_bound(
@@ -1372,6 +1407,28 @@ fn source_bound(
                 })
                 .collect();
             reach.merged(arms)
+        }
+        ReadFilter::AnyFinding => {
+            // The paths merge before a document is read at any: a merge orders
+            // each arm by every column it takes, and no finding's index holds
+            // the document's id. SQLite flattens the join into the statement,
+            // which leaves the merge as the source a plan names, so it takes
+            // the source's alias.
+            let arms = members
+                .iter()
+                .map(|kind| {
+                    let finding = [values[0].clone(), kind.clone()];
+                    let rows = rows_of(ReadFilter::Finding, &finding, Reached::Seek, binder);
+                    reach.paths(&rows, binder)
+                })
+                .collect();
+            format!(
+                "SELECT dv.folded AS folded, dv.path AS path, df.id AS id FROM ({}) AS dv
+                     CROSS JOIN documents AS df ON df.path = dv.path
+                     ORDER BY {}",
+                reach.merged(arms),
+                reach.ordering()
+            )
         }
         ReadFilter::Present => {
             let arms = FieldContainer::ALL

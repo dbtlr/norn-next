@@ -60,8 +60,8 @@ use norn_wire::{FindingKind, LinkAddressKind, ValidateParams, ValidateReport, Va
 /// The digest the corpus derives to, and the derivation version it was taken
 /// under.
 const PINNED: (DerivationVersion, &str) = (
-    DerivationVersion::new(20),
-    "dff19df383589b78cf4feaa8672b028f01c11857ebb1fe517165ae3f0ddf8e47",
+    DerivationVersion::new(21),
+    "97f515a20985441f070df2c05e152703d3cb9ccd44703c3c21b5500fe04256a6",
 );
 
 /// The vault schema the main corpus is derived under: a field of every
@@ -1516,7 +1516,8 @@ fn assert_the_corpus_exercises_every_fact(rows: &DerivedRows) {
         FindingKind::UndeclaredTag,
         FindingKind::Broken,
         FindingKind::Ambiguous,
-        FindingKind::MissingAnchor,
+        FindingKind::MissingHeading,
+        FindingKind::MissingBlock,
         FindingKind::Misplaced,
         FindingKind::DocumentRulesConflict,
         FindingKind::RequiredMissing,
@@ -1532,18 +1533,21 @@ fn assert_the_corpus_exercises_every_fact(rows: &DerivedRows) {
             "no `{kind}` finding is exercised; the corpus derived {kinds:?}"
         );
     }
-    // A missing anchor of each kind a link carries: a heading, and a block.
-    let missing: BTreeSet<&str> = projection
+    // Each anchor a link carries, filed under the kind naming what is missing.
+    let missing: BTreeSet<(&str, &str)> = projection
         .findings()
         .iter()
         .filter(|finding| {
-            finding.path == "health/Links.md" && finding.kind == FindingKind::MissingAnchor.as_str()
+            finding.path == "health/Links.md" && finding.kind.starts_with("link/missing-")
         })
-        .filter_map(|finding| finding.target.as_deref())
+        .filter_map(|finding| Some((finding.kind.as_str(), finding.target.as_deref()?)))
         .collect();
     assert_eq!(
         missing,
-        BTreeSet::from(["anchored#No Such Heading", "anchored#^no-such-block"]),
+        BTreeSet::from([
+            ("link/missing-heading", "anchored#No Such Heading"),
+            ("link/missing-block", "anchored#^no-such-block"),
+        ]),
         "a missing heading and a missing block are not both exercised"
     );
     // What a rule finding carries: a set of rules cited, a value head cut

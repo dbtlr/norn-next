@@ -485,15 +485,26 @@ impl Snapshot {
             Predicate::TagExact { name, .. } => {
                 filter(ReadFilter::Tag, vec![text(&fold_tag(name))])
             }
-            Predicate::HasFinding { kind, .. } => filter(
-                ReadFilter::Finding,
+            Predicate::HasFinding { kind, .. } => {
+                let kinds: Vec<Value> = kind
+                    .kinds()
+                    .iter()
+                    .map(|kind| text(kind.as_str()))
+                    .collect();
                 // A finding recorded under no schema is stamped with the
                 // empty fingerprint.
-                vec![
-                    Value::Text(self.fingerprint(lookups)?.unwrap_or_default()),
-                    text(kind.as_str()),
-                ],
-            ),
+                let fingerprint = Value::Text(self.fingerprint(lookups)?.unwrap_or_default());
+                let values = [fingerprint].into_iter().chain(kinds.clone()).collect();
+                match kinds.len() {
+                    1 => filter(ReadFilter::Finding, values),
+                    _ => Ok(Part::Filter(Filter::Bound {
+                        shape: ReadFilter::AnyFinding,
+                        values,
+                        members: kinds,
+                        found: Found::default(),
+                    })),
+                }
+            }
             _ => Err(PageRefusal::UnknownPart {
                 part: RequestPart::unknown("a predicate"),
             }),

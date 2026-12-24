@@ -24,7 +24,10 @@
 //! ([`crate::health::statement::anchors_sql`]), which judges a missing anchor
 //! where a link carries one and resolves to one document that does not hold
 //! the place it names — the judgment every changeset runs over the links it
-//! reaches ([`crate::health`]).
+//! reaches ([`crate::health`]). Which kind that finding is filed under follows
+//! the anchor the link carries ([`missing_kind`]).
+
+use norn_wire::FindingKind;
 
 use crate::LinkAnchor;
 
@@ -116,6 +119,15 @@ pub(crate) fn values_of(
         None => {}
     }
     values
+}
+
+/// The kind a link is filed under where the one document it names does not
+/// hold `anchor`: the heading or the block the link was written to name.
+pub(crate) const fn missing_kind(anchor: &LinkAnchor) -> FindingKind {
+    match anchor {
+        LinkAnchor::Heading { .. } => FindingKind::MissingHeading,
+        LinkAnchor::Block { .. } => FindingKind::MissingBlock,
+    }
 }
 
 #[cfg(test)]
