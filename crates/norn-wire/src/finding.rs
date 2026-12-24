@@ -5,7 +5,9 @@
 //! in the same grammar refusals use — so the kind a store row carries, the
 //! kind a report renders and the kind a client filters by are one string with
 //! one spelling. Derivation records kinds; it does not name them, and a kind
-//! nobody can enumerate here is a kind no surface can advertise.
+//! nobody can enumerate here is a kind no surface can advertise. What a client
+//! may write beside a kind, a shorthand for several, is a request's word and
+//! no kind ([`crate::FindingSelector`]).
 //!
 //! The set holds three namespaces. `document/…` is a fact about one document:
 //! a vault holding a document norn cannot fully read stays serviceable, and the
@@ -182,19 +184,24 @@ pub enum FindingKind {
     /// row carries a bounded head of the candidates it resolves to.
     #[serde(rename = "link/ambiguous")]
     Ambiguous,
-    /// `link/missing-anchor` — a link in the document names one document, but
-    /// that document lacks the link's `#heading` or `#^block`. The document
-    /// derives whole; the link is the finding's `target`.
-    #[serde(rename = "link/missing-anchor")]
-    MissingAnchor,
+    /// `link/missing-heading` — a link in the document names one document, but
+    /// that document lacks the link's `#heading`. The document derives whole;
+    /// the link is the finding's `target`.
+    #[serde(rename = "link/missing-heading")]
+    MissingHeading,
+    /// `link/missing-block` — a link in the document names one document, but
+    /// that document lacks the link's `#^block`. The document derives whole;
+    /// the link is the finding's `target`.
+    #[serde(rename = "link/missing-block")]
+    MissingBlock,
     /// `link/vault-scheme` — a link in the document resolves through
     /// `vault://`, a scheme Obsidian cannot open; the `/` form names the same
     /// document in both. It is filed for a `vault://` link of either family
     /// that names exactly one document, and it is the link's
     /// only finding: a broken or ambiguous `vault://` link keeps that kind,
     /// and one whose target lacks its `#heading` or `#^block` files
-    /// `link/missing-anchor` alone, because the store holds one finding per
-    /// link and the missing anchor takes precedence. The document derives
+    /// `link/missing-heading` or `link/missing-block` alone, because the store
+    /// holds one finding per link and that one takes precedence. The document derives
     /// whole; the link is the finding's `target`, and its row carries the one
     /// document it resolves to.
     #[serde(rename = "link/vault-scheme")]
@@ -298,7 +305,7 @@ impl FindingKind {
     /// Reading a kind back and enumerating the registry both walk this list,
     /// so a variant absent here is unreadable and unadvertisable — the schema
     /// suite holds this list equal to the enum itself.
-    pub const ALL: [FindingKind; 22] = [
+    pub const ALL: [FindingKind; 23] = [
         FindingKind::PathBytesNotUtf8,
         FindingKind::PathNamesNoDocument,
         FindingKind::BodyBytesNotUtf8,
@@ -309,7 +316,8 @@ impl FindingKind {
         FindingKind::UndeclaredTag,
         FindingKind::Broken,
         FindingKind::Ambiguous,
-        FindingKind::MissingAnchor,
+        FindingKind::MissingHeading,
+        FindingKind::MissingBlock,
         FindingKind::VaultScheme,
         FindingKind::Misplaced,
         FindingKind::DocumentRulesConflict,
@@ -337,7 +345,8 @@ impl FindingKind {
             FindingKind::UndeclaredTag => "document/undeclared-tag",
             FindingKind::Broken => "link/broken",
             FindingKind::Ambiguous => "link/ambiguous",
-            FindingKind::MissingAnchor => "link/missing-anchor",
+            FindingKind::MissingHeading => "link/missing-heading",
+            FindingKind::MissingBlock => "link/missing-block",
             FindingKind::VaultScheme => "link/vault-scheme",
             FindingKind::Misplaced => "document/misplaced",
             FindingKind::DocumentRulesConflict => "document/rules-conflict",
@@ -377,7 +386,8 @@ impl FindingKind {
             FindingKind::UndeclaredTag
             | FindingKind::Broken
             | FindingKind::Ambiguous
-            | FindingKind::MissingAnchor
+            | FindingKind::MissingHeading
+            | FindingKind::MissingBlock
             | FindingKind::VaultScheme => Severity::Warning,
             // Judged against the rules selecting the document: the floor a
             // rule stating no severity is reported at.
@@ -422,7 +432,8 @@ impl FindingKind {
             // links resolve to.
             | FindingKind::Broken
             | FindingKind::Ambiguous
-            | FindingKind::MissingAnchor
+            | FindingKind::MissingHeading
+            | FindingKind::MissingBlock
             | FindingKind::VaultScheme
             // A schema judgment reads a document that derived whole — its path
             // and its frontmatter — so the finding stands beside the row it

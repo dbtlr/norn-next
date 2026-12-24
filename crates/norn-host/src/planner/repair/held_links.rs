@@ -31,8 +31,8 @@
 //! **An entry says whether the finding still holds.** A `link/broken` finding
 //! stands only where the link still resolves to nothing; a `link/ambiguous`
 //! finding only where it still resolves to several documents; a
-//! `link/missing-anchor` finding is about a link resolving to one document,
-//! so it is dropped where the link resolves to none or to several, and stands
+//! `link/missing-heading` or `link/missing-block` finding is about a link
+//! resolving to one document, so it is dropped where the link resolves to none or to several, and stands
 //! where it resolves to one document; a `link/vault-scheme` finding is about
 //! a `vault://` link resolving to one document, and holds on the same terms.
 //!
@@ -251,7 +251,9 @@ fn holds_after(kind: FindingKind, after: &Resolves) -> bool {
         // A link resolving to one document keeps its finding, whether it is
         // the document it named — at its path or at its own route's
         // destination — or, as the declared limit says, another.
-        FindingKind::MissingAnchor => matches!(after, Resolves::One { .. }),
+        FindingKind::MissingHeading | FindingKind::MissingBlock => {
+            matches!(after, Resolves::One { .. })
+        }
         // A `vault://` link that still resolves to one document keeps its
         // warning, whichever document that is.
         FindingKind::VaultScheme => matches!(after, Resolves::One { .. }),
@@ -370,7 +372,8 @@ mod tests {
         for kind in [
             FindingKind::Broken,
             FindingKind::Ambiguous,
-            FindingKind::MissingAnchor,
+            FindingKind::MissingHeading,
+            FindingKind::MissingBlock,
             FindingKind::VaultScheme,
         ] {
             let other = [changed(
@@ -434,18 +437,31 @@ mod tests {
                 false,
             ),
             (
-                FindingKind::MissingAnchor,
+                FindingKind::MissingHeading,
                 one("a.md"),
                 Resolves::none(),
                 false,
             ),
             (
-                FindingKind::MissingAnchor,
+                FindingKind::MissingHeading,
                 one("a.md"),
                 Resolves::several(),
                 false,
             ),
-            (FindingKind::MissingAnchor, one("a.md"), one("a.md"), true),
+            (FindingKind::MissingHeading, one("a.md"), one("a.md"), true),
+            (
+                FindingKind::MissingBlock,
+                one("a.md"),
+                Resolves::none(),
+                false,
+            ),
+            (
+                FindingKind::MissingBlock,
+                one("a.md"),
+                Resolves::several(),
+                false,
+            ),
+            (FindingKind::MissingBlock, one("a.md"), one("a.md"), true),
         ];
         for (kind, before, after, expected) in cases {
             assert_eq!(
@@ -470,7 +486,7 @@ mod tests {
         let routed_ops = [route("loose/a.md", "tasks/a.md")];
         assert_eq!(
             kept(
-                &[(1, FindingKind::MissingAnchor, "h.md", wikilink("a"))],
+                &[(1, FindingKind::MissingHeading, "h.md", wikilink("a"))],
                 &routed_ops,
                 &routed_conditions
             ),
@@ -478,7 +494,7 @@ mod tests {
         );
 
         assert!(kept_after(
-            FindingKind::MissingAnchor,
+            FindingKind::MissingHeading,
             one("a.md"),
             one("b.md")
         ));
@@ -492,7 +508,7 @@ mod tests {
         let other_ops = [route("b.md", "tasks/b.md")];
         assert_eq!(
             kept(
-                &[(1, FindingKind::MissingAnchor, "h.md", wikilink("a"))],
+                &[(1, FindingKind::MissingHeading, "h.md", wikilink("a"))],
                 &other_ops,
                 &other_conditions
             ),
@@ -553,7 +569,7 @@ mod tests {
             one("loose/a.md"),
             Resolves::several(),
         )];
-        let respelled_finding = [(1, FindingKind::MissingAnchor, "h.md", wikilink("loose/a"))];
+        let respelled_finding = [(1, FindingKind::MissingHeading, "h.md", wikilink("loose/a"))];
         assert!(
             kept(&respelled_finding, &[moving], &respelled_conditions).is_empty(),
             "the respelled address is the entry's key"

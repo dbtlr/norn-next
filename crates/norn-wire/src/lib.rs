@@ -21,7 +21,8 @@
 //! by a request that cannot answer with a state — the one shape a refusal
 //! takes: [`ErrorEnvelope`], with its [`ReasonCode`] and [`ErrorDetail`]; and
 //! what a finding is filed under, [`FindingKind`], with the [`FindingScope`]
-//! its kind answers and its [`Severity`]. Maintainer
+//! its kind answers and its [`Severity`], and what a request selects findings
+//! by, [`FindingSelector`]. Maintainer
 //! contention carries the diagnostic [`MaintainerIdentity`] reported by the
 //! lock without changing an entry's trust state. Requests are spelled here
 //! too: the [`VaultAddress`] a request names its vault by — a registered
@@ -543,7 +544,9 @@
 //! on both sides of one slash. Codes are what a client enumerates, switches on
 //! and filters by, and they live in exactly two closed registries:
 //! [`ReasonCode`] for what was refused, and [`FindingKind`] for what a finding
-//! is filed under (`document/…`).
+//! is filed under (`document/…`). A request may also select findings by a
+//! shorthand spelled in the same grammar ([`FindingSelector`]), which stands
+//! for several kinds and is no code: nothing is filed under it.
 //!
 //! [`ReasonCode`] holds six namespaces, and which one a code sits in is
 //! decided by what the fact is about. `host/…` is a fact about the host's
@@ -639,6 +642,7 @@ mod error;
 mod fault;
 mod finding;
 mod finding_row;
+mod finding_selector;
 mod glob;
 mod hello;
 pub mod hex;
@@ -701,6 +705,7 @@ pub use finding_row::{
     RequiredField, RequiredFieldHead, VALUE_HEAD_BYTES, ValueCandidate, ValueCandidateHead,
     ValueHead,
 };
+pub use finding_selector::FindingSelector;
 pub use glob::{
     Binding, Captures, CaseFold, Pattern, PatternError, names_place, sets_share_a_document_path,
 };

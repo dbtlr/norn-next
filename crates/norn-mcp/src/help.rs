@@ -160,14 +160,14 @@ fn repair() -> (String, Value) {
     (
         format!(
             "Check isError and structuredContent.unsatisfied before trusting validate. \
-             Read report.by_kind even when has_errors is false. Set summary false for rows. \
-             Choose kinds from the findings. repair_preview writes nothing. Direct repair \
-             replans and writes immediately. tag also selects nested tags; tag_exact \
-             does not. The declared threshold admits schema fixes. \
-             The default derived adds unique answers. Use suggested only for guesses you \
-             will review. Check report.plan.provenance for skipped findings and advisories. \
-             Skipped findings remain unresolved. {APPROVAL} Validate again. For another \
-             batch pass provenance.cursor as after to the same repair_preview. Review each batch."
+             Read report.by_kind even if has_errors is false. Set summary false for rows. \
+             Choose kinds from the findings. link/missing-anchor selects missing headings \
+             and blocks. repair_preview writes nothing. Direct repair replans and writes \
+             immediately. tag also selects nested tags; tag_exact does not. Threshold \
+             declared admits schema fixes, default derived unique answers too. Use suggested \
+             only for guesses you will review. Check report.plan.provenance for unresolved \
+             skipped findings and advisories. {APPROVAL} Validate again. For another batch \
+             pass provenance.cursor as after to the same repair_preview."
         ),
         json!([
             {"name":"validate","arguments":{

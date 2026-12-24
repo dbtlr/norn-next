@@ -687,3 +687,202 @@ fn missing_selects_what_the_required_rule_reports_and_has_selects_the_rest() {
     answers(&unset, &set);
     assert_eq!(served.terminate().0.code(), Some(0));
 }
+
+/// **A link to a heading its document lacks and one to a block it lacks are two
+/// kinds, and `link/missing-anchor` selects both.** Over one note linking to a
+/// heading and a block its target holds and to one of each it lacks, every
+/// spelling of the selection answers the same findings once each by the CLI,
+/// MCP and the wire: as rows, as a summary, paged on one cursor, as a filter of
+/// documents and as a repair preview. No answer names the shorthand, and a word
+/// that is no selector is refused by all three.
+#[test]
+fn missing_headings_and_blocks_are_selected_apart_or_together_by_every_surface() {
+    let (fixture, served, port, bearer) = host("cli-missing-kinds", "");
+    let root = fixture.sandbox.work_dir().join("notes");
+    std::fs::create_dir_all(&root).unwrap();
+    for (path, text) in [
+        ("target.md", "# Here\n\nA paragraph. ^here\n"),
+        (
+            "note.md",
+            "[[target#Here]] [[target#Gone]] [[target#^here]] [[target#^gone]]\n",
+        ),
+        ("other.md", "[[target#^gone]] and [[nowhere]]\n"),
+    ] {
+        std::fs::write(root.join(path), text).unwrap();
+    }
+    assert_eq!(register(port, &bearer, "notes", &root).status, 200);
+    support::eventually("every finding to stand on a Ready vault", || {
+        let answer = json_of(&call::<ValidateParams>(
+            port,
+            &bearer,
+            Verb::Validate,
+            &validating(json!([])),
+        ));
+        answer["reading"]["trust"]["state"] == "ready"
+            && answer["report"]["page"]["rows"].as_array().map(Vec::len) == Some(4)
+    });
+    let run = |args: &[&str], exit| {
+        let argv = [&["--vault", "notes", "--format", "json"], args].concat();
+        cli(&fixture, port, &argv, exit)
+    };
+    let heading = json!(["link/missing-heading", "note.md", "target#Gone"]);
+    let of_note = json!(["link/missing-block", "note.md", "target#^gone"]);
+    let of_other = json!(["link/missing-block", "other.md", "target#^gone"]);
+    let both = vec![of_note.clone(), of_other.clone(), heading.clone()];
+    for (kinds, expected) in [
+        (vec!["link/missing-heading"], vec![heading.clone()]),
+        (
+            vec!["link/missing-block"],
+            vec![of_note.clone(), of_other.clone()],
+        ),
+        (vec!["link/missing-anchor"], both.clone()),
+        (
+            vec!["link/missing-heading", "link/missing-block"],
+            both.clone(),
+        ),
+        (
+            vec![
+                "link/missing-block",
+                "link/missing-anchor",
+                "link/missing-anchor",
+            ],
+            both.clone(),
+        ),
+    ] {
+        let named = |answer: &Value| -> Vec<Value> {
+            assert!(!answer.to_string().contains("link/missing-anchor"));
+            answer["report"]["page"]["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| json!([row["kind"], row["path"], row["target"]]))
+                .collect()
+        };
+        let flags: Vec<&str> = kinds.iter().flat_map(|kind| ["--kind", kind]).collect();
+        let validate = [&["validate"], &flags[..]].concat();
+        let mut body = validating(json!([]));
+        body["kinds"] = json!(kinds);
+
+        let native = json_of(&call::<ValidateParams>(
+            port,
+            &bearer,
+            Verb::Validate,
+            &body,
+        ));
+        assert_eq!(named(&native), expected, "{kinds:?}");
+        assert_eq!(mcp(port, &bearer, "validate", &body), native, "{kinds:?}");
+        assert_eq!(json_out(&run(&validate, 0)), native, "{kinds:?}");
+
+        let mut paged = Vec::new();
+        let mut cursor: Option<String> = None;
+        loop {
+            let mut args = [&validate[..], &["--limit", "1"]].concat();
+            if let Some(cursor) = &cursor {
+                args.extend(["--cursor", cursor.as_str()]);
+            }
+            let page = json_out(&run(&args, 0));
+            assert_eq!(page["report"]["page"]["moved"], json!([]));
+            paged.extend(named(&page));
+            cursor = page["report"]["page"]["next"].as_str().map(str::to_owned);
+            if cursor.is_none() {
+                break;
+            }
+        }
+        assert_eq!(paged, expected, "{kinds:?} paged");
+
+        let tallies: Vec<Value> = ["link/missing-block", "link/missing-heading"]
+            .into_iter()
+            .map(|kind| (kind, expected.iter().filter(|row| row[0] == kind).count()))
+            .filter(|(_, count)| *count > 0)
+            .map(|(kind, count)| json!({"kind":kind,"severity":"warning","count":count}))
+            .collect();
+        body["summary"] = json!(true);
+        let summary = json_out(&run(&[&validate[..], &["--summary"]].concat(), 0));
+        assert_eq!(summary["report"]["by_kind"], json!(tallies), "{kinds:?}");
+        assert_eq!(mcp(port, &bearer, "validate", &body), summary);
+
+        let repair = [&["repair"], &flags[..], &["--dry-run"]].concat();
+        let preview = json_out(&run(&repair, 0));
+        let skipped = preview["report"]["plan"]["provenance"]["skipped"]
+            .as_array()
+            .unwrap();
+        assert_eq!(skipped.len(), expected.len(), "{kinds:?}: {preview}");
+        assert!(!preview.to_string().contains("link/missing-anchor"));
+        let called = mcp(
+            port,
+            &bearer,
+            "repair_preview",
+            &json!({"vault":address("notes"),"kinds":kinds}),
+        );
+        assert_eq!(
+            called["report"]["plan"]["provenance"]["skipped"],
+            json!(skipped),
+            "{kinds:?}"
+        );
+    }
+
+    for (kind, paths) in [
+        ("link/missing-heading", vec!["note.md"]),
+        ("link/missing-block", vec!["note.md", "other.md"]),
+        ("link/missing-anchor", vec!["note.md", "other.md"]),
+    ] {
+        let found = json_out(&run(&["find", "--has-finding", kind], 0));
+        let answered: Vec<&str> = found["report"]["page"]["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["path"].as_str().unwrap())
+            .collect();
+        assert_eq!(answered, paths, "{kind}");
+        let called = mcp(
+            port,
+            &bearer,
+            "find",
+            &json!({"vault":address("notes"),"predicates":[{"op":"has_finding","kind":kind}],
+                "sort":null,"columns":[],"limit":null,"after":null}),
+        );
+        assert_eq!(
+            called["report"]["page"]["rows"],
+            found["report"]["page"]["rows"]
+        );
+        let counted = json_out(&run(&["count", "--has-finding", kind], 0));
+        assert_eq!(
+            counted["report"]["rows"][0]["count"],
+            json!(paths.len()),
+            "{kind}: {counted}"
+        );
+    }
+
+    for unknown in ["link/missing", "link/*", "link-anchor-missing"] {
+        for args in [
+            vec!["validate", "--kind", unknown],
+            vec!["repair", "--dry-run", "--kind", unknown],
+            vec!["find", "--has-finding", unknown],
+        ] {
+            let refused = cli(
+                &fixture,
+                port,
+                &[&["--vault", "notes"], &args[..]].concat(),
+                2,
+            );
+            assert!(
+                refused.stderr_text().contains("Unknown finding kind"),
+                "{args:?}: {}",
+                refused.stderr_text()
+            );
+        }
+        let mut body = validating(json!([]));
+        body["kinds"] = json!([unknown]);
+        let refused = exchange(
+            port,
+            "POST",
+            "/v1/wire/validate",
+            Some(&bearer),
+            &serde_json::to_vec(&body).unwrap(),
+        );
+        assert_ne!(refused.status, 200, "{}", refused.body_text());
+        let answered = mcp(port, &bearer, "validate", &body);
+        assert!(answered.get("report").is_none(), "{answered}");
+    }
+    assert_eq!(served.terminate().0.code(), Some(0));
+}

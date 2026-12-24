@@ -191,7 +191,7 @@ mod tests {
     use super::*;
     use crate::grammar::tests::{message, no_filters};
     use norn_wire::VaultName;
-    use norn_wire::{FindingKind, Predicate, Severity};
+    use norn_wire::{FindingKind, FindingSelector, Predicate, Severity};
 
     fn validate() -> Validate {
         Validate {
@@ -211,7 +211,11 @@ mod tests {
         let name = VaultName::new("notes").unwrap();
         let asked = Validate {
             findings: Findings {
-                kind: vec!["link/broken".into(), "document/undeclared-tag".into()],
+                kind: vec![
+                    "link/broken".into(),
+                    "link/missing-anchor".into(),
+                    "link/missing-block".into(),
+                ],
                 severity: Some("error".into()),
                 rule: Some("tasks".into()),
             },
@@ -229,7 +233,11 @@ mod tests {
             asked.query().unwrap()(VaultAddress::name(name.clone())),
             ValidateParams::new(VaultAddress::name(name.clone()))
                 .with_predicates([Predicate::path("projects/**")])
-                .with_kinds([FindingKind::Broken, FindingKind::UndeclaredTag])
+                .with_kinds([
+                    FindingKind::Broken.into(),
+                    FindingSelector::MissingAnchor,
+                    FindingKind::MissingBlock.into(),
+                ])
                 .with_severity(Severity::Error)
                 .with_rule("tasks")
                 .with_limit(5)

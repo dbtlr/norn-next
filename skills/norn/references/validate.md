@@ -10,6 +10,6 @@ MCP · `validate`
 {"vault":{"by":"name","name":"notes"},"predicates":[],"kinds":[],"summary":true}
 ```
 
-Check `unsatisfied` first (exit 3). Inspect `report.by_kind` for link warnings even when `report.has_errors` is false (exit 0). Errors on any page give exit 4.
+Check `unsatisfied` first (exit 3). An error on any page exits 4. Warnings exit 0: read `report.by_kind`.
 
-For rows omit `--summary` or set `summary` false. Filter by kind, severity, rule or document. Pass `report.page.next` as `after` or `--cursor` without changing filters.
+For rows drop `--summary` (`summary` false). Filter by document, rule, severity or kind. `link/missing-anchor` selects `link/missing-heading` and `link/missing-block`. Pass `report.page.next` as `after` or `--cursor` with the same filters.

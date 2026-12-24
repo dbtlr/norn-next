@@ -19768,6 +19768,76 @@ rules:
         ops.detach(&name, attachment);
     }
 
+    /// **An index holding `link/missing-anchor` is rebuilt and never read.** The
+    /// derivation before the kind was split filed both missing headings and
+    /// missing blocks under it, and no reader names it now. The installation
+    /// check plans the lossless rebuild, and the attach that runs it files what a
+    /// build from zero does.
+    #[test]
+    fn an_index_filing_missing_anchors_as_one_kind_is_rebuilt_under_two() {
+        const NOTE: &str = "[[target#Nope]] [[target#^nope]] [[target#Here]]\n";
+        const TARGET: &str = "# Here\n";
+        let f = Fixture::new("attach-missing-anchor-split");
+        fs::write(f.vault().join("note.md"), NOTE).unwrap();
+        fs::write(f.vault().join("target.md"), TARGET).unwrap();
+        let (ops, name) = f.ops(64);
+        let policy = ProductionPolicy::new(64, 2).unwrap();
+        let progress = ProgressReporter::disconnected();
+
+        // The rows this build derives, filed as the earlier one filed them and
+        // recorded as its own.
+        let attachment = ops.attach(&f.registration(), &progress).unwrap();
+        ops.detach(&name, attachment);
+        let earlier = norn_store::DerivationVersion::new(20);
+        let mut stale = Store::open(
+            dirs_store(&f, &name),
+            proven_order(&f),
+            crate::DERIVATION_VERSION,
+        )
+        .unwrap();
+        for sql in [
+            "UPDATE findings SET kind = 'link/missing-anchor' WHERE kind LIKE 'link/missing-%'"
+                .to_string(),
+            format!("UPDATE meta SET value = '{earlier}' WHERE key = 'derivation_version'"),
+        ] {
+            norn_store::induced_failure::execute_out_of_band(&mut stale, &sql).unwrap();
+        }
+        assert_eq!(
+            findings_at(&mut stale, "note.md")
+                .iter()
+                .map(|finding| finding.kind.as_str())
+                .collect::<Vec<_>>(),
+            ["link/missing-anchor", "link/missing-anchor"]
+        );
+        drop(stale);
+        let judged = Store::inspect_at_rest(&dirs_store(&f, &name), crate::DERIVATION_VERSION);
+        let Ok(norn_store::AtRest::Rebuilt(reason)) = &judged else {
+            panic!("the installation check judged the earlier index as {judged:?}");
+        };
+        assert!(reason.to_string().contains("`20`"), "{reason}");
+
+        let mut attachment = ops.attach(&f.registration(), &progress).unwrap();
+        assert!(
+            matches!(
+                attachment.store.open_outcome(),
+                OpenOutcome::RebuiltFromZero(RebuildReason::Client { .. })
+            ),
+            "{:?}",
+            attachment.store.open_outcome()
+        );
+        let mut filed: Vec<String> = findings_at(&mut attachment.store, "note.md")
+            .into_iter()
+            .map(|finding| finding.kind)
+            .collect();
+        filed.sort_unstable();
+        assert_eq!(filed, ["link/missing-block", "link/missing-heading"]);
+        assert_eq!(
+            derived_vault(&mut attachment.store, f.vault().as_path()),
+            from_scratch(&f, "attach-missing-anchor-split-oracle", policy)
+        );
+        ops.detach(&name, attachment);
+    }
+
     /// **A recovery whose coverage proves another order than its store was
     /// derived under derives nothing into that store, and owes rung 3**, which
     /// discards it and derives the vault again under the order the coverage

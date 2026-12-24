@@ -28,7 +28,8 @@ use norn_store::{
 use norn_testkit::explain::{Access, PlanRow, QueryPlan};
 use norn_wire::{
     CalendarDay, Column, Cursor, CursorKey, Direction, FieldShape, FindParams, FindingKind,
-    Pattern, Predicate, ResolutionTarget, Sort, SortKey, Unsatisfied, VaultAddress, VaultName,
+    FindingSelector, Pattern, Predicate, ResolutionTarget, Sort, SortKey, Unsatisfied,
+    VaultAddress, VaultName,
 };
 
 // ---- fixtures ----
@@ -530,6 +531,7 @@ fn filter_barred_by(filter: ReadFilter) -> &'static str {
         | ReadFilter::Tag
         | ReadFilter::TagTree
         | ReadFilter::Finding
+        | ReadFilter::AnyFinding
         | ReadFilter::LinksTo(_) => "every_filter_seeks_the_index_its_values_are_bounds_for",
     }
 }
@@ -568,7 +570,8 @@ fn forms_of(filter: ReadFilter) -> Vec<ReadFilter> {
         | ReadFilter::FullText
         | ReadFilter::Tag
         | ReadFilter::TagTree
-        | ReadFilter::Finding => vec![filter],
+        | ReadFilter::Finding
+        | ReadFilter::AnyFinding => vec![filter],
     }
 }
 
@@ -1754,6 +1757,20 @@ fn filter_bars() -> Vec<FilterBar> {
             probes: vec![(
                 Predicate::has_finding(FindingKind::BodyBytesNotUtf8),
                 ReadFilter::Finding,
+                Seek::Index {
+                    alias: "fg",
+                    table: "findings",
+                    access: Access::Index("findings_fingerprint_kind_nocase"),
+                    constraint: "(vault_schema_fingerprint=? AND kind=?)",
+                    dropped: "findings_fingerprint_kind_nocase",
+                },
+            )],
+        },
+        FilterBar {
+            shape: ReadFilter::AnyFinding,
+            probes: vec![(
+                Predicate::has_finding(FindingSelector::MissingAnchor),
+                ReadFilter::AnyFinding,
                 Seek::Index {
                     alias: "fg",
                     table: "findings",

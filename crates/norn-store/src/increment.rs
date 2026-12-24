@@ -2137,13 +2137,14 @@ fn subject(change: &Change) -> &DocumentPath {
 /// A path named twice discards twice, and the second run finds nothing: the
 /// entry ahead of it took the rows, and the caller records what holds now once
 /// the whole changeset has committed.
-fn link_health_kind_params(path: &DocumentPath) -> [&str; 5] {
+fn link_health_kind_params(path: &DocumentPath) -> [&str; 6] {
     [
         path.as_str(),
         crate::health::LINK_HEALTH_KINDS[0].as_str(),
         crate::health::LINK_HEALTH_KINDS[1].as_str(),
         crate::health::LINK_HEALTH_KINDS[2].as_str(),
         crate::health::LINK_HEALTH_KINDS[3].as_str(),
+        crate::health::LINK_HEALTH_KINDS[4].as_str(),
     ]
 }
 

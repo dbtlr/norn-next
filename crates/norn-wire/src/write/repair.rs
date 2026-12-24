@@ -28,7 +28,8 @@ use serde::{Deserialize, Serialize};
 use crate::address::VaultAddress;
 use crate::apply::ApplyMode;
 use crate::cursor::Cursor;
-use crate::finding::{FindingKind, Severity};
+use crate::finding::Severity;
+use crate::finding_selector::FindingSelector;
 use crate::plan::document::Confidence;
 use crate::predicate::Predicate;
 
@@ -53,9 +54,10 @@ pub struct RepairParams {
     /// finding in the vault.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub predicates: Vec<Predicate>,
-    /// The kinds to repair. Empty repairs every kind.
+    /// The kinds to repair, each a kind or the shorthand for several. A finding
+    /// several entries select is repaired once. Empty repairs every kind.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub kinds: Vec<FindingKind>,
+    pub kinds: Vec<FindingSelector>,
     /// The severity to repair at or above. `null` repairs every severity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub severity: Option<Severity>,
@@ -107,8 +109,11 @@ impl RepairParams {
 
     /// The request repairing `kinds` alone.
     #[must_use]
-    pub fn with_kinds(mut self, kinds: impl IntoIterator<Item = FindingKind>) -> Self {
-        self.kinds = kinds.into_iter().collect();
+    pub fn with_kinds(
+        mut self,
+        kinds: impl IntoIterator<Item = impl Into<FindingSelector>>,
+    ) -> Self {
+        self.kinds = kinds.into_iter().map(Into::into).collect();
         self
     }
 

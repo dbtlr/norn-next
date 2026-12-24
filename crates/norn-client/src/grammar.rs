@@ -31,8 +31,8 @@ use std::ffi::OsString;
 
 use loomcli_core::{Error, Inputs, OptionClaim, Plugin};
 use norn_wire::{
-    Column, Cursor, Direction, FindingKind, GroupKey, OnDay, Predicate, ResolutionTarget, Severity,
-    Sort, SortKey,
+    Column, Cursor, Direction, FindingSelector, GroupKey, OnDay, Predicate, ResolutionTarget,
+    Severity, Sort, SortKey,
 };
 use serde_json::Value;
 
@@ -213,7 +213,7 @@ impl Filters {
             )?));
         }
         for kind in &self.has_finding {
-            parts.push(Predicate::has_finding(finding_kind(kind)?));
+            parts.push(Predicate::has_finding(finding_selector(kind)?));
         }
         Ok(parts)
     }
@@ -273,8 +273,8 @@ pub(crate) fn resolution_target(text: &str, option: &str) -> Result<ResolutionTa
     })
 }
 
-pub(crate) fn finding_kind(kind: &str) -> Result<FindingKind, Error> {
-    serde_json::from_value(Value::String(kind.to_owned())).map_err(|_| {
+pub(crate) fn finding_selector(kind: &str) -> Result<FindingSelector, Error> {
+    FindingSelector::try_from(kind).map_err(|_| {
         usage(format!(
             "Unknown finding kind {}. Use a kind such as link/broken or document/undeclared-tag.",
             serde_json::json!(kind)
@@ -485,7 +485,8 @@ pub(crate) fn group_keys(by: &[String]) -> Result<Vec<GroupKey>, Error> {
 #[derive(Default, Inputs)]
 #[inputs(option_set)]
 pub(crate) struct Findings {
-    /// Select findings of this kind, such as link/broken. Repeat for several kinds.
+    /// Select findings of this kind, such as link/broken. Repeat for several
+    /// kinds. link/missing-anchor selects missing headings and missing blocks.
     #[option]
     pub(crate) kind: Vec<String>,
     /// Select findings at this severity or above (error or warning).
@@ -497,8 +498,11 @@ pub(crate) struct Findings {
 }
 
 impl Findings {
-    pub(crate) fn kinds(&self) -> Result<Vec<FindingKind>, Error> {
-        self.kind.iter().map(|kind| finding_kind(kind)).collect()
+    pub(crate) fn kinds(&self) -> Result<Vec<FindingSelector>, Error> {
+        self.kind
+            .iter()
+            .map(|kind| finding_selector(kind))
+            .collect()
     }
 
     pub(crate) fn severity(&self) -> Result<Option<Severity>, Error> {
@@ -583,6 +587,7 @@ impl Paging {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use norn_wire::FindingKind;
 
     fn words(items: &[&str]) -> Vec<String> {
         items.iter().map(|item| (*item).to_owned()).collect()
@@ -790,7 +795,7 @@ pub(crate) mod tests {
             tag_exact: words(&["#Work", "area/"]),
             links_to: words(&["beta"]),
             resolves: words(&["notes/alpha#Intro"]),
-            has_finding: words(&["link/broken"]),
+            has_finding: words(&["link/broken", "link/missing-anchor"]),
         };
         let target = |text| ResolutionTarget::new(text).unwrap();
         assert_eq!(
@@ -825,6 +830,7 @@ pub(crate) mod tests {
                 Predicate::links_to(target("beta")),
                 Predicate::resolves(target("notes/alpha#Intro")),
                 Predicate::has_finding(FindingKind::Broken),
+                Predicate::has_finding(FindingSelector::MissingAnchor),
             ]
         );
     }

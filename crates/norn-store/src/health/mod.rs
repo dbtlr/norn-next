@@ -1,6 +1,6 @@
 //! Link health: the findings the store judges about a selection of links —
-//! **broken**, **ambiguous**, **missing anchor** and **vault-scheme**, each a finding about
-//! exactly one link, at warning severity.
+//! **broken**, **ambiguous**, **missing heading**, **missing block** and
+//! **vault-scheme**, each a finding about exactly one link, at warning severity.
 //!
 //! # The rules are the ones every surface reads a link's health by
 //!
@@ -20,8 +20,10 @@
 //!   [`CANDIDATE_HEAD`] of them in the resolution ladder's order, each named by
 //!   its minimal disambiguating suffix, beside the exact total.
 //! - A link resolving to one document that carries an anchor that document
-//!   does not hold ([`crate::anchor`]) has a missing anchor; its head is that
-//!   one document, out of one.
+//!   does not hold ([`crate::anchor`]) has a missing anchor, filed as a
+//!   missing heading or a missing block by what the anchor names
+//!   ([`crate::anchor::missing_kind`]); its head is that one document, out of
+//!   one.
 //!
 //! An embed is a link, and is judged as one. A finding stands at the holding
 //! document's path, at the link's ordinal and span, and carries the link as
@@ -116,7 +118,7 @@ use norn_db::rusqlite::types::Value;
 use norn_db::rusqlite::{Connection, Transaction, params_from_iter};
 use norn_wire::{FindingKind, LinkHealth, TargetGap, VAULT_PROTOCOL};
 
-use crate::anchor::{AnchorKind, AnchorMoves};
+use crate::anchor::{AnchorKind, AnchorMoves, missing_kind};
 use crate::error::StoreError;
 use crate::facts::{CANDIDATE_HEAD, CandidateFact, FindingFacts, LinkAnchor, LinkFact, StoredLink};
 use crate::path::{ClassKey, DirectoryPrefix, DocumentPath, PathKey, SuffixKey};
@@ -126,10 +128,11 @@ use crate::resolve::{self, AmbiguityIgnore};
 
 /// The kinds the store judges and files itself, and no caller records or
 /// discards.
-pub(crate) const LINK_HEALTH_KINDS: [FindingKind; 4] = [
+pub(crate) const LINK_HEALTH_KINDS: [FindingKind; 5] = [
     FindingKind::Broken,
     FindingKind::Ambiguous,
-    FindingKind::MissingAnchor,
+    FindingKind::MissingHeading,
+    FindingKind::MissingBlock,
     FindingKind::VaultScheme,
 ];
 
@@ -139,8 +142,11 @@ const BROKEN: &str = "the link names no document";
 /// The message every ambiguous link's finding carries.
 const AMBIGUOUS: &str = "the link names more than one document";
 
-/// The message every missing anchor's finding carries.
-const MISSING_ANCHOR: &str = "the document the link names holds no place its anchor names";
+/// The message every missing heading's finding carries.
+const MISSING_HEADING: &str = "the document the link names holds no heading its anchor names";
+
+/// The message every missing block's finding carries.
+const MISSING_BLOCK: &str = "the document the link names holds no block its anchor names";
 
 /// The message every vault-scheme link's finding carries.
 const VAULT_SCHEME: &str = "the link resolves through `vault://`, a scheme Obsidian cannot open; \
@@ -1339,7 +1345,7 @@ fn judge_links(
             Some(Verdict::Ambiguous { head, .. }) => {
                 named.extend(head.iter().map(|one| (one.id, one.path.as_str())));
             }
-            Some(Verdict::One(one)) if missing.contains(&at) || is_vault_scheme(&links[at]) => {
+            Some(Verdict::One(one)) if missing.contains_key(&at) || is_vault_scheme(&links[at]) => {
                 named.insert(one.id, one.path.as_str());
             }
             _ => {}
@@ -1354,20 +1360,18 @@ fn judge_links(
 
     let mut findings = Vec::new();
     for (at, (held, verdict)) in links.iter().zip(verdicts).enumerate() {
-        let (kind, head, total, message) = match verdict {
-            Some(Verdict::Broken) => (FindingKind::Broken, Vec::new(), 0, BROKEN),
-            Some(Verdict::Ambiguous { head, total }) => {
+        let (kind, head, total, message) = match (verdict, missing.get(&at)) {
+            (Some(Verdict::Broken), _) => (FindingKind::Broken, Vec::new(), 0, BROKEN),
+            (Some(Verdict::Ambiguous { head, total }), _) => {
                 (FindingKind::Ambiguous, head, total, AMBIGUOUS)
             }
-            Some(Verdict::One(one)) if missing.contains(&at) => {
-                (FindingKind::MissingAnchor, vec![one], 1, MISSING_ANCHOR)
-            }
+            (Some(Verdict::One(one)), Some(&(kind, message))) => (kind, vec![one], 1, message),
             // One finding stands per link, so the missing anchor above takes
             // precedence over the scheme.
-            Some(Verdict::One(one)) if is_vault_scheme(held) => {
+            (Some(Verdict::One(one)), None) if is_vault_scheme(held) => {
                 (FindingKind::VaultScheme, vec![one], 1, VAULT_SCHEME)
             }
-            Some(Verdict::One(_)) | None => continue,
+            (Some(Verdict::One(_)) | None, _) => continue,
         };
         findings.push(finding(held, kind, &head, total, message, names)?);
     }
@@ -1702,29 +1706,32 @@ fn verdict<'a>(
     )
 }
 
-/// The positions in `links` of every link naming one document that carries an
-/// anchor the document does not hold.
+/// Every link naming one document that carries an anchor the document does not
+/// hold, by its position in `links`, with the kind and the message its finding
+/// is filed under.
 fn missing_anchors(
     connection: &Connection,
     work: &ReadWork,
     links: &[Held],
     verdicts: &[Option<Verdict>],
-) -> Result<BTreeSet<usize>, StoreError> {
+) -> Result<BTreeMap<usize, (FindingKind, &'static str)>, StoreError> {
     #[cfg(feature = "induced-failure")]
     let _timing = norn_db::profiling::span("health.anchors");
-    let (positions, pairs): (Vec<usize>, Vec<(i64, i64)>) = links
+    let (anchored, pairs): (Vec<_>, Vec<_>) = links
         .iter()
         .zip(verdicts)
         .enumerate()
-        .filter_map(|(at, (held, verdict))| match verdict {
-            Some(Verdict::One(one)) if one.id > 0 && held.link.fact.anchor.is_some() => {
-                Some((at, (held.id, one.id)))
-            }
-            _ => None,
-        })
+        .filter_map(
+            |(at, (held, verdict))| match (verdict, &held.link.fact.anchor) {
+                (Some(Verdict::One(one)), Some(anchor)) if one.id > 0 => {
+                    Some(((at, missing_kind(anchor)), (held.id, one.id)))
+                }
+                _ => None,
+            },
+        )
         .unzip();
     if pairs.is_empty() {
-        return Ok(BTreeSet::new());
+        return Ok(BTreeMap::new());
     }
     let held = Request::read_all_on(
         connection,
@@ -1737,12 +1744,17 @@ fn missing_anchors(
     held.into_iter()
         .filter(|(_, held)| !held)
         .map(|(pair, _)| {
-            positions
+            let (at, kind) = anchored
                 .get(pair)
                 .copied()
                 .ok_or_else(|| StoreError::Damaged {
                     what: format!("an anchor read answered a link it was not asked, {pair}"),
-                })
+                })?;
+            let message = match kind {
+                FindingKind::MissingBlock => MISSING_BLOCK,
+                _ => MISSING_HEADING,
+            };
+            Ok((at, (kind, message)))
         })
         .collect()
 }

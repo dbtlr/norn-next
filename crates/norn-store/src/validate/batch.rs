@@ -52,7 +52,7 @@
 use std::collections::BTreeMap;
 
 use norn_wire::{
-    AnswerAdvisory, Cursor, CursorKey, FindingKind, FindingRow, Moved, PagedRows, Predicate,
+    AnswerAdvisory, Cursor, CursorKey, FindingRow, FindingSelector, Moved, PagedRows, Predicate,
     RepairParams, RuleSet, Severity, Unsatisfied,
 };
 
@@ -78,8 +78,8 @@ use crate::store::Snapshot;
 pub struct RepairSelection<'a> {
     /// The conjunction a finding's document must satisfy.
     pub predicates: &'a [Predicate],
-    /// The kinds selected; empty selects every kind.
-    pub kinds: &'a [FindingKind],
+    /// What selects the kinds; empty selects every kind.
+    pub kinds: &'a [FindingSelector],
     /// The severity selected at or above; `None` selects every severity.
     pub severity: Option<Severity>,
     /// The one rule whose findings are selected; `None` selects every finding.

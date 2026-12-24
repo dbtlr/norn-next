@@ -157,7 +157,7 @@ fn describe_and_link_health_findings_for_link_fields() {
             FindingKind::TypeMismatch,
             FindingKind::Broken,
             FindingKind::Ambiguous,
-            FindingKind::MissingAnchor,
+            FindingKind::MissingHeading,
         ],
     );
     let kinds_for = |target: &str| -> Vec<FindingKind> {
@@ -169,7 +169,7 @@ fn describe_and_link_health_findings_for_link_fields() {
     assert_eq!(kinds_for("zz-links/missing.md"), [FindingKind::Broken]);
     assert_eq!(
         kinds_for("zz-links/anchorless.md"),
-        [FindingKind::MissingAnchor]
+        [FindingKind::MissingHeading]
     );
     for clean in ["zz-links/ok.md", "zz-links/plain.md", "zz-links/aliased.md"] {
         assert!(kinds_for(clean).is_empty(), "`{clean}` drew {seen:?}");
@@ -192,7 +192,7 @@ fn non_link_values_unquoted_wikilinks_and_list_elements() {
             FindingKind::ShapeMismatch,
             FindingKind::Broken,
             FindingKind::Ambiguous,
-            FindingKind::MissingAnchor,
+            FindingKind::MissingHeading,
         ],
     );
     let for_path = |target: &str| -> Vec<(FindingKind, String, Option<String>)> {
@@ -228,7 +228,7 @@ fn non_link_values_unquoted_wikilinks_and_list_elements() {
 
 /// A `vault://` link that names one document is a warning saying Obsidian
 /// cannot open it, while rooted `/` draws nothing, missing heading draws
-/// `MissingAnchor`, and dangling draws `Broken`.
+/// `MissingHeading`, and dangling draws `Broken`.
 #[test]
 fn a_vault_scheme_link_to_one_document_is_a_warning_naming_it() {
     let (_sandbox, vault, host) = a_link_vault("host-link-vault-scheme");
@@ -238,7 +238,7 @@ fn a_vault_scheme_link_to_one_document_is_a_warning_naming_it() {
             &ValidateParams::new(address(vault.name()))
                 .with_kinds([
                     FindingKind::VaultScheme,
-                    FindingKind::MissingAnchor,
+                    FindingKind::MissingHeading,
                     FindingKind::Broken,
                 ])
                 .with_limit(1000),
@@ -275,7 +275,7 @@ fn a_vault_scheme_link_to_one_document_is_a_warning_naming_it() {
                 vec!["zz-link-target.md".to_string()]
             ),
             (
-                FindingKind::MissingAnchor,
+                FindingKind::MissingHeading,
                 Severity::Warning,
                 "vault://zz-link-target#No Such Heading".to_string(),
                 vec!["zz-link-target.md".to_string()]

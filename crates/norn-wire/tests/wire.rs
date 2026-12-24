@@ -596,24 +596,25 @@ mod schema {
         DocumentRow, Drift, EditParams, EngineHealth, EngineSection, EngineStatus, ErrorDetail,
         ErrorEnvelope, ExpectedField, Facet, FacetKind, FieldChange, FieldType, FieldValue,
         FilePath, FileState, FindParams, FindReport, FindingKind, FindingRow, FindingScope,
-        Fingerprints, FolderPath, Forecast, Freshness, GetParams, GetReport, GroupEntry, GroupKey,
-        HeadingRow, Hint, Hit, HygieneConflict, InterruptionCause, KindTally, LadderDeclaration,
-        LinkAdvisory, LinkFamily, LinkHealth, LinkKey, LinkRewrite, LinkRow, ListParams,
-        ListReport, MaintainerIdentity, MoveParams, Moved, NameSet, NewParams, NotReady, Operation,
-        OperationId, OperationKind, Page, PathRuleKind, PlanCondition, PlanDocument, PlanFault,
-        PollBackend, Predicate, Provenance, Published, ReasonCode, RefusedCheck, RegisterParams,
-        RegisterReport, Registration, RegistryProblem, RegistrySanity, ReloadFailure,
-        ReloadOutcome, ReloadParams, ReloadReport, RepairAdvisories, RepairAdvisory, RepairParams,
-        RequestScope, RequiredField, RequiredFieldHead, ResolutionTarget, ResolveParams,
-        ResolveReport, ResolvedPlan, Resolves, RewriteWikilinkParams, RollUp, RootIdentity, Rung,
-        RungReport, RungSelection, RungSet, RungSkipReason, SchemaHygiene, SchemaSource,
-        SchemaViolation, Score, SearchParams, SearchReport, SetParams, Severity, ShapeUse,
-        SidecarRevision, SkipReason, SkippedCandidates, SkippedFinding, Snapshot, Sort, SortKey,
-        Span, SpellingUse, StatusParams, StatusReport, TagRow, TagSource, TagStance, Tally,
-        TargetResult, Transition, TrustState, TypeUse, UnregisterParams, UnregisterReport,
-        UnresolvedOperation, UnresolvedReason, Unsatisfied, UntrustedReason, VALUE_HEAD_BYTES,
-        ValidateParams, ValidateReport, ValueCandidate, ValueCandidateHead, ValueHead, ValueMap,
-        VaultAddress, VaultAnswer, VaultChange, VaultName, VaultReplace, VaultRoot, VaultSetParams,
+        FindingSelector, Fingerprints, FolderPath, Forecast, Freshness, GetParams, GetReport,
+        GroupEntry, GroupKey, HeadingRow, Hint, Hit, HygieneConflict, InterruptionCause, KindTally,
+        LadderDeclaration, LinkAdvisory, LinkFamily, LinkHealth, LinkKey, LinkRewrite, LinkRow,
+        ListParams, ListReport, MaintainerIdentity, MoveParams, Moved, NameSet, NewParams,
+        NotReady, Operation, OperationId, OperationKind, Page, PathRuleKind, PlanCondition,
+        PlanDocument, PlanFault, PollBackend, Predicate, Provenance, Published, ReasonCode,
+        RefusedCheck, RegisterParams, RegisterReport, Registration, RegistryProblem,
+        RegistrySanity, ReloadFailure, ReloadOutcome, ReloadParams, ReloadReport, RepairAdvisories,
+        RepairAdvisory, RepairParams, RequestScope, RequiredField, RequiredFieldHead,
+        ResolutionTarget, ResolveParams, ResolveReport, ResolvedPlan, Resolves,
+        RewriteWikilinkParams, RollUp, RootIdentity, Rung, RungReport, RungSelection, RungSet,
+        RungSkipReason, SchemaHygiene, SchemaSource, SchemaViolation, Score, SearchParams,
+        SearchReport, SetParams, Severity, ShapeUse, SidecarRevision, SkipReason,
+        SkippedCandidates, SkippedFinding, Snapshot, Sort, SortKey, Span, SpellingUse,
+        StatusParams, StatusReport, TagRow, TagSource, TagStance, Tally, TargetResult, Transition,
+        TrustState, TypeUse, UnregisterParams, UnregisterReport, UnresolvedOperation,
+        UnresolvedReason, Unsatisfied, UntrustedReason, VALUE_HEAD_BYTES, ValidateParams,
+        ValidateReport, ValueCandidate, ValueCandidateHead, ValueHead, ValueMap, VaultAddress,
+        VaultAnswer, VaultChange, VaultName, VaultReplace, VaultRoot, VaultSetParams,
         VaultSetReport, VaultStatus, Verb, WarmingPhase, WatcherLossCause, WriteTarget,
     };
     use serde_json::Value;
@@ -705,6 +706,7 @@ mod schema {
             schema_of::<WarmingPhase>(),
             schema_of::<ReasonCode>(),
             schema_of::<FindingKind>(),
+            schema_of::<FindingSelector>(),
             schema_of::<FindingScope>(),
             schema_of::<Severity>(),
             schema_of::<MaintainerIdentity>(),
@@ -1376,7 +1378,8 @@ mod schema {
                     "document/undeclared-tag",
                     "link/broken",
                     "link/ambiguous",
-                    "link/missing-anchor",
+                    "link/missing-heading",
+                    "link/missing-block",
                     "link/vault-scheme",
                     "document/misplaced",
                     "document/rules-conflict",
@@ -1396,6 +1399,43 @@ mod schema {
                 sorted(kinds),
                 sorted(FindingKind::ALL.map(|kind| kind.as_str()))
             );
+        }
+        // a_finding_selector_advertises_every_kind_and_the_shorthand
+        {
+            let schema = schema_of::<FindingSelector>();
+            let branches = schema["anyOf"].as_array().expect("a choice of branches");
+            let constants: Vec<&str> = branches.iter().filter_map(string_constant).collect();
+            assert_eq!(constants, ["link/missing-anchor"]);
+            assert!(
+                branches
+                    .iter()
+                    .any(|branch| branch["$ref"].as_str() == Some("#/$defs/FindingKind")),
+                "a selector restates the kinds: {schema}"
+            );
+        }
+        // a_request_selects_by_selector_and_a_response_reports_a_kind
+        {
+            for schema in [schema_of::<ValidateParams>(), schema_of::<RepairParams>()] {
+                assert_eq!(
+                    schema["properties"]["kinds"]["items"]["$ref"].as_str(),
+                    Some("#/$defs/FindingSelector")
+                );
+            }
+            for schema in [
+                schema_of::<ValidateReport>(),
+                schema_of::<FindingRow>(),
+                schema_of::<KindTally>(),
+                schema_of::<CursorKey>(),
+            ] {
+                assert!(
+                    schema["$defs"]["FindingKind"].is_object(),
+                    "a response names no kind: {schema}"
+                );
+                assert!(
+                    !schema.to_string().contains("link/missing-anchor"),
+                    "a response offers the shorthand: {schema}"
+                );
+            }
         }
         // a_trust_state_advertises_its_state_tag
         {
@@ -2025,13 +2065,13 @@ mod schema {
             }
             assert_eq!(
                 branch("has_finding")["properties"]["kind"]["$ref"].as_str(),
-                Some("#/$defs/FindingKind")
+                Some("#/$defs/FindingSelector")
             );
             assert_eq!(
                 branch("on")["properties"]["day"]["pattern"].as_str(),
                 Some("^(today|[0-9]{4}-[0-9]{2}-[0-9]{2})$")
             );
-            for definition in ["ResolutionTarget", "FindingKind"] {
+            for definition in ["ResolutionTarget", "FindingSelector", "FindingKind"] {
                 assert!(
                     schema["$defs"][definition].is_object(),
                     "the referenced definition is absent: {schema}"
@@ -3008,33 +3048,34 @@ mod round_trip {
         EditParams, ElsewhereNamesDocuments, EmbeddingCoverage, EngineHealth, EngineSection,
         EngineStatus, ErrorDetail, ErrorEnvelope, ExpectedField, Facet, FacetKind, FieldChange,
         FieldShape, FieldType, FieldValue, FilePath, FileState, FindParams, FindReport,
-        FindingKind, FindingRow, FindingScope, Fingerprints, FolderPath, Forecast, Freshness,
-        GetParams, GetReport, GroupEntry, GroupKey, HeadingRow, Hint, Hit, HygieneConflict,
-        IllegalContentHash, IllegalOperationId, IllegalRuleSet, IllegalValueHead, InitParams,
-        InitReport, InterruptionCause, KindTally, LadderDeclaration, LinkAddress, LinkAdvisory,
-        LinkFamily, LinkHealth, LinkKey, LinkRewrite, LinkRow, ListParams, ListReport,
-        MaintainerIdentity, MalformedLadder, MigrateParams, MigrateReport, MigrationRefusal,
-        ModelIdentity, MoveParams, MoveSubject, Moved, NameSet, NewParams, NewSubject, NoProblems,
-        NoRetrievalRung, NonFiniteScore, NotReady, Operation, OperationId, OperationKind, Page,
-        PagedRows, PathProblem, PathRuleKind, PendingTransition, PlanCondition, PlanDocument,
-        PlanFault, PlannedWork, PollBackend, Predicate, Provenance, Published, ROOT_FOLDER,
-        ReadFailure, ReasonCode, RefusedCheck, RegisterParams, RegisterReport, Registration,
-        RegistryProblem, RegistrySanity, ReloadFailure, ReloadOutcome, ReloadParams, ReloadReport,
-        ReloadStage, RepairAdvisories, RepairAdvisory, RepairParams, RequestBound, RequestPart,
-        RequestScope, RequiredField, RequiredFieldHead, ResolutionTarget, ResolveParams,
-        ResolveReport, ResolvedPlan, Resolves, RewriteWikilinkParams, RollUp, RootIdentity,
-        RuleAllowedPaths, RuleClosedSet, RuleExclude, RuleForbiddenFix, RuleMatch, RuleSet, Rung,
-        RungReport, RungSelection, RungSet, RungSkipReason, SchemaHygiene, SchemaRule,
-        SchemaSource, SchemaViolation, Score, SearchParams, SearchReport, SetParams, Severity,
-        ShapeUse, SidecarRevision, SkipReason, SkippedCandidates, SkippedFinding, Snapshot, Sort,
-        SortKey, Span, SpellingUse, StatusParams, StatusReport, TagRow, TagSource, TagStance,
-        Tally, TargetResult, TotalBelowHead, Transition, TransitionDirection, TransitionWithheld,
-        TrustState, TypeUse, UnknownPollBackend, UnregisterParams, UnregisterReport,
-        UnresolvedOperation, UnresolvedReason, Unsatisfied, UntrustedReason, VALUE_HEAD_BYTES,
-        ValidateParams, ValidateReport, ValueCandidate, ValueCandidateHead, ValueHead, ValueMap,
-        Variables, VaultAddress, VaultAnswer, VaultChange, VaultName, VaultReplace, VaultRoot,
-        VaultSetParams, VaultSetReport, VaultStatus, VaultTransition, Verb, WarmingPhase,
-        WatcherLossCause, WriteTarget, is_refused_character, is_refused_segment, leaf_stem,
+        FindingKind, FindingRow, FindingScope, FindingSelector, Fingerprints, FolderPath, Forecast,
+        Freshness, GetParams, GetReport, GroupEntry, GroupKey, HeadingRow, Hint, Hit,
+        HygieneConflict, IllegalContentHash, IllegalOperationId, IllegalRuleSet, IllegalValueHead,
+        InitParams, InitReport, InterruptionCause, KindTally, LadderDeclaration, LinkAddress,
+        LinkAdvisory, LinkFamily, LinkHealth, LinkKey, LinkRewrite, LinkRow, ListParams,
+        ListReport, MaintainerIdentity, MalformedLadder, MigrateParams, MigrateReport,
+        MigrationRefusal, ModelIdentity, MoveParams, MoveSubject, Moved, NameSet, NewParams,
+        NewSubject, NoProblems, NoRetrievalRung, NonFiniteScore, NotReady, Operation, OperationId,
+        OperationKind, Page, PagedRows, PathProblem, PathRuleKind, PendingTransition,
+        PlanCondition, PlanDocument, PlanFault, PlannedWork, PollBackend, Predicate, Provenance,
+        Published, ROOT_FOLDER, ReadFailure, ReasonCode, RefusedCheck, RegisterParams,
+        RegisterReport, Registration, RegistryProblem, RegistrySanity, ReloadFailure,
+        ReloadOutcome, ReloadParams, ReloadReport, ReloadStage, RepairAdvisories, RepairAdvisory,
+        RepairParams, RequestBound, RequestPart, RequestScope, RequiredField, RequiredFieldHead,
+        ResolutionTarget, ResolveParams, ResolveReport, ResolvedPlan, Resolves,
+        RewriteWikilinkParams, RollUp, RootIdentity, RuleAllowedPaths, RuleClosedSet, RuleExclude,
+        RuleForbiddenFix, RuleMatch, RuleSet, Rung, RungReport, RungSelection, RungSet,
+        RungSkipReason, SchemaHygiene, SchemaRule, SchemaSource, SchemaViolation, Score,
+        SearchParams, SearchReport, SetParams, Severity, ShapeUse, SidecarRevision, SkipReason,
+        SkippedCandidates, SkippedFinding, Snapshot, Sort, SortKey, Span, SpellingUse,
+        StatusParams, StatusReport, TagRow, TagSource, TagStance, Tally, TargetResult,
+        TotalBelowHead, Transition, TransitionDirection, TransitionWithheld, TrustState, TypeUse,
+        UnknownPollBackend, UnregisterParams, UnregisterReport, UnresolvedOperation,
+        UnresolvedReason, Unsatisfied, UntrustedReason, VALUE_HEAD_BYTES, ValidateParams,
+        ValidateReport, ValueCandidate, ValueCandidateHead, ValueHead, ValueMap, Variables,
+        VaultAddress, VaultAnswer, VaultChange, VaultName, VaultReplace, VaultRoot, VaultSetParams,
+        VaultSetReport, VaultStatus, VaultTransition, Verb, WarmingPhase, WatcherLossCause,
+        WriteTarget, is_refused_character, is_refused_segment, leaf_stem,
     };
     use serde::de::value::{Error as ValueError, F64Deserializer};
     use serde::de::{DeserializeOwned, IntoDeserializer};
@@ -7199,10 +7240,12 @@ mod round_trip {
                 .is_err(),
                 "a null phase read back as a phase"
             );
-            assert!(
-                serde_json::from_str::<FindingKind>(r#""directory/unknown""#).is_err(),
-                "a finding kind nobody minted read back as one"
-            );
+            for unminted in ["directory/unknown", "link/missing-anchor"] {
+                assert!(
+                    serde_json::from_value::<FindingKind>(unminted.into()).is_err(),
+                    "`{unminted}` read back as a finding kind"
+                );
+            }
             assert!(
                 serde_json::from_str::<Severity>(r#""urgent""#).is_err(),
                 "a severity nobody minted read back as one"
@@ -7893,6 +7936,10 @@ mod round_trip {
             assert_eq!(
                 wire(&Predicate::has_finding(FindingKind::UndeclaredTag)),
                 r#"{"op":"has_finding","kind":"document/undeclared-tag"}"#
+            );
+            assert_eq!(
+                wire(&Predicate::has_finding(FindingSelector::MissingAnchor)),
+                r#"{"op":"has_finding","kind":"link/missing-anchor"}"#
             );
             assert_eq!(
                 wire(&Predicate::tag("draft")),
@@ -12411,6 +12458,53 @@ mod round_trip {
     /// FindingKind scope/severity partitions, ReasonCode namespaces, VaultAnswer completeness, and Facet cursor-key mapping.
     #[test]
     fn finding_kind_scope_severity_and_facet_invariants() {
+        // a_selector_is_a_kind_or_the_shorthand_and_expands_to_real_kinds
+        {
+            for kind in finding_kinds() {
+                let selector = FindingSelector::from(kind);
+                assert_eq!(FindingSelector::try_from(kind.as_str()), Ok(selector));
+                assert_eq!(selector.as_str(), kind.as_str());
+                assert_eq!(selector.kinds(), [kind]);
+                round_trip(&selector);
+            }
+            let shorthand = FindingSelector::try_from("link/missing-anchor").expect("a selector");
+            assert_eq!(
+                shorthand.kinds(),
+                [FindingKind::MissingHeading, FindingKind::MissingBlock]
+            );
+            assert_eq!(wire(&shorthand), r#""link/missing-anchor""#);
+            round_trip(&shorthand);
+            for kinds in [
+                vec![shorthand],
+                vec![shorthand, FindingKind::MissingBlock.into()],
+            ] {
+                let vault = VaultAddress::name(name("notes"));
+                round_trip(&ValidateParams::new(vault.clone()).with_kinds(kinds.clone()));
+                round_trip(&RepairParams::new(vault, ApplyMode::Preview).with_kinds(kinds));
+            }
+        }
+        // an_unknown_selector_is_refused_with_what_is_accepted
+        {
+            for unknown in [
+                "",
+                "link",
+                "link/*",
+                "link/missing",
+                "Link/Missing-Anchor",
+                " link/missing-anchor",
+                "link-anchor-missing",
+            ] {
+                assert!(FindingSelector::try_from(unknown).is_err(), "{unknown:?}");
+                let refused = serde_json::from_value::<FindingSelector>(unknown.into())
+                    .expect_err(unknown)
+                    .to_string();
+                for accepted in ["link/broken", "link/missing-anchor", "link/missing-block"] {
+                    assert!(refused.contains(accepted), "{refused}");
+                }
+                let selecting = serde_json::json!({"op": "has_finding", "kind": unknown});
+                assert!(serde_json::from_value::<Predicate>(selecting).is_err());
+            }
+        }
         // the_two_scopes_partition_the_finding_kinds
         {
             let spellings = |scope: FindingScope| {
@@ -12452,7 +12546,8 @@ mod round_trip {
                     "field/type-mismatch",
                     "link/ambiguous",
                     "link/broken",
-                    "link/missing-anchor",
+                    "link/missing-block",
+                    "link/missing-heading",
                     "link/vault-scheme",
                 ]
             );
@@ -12480,7 +12575,8 @@ mod round_trip {
             for kind in [
                 FindingKind::Broken,
                 FindingKind::Ambiguous,
-                FindingKind::MissingAnchor,
+                FindingKind::MissingHeading,
+                FindingKind::MissingBlock,
                 FindingKind::VaultScheme,
             ] {
                 assert_eq!(kind.scope(), FindingScope::Document, "{kind}");

@@ -285,7 +285,8 @@ def validate_first_get_content(response, manifest, *, first_index=False):
     findings = [] if loading else doc['findings']['items']
     for actual, (target, raw, anchor, path, reason) in zip(findings, links[2:]):
         expected_target = raw[2:-2]
-        expected_kind = 'link/missing-anchor' if path else 'link/broken'
+        expected_kind = {'target-missing': 'link/broken', 'anchor-missing': 'link/missing-heading',
+                         'block-ref-missing': 'link/missing-block'}[reason]
         candidates = [{'path': path, 'suffix': target}] if path else []
         if (actual['kind'] != expected_kind or actual['target'] != expected_target
                 or actual['path'] != 'bench/small.md' or actual['span'] != span(raw)

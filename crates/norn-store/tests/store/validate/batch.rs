@@ -273,7 +273,7 @@ fn batch_boundary_extension_last_cursor_and_whole_document_drain() {
         (FindingKind::Broken, Some(3), "three"),
         (FindingKind::Broken, None, "document"),
         (FindingKind::Broken, Some(1), "link-one"),
-        (FindingKind::MissingAnchor, Some(2), "link-two"),
+        (FindingKind::MissingHeading, Some(2), "link-two"),
     ] {
         let mut finding = undeclared("a.md", target);
         finding.kind = kind;

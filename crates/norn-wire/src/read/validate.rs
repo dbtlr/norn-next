@@ -50,6 +50,7 @@ use crate::address::VaultAddress;
 use crate::cursor::{Cursor, Page};
 use crate::finding::{FindingKind, Severity};
 use crate::finding_row::FindingRow;
+use crate::finding_selector::FindingSelector;
 use crate::predicate::Predicate;
 
 /// How many findings of one kind stand at one severity.
@@ -274,8 +275,9 @@ pub struct ValidateParams {
     /// The conjunction a finding's document must satisfy. Empty reports every
     /// finding in the vault.
     pub predicates: Vec<Predicate>,
-    /// The kinds to report. Empty reports every kind.
-    pub kinds: Vec<FindingKind>,
+    /// The kinds to report, each a kind or the shorthand for several. A finding
+    /// several entries select is reported once. Empty reports every kind.
+    pub kinds: Vec<FindingSelector>,
     /// The severity to report at or above. `null` reports every severity.
     pub severity: Option<Severity>,
     /// The one schema rule whose findings to report: those citing it. `null`
@@ -318,8 +320,11 @@ impl ValidateParams {
 
     /// The request reporting `kinds` alone.
     #[must_use]
-    pub fn with_kinds(mut self, kinds: impl IntoIterator<Item = FindingKind>) -> Self {
-        self.kinds = kinds.into_iter().collect();
+    pub fn with_kinds(
+        mut self,
+        kinds: impl IntoIterator<Item = impl Into<FindingSelector>>,
+    ) -> Self {
+        self.kinds = kinds.into_iter().map(Into::into).collect();
         self
     }
 

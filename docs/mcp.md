@@ -473,6 +473,15 @@ the schema lists all the properties and the tool's description says which
 combination is required, for example "Give exactly one of `path` or `where`." The
 host enforces the rule when it reads the call.
 
+Select findings with `kinds` on `validate`, `repair` and `repair_preview`, or
+with a `has_finding` predicate wherever a tool takes `predicates`, or `where` on
+`set` and `set_preview`. Both take a
+finding kind or `link/missing-anchor`, which selects `link/missing-heading` and
+`link/missing-block` together. For example,
+`{"op":"has_finding","kind":"link/missing-anchor"}` keeps each document with
+either finding once. Results name the kind itself, never the shorthand. See
+[what each kind means](cli.md#validate-documents).
+
 To confirm a `vault_migrate_preview` that returns `migrated`, pass its
 `report.plan` intact as `expected` to `vault_migrate`, with the plan's
 `vault` as the request's `vault`. The host refuses if the migration has

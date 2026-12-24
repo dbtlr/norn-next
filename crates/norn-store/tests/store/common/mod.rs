@@ -19,7 +19,8 @@ use norn_testkit::counters::CounterSnapshot;
 use norn_testkit::explain::StatementReads;
 use norn_testkit::scratch::Scratch as TestkitScratch;
 use norn_wire::{
-    FindParams, FindingKind, Predicate, ResolutionTarget, Severity, VaultAddress, VaultName,
+    FindParams, FindingKind, FindingSelector, Predicate, ResolutionTarget, Severity, VaultAddress,
+    VaultName,
 };
 
 /// Require known content without treating an unreadable document as empty.
@@ -440,6 +441,10 @@ pub fn driving_parts() -> Vec<(ReadFilter, Predicate)> {
             Predicate::contains("noted", "e"),
         ),
         (ReadFilter::TagTree, Predicate::tag("area")),
+        (
+            ReadFilter::AnyFinding,
+            Predicate::has_finding(FindingSelector::MissingAnchor),
+        ),
     ]
 }
 

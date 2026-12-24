@@ -2812,7 +2812,7 @@ fn body_unchanged_derived_upsert_preserves_body_facts_and_matches_rebuild() {
 
 /// A changeset consisting solely of `Change::BeneathUnlistable` (and one mixed
 /// with an unchanged-links upsert) still stamps `written_generation` so
-/// `redecide` discards standing `Ambiguous` and `MissingAnchor` class findings
+/// `redecide` discards standing `Ambiguous` and `MissingHeading` class findings
 /// without colliding on `findings_one_per_link` or leaving stale findings.
 #[test]
 fn beneath_unlistable_discards_standing_class_findings_without_collision() {
@@ -2899,12 +2899,12 @@ fn beneath_unlistable_discards_standing_class_findings_without_collision() {
         assert_eq!(
             before.len(),
             2,
-            "expected Ambiguous + MissingAnchor: {before:?}"
+            "expected Ambiguous + MissingHeading: {before:?}"
         );
     }
 
     // Apply BeneathUnlistable alone: Ambiguous re-files cleanly (no UNIQUE
-    // collision) and MissingAnchor is discarded (withheld target is unreadable).
+    // collision) and MissingHeading is discarded (withheld target is unreadable).
     {
         let mut req = store.begin_request();
         req.apply_increment(
@@ -2929,7 +2929,7 @@ fn beneath_unlistable_discards_standing_class_findings_without_collision() {
         assert_eq!(
             after,
             vec![FindingKind::Ambiguous.as_str().to_string()],
-            "MissingAnchor should be cleared while Ambiguous survives without collision"
+            "MissingHeading should be cleared while Ambiguous survives without collision"
         );
     }
     store.verify_integrity().unwrap();

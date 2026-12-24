@@ -36,7 +36,7 @@ use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::calendar::OnDay;
-use crate::finding::FindingKind;
+use crate::finding_selector::FindingSelector;
 use crate::target::ResolutionTarget;
 
 /// One part of the conjunction a request filters by.
@@ -208,11 +208,11 @@ pub enum Predicate {
         /// The complete tag, without its `#`.
         name: String,
     },
-    /// A finding of `kind` stands over the document.
+    /// A finding `kind` selects stands over the document.
     #[non_exhaustive]
     HasFinding {
-        /// The finding kind.
-        kind: FindingKind,
+        /// The finding kind, or the shorthand for several.
+        kind: FindingSelector,
     },
 }
 
@@ -343,9 +343,9 @@ impl Predicate {
         Predicate::TagExact { name: name.into() }
     }
 
-    /// A finding of `kind` stands over the document.
-    pub const fn has_finding(kind: FindingKind) -> Self {
-        Predicate::HasFinding { kind }
+    /// A finding `kind` selects stands over the document.
+    pub fn has_finding(kind: impl Into<FindingSelector>) -> Self {
+        Predicate::HasFinding { kind: kind.into() }
     }
 }
 
@@ -551,7 +551,7 @@ mod tests {
             ),
             (
                 Predicate::HasFinding {
-                    kind: FindingKind::Broken,
+                    kind: crate::FindingKind::Broken.into(),
                 },
                 r#"{op: has_finding, kind: "link/broken"}"#,
             ),

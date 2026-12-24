@@ -75,7 +75,7 @@ use norn_wire::{
 /// pinned corpus from zero and digests every derived row, pinned beside the
 /// version it was taken under, and it fails when the digest moves while this
 /// does not.
-pub const DERIVATION_VERSION: DerivationVersion = DerivationVersion::new(20);
+pub const DERIVATION_VERSION: DerivationVersion = DerivationVersion::new(21);
 
 /// Why a path the vault holds produces no document facts.
 ///
@@ -425,8 +425,8 @@ const CAUSES: [Cause; 18] = [
 /// The finding kinds no cause above carries.
 ///
 /// Quarantine, the unread block, the tag facet and rule judgment are the
-/// producers recording findings today. Link health's four kinds — broken,
-/// ambiguous, missing anchor, vault scheme — are named here because they have no cause in
+/// producers recording findings today. Link health's five kinds — broken,
+/// ambiguous, missing heading, missing block, vault scheme — are named here because they have no cause in
 /// this crate. The store judges link health in SQL and files
 /// those findings itself — inside the changeset, or once over every stored link
 /// on a from-zero build — over per-document facts this
@@ -435,10 +435,11 @@ const CAUSES: [Cause; 18] = [
 /// is the one line that keeps the classification below a reading of the
 /// registry rather than a claim that every kind the registry holds is this
 /// crate's.
-const KINDS_NO_CAUSE_CARRIES: [FindingKind; 4] = [
+const KINDS_NO_CAUSE_CARRIES: [FindingKind; 5] = [
     FindingKind::Broken,
     FindingKind::Ambiguous,
-    FindingKind::MissingAnchor,
+    FindingKind::MissingHeading,
+    FindingKind::MissingBlock,
     FindingKind::VaultScheme,
 ];
 
