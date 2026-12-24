@@ -476,10 +476,15 @@ host enforces the rule when it reads the call.
 Select findings with `kinds` on `validate`, `repair` and `repair_preview`, or
 with a `has_finding` predicate wherever a tool takes `predicates`, or `where` on
 `set` and `set_preview`. Both take a
-finding kind or `link/missing-anchor`, which selects `link/missing-heading` and
-`link/missing-block` together. For example,
+finding kind, a family or `link/missing-anchor`, which selects
+`link/missing-heading` and `link/missing-block` together. A family is
+`directory/*`, `document/*`, `field/*` or `link/*` and selects every kind under
+that prefix, including kinds added in later versions. An automated `repair` of a
+family can therefore start fixing more after an upgrade. Pass exact kinds, such
+as `"kinds":["link/broken","link/missing-heading"]`, to pin it. For example,
 `{"op":"has_finding","kind":"link/missing-anchor"}` keeps each document with
-either finding once. Results name the kind itself, never the shorthand. See
+either finding once. Results name the kind itself, never the shorthand or a
+family. See
 [what each kind means](cli.md#validate-documents).
 
 A `field/wrong-target-type` finding stands on the note whose frontmatter field

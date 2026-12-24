@@ -545,8 +545,9 @@
 //! and filters by, and they live in exactly two closed registries:
 //! [`ReasonCode`] for what was refused, and [`FindingKind`] for what a finding
 //! is filed under (`document/…`). A request may also select findings by a
-//! shorthand spelled in the same grammar ([`FindingSelector`]), which stands
-//! for several kinds and is no code: nothing is filed under it.
+//! shorthand spelled in the same grammar, or by a family's prefix and a
+//! wildcard ([`FindingSelector`]). Each stands for the kinds it covers and is no
+//! code: nothing is filed under it.
 //!
 //! [`ReasonCode`] holds six namespaces, and which one a code sits in is
 //! decided by what the fact is about. `host/…` is a fact about the host's
@@ -705,7 +706,7 @@ pub use finding_row::{
     IllegalValueHead, RequiredField, RequiredFieldHead, VALUE_HEAD_BYTES, ValueCandidate,
     ValueCandidateHead, ValueHead, WrongTargetType,
 };
-pub use finding_selector::FindingSelector;
+pub use finding_selector::{FindingFamily, FindingSelector};
 pub use glob::{
     Binding, Captures, CaseFold, Pattern, PatternError, names_place, sets_share_a_document_path,
 };

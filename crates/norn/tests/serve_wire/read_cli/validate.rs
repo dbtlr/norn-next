@@ -693,8 +693,10 @@ fn missing_selects_what_the_required_rule_reports_and_has_selects_the_rest() {
 /// heading and a block its target holds and to one of each it lacks, every
 /// spelling of the selection answers the same findings once each by the CLI,
 /// MCP and the wire: as rows, as a summary, paged on one cursor, as a filter of
-/// documents and as a repair preview. No answer names the shorthand, and a word
-/// that is no selector is refused by all three.
+/// documents and as a repair preview. `link/*` answers what naming each link
+/// kind does, and filters a change as the shorthand does. No answer names the
+/// shorthand, and a word that is no selector is refused by all three with
+/// nothing written.
 #[test]
 fn missing_headings_and_blocks_are_selected_apart_or_together_by_every_surface() {
     let (fixture, served, port, bearer) = host("cli-missing-kinds", "");
@@ -853,10 +855,95 @@ fn missing_headings_and_blocks_are_selected_apart_or_together_by_every_surface()
         );
     }
 
-    for unknown in ["link/missing", "link/*", "link-anchor-missing"] {
+    // A family answers what naming each of its kinds does, on every surface.
+    let exactly: Vec<&str> = norn_wire::FindingKind::ALL
+        .iter()
+        .map(norn_wire::FindingKind::as_str)
+        .filter(|kind| kind.starts_with("link/"))
+        .collect();
+    let answers = |kinds: &[&str]| -> Vec<Value> {
+        let flags: Vec<&str> = kinds.iter().flat_map(|kind| ["--kind", kind]).collect();
+        let validate = [&["validate"], &flags[..]].concat();
+        let mut body = validating(json!([]));
+        body["kinds"] = json!(kinds);
+        let native = json_of(&call::<ValidateParams>(
+            port,
+            &bearer,
+            Verb::Validate,
+            &body,
+        ));
+        assert_eq!(mcp(port, &bearer, "validate", &body), native, "{kinds:?}");
+        assert_eq!(json_out(&run(&validate, 0)), native, "{kinds:?}");
+        let summary = json_out(&run(&[&validate[..], &["--summary"]].concat(), 0));
+        let preview = json_out(&run(&[&["repair"], &flags[..], &["--dry-run"]].concat(), 0));
+        let called = mcp(
+            port,
+            &bearer,
+            "repair_preview",
+            &json!({"vault":address("notes"),"kinds":kinds}),
+        );
+        assert_eq!(
+            called["report"]["plan"]["provenance"],
+            preview["report"]["plan"]["provenance"]
+        );
+        vec![
+            native["report"].clone(),
+            summary["report"].clone(),
+            preview["report"]["plan"].clone(),
+        ]
+    };
+    let of_family = answers(&["link/*"]);
+    assert_eq!(of_family, answers(&exactly));
+    assert_eq!(
+        of_family,
+        answers(&["link/*", "link/missing-anchor", "link/broken"])
+    );
+    assert_eq!(of_family[0]["page"]["rows"].as_array().unwrap().len(), 4);
+    let found = json_out(&run(&["find", "--has-finding", "link/*"], 0));
+    assert_eq!(
+        found["report"]["page"]["rows"],
+        json_out(&run(&["find", "--has-finding", "link/missing-anchor"], 0))["report"]["page"]["rows"]
+    );
+    let filtered = |kind: &str| {
+        let args = [
+            "set",
+            "--has-finding",
+            kind,
+            "--set",
+            "seen=true",
+            "--dry-run",
+        ];
+        json_out(&run(&args, 0))["report"]["plan"]["operations"].clone()
+    };
+    assert_eq!(filtered("link/*").as_array().map(Vec::len), Some(2));
+    assert_eq!(filtered("link/*"), filtered("link/missing-anchor"));
+    let empty = json_out(&run(&["validate", "--kind", "field/*"], 0));
+    assert_eq!(empty["report"]["page"]["rows"], json!([]));
+
+    let before = std::fs::read_to_string(root.join("note.md")).unwrap();
+    for unknown in [
+        "link/missing",
+        "*",
+        "*/*",
+        "link/",
+        "link",
+        "link/b*",
+        "LINK/*",
+        "tag/*",
+        "link-anchor-missing",
+    ] {
         for args in [
             vec!["validate", "--kind", unknown],
             vec!["repair", "--dry-run", "--kind", unknown],
+            vec!["repair", "--yes", "--kind", unknown],
+            vec![
+                "set",
+                "--has-finding",
+                unknown,
+                "--set",
+                "seen=true",
+                "--yes",
+            ],
             vec!["find", "--has-finding", unknown],
         ] {
             let refused = cli(
@@ -884,6 +971,10 @@ fn missing_headings_and_blocks_are_selected_apart_or_together_by_every_surface()
         let answered = mcp(port, &bearer, "validate", &body);
         assert!(answered.get("report").is_none(), "{answered}");
     }
+    assert_eq!(
+        std::fs::read_to_string(root.join("note.md")).unwrap(),
+        before
+    );
     assert_eq!(served.terminate().0.code(), Some(0));
 }
 

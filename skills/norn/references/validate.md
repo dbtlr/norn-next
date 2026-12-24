@@ -1,4 +1,4 @@
-# Inspect findings with `validate`
+# Inspect with `validate`
 
 ```sh
 norn validate --vault notes --summary --format json
@@ -12,4 +12,4 @@ MCP · `validate`
 
 Check `unsatisfied` first (exit 3). An error on any page exits 4. Warnings exit 0: read `report.by_kind`.
 
-For rows drop `--summary` (`summary` false). Filter by document, rule, severity or kind. `link/missing-anchor` selects missing headings and blocks. Pass `report.page.next` as `after` or `--cursor` with the same filters.
+For rows drop `--summary` (`summary` false). Filter by document, rule, severity, kind or family `link/*`. `link/missing-anchor` selects missing headings and blocks. Pass `report.page.next` as `after`/`--cursor` with the same filters.

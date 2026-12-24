@@ -54,7 +54,7 @@ pub struct RepairParams {
     /// finding in the vault.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub predicates: Vec<Predicate>,
-    /// The kinds to repair, each a kind or the shorthand for several. A finding
+    /// The kinds to repair, each a kind, the shorthand or a family. A finding
     /// several entries select is repaired once. Empty repairs every kind.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub kinds: Vec<FindingSelector>,

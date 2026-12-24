@@ -1879,6 +1879,88 @@ fn a_repair_of_a_missing_heading_a_block_or_both_changes_only_its_selection() {
     assert!(left.contains(&FindingKind::MissingBlock) && left.contains(&FindingKind::Broken));
 }
 
+/// **A repair of a family plans and writes what naming each of its kinds
+/// does**: the same operations, citations and skips at every threshold, with an
+/// exact kind or the shorthand beside it adding nothing twice, and the same
+/// bytes once applied. A family with no finding plans and writes nothing, and a
+/// link repair leaves the missing field to the field family.
+#[test]
+fn a_repair_of_a_family_changes_what_naming_each_of_its_kinds_changes() {
+    const TASK: &str = "---\ntype: task\n---\n[[zz-target#Importnt Heading]] [[zz-nowhere]]\n";
+    let documents: [(&str, &[u8]); 2] = [
+        ("zz-holder.md", TASK.as_bytes()),
+        ("zz-target.md", b"# Important Heading\n"),
+    ];
+    let exactly = |prefix: &str| -> Vec<FindingSelector> {
+        FindingKind::ALL
+            .into_iter()
+            .filter(|kind| kind.as_str().starts_with(prefix))
+            .map(FindingSelector::from)
+            .collect()
+    };
+    let family = |word: &str| FindingSelector::try_from(word).expect("a family");
+    for (label, kinds, names) in [
+        (
+            "repair-link-family",
+            vec![
+                family("link/*"),
+                FindingSelector::MissingAnchor,
+                FindingKind::MissingHeading.into(),
+            ],
+            exactly("link/"),
+        ),
+        (
+            "repair-field-family",
+            vec![family("field/*")],
+            exactly("field/"),
+        ),
+    ] {
+        let (_sandbox, vault, host) = a_vault_under(label, FILLING_STATUS, &documents);
+        let _lease = attach::attach_and_wait(&host, vault.name());
+        let asked = |mode, kinds: &[FindingSelector], threshold| {
+            repairing(&vault, mode)
+                .with_kinds(kinds.to_vec())
+                .with_threshold(threshold)
+        };
+        for threshold in [
+            Confidence::Declared,
+            Confidence::Derived,
+            Confidence::Suggested,
+        ] {
+            let previewing = |kinds: &[FindingSelector]| {
+                previewed(host.repair(asked(ApplyMode::Preview, kinds, threshold)))
+            };
+            assert_eq!(
+                previewing(&kinds),
+                previewing(&names),
+                "{label} {threshold:?}"
+            );
+        }
+        let preview =
+            previewed(host.repair(asked(ApplyMode::Preview, &kinds, Confidence::Suggested)));
+        assert_eq!(preview.operations.len(), 1, "{preview:?}");
+        let empty = previewed(host.repair(asked(
+            ApplyMode::Preview,
+            &[family("directory/*")],
+            Confidence::Suggested,
+        )));
+        assert!(empty.operations.is_empty(), "{empty:?}");
+        assert!(skipped_ids(&empty).is_empty(), "{empty:?}");
+
+        let report = planned(host.repair(asked(ApplyMode::Apply, &kinds, Confidence::Suggested)));
+        let ApplyReport::Applied { plan, .. } = report else {
+            panic!("the repair applies: {report:?}");
+        };
+        assert_eq!(plan, preview, "an apply plans what its preview did");
+        let expected = if label == "repair-link-family" {
+            TASK.replace("Importnt", "Important")
+        } else {
+            TASK.replace("type: task\n", "type: task\nstatus: todo\n")
+        };
+        assert_eq!(written(&vault, "zz-holder.md"), expected, "{label}");
+    }
+}
+
 /// Wait until the out-of-band move has been derived and the holder is broken.
 fn moved_on_disk(host: &attach::ServingHost, vault: &attach::Vault, from: &str, to: &str) {
     let destination = vault.path().join(FOLDER).join(to);

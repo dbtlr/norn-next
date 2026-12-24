@@ -1401,7 +1401,7 @@ mod schema {
                 sorted(FindingKind::ALL.map(|kind| kind.as_str()))
             );
         }
-        // a_finding_selector_advertises_every_kind_and_the_shorthand
+        // a_finding_selector_advertises_every_kind_the_families_and_the_shorthand
         {
             let schema = schema_of::<FindingSelector>();
             let branches = schema["anyOf"].as_array().expect("a choice of branches");
@@ -1412,6 +1412,14 @@ mod schema {
                     .iter()
                     .any(|branch| branch["$ref"].as_str() == Some("#/$defs/FindingKind")),
                 "a selector restates the kinds: {schema}"
+            );
+            let families = branches
+                .iter()
+                .find(|branch| branch["enum"].is_array())
+                .expect("a branch of families");
+            assert_eq!(
+                families["enum"],
+                serde_json::json!(["directory/*", "document/*", "field/*", "link/*"])
             );
         }
         // a_request_selects_by_selector_and_a_response_reports_a_kind
@@ -1432,10 +1440,12 @@ mod schema {
                     schema["$defs"]["FindingKind"].is_object(),
                     "a response names no kind: {schema}"
                 );
-                assert!(
-                    !schema.to_string().contains("link/missing-anchor"),
-                    "a response offers the shorthand: {schema}"
-                );
+                for selector in ["link/missing-anchor", "link/*", "field/*"] {
+                    assert!(
+                        !schema.to_string().contains(selector),
+                        "a response offers `{selector}`: {schema}"
+                    );
+                }
             }
         }
         // a_trust_state_advertises_its_state_tag
@@ -12561,12 +12571,46 @@ mod round_trip {
                 round_trip(&RepairParams::new(vault, ApplyMode::Preview).with_kinds(kinds));
             }
         }
+        // a_family_covers_every_kind_under_its_prefix
+        {
+            let codes = |kinds: &[FindingKind]| {
+                let mut codes: Vec<&str> = kinds.iter().map(FindingKind::as_str).collect();
+                codes.sort_unstable();
+                codes
+            };
+            let mut covered = Vec::new();
+            for word in ["directory/*", "document/*", "field/*", "link/*"] {
+                let family = FindingSelector::try_from(word).expect("a selector");
+                let prefix = word.strip_suffix('*').expect("a family word");
+                let members: Vec<FindingKind> = finding_kinds()
+                    .into_iter()
+                    .filter(|kind| kind.as_str().starts_with(prefix))
+                    .collect();
+                assert!(!members.is_empty(), "{word}");
+                assert_eq!(codes(family.kinds()), codes(&members), "{word}");
+                assert_eq!(wire(&family), format!("\"{word}\""));
+                assert_eq!(family.to_string(), word);
+                round_trip(&family);
+                let vault = VaultAddress::name(name("notes"));
+                round_trip(&ValidateParams::new(vault.clone()).with_kinds([family]));
+                round_trip(&RepairParams::new(vault, ApplyMode::Preview).with_kinds([family]));
+                covered.extend_from_slice(family.kinds());
+            }
+            // Every kind the registry holds stands in exactly one family.
+            assert_eq!(codes(&covered), codes(&finding_kinds()));
+        }
         // an_unknown_selector_is_refused_with_what_is_accepted
         {
             for unknown in [
                 "",
                 "link",
-                "link/*",
+                "*",
+                "*/*",
+                "link/",
+                "link/b*",
+                "LINK/*",
+                "tag/*",
+                " link/*",
                 "link/missing",
                 "Link/Missing-Anchor",
                 " link/missing-anchor",
@@ -12576,7 +12620,15 @@ mod round_trip {
                 let refused = serde_json::from_value::<FindingSelector>(unknown.into())
                     .expect_err(unknown)
                     .to_string();
-                for accepted in ["link/broken", "link/missing-anchor", "link/missing-block"] {
+                for accepted in [
+                    "link/broken",
+                    "link/missing-anchor",
+                    "link/missing-block",
+                    "`directory/*`",
+                    "`document/*`",
+                    "`field/*`",
+                    "`link/*`",
+                ] {
                     assert!(refused.contains(accepted), "{refused}");
                 }
                 let selecting = serde_json::json!({"op": "has_finding", "kind": unknown});
