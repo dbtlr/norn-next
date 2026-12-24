@@ -107,6 +107,7 @@ mod data {
     pub(super) struct DataBuilder {
         emitter: EventEmitter,
         pub(super) content_reads: Cell<u64>,
+        pub(super) scans: u64,
         scan_emitter: Option<Box<RefCell<dyn ScanEventHandler>>>,
 
         // TODO: May allow user setup their custom BuildHasher / BuildHasherDefault
@@ -139,6 +140,7 @@ mod data {
             Self {
                 emitter: EventEmitter::new(event_handler),
                 content_reads: Cell::new(0),
+                scans: 0,
                 scan_emitter,
                 build_hasher: compare_content.then(RandomState::default),
                 now: Instant::now(),
@@ -591,6 +593,13 @@ impl PollWatcher {
         self.data_builder.lock().unwrap().content_reads.get()
     }
 
+    /// Number of scans the poll loop has finished. The loop scans once as it
+    /// starts, before any poll asks it to.
+    #[doc(hidden)]
+    pub fn scans(&self) -> u64 {
+        self.data_builder.lock().unwrap().scans
+    }
+
     /// Create a new [`PollWatcher`], configured as needed.
     pub fn new<F: EventHandler>(event_handler: F, config: Config) -> crate::Result<PollWatcher> {
         Self::with_opt::<_, ()>(event_handler, config, None)
@@ -667,6 +676,7 @@ impl PollWatcher {
                         for watch_data in vals {
                             watch_data.rescan(&mut data_builder);
                         }
+                        data_builder.scans += 1;
                     }
                     // TODO: v7.0 use delay - (Instant::now().saturating_duration_since(start))
                     if let Some(delay) = delay {

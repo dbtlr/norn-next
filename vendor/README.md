@@ -63,6 +63,9 @@ compares modification times only to the whole second. The patch changes that:
 - A stat change is reported even where the content hash is unchanged.
 - `PollWatcher::content_reads()`, hidden from the documentation, counts the
   content hashes the watcher has attempted, initial scans included.
+- `PollWatcher::scans()`, hidden from the documentation, counts the scans the
+  poll loop has finished, the one it makes as it starts included. A test waits
+  for that one before it counts ticks.
 
 `norn-fs` needs this so a polled vault costs stat calls per tick, not its
 whole size in reads. The release has no stat gate on its content comparison
