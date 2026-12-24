@@ -13,11 +13,18 @@
 //!
 //! Which bytes read as which shape is a stated contract, pinned by tests, and
 //! not an accident of the parser behind the seam. `publish: no` is the string
-//! `"no"`, not `false`; `0777` is a string, not octal; `12:34:56` is a string,
-//! not a sexagesimal integer; `1_000` and `2026-07-29` are strings. `true`,
-//! `false`, `null`, `~`, decimal integers, `0x`/`0o` integers and
-//! exponent-shaped floats resolve to their core-schema shapes. Changing this
-//! is a deliberate contract change, visible as a suite change.
+//! `"no"`, not `false`; `12:34:56` is a string, not a sexagesimal integer;
+//! `1_000` and `2026-07-29` are strings. `true`, `false`, `null`, `~`, decimal
+//! integers, `0x`/`0o` integers and exponent-shaped floats resolve to their
+//! core-schema shapes. Changing this is a deliberate contract change, visible
+//! as a suite change.
+//!
+//! The reader differs from the core schema on some number-like spellings. A
+//! zero-padded integer (`0777`, `007`, `+0000`) and a float past 64 bits
+//! (`1e999`) read as text here, where the schema reads a number. A binary
+//! integer (`0b11`) and a signed `0x` or `0o` one (`-0x1F`) read as numbers
+//! here, where the schema reads text. Rendering a scalar therefore quotes every
+//! string either one reads as a number, so it means the same to other tools.
 //!
 //! # Expressiveness outside the model is stripped once, here
 //!

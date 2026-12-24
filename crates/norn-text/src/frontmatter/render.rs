@@ -6,10 +6,12 @@
 //! hazardous shapes somebody maintains. Every scalar this module emits is
 //! re-parsed **in the lexical context it will actually live in** and compared
 //! against the value it came from; a rendering that does not reproduce its
-//! value exactly is not returned. Quoting escalates plain → single → double
-//! until one round-trips, and if none does the emission refuses with
-//! [`RenderError::NotRoundTrippable`] rather than handing back an unproven
-//! render for somebody else to write to disk.
+//! value exactly is not returned. A string that the YAML 1.2 core schema reads
+//! as a number is never written plain, even where this crate's reader keeps it
+//! as text, because other tools read the file by the schema. Quoting escalates
+//! plain → single → double until one round-trips, and if none does the
+//! emission refuses with [`RenderError::NotRoundTrippable`] rather than
+//! handing back an unproven render for somebody else to write to disk.
 //!
 //! Context is load-bearing because the same bytes mean different things in
 //! different places. In a block value (`k: <here>`) a comma is an ordinary
@@ -26,8 +28,9 @@
 //!
 //! # Minimal by default, and never a downgrade
 //!
-//! An emission starts at the least-quoted style its origin permits and climbs
-//! only as far as the round-trip demands, so a plain value stays plain. An
+//! An emission starts at the least-quoted style its origin permits, which is
+//! never plain for a string the core schema reads as a number, and climbs only
+//! as far as the round-trip demands, so any other plain value stays plain. An
 //! explicit quote style is a floor: a single-quoted value is never rewritten
 //! plain, and a double-quoted one is never rewritten single.
 
@@ -257,7 +260,8 @@ pub(crate) fn is_nested(value: &Value) -> bool {
 /// A whole `field: <value>` entry, its terminator included, for any value
 /// the model holds.
 ///
-/// A scalar is written on the key line at the least quoting that reads back.
+/// A scalar is written on the key line at the least quoting that reads back,
+/// here and to a tool reading by the core schema.
 /// A collection is written in block style, its entries or items two spaces
 /// deeper than the key, and each level of nesting two spaces deeper again; an
 /// empty one is written `field: []` or `field: {}`, because a bare `field:`
@@ -295,8 +299,8 @@ pub(crate) fn render_entry(
 }
 
 /// One block-list item — `{indent}- item{terminator}` — written as
-/// [`render_entry`] writes a value: a scalar at the least quoting that reads
-/// back as `item`, a collection in block style. A collection's first entry or
+/// [`render_entry`] writes a value: a scalar at the least quoting that function
+/// allows, a collection in block style. A collection's first entry or
 /// item shares the `-` line (`- k: v`, `- - a`) and the rest of it sits two
 /// spaces past `indent`, so the item is one block whatever it holds.
 ///
@@ -413,7 +417,8 @@ fn prove(reads_back: bool, rendered: &str, context: ScalarContext) -> Result<(),
     }
 }
 
-/// A field name in key position, quoted only where the round-trip requires it.
+/// A field name in key position, quoted only where the round-trip requires it
+/// or the core schema reads the name as a number.
 ///
 /// A plain identifier renders as itself. `#foo` would otherwise become a
 /// comment and `a: b` invalid YAML, so both escalate; `123` and `true` escalate
@@ -422,8 +427,46 @@ pub(crate) fn render_key(field: &str) -> Result<String, RenderError> {
     render_scalar(Scalar::String(field), RANK_PLAIN, ScalarContext::Key)
 }
 
+/// Whether the YAML 1.2 core schema resolves the plain scalar `text` to an
+/// integer or a float. The reader behind [`reparse_in_context`] keeps some of
+/// these as text (`007`, `+0000`, `1e999`), so the round trip alone would leave
+/// them plain for another tool to read as numbers.
+fn is_core_number(text: &str) -> bool {
+    let digits =
+        |text: &str, radix: u32| !text.is_empty() && text.chars().all(|c| c.is_digit(radix));
+    if let Some(octal) = text.strip_prefix("0o") {
+        return digits(octal, 8);
+    }
+    if let Some(hex) = text.strip_prefix("0x") {
+        return digits(hex, 16);
+    }
+    if matches!(text, ".nan" | ".NaN" | ".NAN") {
+        return true;
+    }
+    let unsigned = text.strip_prefix(['-', '+']).unwrap_or(text);
+    if matches!(unsigned, ".inf" | ".Inf" | ".INF") {
+        return true;
+    }
+    let (mantissa, exponent) = match unsigned.split_once(['e', 'E']) {
+        Some((mantissa, exponent)) => (mantissa, Some(exponent)),
+        None => (unsigned, None),
+    };
+    let mantissa_is_number = match mantissa.split_once('.') {
+        Some(("", fraction)) => digits(fraction, 10),
+        Some((whole, fraction)) => {
+            digits(whole, 10) && (fraction.is_empty() || digits(fraction, 10))
+        }
+        None => digits(mantissa, 10),
+    };
+    mantissa_is_number
+        && exponent.is_none_or(|exponent| {
+            digits(exponent.strip_prefix(['-', '+']).unwrap_or(exponent), 10)
+        })
+}
+
 /// Emit `scalar` at the least-quoted rank at or above `start` that reads back
-/// as exactly that scalar in `context`, or refuse. A non-string scalar has one
+/// as exactly that scalar in `context`, or refuse. A string that
+/// [`is_core_number`] starts above plain. A non-string scalar has one
 /// spelling, and it is still verified: a float that rendered as `1` would read
 /// back as an integer.
 fn render_scalar(
@@ -433,6 +476,7 @@ fn render_scalar(
 ) -> Result<String, RenderError> {
     let value = scalar.to_value();
     let ranks = match scalar {
+        Scalar::String(text) if is_core_number(text) => start.max(RANK_SINGLE)..=RANK_DOUBLE,
         Scalar::String(_) => start..=RANK_DOUBLE,
         _ => RANK_PLAIN..=RANK_PLAIN,
     };

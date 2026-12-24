@@ -328,9 +328,9 @@ fn dialect_traps_golden_emission_table() {
         ),
         (
             "0777",
-            "---\nfield: 0777\n---\nbody\n",
-            "---\nitems: [0777]\n---\nbody\n",
-            "---\n0777: value\n---\nbody\n",
+            "---\nfield: '0777'\n---\nbody\n",
+            "---\nitems: ['0777']\n---\nbody\n",
+            "---\n'0777': value\n---\nbody\n",
         ),
         (
             "1_000",
@@ -457,6 +457,107 @@ fn dialect_traps_golden_emission_table() {
         );
         assert_eq!(flow_document(&value), *flow, "flow item {text:?}");
         assert_eq!(key_document(text), *key, "key {text:?}");
+    }
+}
+
+/// Every spelling built from the YAML 1.2 core schema's number patterns, so
+/// that the writer is checked against the schema other tools resolve by and
+/// not against norn's own reader.
+fn core_schema_numbers() -> Vec<String> {
+    let digits = ["0", "00", "7", "007", "0005", "10", "99999999999999999999"];
+    let mut numbers = Vec::new();
+    for sign in ["", "+", "-"] {
+        for whole in digits {
+            for fraction in ["", ".", ".0", ".50"] {
+                for exponent in ["", "e3", "E+05", "e-0"] {
+                    numbers.push(format!("{sign}{whole}{fraction}{exponent}"));
+                }
+            }
+        }
+        for fraction in [".0", ".05"] {
+            for exponent in ["", "e3", "E-05"] {
+                numbers.push(format!("{sign}{fraction}{exponent}"));
+            }
+        }
+        for infinity in [".inf", ".Inf", ".INF"] {
+            numbers.push(format!("{sign}{infinity}"));
+        }
+    }
+    numbers.extend(
+        [
+            ".nan",
+            ".NaN",
+            ".NAN",
+            "0o0",
+            "0o007",
+            "0x0",
+            "0x00fF",
+            "0o7777777777777777777777777",
+            "0xffffffffffffffffffffff",
+        ]
+        .map(String::from),
+    );
+    numbers
+}
+
+/// **A string that another YAML tool would read as a number is quoted**, as a
+/// value, a list item and a key, and reads back as itself.
+#[test]
+fn a_string_the_core_schema_reads_as_a_number_is_written_quoted() {
+    for text in core_schema_numbers() {
+        let value = Value::String(text.clone());
+        let block = block_document("---\nfield: seed\n---\n", "field", &value);
+        assert_eq!(block, format!("---\nfield: '{text}'\n---\n"));
+        let flow = block_document(
+            "---\nitems: [seed]\n---\n",
+            "items",
+            &Value::Sequence(vec![value.clone()]),
+        );
+        assert_eq!(flow, format!("---\nitems: ['{text}']\n---\n"));
+        assert_eq!(
+            key_document(&text),
+            format!("---\n'{text}': value\n---\nbody\n")
+        );
+        let fields: Mapping = [(
+            "nested",
+            Value::Map(
+                [("list", Value::Sequence(vec![value.clone()]))]
+                    .into_iter()
+                    .collect(),
+            ),
+        )]
+        .into_iter()
+        .collect();
+        assert_eq!(
+            render_document(&fields, "", LineEnding::Lf),
+            Ok(format!("---\nnested:\n  list:\n    - '{text}'\n---\n"))
+        );
+    }
+}
+
+/// **Whatever is written reads back as the same string**, over every short
+/// string of the characters numbers and their near misses are spelled with.
+#[test]
+fn short_number_shaped_strings_read_back_as_themselves() {
+    let alphabet = ['0', '7', '+', '-', '.', 'e', 'x', 'o', '_', ':', ' ', 'a'];
+    let mut strings = vec![String::new()];
+    for _ in 0..4 {
+        strings = strings
+            .iter()
+            .flat_map(|prefix| alphabet.map(|next| format!("{prefix}{next}")))
+            .collect();
+        for text in &strings {
+            assert_eq!(
+                round_trip_block(text),
+                Value::String(text.clone()),
+                "{text:?}"
+            );
+            assert_eq!(
+                round_trip_flow(text),
+                Value::String(text.clone()),
+                "{text:?}"
+            );
+        }
     }
 }
 

@@ -31,8 +31,9 @@
 //!
 //! **The edited construct itself renders minimally.** It is emitted at the
 //! least-quoted style its origin permits, and escalates only as far as the
-//! context-aware round-trip requires — see [`RenderError`]. An explicit quote
-//! style is a floor and is never weakened.
+//! context-aware round-trip requires — see [`RenderError`] — except that a
+//! string the YAML 1.2 core schema reads as a number is always quoted. An
+//! explicit quote style is a floor and is never weakened.
 //!
 //! **Where the construct ends is where the boundary is.** A scalar set
 //! replaces the value's bytes, so a comment sharing that line survives. A push

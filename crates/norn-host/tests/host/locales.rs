@@ -9,8 +9,9 @@ use norn_host::{ProductionPolicy, ReloadRefusal, SetClock, SetLocale};
 use norn_testkit::process::Sandbox;
 use norn_testkit::wait::{Observed, wait_until};
 use norn_wire::{
-    ApplyMode, ApplyParams, ApplyReport, DocumentPath, NewParams, NewSubject, OperationKind,
-    PlanDocument, Predicate, RepairParams, ResolvedPlan, ValueMap, Variables, VaultAddress,
+    ApplyMode, ApplyParams, ApplyReport, AuthoredValue, DocumentPath, FieldChange, NewParams,
+    NewSubject, OperationKind, PlanDocument, Predicate, RepairParams, ResolvedPlan, SetParams,
+    ValueMap, Variables, VaultAddress, WriteTarget,
 };
 
 use crate::attach;
@@ -279,4 +280,67 @@ fn a_repair_writes_a_formatted_default_and_route_in_the_hosts_locale() {
     serving.locale.set("de_DE");
     applied(&serving, plan);
     assert!(read(&serving, "notes/octubre/a.md").contains("month: octubre\n"));
+}
+
+/// Before ten o'clock in January a padded format spells a number with a
+/// leading zero, which other YAML tools read as a number unless it is quoted.
+#[test]
+fn a_zero_padded_value_is_quoted_in_the_preview_and_the_applied_file() {
+    let schema = "version: 1
+creatable:
+  padded:
+    target: \"z/{{seq}}.md\"
+    frontmatter_defaults:
+      hhmm: \"{{time:HHmm}}\"
+      hh: \"{{time:HH}}\"
+      month: \"{{date:MM}}\"
+";
+    let serving = serving("zero-padded", schema, "en", &[]);
+    serving
+        .clock
+        .set(LocalTimestamp::new(2026, 1, 1, 0, 5, 0, 0).expect("a local time"));
+    let _lease = attach::attach_and_wait(&serving.host, serving.vault.name());
+
+    let plan = previewed(&serving, "padded");
+    let (at, content) = the_create(&plan);
+    let (at, content) = (at.to_string(), content.to_string());
+    assert_eq!(content, "---\nhhmm: '0005'\nhh: '00'\nmonth: '01'\n---\n");
+    applied(&serving, plan);
+    assert_eq!(read(&serving, &at), content);
+
+    let set = |mode| {
+        SetParams::new(
+            VaultAddress::name(serving.vault.name().clone()),
+            mode,
+            WriteTarget::path(DocumentPath::new(&at).expect("a path")),
+            vec![FieldChange::set("code", AuthoredValue::string("007"))],
+        )
+    };
+    let report = planned(serving.host.set(set(ApplyMode::Preview)));
+    let ApplyReport::Previewed { plan, .. } = report else {
+        panic!("a preview answered {report:?}");
+    };
+    applied(&serving, plan);
+    assert_eq!(
+        read(&serving, &at),
+        content.replace("month: '01'\n", "month: '01'\ncode: '007'\n")
+    );
+}
+
+/// Sinhala spells Thursday with a zero-width joiner inside the word.
+#[test]
+fn a_slugged_name_holding_a_zero_width_joiner_stays_one_word() {
+    let schema = "version: 1
+creatable:
+  day:
+    target: \"w/{{date:dddd | slug}}-{{seq}}.md\"
+";
+    let serving = serving("zero-width-slug", schema, "si", &[]);
+    let _lease = attach::attach_and_wait(&serving.host, serving.vault.name());
+
+    let plan = previewed(&serving, "day");
+    assert_eq!(
+        the_create(&plan).0,
+        "w/\u{db6}\u{dca}\u{dbb}\u{dc4}\u{dc3}\u{dca}\u{db4}\u{dad}\u{dd2}\u{db1}\u{dca}\u{daf}\u{dcf}-1.md"
+    );
 }

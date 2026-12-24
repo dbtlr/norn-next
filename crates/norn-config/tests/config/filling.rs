@@ -113,6 +113,12 @@ fn slug_filter_ascii_unicode_combining_marks_empty_and_all_tokens() {
         ("İstanbul", "i\u{307}stanbul"),
         ("a \u{301}b", "a-b"),
         ("\u{301}a", "a"),
+        // Zero-width joiners and non-joiners never break, start or end a word.
+        ("බ්\u{200d}රහස්පතින්දා", "බ්රහස්පතින්දා"),
+        ("می\u{200c}روم", "میروم"),
+        ("\u{200c}a\u{200d} \u{200d}b\u{200c}", "a-b"),
+        ("cafe\u{200d}\u{301}", "café"),
+        ("\u{200c}\u{200d}", ""),
     ] {
         assert_eq!(
             filled("{{var.title|slug}}", &values(&[("title", title)])).as_deref(),
