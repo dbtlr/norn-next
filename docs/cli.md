@@ -1041,10 +1041,10 @@ when it stops.
 
 A missing `.norn/schema.yaml` or `.norn/config.toml` is the empty default and
 no finding. A refused `[engine.semantic]` section is a warning, because the
-vault still serves with the engine off. Vault config keys this build does not read
-are reported as `ignored` findings, since a newer build may use them. Unknown
-keys in the machine settings are `warning` findings, and an unknown key in a
-registry entry is not reported. A [user service](#run-the-host-as-a-user-service)
+vault still serves with the engine off. Keys this build does not read in the
+vault config or in the vault's registry entry are reported as `ignored`
+findings, since a newer build may use them. Unknown keys in the machine settings
+are `warning` findings. A [user service](#run-the-host-as-a-user-service)
 definition written by a newer build is a `warning` finding: the service still
 runs, and this binary's service commands leave the definition as it stands.
 
