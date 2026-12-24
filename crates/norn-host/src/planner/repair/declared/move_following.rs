@@ -13,6 +13,13 @@
 //! a settled route may respell. An admitted rewrite below the threshold is
 //! `below_threshold` with its operation.
 //!
+//! **A rewrite respells every link of its address in the holder**, whatever
+//! heading or block each names, since an operation names an address. Where the
+//! repair selected some of those links and not others, the rewrite takes the
+//! others along, and each citation says how many. A selected link that an
+//! earlier fix removed with its field is not among the links rewritten, so it
+//! is not counted against them.
+//!
 //! **Similarity answers use the same composition at suggested confidence.**
 //! Their citations and below-threshold proposals carry the score note, and
 //! both addresses carry the same conditions as a follow. Only a follow
@@ -118,12 +125,22 @@ impl Reckoned<'_> {
                         continue;
                     }
                 };
-            if !rewritten.links.iter().any(|link| {
-                wire_family(link.family) == follow.link.syntax
-                    && address(link) == follow.link.address
-            }) {
+            let respelled = rewritten
+                .links
+                .iter()
+                .filter(|link| {
+                    wire_family(link.family) == follow.link.syntax
+                        && address(link) == follow.link.address
+                })
+                .count();
+            if respelled == 0 {
                 continue;
             }
+            let selected = group
+                .iter()
+                .filter(|(_, answer)| !composed.removes(answer.field.as_deref()))
+                .count();
+            let along = taken_along(respelled.saturating_sub(selected), &follow.link.address);
             if let Some(skipped) = rewritten.skipped.first() {
                 let reason = skip_advisory(old.clone(), skipped.reason).as_str();
                 for (at, answer) in &group {
@@ -213,11 +230,40 @@ impl Reckoned<'_> {
                 operation,
                 cited: group
                     .iter()
-                    .map(|(at, _)| cited(&self.rows[*at], follow.confidence(), follow.notes()))
+                    .map(|(at, _)| {
+                        let notes = follow.notes().into_iter().chain(along.clone()).collect();
+                        cited(&self.rows[*at], follow.confidence(), notes)
+                    })
                     .collect(),
                 conditions,
             });
             composed.state = state;
         }
+    }
+}
+
+impl Composed {
+    /// Whether a fix made so far removed `field`, and the links it held with
+    /// it. A body link stands in no field, and no fix removes one.
+    fn removes(&self, field: Option<&str>) -> bool {
+        self.made.iter().any(|made| {
+            matches!(made, Made::Fixed { removed_field: Some((_, removed)), .. }
+                if Some(removed.as_str()) == field)
+        })
+    }
+}
+
+/// What a citation says of the `others` links to `address` its rewrite
+/// respells beside the ones the repair selected, and nothing where it respells
+/// none.
+fn taken_along(others: usize, address: &str) -> Option<String> {
+    match others {
+        0 => None,
+        1 => Some(format!(
+            "also respells 1 other link to `{address}` in this document"
+        )),
+        _ => Some(format!(
+            "also respells {others} other links to `{address}` in this document"
+        )),
     }
 }

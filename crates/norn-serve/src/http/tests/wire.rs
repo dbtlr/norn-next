@@ -188,6 +188,11 @@ pub(super) fn representatives() -> Vec<(ErrorDetail, StatusCode)> {
         ),
         (ErrorDetail::unknown_target(target()), S::NOT_FOUND),
         (ErrorDetail::unknown_rule("tasks"), S::NOT_FOUND),
+        (
+            ErrorDetail::unknown_field("stauts", vec!["status".to_string()]),
+            S::NOT_FOUND,
+        ),
+        (ErrorDetail::unreadable_target("[[gone"), S::BAD_REQUEST),
         (ErrorDetail::reload_busy(), S::SERVICE_UNAVAILABLE),
         (
             ErrorDetail::reload_failed(ReloadFailure::unsupported()),

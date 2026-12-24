@@ -535,6 +535,13 @@ pub enum ReasonCode {
     /// The detail is the rule.
     #[serde(rename = "vault/unknown-rule")]
     VaultUnknownRule,
+    /// `vault/unknown-field` — a frontmatter field the request selects
+    /// findings by is not one the vault knows: the pinned schema does not
+    /// name it and no document carries it, so no finding is about it, and an
+    /// empty answer would say the field is clean. The detail is the field and
+    /// the known fields near it.
+    #[serde(rename = "vault/unknown-field")]
+    VaultUnknownField,
     /// `vault/reload-busy` — the vault is serving or settling a change, and
     /// other work holds it. At the ask that is explicit work — another
     /// reload, an apply, or a scheduled detach — and the control files were
@@ -638,6 +645,12 @@ pub enum ReasonCode {
     /// position among and the rows the request pages.
     #[serde(rename = "request/cursor-not-taken")]
     RequestCursorNotTaken,
+    /// `request/unreadable-target` — a link target the request selects findings
+    /// by names no link: it is blank, or it holds part of a link's syntax
+    /// without being one whole wikilink that names a note or a place in one,
+    /// as `[[note` and `[[]]` do. The detail is the text.
+    #[serde(rename = "request/unreadable-target")]
+    RequestUnreadableTarget,
     /// `request/plan-invalid` — the plan's own shape is wrong: an identifier
     /// carried twice, a requirement naming no operation, operations requiring
     /// each other in a cycle, operations drawing content from each other in a
@@ -798,7 +811,7 @@ impl ReasonCode {
     /// table, an exit-code table — walks this list in its tests, so a code
     /// minted without a row there fails a test rather than falling through a
     /// wildcard. The error suite holds it equal to the enum itself.
-    pub const ALL: [ReasonCode; 57] = [
+    pub const ALL: [ReasonCode; 59] = [
         ReasonCode::HostDuplicateRoot,
         ReasonCode::HostSharedSchema,
         ReasonCode::HostEntryUntrusted,
@@ -818,6 +831,7 @@ impl ReasonCode {
         ReasonCode::VaultAmbiguousTarget,
         ReasonCode::VaultUnknownTarget,
         ReasonCode::VaultUnknownRule,
+        ReasonCode::VaultUnknownField,
         ReasonCode::VaultReloadBusy,
         ReasonCode::VaultReloadFailed,
         ReasonCode::VaultCursorOrderChanged,
@@ -830,6 +844,7 @@ impl ReasonCode {
         ReasonCode::RequestOutOfBound,
         ReasonCode::RequestPartNotTaken,
         ReasonCode::RequestCursorNotTaken,
+        ReasonCode::RequestUnreadableTarget,
         ReasonCode::RequestPlanInvalid,
         ReasonCode::RequestUnsatisfied,
         ReasonCode::EngineNotEnabled,
@@ -1157,6 +1172,16 @@ pub enum ErrorDetail {
         /// The rule's name, as the request wrote it.
         rule: String,
     },
+    /// The detail of `vault/unknown-field`: the field the request named, and
+    /// the known fields it may have meant.
+    #[serde(rename = "vault/unknown-field")]
+    #[non_exhaustive]
+    UnknownField {
+        /// The field, as the request wrote it.
+        field: String,
+        /// Fields the vault knows that are near it, nearest first.
+        did_you_mean: Vec<String>,
+    },
     /// The detail of `vault/reload-busy`, which carries nothing.
     #[serde(rename = "vault/reload-busy")]
     ReloadBusy {},
@@ -1298,6 +1323,13 @@ pub enum ErrorDetail {
         cursor: PagedRows,
         /// The rows the request pages.
         paged: PagedRows,
+    },
+    /// The detail of `request/unreadable-target`: the text that names no link.
+    #[serde(rename = "request/unreadable-target")]
+    #[non_exhaustive]
+    UnreadableTarget {
+        /// The text, as the request wrote it.
+        target: String,
     },
     /// The detail of `request/plan-invalid`: what is wrong with the plan's
     /// shape, and the operations or files involved.
@@ -1602,6 +1634,15 @@ impl ErrorDetail {
         ErrorDetail::UnknownRule { rule: rule.into() }
     }
 
+    /// The detail of `vault/unknown-field`, for the `field` the vault does not
+    /// know and the known fields near it.
+    pub fn unknown_field(field: impl Into<String>, did_you_mean: Vec<String>) -> Self {
+        ErrorDetail::UnknownField {
+            field: field.into(),
+            did_you_mean,
+        }
+    }
+
     /// The detail of `vault/reload-busy`.
     pub const fn reload_busy() -> Self {
         ErrorDetail::ReloadBusy {}
@@ -1704,6 +1745,14 @@ impl ErrorDetail {
     /// position among rows the request, paging `paged`, does not read it in.
     pub const fn cursor_not_taken(cursor: PagedRows, paged: PagedRows) -> Self {
         ErrorDetail::CursorNotTaken { cursor, paged }
+    }
+
+    /// The detail of `request/unreadable-target`, for the `target` that names
+    /// no link.
+    pub fn unreadable_target(target: impl Into<String>) -> Self {
+        ErrorDetail::UnreadableTarget {
+            target: target.into(),
+        }
     }
 
     /// The detail of `vault/migration-refused`, for the control `file` and
@@ -1889,6 +1938,7 @@ impl ErrorDetail {
             ErrorDetail::AmbiguousTarget { .. } => ReasonCode::VaultAmbiguousTarget,
             ErrorDetail::UnknownTarget { .. } => ReasonCode::VaultUnknownTarget,
             ErrorDetail::UnknownRule { .. } => ReasonCode::VaultUnknownRule,
+            ErrorDetail::UnknownField { .. } => ReasonCode::VaultUnknownField,
             ErrorDetail::ReloadBusy { .. } => ReasonCode::VaultReloadBusy,
             ErrorDetail::ReloadFailed { .. } => ReasonCode::VaultReloadFailed,
             ErrorDetail::CursorOrderChanged { .. } => ReasonCode::VaultCursorOrderChanged,
@@ -1901,6 +1951,7 @@ impl ErrorDetail {
             ErrorDetail::OutOfBound { .. } => ReasonCode::RequestOutOfBound,
             ErrorDetail::PartNotTaken { .. } => ReasonCode::RequestPartNotTaken,
             ErrorDetail::CursorNotTaken { .. } => ReasonCode::RequestCursorNotTaken,
+            ErrorDetail::UnreadableTarget { .. } => ReasonCode::RequestUnreadableTarget,
             ErrorDetail::PlanInvalid { .. } => ReasonCode::RequestPlanInvalid,
             ErrorDetail::Unsatisfied { .. } => ReasonCode::RequestUnsatisfied,
             ErrorDetail::EngineNotEnabled { .. } => ReasonCode::EngineNotEnabled,
@@ -2097,6 +2148,7 @@ pub(crate) mod tests {
             ReasonCode::VaultAmbiguousTarget => "vault/ambiguous-target",
             ReasonCode::VaultUnknownTarget => "vault/unknown-target",
             ReasonCode::VaultUnknownRule => "vault/unknown-rule",
+            ReasonCode::VaultUnknownField => "vault/unknown-field",
             ReasonCode::VaultReloadBusy => "vault/reload-busy",
             ReasonCode::VaultReloadFailed => "vault/reload-failed",
             ReasonCode::VaultCursorOrderChanged => "vault/cursor-order-changed",
@@ -2109,6 +2161,7 @@ pub(crate) mod tests {
             ReasonCode::RequestOutOfBound => "request/out-of-bound",
             ReasonCode::RequestPartNotTaken => "request/part-not-taken",
             ReasonCode::RequestCursorNotTaken => "request/cursor-not-taken",
+            ReasonCode::RequestUnreadableTarget => "request/unreadable-target",
             ReasonCode::RequestPlanInvalid => "request/plan-invalid",
             ReasonCode::RequestUnsatisfied => "request/unsatisfied",
             ReasonCode::EngineNotEnabled => "engine/not-enabled",
@@ -2198,6 +2251,9 @@ pub(crate) mod tests {
             ),
             ReasonCode::VaultUnknownTarget => ErrorDetail::unknown_target(a_target()),
             ReasonCode::VaultUnknownRule => ErrorDetail::unknown_rule("tasks"),
+            ReasonCode::VaultUnknownField => {
+                ErrorDetail::unknown_field("stauts", vec!["status".to_string()])
+            }
             ReasonCode::VaultReloadBusy => ErrorDetail::reload_busy(),
             ReasonCode::VaultReloadFailed => {
                 ErrorDetail::reload_failed(ReloadFailure::unsupported())
@@ -2238,6 +2294,7 @@ pub(crate) mod tests {
             ReasonCode::RequestPartNotTaken => {
                 ErrorDetail::part_not_taken(RequestPart::Cursor, Some(AnswerShape::Summary))
             }
+            ReasonCode::RequestUnreadableTarget => ErrorDetail::unreadable_target("[[gone"),
             ReasonCode::RequestCursorNotTaken => {
                 ErrorDetail::cursor_not_taken(PagedRows::Tally, PagedRows::Document)
             }

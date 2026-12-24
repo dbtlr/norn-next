@@ -646,7 +646,7 @@ fn a_vault_a_path_a_field_and_a_kind_are_spelled_one_way_in_every_command() {
 /// Every option description that two commands give must be the same words:
 /// the same option is spelled one way in help. The named exceptions are
 /// options whose meaning differs by command.
-const DESCRIBED_DIFFERENTLY: [&str; 8] = [
+const DESCRIBED_DIFFERENTLY: [&str; 9] = [
     "dry-run", // `vault reload` validates, `vault rebuild` reports; the others preview.
     // `serve --prepare` names a vault; `vault rebuild` gives back an approval.
     "approve-regeneration",
@@ -655,6 +655,7 @@ const DESCRIBED_DIFFERENTLY: [&str; 8] = [
     "name",    // `init` registers under it; `vault register` names the vault.
     "check",   // `serve` judges the installation; `self-update` reports the update it would make.
     "summary", // `validate` tallies findings by kind; `count` breaks fields down.
+    "target",  // `validate` and `repair` name a written link; the installers name a platform.
     "schema",  // `vault register` reads a file instead of the default; `vault set` reads this file.
 ];
 
@@ -1109,7 +1110,7 @@ const OPTION_TESTS: &[(&str, &[&str])] = &[
     ("signature", &["a_clean_install_puts_the_verified_executable_in_place_with_a_receipt"]),
     ("archive", &["a_clean_install_puts_the_verified_executable_in_place_with_a_receipt"]),
     ("release", &["a_clean_install_puts_the_verified_executable_in_place_with_a_receipt"]),
-    ("target", &["a_clean_install_puts_the_verified_executable_in_place_with_a_receipt"]),
+    ("target", &["a_clean_install_puts_the_verified_executable_in_place_with_a_receipt", "findings_are_selected_by_field_and_link_target_alike_on_every_surface"]),
     ("bin-dir", &["a_legacy_copy_is_kept_or_replaced_only_with_consent"]),
     ("replace-unmanaged", &["a_legacy_copy_is_kept_or_replaced_only_with_consent"]),
     ("latest", &["a_downgrade_needs_the_confirmed_latest_stable_return", "a_claimed_latest_stable_is_verified_at_the_origin_before_a_downgrade"]),
@@ -1156,6 +1157,7 @@ const OPTION_TESTS: &[(&str, &[&str])] = &[
     ("min-score", &["search_matches_the_native_and_mcp_answers_and_explains_only_on_request"]),
     ("explain", &["search_matches_the_native_and_mcp_answers_and_explains_only_on_request"]),
     ("kind", &["the_filtered_verdict_decides_exits_zero_three_and_four_with_both_facts_kept"]),
+    ("field", &["findings_are_selected_by_field_and_link_target_alike_on_every_surface"]),
     ("severity", &["the_filtered_verdict_decides_exits_zero_three_and_four_with_both_facts_kept"]),
     ("rule", &["the_filtered_verdict_decides_exits_zero_three_and_four_with_both_facts_kept"]),
     ("summary", &["the_filtered_verdict_decides_exits_zero_three_and_four_with_both_facts_kept", "a_summary_answers_every_number_alike_on_every_surface"]),

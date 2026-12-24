@@ -2,7 +2,8 @@
 //! key link values compare by.
 
 use norn_config::schema::typed::{
-    link_key, requested_link_end, requested_link_key, requested_link_start, requested_link_text,
+    link_key, requested_link_address, requested_link_end, requested_link_key, requested_link_start,
+    requested_link_text,
 };
 use norn_config::schema::{
     Breach, CaseFold, FieldType, RuleFinding, TypedValue, VaultSchema, VaultSchemaError,
@@ -250,6 +251,68 @@ fn a_malformed_requested_value_has_no_key() {
         "[beta](beta.md)",
     ] {
         assert_eq!(requested_link_key(malformed), None, "`{malformed}`");
+    }
+}
+
+/// **A target a finding shows selects that finding**, unless the target itself
+/// holds a link's syntax. Text that is one whole
+/// wikilink names the address inside its brackets, without its alias. Any other
+/// text is the address itself, kept to the byte, since a finding's address may
+/// come from a Markdown link and hold a `|`, a bracket or an outer space.
+#[test]
+fn a_requested_target_is_a_whole_wikilinks_address_or_the_text_itself() {
+    for (wikilink, address) in [
+        ("[[gone]]", "gone"),
+        ("[[gone|Lost]]", "gone"),
+        ("[[gone#Part|Lost]]", "gone#Part"),
+        ("[[gone#^id]]", "gone#^id"),
+        ("[[#Part]]", "#Part"),
+        ("[[vault://gone]]", "vault://gone"),
+        ("[[x[y]]", "x[y"),
+    ] {
+        assert_eq!(
+            requested_link_address(wikilink).as_deref(),
+            Some(address),
+            "`{wikilink}`"
+        );
+    }
+    for verbatim in [
+        "gone",
+        "folder/gone.md",
+        "gone#Part",
+        "gone#^id",
+        "vault://gone",
+        "pi|pe.md",
+        "br[2].md",
+        "notes [2024].md",
+        "n.md#[1.0]",
+        "x[y",
+        "note#Bracket [x",
+        "gone .md#Part ",
+        "trail .md ",
+    ] {
+        assert_eq!(
+            requested_link_address(verbatim).as_deref(),
+            Some(verbatim),
+            "`{verbatim}`"
+        );
+    }
+    for no_link in [
+        "",
+        " ",
+        "[[",
+        "]]",
+        "[[]]",
+        "[[|x]]",
+        "[[gone",
+        "gone]]",
+        "[[a]] [[b]]",
+        "see [[gone]]",
+        "![[gone]]",
+        " [[gone]]",
+        "[gone](gone.md)",
+    ] {
+        assert_eq!(requested_link_address(no_link), None, "`{no_link}`");
     }
 }
 

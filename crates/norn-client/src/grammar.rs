@@ -494,6 +494,17 @@ pub(crate) struct Findings {
     /// kinds later versions add. Families: directory, document, field, link.
     #[option]
     pub(crate) kind: Vec<String>,
+    /// Select findings about the frontmatter field NAME, such as a missing or
+    /// disallowed value. Repeat for several fields. Use --missing NAME to
+    /// select documents instead.
+    #[option]
+    pub(crate) field: Vec<String>,
+    /// Select findings about a link written to TEXT, even one that resolves
+    /// to nothing. note also matches note#Heading, while note#Heading matches
+    /// only that. Brackets are optional. Write a heading as findings show it:
+    /// note#My Part, not note#My%20Part. Repeat for several targets.
+    #[option]
+    pub(crate) target: Vec<String>,
     /// Select findings at this severity or above (error or warning).
     #[option]
     pub(crate) severity: Option<String>,
@@ -508,6 +519,24 @@ impl Findings {
             .iter()
             .map(|kind| finding_selector(kind))
             .collect()
+    }
+
+    /// The fields, sent as written: the host knows which ones the vault has.
+    pub(crate) fn fields(&self) -> Result<Vec<String>, Error> {
+        if self.field.iter().any(String::is_empty) {
+            return Err(usage("Name a frontmatter field after --field."));
+        }
+        Ok(self.field.clone())
+    }
+
+    /// The link targets, sent as written: the host reads the link syntax.
+    pub(crate) fn targets(&self) -> Result<Vec<String>, Error> {
+        if self.target.iter().any(String::is_empty) {
+            return Err(usage(
+                "Name a link target after --target, as a finding shows it.",
+            ));
+        }
+        Ok(self.target.clone())
     }
 
     pub(crate) fn severity(&self) -> Result<Option<Severity>, Error> {

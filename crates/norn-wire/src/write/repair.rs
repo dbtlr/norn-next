@@ -2,8 +2,8 @@
 //!
 //! **A repair is selected like a validate and planned in batches.** The
 //! request carries validate's selection — a conjunction of predicates, the
-//! kinds and severity to repair, and the one rule whose findings to repair —
-//! and plans the fixes for the findings it selects, by document in path
+//! kinds, fields, link targets and severity to repair, and the one rule whose
+//! findings to repair — and plans the fixes for the findings it selects, by document in path
 //! order. `limit` is a soft target in selected findings, read as validate's
 //! page limit is: `null` leaves it to the host's default page and the host's
 //! ceiling caps the request. A batch is never cut inside a document, so it
@@ -58,6 +58,25 @@ pub struct RepairParams {
     /// several entries select is repaired once. Empty repairs every kind.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub kinds: Vec<FindingSelector>,
+    /// The frontmatter fields whose findings to repair, by exact name: a finding
+    /// of a `field/` kind about any of them. A finding about a link or a tag
+    /// a field holds is about that link or tag, and is not selected. Empty
+    /// repairs findings whatever they are about. A field that is not in the
+    /// schema and that no document carries is refused.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<String>,
+    /// The written link targets whose findings to repair: a finding of a `link/`
+    /// kind, or of `field/wrong-target-type`, about a link written to any of
+    /// them. Text without `#` matches the link with any heading or block, and
+    /// text with one matches that whole address. A whole `[[link]]` is
+    /// read without its brackets and alias, and other text is compared to the
+    /// byte with the address a finding shows: a Markdown link's path keeps its
+    /// percent-encoding, its heading or block is percent-decoded, and backslash
+    /// escapes and entities are resolved in both. Empty repairs findings
+    /// whatever they are about. Other text holding a link's own syntax, such as
+    /// `[[gone` or `a](b`, names no link and is refused.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub targets: Vec<String>,
     /// The severity to repair at or above. `null` repairs every severity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub severity: Option<Severity>,
@@ -92,6 +111,8 @@ impl RepairParams {
             mode,
             predicates: Vec::new(),
             kinds: Vec::new(),
+            fields: Vec::new(),
+            targets: Vec::new(),
             severity: None,
             rule: None,
             limit: None,
@@ -114,6 +135,22 @@ impl RepairParams {
         kinds: impl IntoIterator<Item = impl Into<FindingSelector>>,
     ) -> Self {
         self.kinds = kinds.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// The request repairing the findings about any of the frontmatter
+    /// fields `fields` alone.
+    #[must_use]
+    pub fn with_fields(mut self, fields: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.fields = fields.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// The request repairing the findings about a link written to any of
+    /// `targets` alone.
+    #[must_use]
+    pub fn with_targets(mut self, targets: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.targets = targets.into_iter().map(Into::into).collect();
         self
     }
 

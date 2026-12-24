@@ -450,6 +450,17 @@ pub enum PageRefusal {
     /// was compiled under declares no rule of that name: no finding can cite
     /// it, and an empty answer would say it holds everywhere.
     UnknownRule { rule: String },
+    /// The request selects the findings about the frontmatter field `field`,
+    /// and it is outside the field universe: the declaration names it nowhere
+    /// and no document carries it. No finding is about it, and an empty answer
+    /// would say it is clean. `did_you_mean` holds the known fields near it.
+    UnknownField {
+        field: String,
+        did_you_mean: Vec<String>,
+    },
+    /// The request selects the findings about a link written to `target`, and
+    /// that text names no link.
+    UnreadableTarget { target: String },
     /// The request carries `part`, which the answer it asks for — `answer` —
     /// does not take: an anchor or a column on a collection page, a column on
     /// a section or a block, a cursor or a limit on anything but a collection
@@ -566,6 +577,25 @@ impl std::fmt::Display for PageRefusal {
             PageRefusal::UnknownRule { rule } => {
                 write!(formatter, "the vault's schema declares no rule `{rule}`")
             }
+            PageRefusal::UnknownField {
+                field,
+                did_you_mean,
+            } => {
+                write!(
+                    formatter,
+                    "the vault knows no field `{field}`: its schema does not name it and no \
+                     document carries it"
+                )?;
+                match did_you_mean.as_slice() {
+                    [] => Ok(()),
+                    near => write!(formatter, "; did you mean `{}`?", near.join("` or `")),
+                }
+            }
+            PageRefusal::UnreadableTarget { target } => write!(
+                formatter,
+                "`{target}` names no link; write a target as `note`, `note#Heading` or \
+                 `[[note]]`"
+            ),
             PageRefusal::PartNotTaken { part, answer } => write!(
                 formatter,
                 "{} takes no {}",

@@ -421,6 +421,29 @@ pub fn requested_link_key(value: &str) -> Option<String> {
     link_key(&format!("[[{value}]]"))
 }
 
+/// The address a link **a caller names** is written to, its protocol and its
+/// heading or block included, or nothing where `value` names none.
+///
+/// **A value that is one whole wikilink names what stands inside its
+/// brackets**, without its alias. **Any other value is the address itself**, to
+/// the byte, so an address a finding shows names that finding's link: a
+/// Markdown link's may hold a `|`, a bracket or an outer space, and reading one
+/// as a wikilink's text would name another link or none. A blank value, and
+/// one holding a link's own syntax without being one whole wikilink, such as
+/// `[[beta` or `[beta](beta.md)`, names none.
+///
+/// A shown address that itself holds that syntax cannot be named: one that is a
+/// whole wikilink, as `[x]([[beta]])` shows, reads as the link that wikilink
+/// names, and any other names none.
+pub fn requested_link_address(value: &str) -> Option<String> {
+    if let Some(key) = link_key(value) {
+        let address = key.strip_prefix("[[")?.strip_suffix("]]")?;
+        return Some(address.to_string());
+    }
+    let holds_syntax = ["[[", "]]", "]("].iter().any(|mark| value.contains(mark));
+    (!holds_syntax && !value.trim().is_empty()).then(|| value.to_string())
+}
+
 /// What a link's key starts with where the text inside its brackets starts with
 /// `text`, or nothing where no link's could ([`requested_link_text`]).
 pub fn requested_link_start(text: &str) -> Option<String> {

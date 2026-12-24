@@ -4,8 +4,6 @@ description: Use Norn through MCP or CLI to read, search, validate, edit or repa
 license: MIT
 ---
 
-# Norn
-
 Use authorized MCP tools or the CLI. Confirm the vault with `vault_list` (`{}`) or `norn vault list` and replace `notes`. Read narrowly.
 
 ```sh
@@ -26,22 +24,19 @@ Review paths and `report.forecast.links` warnings. After approval submit `report
 
 MCP `help` `{}` lists `topic` values.
 
-## Guides
-
 - [Find, page or read sections](references/read.md)
-- [Whole file](references/source.md)
-- [Several notes](references/several.md)
+- [Whole file](references/source.md), [several notes](references/several.md)
 - [Filters and columns](references/filters.md)
 - [Search, count and rules](references/discover.md)
 - Edit [text](references/edit.md) or [fields](references/set.md), then [apply](references/change.md)
 - [Create notes](references/create.md), [creation rules](references/templates.md)
 - [Move, delete or retarget](references/files.md)
 - [Validate links and fields](references/validate.md), [linked types](references/link-types.md)
-- [Repair findings](references/repair.md)
+- [Repair findings](references/repair.md), [one field or link](references/subject.md)
 - [Recover writes](references/recover.md)
 - [Registrations](references/registration.md)
 - [Setup, migration, status, reload, rebuild](references/vault.md)
 - [Host and services](references/operator.md)
 - [MCP connections and tokens](references/connection.md)
-- [Install or update](references/install.md), [version transitions](references/transition.md)
-- CLI [reports](references/output.md), [exit codes](references/exits.md), [aliases](references/aliases.md), [completions, manual](references/shell.md)
+- [Install, update](references/install.md), [version transitions](references/transition.md)
+- CLI [reports](references/output.md), [exits](references/exits.md), [aliases](references/aliases.md), [shell](references/shell.md)

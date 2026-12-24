@@ -2379,3 +2379,295 @@ fn a_repair_skips_a_wrong_target_type_unless_its_own_plan_ends_it() {
     assert_eq!(alone.operations, vec![]);
     assert_eq!(provenance(&alone).skipped.len(), 3);
 }
+
+/// A task requires `owner` and `status`, each with a default, and `kind`
+/// brings in a rule of its own.
+const FILLING_BOTH: &str = "version: 1\nrules:\n  tasks:\n    match: {frontmatter: {type: task}}\n    required:\n      owner: {default: sam}\n      status: {default: todo}\n  works:\n    match: {frontmatter: {type: work}}\n    required:\n      kind: {default: chore}\n  chores:\n    match: {frontmatter: {kind: chore}}\n    required:\n      due:\n";
+
+/// What each finding beneath [`FOLDER`] is: its document, kind and subject,
+/// sorted. A finding's id moves when its document is derived again.
+fn subjects(host: &attach::ServingHost, vault: &attach::Vault) -> Vec<(String, String, String)> {
+    let mut held: Vec<_> = findings_beneath(host, vault)
+        .into_iter()
+        .map(|row| {
+            (
+                row.path.to_string(),
+                row.kind.to_string(),
+                row.target.unwrap_or_default(),
+            )
+        })
+        .collect();
+    held.sort();
+    held
+}
+
+fn cited_ids(plan: &ResolvedPlan) -> Vec<u64> {
+    provenance(plan)
+        .citations
+        .iter()
+        .flat_map(|citation| &citation.findings)
+        .map(|cited| cited.finding)
+        .collect()
+}
+
+/// **A repair of one field fixes that field and nothing else**: of two
+/// missing fields with declared defaults, only the one named is planned, cited
+/// and written, in every document of the selection and in batches of one. The
+/// other field, the links and every other byte stand, and a fresh validate
+/// reports exactly the findings left.
+#[test]
+fn a_repair_of_one_missing_field_leaves_the_other_and_every_other_byte() {
+    const TASK: &str =
+        "---\ntype: task # kept\n---\n# A\n\nSee [[gone-one#Part]] and [[gone-two]].\n";
+    let (_sandbox, vault, host) = a_vault_under(
+        "repair-one-field",
+        FILLING_BOTH,
+        &[("a.md", TASK.as_bytes()), ("b.md", TASK.as_bytes())],
+    );
+    let _lease = attach::attach_and_wait(&host, vault.name());
+    let before = subjects(&host, &vault);
+    assert_eq!(before.len(), 8, "{before:?}");
+    let owner = finding_of(&host, &vault, "a.md", FindingKind::RequiredMissing, "owner");
+    let asked = |mode, field: &str| repairing(&vault, mode).with_fields([field]).with_limit(1);
+
+    let plan = previewed(host.repair(asked(ApplyMode::Preview, "owner")));
+    assert_eq!(plan.operations, vec![setting(1, "a.md", "owner", "sam")]);
+    assert_eq!(cited_ids(&plan), [owner]);
+    assert!(skipped_ids(&plan).is_empty(), "{plan:?}");
+    assert_eq!(provenance(&plan).remaining, Some(1));
+    // The other field is its own selection, asked of the same host.
+    let other = previewed(host.repair(asked(ApplyMode::Preview, "status")));
+    assert_eq!(other.operations, vec![setting(1, "a.md", "status", "todo")]);
+
+    let mut request = asked(ApplyMode::Apply, "owner");
+    loop {
+        let ApplyReport::Applied { plan, .. } = planned(host.repair(request.clone())) else {
+            panic!("the repair applies");
+        };
+        match provenance(&plan).cursor.clone() {
+            Some(cursor) => request = request.with_after(*cursor),
+            None => break,
+        }
+    }
+    for name in ["a.md", "b.md"] {
+        assert_eq!(
+            written(&vault, name),
+            TASK.replace("# kept\n", "# kept\nowner: sam\n"),
+            "{name}"
+        );
+    }
+    let left: Vec<_> = before
+        .into_iter()
+        .filter(|(.., subject)| subject != "owner")
+        .collect();
+    assert_eq!(subjects(&host, &vault), left);
+}
+
+/// **A repair of one written target follows that link alone**: of two broken
+/// destinations in one document, each with a fix, the one named is rewritten
+/// under every spelling of the request, and the other stands reported.
+#[test]
+fn a_repair_of_one_broken_target_leaves_the_other_destination() {
+    const HOLDER: &str = "[[first#Part|One]] [[second]] [[first]]\n";
+    let (_sandbox, vault, host) = a_vault_under(
+        "repair-one-target",
+        "version: 1\n",
+        &[
+            ("first.md", b"# Part\n"),
+            ("second.md", b"# Second\n"),
+            ("zz-holder.md", HOLDER.as_bytes()),
+        ],
+    );
+    let _lease = attach::attach_and_wait(&host, vault.name());
+    moved_on_disk(&host, &vault, "second.md", "moved/two.md");
+    moved_on_disk(&host, &vault, "first.md", "moved/one.md");
+    wait_until(
+        "every link of the holder to be broken",
+        attach::read_budget(attach::READY_LIMIT),
+        || match subjects(&host, &vault).len() {
+            3 => Observed::Met(()),
+            stood => Observed::pending(format!("{stood} findings stand")),
+        },
+    )
+    .expect("both moves settle");
+    let previewing = |target: &str| {
+        previewed(host.repair(repairing(&vault, ApplyMode::Preview).with_targets([target])))
+    };
+    let rewrites = |plan: &ResolvedPlan| -> Vec<(String, String)> {
+        plan.operations
+            .iter()
+            .map(|operation| match &operation.kind {
+                OperationKind::RewriteLink { from, to, .. } => (from.clone(), to.clone()),
+                other => panic!("a link repair planned {other:?}"),
+            })
+            .collect()
+    };
+    let to_one = [("first".to_string(), "one".to_string())];
+    let whole = previewing("first");
+    assert_eq!(rewrites(&whole), to_one);
+    assert_eq!(cited_ids(&whole).len(), 2);
+    assert_eq!(previewing("[[first|One]]"), whole);
+    assert_eq!(
+        rewrites(&previewing("second")),
+        [("second".into(), "two".into())]
+    );
+    let nothing = previewing("First");
+    assert!(nothing.operations.is_empty() && skipped_ids(&nothing).is_empty());
+
+    // An operation respells every link to its address in the document, so a
+    // fix of one heading's link takes the other along, and its citation says
+    // so. The plan cites the one selected.
+    let notes = |plan: &ResolvedPlan| provenance(plan).citations[0].findings[0].notes.clone();
+    assert_eq!(notes(&whole), Vec::<String>::new());
+    let part = previewing("first#Part");
+    assert_eq!(rewrites(&part), to_one);
+    assert_eq!(cited_ids(&part).len(), 1);
+    assert_eq!(
+        notes(&part),
+        ["also respells 1 other link to `first` in this document"]
+    );
+
+    let report = planned(host.repair(repairing(&vault, ApplyMode::Apply).with_targets(["first"])));
+    assert!(matches!(report, ApplyReport::Applied { .. }), "{report:?}");
+    assert_eq!(
+        written(&vault, "zz-holder.md"),
+        "[[one#Part|One]] [[second]] [[one]]\n"
+    );
+    assert_eq!(
+        subjects(&host, &vault),
+        [(
+            at("zz-holder.md").to_string(),
+            "link/broken".to_string(),
+            "second".to_string()
+        )]
+    );
+}
+
+/// **The count of the other links a rewrite takes along is of the links left**:
+/// a selected link that an earlier fix of the same repair removed, with the
+/// field holding it, is none of them.
+#[test]
+fn a_rewrite_counts_the_links_it_takes_along_after_the_fields_a_fix_removed() {
+    const SCHEMA: &str = "version: 1\nrules:\n  t:\n    match: {frontmatter: {type: task}}\n    \
+                          forbidden: {scratch: remove}\n";
+    let (_sandbox, vault, host) = a_vault_under(
+        "repair-along-removed",
+        SCHEMA,
+        &[
+            ("n.md", b"# H\n"),
+            (
+                "a.md",
+                b"---\ntype: task\nscratch: \"[[vault://zz-repair/n]]\"\n---\n[[vault://zz-repair/n]] [[vault://zz-repair/n#Nope]]\n",
+            ),
+            (
+                "b.md",
+                b"---\ntype: task\n---\n[[vault://zz-repair/n]] [[vault://zz-repair/n#Nope]]\n",
+            ),
+            (
+                "c.md",
+                b"---\ntype: task\nscratch: \"[[vault://zz-repair/n]]\"\n---\n[[vault://zz-repair/n]]\n",
+            ),
+        ],
+    );
+    let _lease = attach::attach_and_wait(&host, vault.name());
+    let plan = previewed(
+        host.repair(
+            repairing(&vault, ApplyMode::Preview)
+                .with_kinds([FindingKind::Forbidden, FindingKind::VaultScheme]),
+        ),
+    );
+    let mut notes: BTreeMap<String, Vec<Vec<String>>> = BTreeMap::new();
+    for (operation, citation) in plan.operations.iter().zip(&provenance(&plan).citations) {
+        if let OperationKind::RewriteLink { path, .. } = &operation.kind {
+            let said = citation.findings.iter().map(|found| found.notes.clone());
+            notes.entry(path.to_string()).or_default().extend(said);
+        }
+    }
+    let along =
+        vec!["also respells 1 other link to `vault://zz-repair/n` in this document".to_string()];
+    assert_eq!(
+        notes,
+        BTreeMap::from([
+            (at("a.md").to_string(), vec![along.clone(), along.clone()]),
+            (at("b.md").to_string(), vec![along]),
+            (at("c.md").to_string(), vec![Vec::new(), Vec::new()]),
+        ]),
+        "{plan:?}"
+    );
+}
+
+/// **A fix whose consequence reaches past its field is not made silently**:
+/// filling `kind` would bring in a rule requiring `due`, so a repair of `kind`
+/// alone skips it naming `due`, and writes nothing.
+#[test]
+fn a_repair_of_a_field_reports_the_fields_its_fix_would_bring_in() {
+    let (_sandbox, vault, host) = a_vault_under(
+        "repair-field-consequence",
+        FILLING_BOTH,
+        &[("a.md", b"---\ntype: work\n---\n")],
+    );
+    let _lease = attach::attach_and_wait(&host, vault.name());
+    let plan = previewed(host.repair(repairing(&vault, ApplyMode::Preview).with_fields(["kind"])));
+    assert!(plan.operations.is_empty());
+    let [skipped] = provenance(&plan).skipped.as_slice() else {
+        panic!("one skip: {plan:?}");
+    };
+    assert_eq!(skipped.reason, SkipReason::BringsInRequiredFields);
+    assert_eq!(
+        skipped.required_fields,
+        Some(RequiredFieldHead::new([RequiredField::new("due")], 1).expect("a head"))
+    );
+}
+
+/// **A selection that finds nothing writes nothing, and one that names
+/// nothing is refused before anything is planned**: a known field with no
+/// finding, a written link nothing is broken about, and a field beside a kind
+/// it cannot match are empty repairs; an unknown field and a text that is no
+/// link are refused, by a repair in both modes and by a validate alike.
+#[test]
+fn an_empty_field_or_target_repair_writes_nothing_and_an_unknown_one_is_refused() {
+    let (_sandbox, vault, host) = a_vault_under(
+        "repair-subject-empty",
+        FILLING_BOTH,
+        &[("a.md", b"---\ntype: task\n---\n[[gone]]\n")],
+    );
+    let _lease = attach::attach_and_wait(&host, vault.name());
+    let bytes = tree_bytes(vault.path());
+    for mode in [ApplyMode::Preview, ApplyMode::Apply] {
+        for empty in [
+            repairing(&vault, mode).with_fields(["due"]),
+            repairing(&vault, mode).with_targets(["elsewhere"]),
+            repairing(&vault, mode)
+                .with_fields(["owner"])
+                .with_kinds([FindingKind::Broken]),
+        ] {
+            let plan = match planned(host.repair(empty.clone())) {
+                ApplyReport::Previewed { plan, .. } | ApplyReport::Applied { plan, .. } => plan,
+                other => panic!("{other:?}"),
+            };
+            assert!(plan.operations.is_empty(), "{empty:?}");
+            assert!(skipped_ids(&plan).is_empty(), "{empty:?}");
+            assert_eq!(provenance(&plan).remaining, Some(0), "{empty:?}");
+        }
+        for (field, near) in [("onwer", vec!["owner".to_string()]), ("zzz", Vec::new())] {
+            let detail = ErrorDetail::unknown_field(field, near);
+            let refusal =
+                refused(host.repair(repairing(&vault, mode).with_fields(["owner", field])));
+            assert_eq!(refusal.code(), &ReasonCode::VaultUnknownField);
+            assert_eq!(refusal.detail(), &detail);
+            let asked = ValidateParams::new(address(&vault)).with_fields([field]);
+            let refusal = host.validate(&asked).expect_err("the field is unknown");
+            assert_eq!(refusal.detail(), &detail);
+        }
+        for text in ["", "[[gone", "see [[gone]]"] {
+            let detail = ErrorDetail::unreadable_target(text);
+            let refusal = refused(host.repair(repairing(&vault, mode).with_targets([text])));
+            assert_eq!(refusal.code(), &ReasonCode::RequestUnreadableTarget);
+            assert_eq!(refusal.detail(), &detail);
+            let asked = ValidateParams::new(address(&vault)).with_targets([text]);
+            let refusal = host.validate(&asked).expect_err("the text names no link");
+            assert_eq!(refusal.detail(), &detail);
+        }
+    }
+    assert_eq!(tree_bytes(vault.path()), bytes);
+}

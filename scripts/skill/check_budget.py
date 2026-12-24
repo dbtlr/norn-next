@@ -25,6 +25,7 @@ WORKFLOWS = {
     "write a creation rule": ["templates.md", "create.md"],
     "filter then validate": ["filters.md", "validate.md"],
     "validate and repair": ["validate.md", "repair.md"],
+    "repair one field or link": ["subject.md", "repair.md", "validate.md"],
     "page through a filtered selection": ["filters.md", "read.md"],
     "interrupted edit": ["read.md", "edit.md", "change.md", "recover.md", "validate.md"],
     "interrupted field edit": ["read.md", "set.md", "change.md", "recover.md", "validate.md"],

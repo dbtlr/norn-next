@@ -243,6 +243,8 @@ where
                 | PageRefusal::AmbiguousTarget(_)
                 | PageRefusal::UnknownTarget { .. }
                 | PageRefusal::UnknownRule { .. }
+                | PageRefusal::UnknownField { .. }
+                | PageRefusal::UnreadableTarget { .. }
                 | PageRefusal::PartNotTaken { .. } => true,
             },
         };

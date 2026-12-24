@@ -39,6 +39,8 @@ impl Validate {
     /// params for whichever vault the selection names.
     fn query(&self) -> Result<impl FnOnce(VaultAddress) -> ValidateParams + use<>, Error> {
         let kinds = self.findings.kinds()?;
+        let fields = self.findings.fields()?;
+        let targets = self.findings.targets()?;
         let severity = self.findings.severity()?;
         let rule = self.findings.rule()?;
         if self.summary && self.paging.is_set() {
@@ -53,7 +55,9 @@ impl Validate {
         Ok(move |vault| {
             let mut params = ValidateParams::new(vault)
                 .with_predicates(predicates)
-                .with_kinds(kinds);
+                .with_kinds(kinds)
+                .with_fields(fields)
+                .with_targets(targets);
             if let Some(severity) = severity {
                 params = params.with_severity(severity);
             }
@@ -78,7 +82,7 @@ pub(super) fn command(client: Client) -> Command<Validate, ValueResult<Answer>> 
     let help = HelpCommandFacts::new()
         .details(format!(
             "{SELECT_HELP} {FILTER_HELP} {FIELD_FLAG_HELP} \
-            Use --kind, --severity and --rule to narrow \
+            Use --kind, --field, --target, --severity and --rule to narrow \
             the findings. Exit 4 means at least one matching error exists on any page. \
             Exit 3 means the host could not honor part of the request, even if it also \
             found errors. Both exits preserve the report. Use --cursor for the next \
@@ -89,6 +93,8 @@ pub(super) fn command(client: Client) -> Command<Validate, ValueResult<Answer>> 
             CommandExample::new("validate --vault notes --summary"),
             CommandExample::new("validate --vault notes --severity error --path 'projects/**'"),
             CommandExample::new("validate --vault notes --kind link/broken --format jsonl"),
+            CommandExample::new("validate --vault notes --field owner"),
+            CommandExample::new("validate --vault notes --target 'projects/old plan'"),
         ]);
     Command::new("validate")
         .description("Report the findings in a vault and check for matching errors.")
@@ -216,6 +222,8 @@ mod tests {
                     "link/missing-anchor".into(),
                     "link/missing-block".into(),
                 ],
+                field: vec!["owner".into(), "status".into()],
+                target: vec!["[[gone#Part]]".into()],
                 severity: Some("error".into()),
                 rule: Some("tasks".into()),
             },
@@ -238,6 +246,8 @@ mod tests {
                     FindingSelector::MissingAnchor,
                     FindingKind::MissingBlock.into(),
                 ])
+                .with_fields(["owner", "status"])
+                .with_targets(["[[gone#Part]]"])
                 .with_severity(Severity::Error)
                 .with_rule("tasks")
                 .with_limit(5)
@@ -284,6 +294,26 @@ mod tests {
                     ..validate()
                 },
                 "Name a schema rule",
+            ),
+            (
+                Validate {
+                    findings: Findings {
+                        field: vec!["owner".into(), String::new()],
+                        ..Findings::default()
+                    },
+                    ..validate()
+                },
+                "Name a frontmatter field after --field",
+            ),
+            (
+                Validate {
+                    findings: Findings {
+                        target: vec![String::new()],
+                        ..Findings::default()
+                    },
+                    ..validate()
+                },
+                "Name a link target after --target",
             ),
             (
                 Validate {

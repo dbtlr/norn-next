@@ -886,7 +886,7 @@ fn asked_amiss(refusal: PageRefusal) -> Result<String, PageRefusal> {
         | PageRefusal::UnknownTarget { .. }
         | PageRefusal::PartNotTaken { .. } => Ok(refusal.to_string()),
         // A matcher sends no cursor, pins its own declaration and is a find,
-        // which names no rule, so these are host defects or the store's own
+        // which selects no finding by rule, field or target, so these are host defects or the store's own
         // failure, answered as a read's.
         PageRefusal::DeclarationNotPinned { .. }
         | PageRefusal::OrderChanged(_)
@@ -896,6 +896,8 @@ fn asked_amiss(refusal: PageRefusal) -> Result<String, PageRefusal> {
         | PageRefusal::SummaryNotPaged
         | PageRefusal::EmptySummary
         | PageRefusal::UnknownRule { .. }
+        | PageRefusal::UnknownField { .. }
+        | PageRefusal::UnreadableTarget { .. }
         | PageRefusal::CountCursorExpired
         | PageRefusal::CountResultBusy
         | PageRefusal::CountResultCapacity { .. }

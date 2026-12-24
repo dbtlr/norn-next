@@ -30,7 +30,7 @@ pub(super) struct Repair {
 pub(super) fn command(client: Client) -> Command<Repair, Output> {
     let help = HelpCommandFacts::new()
         .details(format!(
-            "{SELECT_HELP} {FILTER_HELP} Use --kind, --severity and --rule as in validate. \
+            "{SELECT_HELP} {FILTER_HELP} Use --kind, --field, --target, --severity and --rule as in validate. \
             By default include schema fixes and unambiguous deductions. Use --threshold declared \
             for schema fixes alone or suggested to include guesses. --limit counts selected \
             findings, finishing the last document. Repeat the selection with --cursor to \
@@ -41,6 +41,7 @@ pub(super) fn command(client: Client) -> Command<Repair, Output> {
             CommandExample::new("repair --vault notes --dry-run"),
             CommandExample::new("repair --rule tasks --threshold declared --limit 20"),
             CommandExample::new("repair --kind link/broken --threshold suggested --dry-run"),
+            CommandExample::new("repair --field owner --dry-run"),
         ]);
     Command::new("repair")
         .description("Preview or apply fixes for one batch of findings.")
@@ -53,6 +54,8 @@ pub(super) fn command(client: Client) -> Command<Repair, Output> {
                 let inputs = &ctx.inputs;
                 let predicates = inputs.filters.predicates()?;
                 let kinds = inputs.findings.kinds()?;
+                let fields = inputs.findings.fields()?;
+                let targets = inputs.findings.targets()?;
                 let severity = inputs.findings.severity()?;
                 let rule = inputs.findings.rule()?;
                 let page = inputs.paging.page()?;
@@ -73,7 +76,9 @@ pub(super) fn command(client: Client) -> Command<Repair, Output> {
                     move |vault, mode| {
                         let mut params = RepairParams::new(vault, mode)
                             .with_predicates(predicates)
-                            .with_kinds(kinds);
+                            .with_kinds(kinds)
+                            .with_fields(fields)
+                            .with_targets(targets);
                         params.rule = rule;
                         params.severity = severity;
                         params.limit = page.limit;

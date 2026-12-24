@@ -34,8 +34,9 @@
 //! of selected findings that remain after it: the selection's tally, as a
 //! validate's summary reads it, less the findings the batch holds. The tally
 //! is one more statement of the same read, counted into the batch's work and
-//! explained with its plans, and its cost is the findings the selection
-//! admits, so a selection narrowed to a few documents counts a few. A
+//! explained with its plans, and its cost is the findings its seeks reach: those
+//! the selection admits, so a selection narrowed to a few documents counts a
+//! few, and with a field or a link named, those it tests for one. A
 //! continuation reads no count.
 //!
 //! # The cursor names the last document, and only when more remain
@@ -80,6 +81,12 @@ pub struct RepairSelection<'a> {
     pub predicates: &'a [Predicate],
     /// What selects the kinds; empty selects every kind.
     pub kinds: &'a [FindingSelector],
+    /// The fields whose findings are selected; empty selects whatever field a
+    /// finding is about.
+    pub fields: &'a [String],
+    /// The written link targets whose findings are selected; empty selects
+    /// whatever link a finding is about.
+    pub targets: &'a [String],
     /// The severity selected at or above; `None` selects every severity.
     pub severity: Option<Severity>,
     /// The one rule whose findings are selected; `None` selects every finding.
@@ -97,6 +104,8 @@ impl<'a> From<&'a RepairParams> for RepairSelection<'a> {
         RepairSelection {
             predicates: &params.predicates,
             kinds: &params.kinds,
+            fields: &params.fields,
+            targets: &params.targets,
             severity: params.severity,
             rule: params.rule.as_deref(),
             limit: params.limit,
@@ -154,7 +163,8 @@ impl Snapshot {
     /// as a validate is, through the same compilation: a limit outside
     /// `1..=`[`crate::MAX_PAGE`], a declaration read from another schema than
     /// the snapshot pins, a rule it does not declare
-    /// ([`PageRefusal::UnknownRule`]), and a bound that does not read as its
+    /// ([`PageRefusal::UnknownRule`]), a field nothing in the vault names or a
+    /// target that names no link, and a bound that does not read as its
     /// key's declared type. A cursor that is no repair's, or that carries a
     /// fingerprint, names no position among a repair's documents
     /// ([`PageRefusal::CursorNotTaken`]).
@@ -200,6 +210,8 @@ impl Snapshot {
             &Selected {
                 predicates: selection.predicates,
                 kinds: selection.kinds,
+                fields: selection.fields,
+                targets: selection.targets,
                 severity: selection.severity,
                 rule: selection.rule,
             },
@@ -297,7 +309,7 @@ impl Snapshot {
         lookups: &mut Lookups,
         work: &mut ValidateWork,
     ) -> Result<(Vec<FindingBase>, bool), StoreError> {
-        if narrowing.conjunction.matches_nothing {
+        if narrowing.selects_nothing() {
             return Ok((Vec::new(), false));
         }
         let merged = FindingPages::new(narrowing, ValidateStatement::MergedPage);
@@ -305,7 +317,7 @@ impl Snapshot {
         let first = self.drive_page(
             &merged,
             &parts,
-            Some(false),
+            narrowing.source_order(),
             limit + 1,
             vec![merged_section(after.map(past_document))],
             limit + 1,
@@ -338,7 +350,7 @@ impl Snapshot {
         let beyond = self.drive_page(
             &merged,
             &parts,
-            Some(false),
+            narrowing.source_order(),
             limit + 1,
             vec![merged_section(Some(past_document(&path)))],
             1,
@@ -368,6 +380,7 @@ impl Snapshot {
             rule: narrowing.rule.as_deref(),
             kinds: &narrowing.kinds,
             severities: narrowing.severities.as_deref(),
+            subject: narrowing.subject.as_ref(),
             after: Some(after),
             filters: &narrowing.conjunction.filters,
             driver: Some(Driver::Walked),

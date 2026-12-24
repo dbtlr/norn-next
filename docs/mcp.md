@@ -487,6 +487,18 @@ either finding once. Results name the kind itself, never the shorthand or a
 family. See
 [what each kind means](cli.md#validate-documents).
 
+`validate`, `repair` and `repair_preview` also take `fields` and `targets`,
+optional lists beside `kinds`. `"fields":["owner"]` selects the findings about
+that frontmatter field, while the predicate `{"op":"missing","key":"owner"}`
+selects every finding of the documents without it. `"targets":["old plan"]`
+selects the findings about links written to that text, with any heading or
+block, even when no document has that name. `"targets":["old plan#Goals"]`
+selects only that address. A finding matches a list when it matches any of its
+values, and must match every filter given. An unknown field is refused as
+`vault/unknown-field`, whose detail holds `did_you_mean`, and text that names no
+link as `request/unreadable-target`. See
+[how the text is compared](cli.md#select-findings-about-one-field-or-link).
+
 A `field/wrong-target-type` finding stands on the note whose frontmatter field
 links to a note of a type its schema rules do not allow. Its `target` is the
 field, `value` the type found, or null where the note has none, and `head` the

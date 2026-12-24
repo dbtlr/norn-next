@@ -442,6 +442,9 @@ pub struct ContentModel {
     rules: BTreeMap<String, SchemaRule>,
     /// Every field a rule of `rules` names.
     rule_fields: BTreeSet<String>,
+    /// How a request's written link target is read, whatever the schema
+    /// declares ([`ContentModel::reading_link_targets`]).
+    link_targets: Option<LinkKey>,
 }
 
 /// One creation rule as `describe` reports it: every template as its source
@@ -606,6 +609,27 @@ impl ContentModel {
         self.rule_fields.extend(rule.fields().map(str::to_string));
         self.rules.insert(rule.name.clone(), rule);
         self
+    }
+
+    /// The same declaration, reading the link target a request selects findings
+    /// by through `read`: the address a finding about that link carries, its
+    /// protocol and its heading or block included, or nothing where the text
+    /// names no link. The store reads no link syntax, so the host hands the
+    /// reading over, as it does a [`LinkKey`]. It is no part of what the schema
+    /// declares, so a declaration with no schema takes one too. A declaration
+    /// given none reads no text as a link, so every target is refused.
+    #[must_use]
+    pub fn reading_link_targets(
+        mut self,
+        read: impl Fn(&str) -> Option<String> + Send + Sync + 'static,
+    ) -> Self {
+        self.link_targets = Some(LinkKey::new(read));
+        self
+    }
+
+    /// The written address `text` names, or nothing where it names no link.
+    pub(crate) fn link_target(&self, text: &str) -> Option<String> {
+        self.link_targets.as_ref().and_then(|link| link.read(text))
     }
 
     /// The invariant every declare method holds to: a declaration built over

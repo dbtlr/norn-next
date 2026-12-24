@@ -12,6 +12,7 @@ use norn_db::rusqlite::types::Value;
 
 use norn_wire::Severity;
 
+use super::subject::Subject;
 use crate::ddl::findings::DOCUMENT_POSITION;
 use crate::read::{
     AnswerSeek, Binder, Driver, FINDING_LINK_COLUMNS, FINDING_ROW_COLUMNS, Filter, PathPart, Reach,
@@ -51,8 +52,10 @@ pub enum ValidateStatement {
     /// below by the position, or of `findings_fingerprint_kind_severity_nocase`
     /// at `(fingerprint, kind, severity)` where the request admits one
     /// severity. A path part bounds the seek by its glob's folded range, and
-    /// nothing sorts. A document part that keeps what it seeks drives the
-    /// statement instead, each of its documents reaching its findings by one
+    /// nothing sorts. Where the selection names what a finding is about, each
+    /// finding the seek reaches is tested for it, and no document part drives
+    /// the statement from its source. A document part that keeps what it seeks
+    /// drives the statement instead, each of its documents reaching its findings by one
     /// seek at its path: one keeping its documents in the answer's path order
     /// from the page's place, so only one document's findings are ordered
     /// among themselves, and otherwise one keeping few enough documents from
@@ -73,7 +76,9 @@ pub enum ValidateStatement {
     /// tallies are grouped in the order the index holds them. A document part
     /// that keeps what it seeks drives the statement instead: the documents it
     /// matched each take one covering seek of the index at their path per
-    /// cell, and the groups are sorted.
+    /// cell, and the groups are sorted. Where the selection names what a
+    /// finding is about, each finding the seeks reach is read to test it, and
+    /// each matched document seeks its path once for every kind.
     Summary,
     /// One kind's findings citing one rule, from the page's position on, in
     /// the order [`ValidateStatement::KindPage`] reads them: a seek of
@@ -91,8 +96,9 @@ pub enum ValidateStatement {
     /// severity: an aggregate over
     /// `finding_rules_fingerprint_rule_kind_severity_nocase`, which covers
     /// every column a tally reads, one seek per `(kind, severity)` cell, so it
-    /// reads neither a finding nor a rule row. A path part bounds each cell
-    /// and a document part drives it as they do a summary.
+    /// reads neither a finding nor a rule row, except to test what a finding is
+    /// about where the selection names it. A path part bounds each cell and a
+    /// document part drives it as they do a summary.
     RuleSummary,
     /// The rules of each rule set a page's finding rows cite: one seek of
     /// `rule_sets`' row id per set, its names walked out of its spelling in
@@ -111,7 +117,8 @@ pub enum ValidateStatement {
     /// arms are joined by `UNION ALL` and ordered together in `(path COLLATE
     /// NOCASE, path, position, id)`, which SQLite runs as a merge of the arms'
     /// own orders, so nothing sorts and a bounded read costs the rows it hands
-    /// back. A path part bounds every arm as it bounds a section. A document
+    /// back, or the findings it passes where the selection names what a finding
+    /// is about. A path part bounds every arm as it bounds a section. A document
     /// part that drives the read makes it one arm instead, each document
     /// seeking every kind read at its path: from its source at the batch's
     /// place where it keeps its documents in the answer's path order and no
@@ -149,7 +156,9 @@ pub enum ValidateStatement {
     /// prefix of the error cells for a cheap answer. If the prefix neither
     /// finds a match nor exhausts the error cells, the matched documents
     /// drive the rest of the decision. For several kinds, each matched
-    /// document seeks its path once and tests the findings there.
+    /// document seeks its path once and tests the findings there. Where the
+    /// selection names what a finding is about, each error reached is tested
+    /// at its own row.
     Verdict,
 }
 
@@ -208,6 +217,10 @@ pub(crate) struct Findings<'a> {
     pub(crate) kinds: &'a [&'a str],
     /// The severities admitted, as stored; `None` where every severity is.
     pub(crate) severities: Option<&'a [&'a str]>,
+    /// What the findings read are about, tested at each finding's own row;
+    /// `None` for every finding, and for a window, which counts the findings
+    /// its walk passes.
+    pub(super) subject: Option<&'a Subject>,
     /// The `(path, position, id)` a section resumes after; `None` starts at
     /// its first finding. A [`ValidateStatement::DocumentTail`] names it, and
     /// reads the path's findings after the position and id.
@@ -237,6 +250,26 @@ pub(crate) struct Findings<'a> {
 }
 
 impl Findings<'_> {
+    /// The table an arm of `kinds` under `drive` seeks.
+    ///
+    /// With more than one kind, a cell seek for every (document, kind) pair
+    /// repeats the same path lookup even for kinds with no findings. So a
+    /// verdict the matched documents drive seeks each path once, and so does a
+    /// tally that reads each finding's row for what it is about. A single kind
+    /// keeps its covering seek, and so does a tally that reads no row.
+    fn seeked(&self, drive: Drive, kinds: &[&str]) -> Seeked {
+        let reads_rows = match self.statement {
+            ValidateStatement::Verdict => true,
+            ValidateStatement::Summary | ValidateStatement::RuleSummary => self.subject.is_some(),
+            _ => false,
+        };
+        if reads_rows && matches!(drive, Drive::Matched(_)) && kinds.len() > 1 {
+            Seeked::BY_PATH
+        } else {
+            Seeked::of(self.ruled())
+        }
+    }
+
     /// Whether the statement reads the rule's own rows rather than the
     /// findings'.
     fn ruled(&self) -> bool {
@@ -305,6 +338,18 @@ impl Seeked {
         }
     }
 
+    /// The findings at each matched document's path, sought by that path
+    /// alone, once for every kind read.
+    const BY_PATH: Seeked = Seeked {
+        table: "findings",
+        alias: "vf",
+        id: "vf.id",
+    };
+
+    fn by_path(&self) -> bool {
+        self.alias == Self::BY_PATH.alias
+    }
+
     fn column(&self, name: &str) -> String {
         format!("{}.{name}", self.alias)
     }
@@ -370,7 +415,10 @@ enum Drive {
     /// row at each one's path against every document part.
     Tested,
     /// The verdict's error-cell seek with path parts alone, yielding paths
-    /// whose documents can then be tested within the bounded prefix.
+    /// whose documents can then be tested within the bounded prefix. An error
+    /// about another subject than the one selected yields the empty path,
+    /// where no document stands, so the prefix stays bounded by the errors it
+    /// passes and not by those it keeps.
     ErrorCandidates,
     /// The document part at this position among the parts drives it from its
     /// source, in the answer's path order from the statement's place on; each
@@ -475,6 +523,7 @@ pub(crate) fn compose_findings(findings: &Findings<'_>) -> (String, Vec<Value>) 
         }
         ValidateStatement::Summary | ValidateStatement::RuleSummary => {
             let arm = compose_arm(findings, &narrowed, drive, findings.kinds, &mut binder);
+            let seeked = findings.seeked(drive, findings.kinds);
             let (kind, severity) = (seeked.column("kind"), seeked.column("severity"));
             format!(
                 "{arm}\n                     GROUP BY {kind}, {severity}\n                     ORDER BY {kind}, {severity}"
@@ -551,12 +600,17 @@ fn compose_verdict(
 /// bytewise equality together, which is what lets the seek run down an index
 /// holding the answer's path order, and resumes after a position and an id.
 ///
+/// **What a finding is about is tested at the finding's own row**
+/// ([`Subject`]), so a statement selecting by it reads each row its seek
+/// reaches, a tally's and a verdict's included.
+///
 /// **Every other part judges the document row at the finding's path**, which
 /// a finding standing where no document row does never satisfies. Where some
 /// such part keeps what it seeks, the matched documents drive the statement:
 /// `CROSS JOIN` keeps them the outer loop, and each one's findings are one
-/// seek at its path. **On a page, a part that keeps its documents in the
-/// answer's path order drives it from the page's place** ([`Filter::source`]):
+/// seek at its path. **On a page that names no field or link, a part that keeps
+/// its documents in the answer's path order drives it from the page's place**
+/// ([`Filter::source`]):
 /// its documents are read from the lower bound on, inclusive, since the
 /// document a page resumes inside may hold findings past its position, and
 /// below the upper bound, so a continuation reads the documents from where it
@@ -604,21 +658,8 @@ fn compose_arm(
             ),
         "a window is read off one kind's or one rule's page"
     );
-    // With more than one kind, a cell seek for every (document, kind)
-    // pair repeats the same path lookup even for kinds with no findings.
-    // A single kind can keep its covering seek.
-    let by_path = statement == ValidateStatement::Verdict
-        && matches!(drive, Drive::Matched(_))
-        && kinds.len() > 1;
-    let seeked = if by_path {
-        Seeked {
-            table: "findings",
-            alias: "vf",
-            id: "vf.id",
-        }
-    } else {
-        Seeked::of(ruled)
-    };
+    let seeked = findings.seeked(drive, kinds);
+    let by_path = seeked.by_path();
     let (table, seek, id) = (seeked.table, seeked.alias, seeked.id);
     let column = |name: &str| seeked.column(name);
 
@@ -810,10 +851,22 @@ fn compose_arm(
         conditions.push(part.glob_test(&path_column, binder));
     }
 
+    // What a finding is about stands on its own row and in no index, so a
+    // statement selecting by it reads that row, a rule's by way of the rule's.
+    let about = findings.subject.map(|subject| {
+        assert!(!window, "a window counts the findings its walk passes");
+        subject.test(if by_path { seek } else { "f" }, binder)
+    });
+    if let Some(about) = &about
+        && drive != Drive::ErrorCandidates
+    {
+        conditions.push(about.clone());
+    }
+
     // A rule's page reaches each finding it pages from the rule's row, by the
     // finding's row id; its tally and a walk's window read the rule's rows
-    // alone.
-    let reached = if ruled && rows && !window {
+    // alone, unless the tally selects by what a finding is about.
+    let reached = if ruled && !by_path && (rows && !window || about.is_some()) {
         "\n                     CROSS JOIN findings AS f ON f.id = fr.finding"
     } else {
         ""
@@ -891,7 +944,10 @@ fn compose_arm(
         ValidateStatement::Summary | ValidateStatement::RuleSummary => {
             format!("{}, {}, COUNT(*)", column("kind"), column("severity"))
         }
-        ValidateStatement::Verdict if drive == Drive::ErrorCandidates => path_column,
+        ValidateStatement::Verdict if drive == Drive::ErrorCandidates => match about {
+            Some(about) => format!("CASE WHEN {about} THEN {path_column} ELSE '' END AS path"),
+            None => path_column,
+        },
         ValidateStatement::Verdict => "1".to_string(),
         ValidateStatement::RuleSets => {
             unreachable!("the rule sets are read by `compose_rule_sets`")
