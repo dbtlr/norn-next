@@ -30,10 +30,12 @@
 //! none, the vault's inbox — with the variables, frontmatter fields and body
 //! it takes, and planning expands it into one `create_document` holding the
 //! path and content the rule makes, so a resolved plan never carries one.
-//! Four write one frontmatter field of the documents a target names —
-//! `set_frontmatter`, `remove_frontmatter`, `push_frontmatter` and
-//! `pop_frontmatter` — and six edit one document's text: `replace_body` and
-//! the five section kinds. Push and pop stay kinds of their own rather than
+//! Five write one frontmatter field of the documents a target names —
+//! `set_frontmatter`, `remove_frontmatter`, `rename_frontmatter`,
+//! `push_frontmatter` and `pop_frontmatter` — and six edit one document's
+//! text: `replace_body` and the five section kinds. Rename is a kind of its
+//! own because a set of the new name and a removal of the old carry the value
+//! and not how its author wrote it. Push and pop stay kinds of their own rather than
 //! compiling to a set of the list they compute, so a plan resolved again
 //! after a foreign edit appends to or removes from what the document holds
 //! then, rather than writing a list computed before the edit. The legacy
@@ -382,6 +384,18 @@ pub enum OperationKind {
         /// The frontmatter key removed.
         field: String,
     },
+    /// Rename a frontmatter field the document carries, keeping its value's
+    /// text, its comments and its place. The document must not already carry
+    /// a field of the new name.
+    RenameFrontmatter {
+        /// The documents written.
+        #[serde(flatten)]
+        target: WriteTarget,
+        /// The frontmatter key renamed.
+        field: String,
+        /// The key it has after.
+        to: String,
+    },
     /// Append a value to a frontmatter list. A field the document does not
     /// carry becomes a list of the one value.
     PushFrontmatter {
@@ -629,6 +643,19 @@ impl OperationKind {
         }
     }
 
+    /// Rename `field` to `to` in the documents `target` names.
+    pub fn rename_frontmatter(
+        target: WriteTarget,
+        field: impl Into<String>,
+        to: impl Into<String>,
+    ) -> Self {
+        OperationKind::RenameFrontmatter {
+            target,
+            field: field.into(),
+            to: to.into(),
+        }
+    }
+
     /// Append `value` to the list `field` holds in the documents `target`
     /// names.
     pub fn push_frontmatter(
@@ -770,6 +797,7 @@ impl OperationKind {
             | OperationKind::StrReplace { .. }
             | OperationKind::SetFrontmatter { .. }
             | OperationKind::RemoveFrontmatter { .. }
+            | OperationKind::RenameFrontmatter { .. }
             | OperationKind::PushFrontmatter { .. }
             | OperationKind::PopFrontmatter { .. }
             | OperationKind::ReplaceBody { .. }
@@ -802,6 +830,7 @@ impl OperationKind {
             OperationKind::RewriteWikilink { .. } => KindName::RewriteWikilink,
             OperationKind::SetFrontmatter { .. } => KindName::SetFrontmatter,
             OperationKind::RemoveFrontmatter { .. } => KindName::RemoveFrontmatter,
+            OperationKind::RenameFrontmatter { .. } => KindName::RenameFrontmatter,
             OperationKind::PushFrontmatter { .. } => KindName::PushFrontmatter,
             OperationKind::PopFrontmatter { .. } => KindName::PopFrontmatter,
             OperationKind::ReplaceBody { .. } => KindName::ReplaceBody,
@@ -820,6 +849,7 @@ impl OperationKind {
         match self {
             OperationKind::SetFrontmatter { target, .. }
             | OperationKind::RemoveFrontmatter { target, .. }
+            | OperationKind::RenameFrontmatter { target, .. }
             | OperationKind::PushFrontmatter { target, .. }
             | OperationKind::PopFrontmatter { target, .. } => Some(target),
             OperationKind::CreateDocument { .. }
@@ -1221,6 +1251,7 @@ enum KindName {
     RewriteWikilink,
     SetFrontmatter,
     RemoveFrontmatter,
+    RenameFrontmatter,
     PushFrontmatter,
     PopFrontmatter,
     ReplaceBody,
@@ -1248,6 +1279,7 @@ impl KindName {
             KindName::RewriteWikilink => "rewrite_wikilink",
             KindName::SetFrontmatter => "set_frontmatter",
             KindName::RemoveFrontmatter => "remove_frontmatter",
+            KindName::RenameFrontmatter => "rename_frontmatter",
             KindName::PushFrontmatter => "push_frontmatter",
             KindName::PopFrontmatter => "pop_frontmatter",
             KindName::ReplaceBody => "replace_body",
@@ -1279,6 +1311,7 @@ impl KindName {
                 &["path", "where", "field", "value"]
             }
             KindName::RemoveFrontmatter => &["path", "where", "field"],
+            KindName::RenameFrontmatter => &["path", "where", "field", "to"],
             KindName::ReplaceSection
             | KindName::AppendToSection
             | KindName::InsertBeforeHeading
@@ -1635,6 +1668,11 @@ impl KindFields {
             KindName::RemoveFrontmatter => OperationKind::RemoveFrontmatter {
                 target: target(kind, path, predicates)?,
                 field: required(kind, "field", field)?,
+            },
+            KindName::RenameFrontmatter => OperationKind::RenameFrontmatter {
+                target: target(kind, path, predicates)?,
+                field: required(kind, "field", field)?,
+                to: required(kind, "to", to)?,
             },
             KindName::PushFrontmatter => OperationKind::PushFrontmatter {
                 target: target(kind, path, predicates)?,

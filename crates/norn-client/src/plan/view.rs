@@ -231,6 +231,9 @@ fn operation(kind: &OperationKind) -> String {
             format!("Set {} to {}", raw(field), raw(value))
         }
         OperationKind::RemoveFrontmatter { field, .. } => format!("Remove {}", raw(field)),
+        OperationKind::RenameFrontmatter { field, to, .. } => {
+            format!("Rename {} to {}", raw(field), raw(to))
+        }
         OperationKind::PushFrontmatter { field, value, .. } => {
             format!("Append {} to {}", raw(value), raw(field))
         }

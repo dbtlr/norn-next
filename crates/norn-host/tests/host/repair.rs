@@ -924,11 +924,9 @@ fn a_list_repairs_the_element_with_a_synonym_and_the_other_stands_reported() {
 /// renamed to `due`, and `legacy` has no fix.
 const BANNED: &str = "version: 1\nrules:\n  bans:\n    match: {frontmatter: {type: task}}\n    forbidden:\n      scratch: remove\n      due_date: {rename_to: due}\n      legacy:\n";
 
-/// **A forbidden field a rule renames is set under the new name and removed
-/// under the old, the removal requiring the set, both cited for the
-/// finding.**
+/// **A forbidden field a rule renames is one rename, cited for the finding.**
 #[test]
-fn a_forbidden_field_a_rule_renames_is_set_under_the_new_name_and_removed() {
+fn a_forbidden_field_a_rule_renames_is_renamed() {
     let (_sandbox, vault, host) = a_vault_under(
         "host-repair-forbidden-rename",
         BANNED,
@@ -939,22 +937,20 @@ fn a_forbidden_field_a_rule_renames_is_set_under_the_new_name_and_removed() {
 
     let plan = previewed(host.repair(repairing(&vault, ApplyMode::Preview)));
 
-    let first = OperationId::new("repair-1").expect("an id");
     assert_eq!(
         plan.operations,
         vec![
-            setting(1, "a.md", "due", "soon"),
-            Operation::new(OperationKind::remove_frontmatter(
+            Operation::new(OperationKind::rename_frontmatter(
                 WriteTarget::path(at("a.md")),
-                "due_date"
+                "due_date",
+                "due"
             ))
-            .with_id(OperationId::new("repair-2").expect("an id"))
-            .with_requires(vec![first])
+            .with_id(OperationId::new("repair-1").expect("an id"))
         ]
     );
     assert_eq!(
         provenance(&plan).citations,
-        vec![citing(1, &[due_date]), citing(2, &[due_date])]
+        vec![citing(1, &[due_date])]
             .into_iter()
             .map(|citation| Citation::new(citation.operation, vec![cited_valued(due_date, "soon")]))
             .collect::<Vec<_>>()
@@ -1173,6 +1169,15 @@ fn a_configured_repair_never_writes_what_the_validator_flags() {
                 field,
             } => {
                 wrote.insert((at.as_str().to_string(), Some(field.clone())));
+            }
+            OperationKind::RenameFrontmatter {
+                target: WriteTarget::Path(at),
+                field,
+                to,
+            } => {
+                for name in [field, to] {
+                    wrote.insert((at.as_str().to_string(), Some(name.clone())));
+                }
             }
             other => panic!("a repair made {other:?}"),
         }
@@ -2935,4 +2940,185 @@ fn a_route_skipped_in_a_batch_of_renames_and_defaults_answers_a_plan() {
         .map(|(_, kind, _)| kind.as_str())
         .collect();
     assert_eq!(standing, skipped, "every finding left standing is reported");
+}
+
+/// A task's `labels` hold a closed set whose synonyms name its members, and its
+/// `old` is renamed to `new`.
+const COMMENTED: &str = "version: 1\nfields:\n  labels: {type: text, shape: list}\nrules:\n  tasks:\n    match: {frontmatter: {type: task}}\n    one_of:\n      labels: {values: [red, blue, green], synonyms: {crimson: red, navy: blue}}\n    forbidden:\n      old: {rename_to: new}\n";
+
+/// The state of a document holding `text`, as a plan records it.
+fn holding(text: &str) -> norn_wire::FileState {
+    norn_wire::FileState::present(
+        norn_wire::ContentHash::new(format!(
+            "sha256:{}",
+            norn_fs::ContentHash::of(text.as_bytes()).to_hex()
+        ))
+        .expect("a hash"),
+    )
+}
+
+/// **A fix writes the item or the name it fixes, and nothing else of the
+/// author's**: block and flow lists, several offending items in one list, a
+/// CRLF file, comments on the key line, on an item and between items, a
+/// derived fix beside a declared one, and a rename. The preview records the
+/// bytes the apply writes. An item whose own bytes hold a comment the fix
+/// would lose is skipped with its reason, while the list's other item and the
+/// document's other finding are fixed.
+#[test]
+fn a_repair_keeps_the_comments_and_spelling_it_does_not_fix() {
+    let cases = [
+        (
+            "a.md",
+            "---\ntype: task\nlabels: # ask Sam\n  - crimson # from the audit\n  # between\n  - 'blue' # keep\n  - \"NAVY\"\n  - navy\n---\n# A\n",
+            "---\ntype: task\nlabels: # ask Sam\n  - red # from the audit\n  # between\n  - 'blue' # keep\n  - \"NAVY\"\n  - blue\n---\n# A\n",
+        ),
+        (
+            "b.md",
+            "---\r\ntype: task\r\nlabels: ['crimson', # audit\r\n  \"blue\", Green] # keep\r\n---\r\n# B\r\n",
+            "---\r\ntype: task\r\nlabels: ['red', # audit\r\n  \"blue\", green] # keep\r\n---\r\n# B\r\n",
+        ),
+        (
+            "c.md",
+            "---\ntype: task\nold: \"x\"  # agreed with Kim\nz: 1\n---\n# C\n",
+            "---\ntype: task\nnew: \"x\"  # agreed with Kim\nz: 1\n---\n# C\n",
+        ),
+        (
+            "d.md",
+            "---\ntype: task\nold: x # Kim\nlabels:\n  - >- # why\n    crimson\n  - navy # n\n---\n# D\n",
+            "---\ntype: task\nnew: x # Kim\nlabels:\n  - >- # why\n    crimson\n  - blue # n\n---\n# D\n",
+        ),
+    ];
+    let documents: Vec<(&str, &[u8])> = cases
+        .iter()
+        .map(|(name, before, _)| (*name, before.as_bytes()))
+        .collect();
+    let (_sandbox, vault, host) = a_vault_under("host-repair-comments", COMMENTED, &documents);
+    let _lease = attach::attach_and_wait(&host, vault.name());
+
+    let plan = previewed_then_applied(&host, &vault, |request| request);
+
+    for (name, before, after) in cases {
+        assert_eq!(written(&vault, name), after, "{name}");
+        let transition = plan
+            .transitions
+            .iter()
+            .find(|transition| transition.path == at(name))
+            .expect("the document's transition");
+        assert_eq!(transition.before, holding(before), "{name}");
+        assert_eq!(transition.after, holding(after), "{name}");
+    }
+    let lost: Vec<_> = provenance(&plan)
+        .skipped
+        .iter()
+        .filter(|skipped| skipped.path == Some(at("d.md")))
+        .collect();
+    let [lost] = lost.as_slice() else {
+        panic!("one skip in d.md: {:?}", provenance(&plan).skipped);
+    };
+    assert_eq!(lost.reason, SkipReason::JudgeWouldRefuse);
+    assert_eq!(lost.field.as_deref(), Some("labels"));
+    assert!(
+        lost.note
+            .as_deref()
+            .is_some_and(|note| note.contains("carries a comment this edit cannot keep")),
+        "{lost:?}"
+    );
+}
+
+/// **A set over a commented list keeps each comment with its item or writes
+/// nothing**, and its preview records the bytes its apply writes.
+#[test]
+fn a_set_over_a_commented_list_keeps_its_comments_or_is_refused() {
+    let before =
+        "---\ntype: note\nlabels: # ask Sam\n  - crimson # audit\n  - 'blue' # keep\n---\n# A\n";
+    let (_sandbox, vault, host) = a_vault_under(
+        "host-set-commented-list",
+        COMMENTED,
+        &[("a.md", before.as_bytes())],
+    );
+    let _lease = attach::attach_and_wait(&host, vault.name());
+    let set = |mode, items: &[&str]| {
+        host.set(SetParams::new(
+            address(&vault),
+            mode,
+            WriteTarget::path(at("a.md")),
+            vec![FieldChange::set(
+                "labels",
+                AuthoredValue::list(items.iter().map(|item| AuthoredValue::string(*item))),
+            )],
+        ))
+    };
+    for mode in [ApplyMode::Preview, ApplyMode::Apply] {
+        let refusal = refused(set(mode, &["crimson"]));
+        assert!(
+            format!("{refusal:?}").contains("carries a comment this edit cannot keep"),
+            "{refusal:?}"
+        );
+    }
+    assert_eq!(written(&vault, "a.md"), before);
+
+    let after = "---\ntype: note\nlabels: # ask Sam\n  - red # audit\n  - 'blue' # keep\n  - green\n---\n# A\n";
+    let plan = previewed(set(ApplyMode::Preview, &["red", "blue", "green"]));
+    assert_eq!(plan.transitions[0].after, holding(after));
+    planned(set(ApplyMode::Apply, &["red", "blue", "green"]));
+    assert_eq!(written(&vault, "a.md"), after);
+}
+
+/// **A plan resolved before lists were written by their items still applies,
+/// and lands the bytes it recorded**: a list set, a push onto a flow list, a
+/// tag rewrite in one, and a rename planned as a set and a removal. Its
+/// after-states are the check: a plan recording bytes neither way of writing
+/// its lists gives is refused and writes nothing.
+#[test]
+fn a_plan_resolved_when_lists_were_written_whole_lands_what_it_recorded() {
+    let before = "---\nlabels: # ask Sam\n- crimson # audit\n- 'blue'\nnames: ['a', b]\ntags: [\"work\", home]\nold: \"x\" # Kim\n---\n# A\n";
+    let after = "---\nlabels:\n  - red\n  - blue\nnames: [a, b, c]\ntags: [place, home]\nnew: x\n---\n# A\n";
+    let (_sandbox, vault, host) = a_vault_under(
+        "host-apply-whole-list-plan",
+        COMMENTED,
+        &[("a.md", before.as_bytes())],
+    );
+    let _lease = attach::attach_and_wait(&host, vault.name());
+    let target = || WriteTarget::path(at("a.md"));
+    let texts =
+        |items: &[&str]| AuthoredValue::list(items.iter().map(|item| AuthoredValue::string(*item)));
+    let operations: Vec<Operation> = [
+        OperationKind::set_frontmatter(target(), "labels", texts(&["red", "blue"])),
+        OperationKind::push_frontmatter(target(), "names", AuthoredValue::string("c")),
+        OperationKind::rewrite_tag(at("a.md"), "work", "place"),
+        OperationKind::set_frontmatter(target(), "new", AuthoredValue::string("x")),
+        OperationKind::remove_frontmatter(target(), "old"),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(n, kind)| {
+        Operation::new(kind).with_id(OperationId::new(format!("op-{n}")).expect("an id"))
+    })
+    .collect();
+    let mut plan = previewed(host.apply(ApplyParams::new(
+        ApplyMode::Preview,
+        PlanDocument::operations(norn_wire::AuthoredPlan::new(address(&vault), operations)),
+    )));
+    assert_ne!(plan.transitions[0].after, holding(after));
+
+    plan.transitions[0].after = holding("neither");
+    let refusal = refused(host.apply(ApplyParams::new(
+        ApplyMode::Apply,
+        PlanDocument::resolved(plan.clone()),
+    )));
+    assert_eq!(
+        *refusal.code(),
+        ReasonCode::RequestPlanInvalid,
+        "{refusal:?}"
+    );
+    assert_eq!(written(&vault, "a.md"), before);
+
+    plan.transitions[0].after = holding(after);
+    let saved = serde_json::to_string(&plan).expect("a plan is written");
+    let plan: ResolvedPlan = serde_json::from_str(&saved).expect("and read");
+    planned(host.apply(ApplyParams::new(
+        ApplyMode::Apply,
+        PlanDocument::resolved(plan),
+    )));
+    assert_eq!(written(&vault, "a.md"), after);
 }

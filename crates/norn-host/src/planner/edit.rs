@@ -2,7 +2,7 @@
 //! stands, a pure function of those bytes through `norn-text`.
 //!
 //! **Where the edit itself lives.** `norn-text` owns every splice — a field
-//! set, removed, pushed to or popped from, a body or a section replaced, text
+//! set, removed, renamed, pushed to or popped from, a body or a section replaced, text
 //! appended or inserted at a heading — and proves each by reading the result
 //! back, refusing rather than returning bytes that do not read as intended.
 //! This module only names which splice a kind is, converts the author's
@@ -44,6 +44,7 @@ pub(crate) fn local_target(kind: &OperationKind) -> Option<Result<&DocumentPath,
     let target = match kind {
         OperationKind::SetFrontmatter { target, .. }
         | OperationKind::RemoveFrontmatter { target, .. }
+        | OperationKind::RenameFrontmatter { target, .. }
         | OperationKind::PushFrontmatter { target, .. }
         | OperationKind::PopFrontmatter { target, .. } => target,
         OperationKind::ReplaceBody { path, .. }
@@ -108,21 +109,66 @@ pub(crate) fn refused_whatever_the_document(kind: &OperationKind) -> Option<Unre
     }
 }
 
+/// How a write of a list over a list is spelled.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ListWrites {
+    /// The items it changes, every other byte of the list kept.
+    Items,
+    /// The whole list, respelled without its comments: what a plan resolved
+    /// by a build that wrote lists so records. Only the applier's
+    /// recomposition asks for it, held to that plan's own after-states.
+    Whole,
+}
+
+impl ListWrites {
+    /// `document`, writing its lists so.
+    fn over(self, document: Document<'_>) -> Document<'_> {
+        match self {
+            ListWrites::Items => document,
+            ListWrites::Whole => document.writing_lists_whole(),
+        }
+    }
+}
+
+/// Whether `kind` can write a list, and so compose to other bytes under
+/// another [`ListWrites`].
+pub(crate) fn writes_a_list(kind: &OperationKind) -> bool {
+    matches!(
+        kind,
+        OperationKind::SetFrontmatter {
+            value: AuthoredValue::List(_),
+            ..
+        } | OperationKind::PushFrontmatter { .. }
+            | OperationKind::PopFrontmatter { .. }
+            | OperationKind::RewriteTag { .. }
+    )
+}
+
 /// `bytes`, the document the operation names as it stands so far, edited as
 /// the document-local `kind` edits it; or why it cannot be.
 pub(crate) fn edited(kind: &OperationKind, bytes: &[u8]) -> Result<Arc<[u8]>, Unresolved> {
+    edited_writing(kind, bytes, ListWrites::Items)
+}
+
+/// [`edited`], its lists written as `lists` says.
+pub(crate) fn edited_writing(
+    kind: &OperationKind,
+    bytes: &[u8],
+    lists: ListWrites,
+) -> Result<Arc<[u8]>, Unresolved> {
     let Ok(text) = document_source(bytes) else {
         return Err(
             "the document is not UTF-8 text, so its frontmatter and sections cannot be edited"
                 .to_string(),
         );
     };
-    let document = Document::parse(text);
+    let document = lists.over(Document::parse(text));
     let result = match kind {
         OperationKind::SetFrontmatter { field, value, .. } => {
             document.set_field(field, &text_value(value))
         }
         OperationKind::RemoveFrontmatter { field, .. } => document.remove_field(field),
+        OperationKind::RenameFrontmatter { field, to, .. } => document.rename_field(field, to),
         OperationKind::PushFrontmatter { field, value, .. } => {
             document.push_to_list(field, &text_value(value))
         }
@@ -205,13 +251,15 @@ pub(crate) type NameComposition = (Arc<[u8]>, Vec<Result<(), NameRefusal>>);
 
 /// Compose one holder's homogeneous name batch with one parse and proof.
 /// Input-aligned scan refusals remain individual; a shared proof refusal
-/// leaves the whole set to the caller's halving search.
+/// leaves the whole set to the caller's halving search. A tags list is
+/// written as `lists` says.
 pub(crate) fn rewritten_names(
     kinds: &[&OperationKind],
     bytes: &[u8],
+    lists: ListWrites,
 ) -> Result<NameComposition, NameRefusal> {
     let text = document_source(bytes).map_err(|_| NameRefusal::Unreadable)?;
-    let document = Document::parse(text);
+    let document = lists.over(Document::parse(text));
     let result = match kinds[0] {
         OperationKind::RewriteAnchor { .. } => {
             let rewrites = kinds

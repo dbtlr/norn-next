@@ -4866,6 +4866,11 @@ mod round_trip {
                 AuthoredValue::string("done"),
             ),
             OperationKind::remove_frontmatter(WriteTarget::matching(drafts()), "due"),
+            OperationKind::rename_frontmatter(
+                WriteTarget::path(path("notes/a.md")),
+                "due_date",
+                "due",
+            ),
             OperationKind::push_frontmatter(
                 WriteTarget::path(path("notes/a.md")),
                 "tags",
@@ -10817,6 +10822,9 @@ mod round_trip {
                 r#"{"kind":"set_frontmatter","fields":{"path":"a.md","field":"k","value":1,"heading":"H"}}"#,
                 r#"{"kind":"set_frontmatter","fields":{"path":"a.md","field":"k"}}"#,
                 r#"{"kind":"remove_frontmatter","fields":{"path":"a.md","field":"k","value":1}}"#,
+                r#"{"kind":"rename_frontmatter","fields":{"path":"a.md","field":"k"}}"#,
+                r#"{"kind":"rename_frontmatter","fields":{"path":"a.md","field":"k","to":"n","value":1}}"#,
+                r#"{"kind":"remove_frontmatter","fields":{"path":"a.md","field":"k","to":"n"}}"#,
                 r#"{"kind":"push_frontmatter","fields":{"path":"a.md","value":1}}"#,
                 r#"{"kind":"pop_frontmatter","fields":{"path":"a.md","field":"k","value":1,"content":"x"}}"#,
                 r#"{"kind":"replace_body","fields":{"path":"a.md","content":"x","heading":"H"}}"#,

@@ -118,12 +118,19 @@ fn tag_rewrite_body_frontmatter_flow_and_headings() {
         "---\ntags:\n  - Place\n  - '#Place'\n  - work/child\n  - prefix-work\n---\n#Place #Place #work/child #prefix-work\n"
     );
 
-    // Flow-list tags entry re-renders whole beside body edit.
+    // A flow-list tags entry is edited item by item beside the body edit.
     let flow = Document::parse("---\ntags: [darft, other]\n---\n#darft\n")
         .rewrite_tags(&[TagRewrite::new("darft", "draft")], str::to_lowercase)
         .expect("a proven edit");
     assert_eq!(flow.rewritten, [Ok(2)]);
     assert_eq!(flow.text, "---\ntags: [draft, other]\n---\n#draft\n");
+    let commented = Document::parse("---\ntags: ['darft', \"other\"] # note\n---\n")
+        .rewrite_tags(&[TagRewrite::new("darft", "draft")], str::to_lowercase)
+        .expect("a proven edit");
+    assert_eq!(
+        commented.text,
+        "---\ntags: ['draft', \"other\"] # note\n---\n"
+    );
 
     // Heading edits land at each tag's own position past similar non-tag text.
     for (heading_src, expected) in [

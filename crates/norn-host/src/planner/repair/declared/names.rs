@@ -61,7 +61,7 @@ pub(super) fn compose(
         work.compositions += 1;
         document.repairing.work.set(work);
         let kinds: Vec<_> = fixes.iter().map(|fix| &fix.operation).collect();
-        let (bytes, results) = edit::rewritten_names(&kinds, &state.bytes)
+        let (bytes, results) = edit::rewritten_names(&kinds, &state.bytes, edit::ListWrites::Items)
             .map_err(|reason| Box::new(refused(reckoned, &fixes[0], reason)))?;
         let outcomes: Vec<_> = fixes
             .iter()

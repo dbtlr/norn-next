@@ -3,6 +3,7 @@
 
 pub(crate) mod extract;
 pub(crate) mod fields;
+pub(crate) mod items;
 pub(crate) mod list;
 pub(crate) mod render;
 

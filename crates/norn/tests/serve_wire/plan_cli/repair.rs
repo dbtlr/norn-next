@@ -382,3 +382,63 @@ fn an_interruption_keeps_the_repair_plan_for_explicit_recovery() {
     );
     assert_eq!(served.terminate().0.code(), Some(0));
 }
+
+/// **The preview says what a repair writes, alike on the CLI and MCP, and each
+/// applies exactly that**: a list item, a renamed field, and a skip where a
+/// comment could not stay.
+#[test]
+fn a_repair_of_commented_fields_previews_and_applies_alike_on_every_surface() {
+    use super::super::read_cli::{json_out, mcp};
+    const BEFORE: &str = "---\ntype: task\nold: \"x\"  # agreed with Kim\nlabels: # ask Sam\n  - crimson # audit\n  - 'blue' # keep\n  - | # why\n    navy\n---\n";
+    const AFTER: &str = "---\ntype: task\nnew: \"x\"  # agreed with Kim\nlabels: # ask Sam\n  - red # audit\n  - 'blue' # keep\n  - | # why\n    navy\n---\n";
+    let (fixture, served, port, bearer) = host("cli-repair-comments", "");
+    let root = fixture.sandbox.work_dir().join("notes");
+    std::fs::create_dir_all(root.join(".norn")).unwrap();
+    std::fs::write(root.join(".norn/schema.yaml"), "version: 1\nfields:\n  labels: {type: text, shape: list}\nrules:\n  tasks:\n    match: {frontmatter: {type: task}}\n    one_of:\n      labels: {values: [red, blue], synonyms: {crimson: red}}\n    forbidden:\n      old: {rename_to: new}\n").unwrap();
+    let path = root.join("a.md");
+    std::fs::write(&path, BEFORE).unwrap();
+    assert_eq!(register(port, &bearer, "notes", &root).status, 200);
+    let run = |args: &[&str]| cli(&fixture, port, &[&["--vault", "notes"], args].concat(), 0);
+    let asked = json!({"vault":address("notes")});
+    let previewed = || {
+        std::fs::write(&path, BEFORE).unwrap();
+        support::eventually("the note as it was", || {
+            let answer = json_out(&run(&["repair", "--dry-run", "--format", "json"]));
+            answer["report"]["plan"]["operations"]
+                .as_array()
+                .is_some_and(|operations| operations.len() == 2)
+        });
+        json_out(&run(&["repair", "--dry-run", "--format", "json"]))
+    };
+
+    let preview = previewed();
+    assert_eq!(mcp(port, &bearer, "repair_preview", &asked), preview);
+    let shown = run(&["repair", "--dry-run"]).stdout_text();
+    for said in [
+        "Rename \"old\" to \"new\"",
+        "Set \"labels\" to",
+        "Skipped findings (1)",
+    ] {
+        assert!(shown.contains(said), "{said}: {shown}");
+    }
+    let recorded = &preview["report"]["plan"]["transitions"];
+    let applied = |answer: &Value| {
+        assert_eq!(answer["report"]["outcome"], "applied", "{answer}");
+        assert_eq!(
+            &answer["report"]["plan"]["transitions"], recorded,
+            "{answer}"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), AFTER);
+    };
+    applied(&json_out(&run(&["repair", "--yes", "--format", "json"])));
+    previewed();
+    applied(&mcp(port, &bearer, "repair", &asked));
+    let preview = previewed();
+    applied(&mcp(
+        port,
+        &bearer,
+        "apply",
+        &json!({"plan":preview["report"]["plan"]}),
+    ));
+    assert_eq!(served.terminate().0.code(), Some(0));
+}

@@ -4,7 +4,7 @@
 //!
 //! **The plan carries no bytes it did not author**, so what the applier
 //! publishes is composed again here, through the planner's own
-//! [`dependencies`] and [`compose`], the one path from operations to
+//! [`dependencies`] and [`compose_writing`], the one path from operations to
 //! transitions (invariant 4). A plan is sound only where that path, run over a
 //! vault holding every target at its recorded before-state, gives back exactly
 //! the plan's transitions: one per file, each with the same before- and
@@ -35,8 +35,8 @@ use norn_wire::{
 
 use super::observe::TargetState;
 use crate::derivation::decodes;
-use crate::planner::compose::{Composition, compose, edits_in_place, touched};
-use crate::planner::edit;
+use crate::planner::compose::{Composition, compose_writing, edits_in_place, touched};
+use crate::planner::edit::{self, ListWrites};
 use crate::planner::lineage::{Carried, Lineage};
 use crate::planner::order::dependencies;
 use crate::planner::resolve::PlanningFailure;
@@ -103,6 +103,13 @@ pub(super) fn disagreement(paths: impl IntoIterator<Item = DocumentPath>) -> Pla
 /// whose after-state equals its before-state is the exception: its held bytes
 /// are its before-bytes, so it is recomposed from them, and an operation that
 /// would change it refuses the plan.
+///
+/// **A plan resolved by a build that respelled whole lists stands as it was
+/// previewed.** Its after-states record lists written so
+/// ([`ListWrites::Whole`]). Where composing the lists by their items does not
+/// give the plan's transitions, the operations are composed once more that
+/// way and held to the same transitions, so such a plan lands exactly the
+/// bytes it recorded, and a plan disagreeing with both is refused.
 pub(super) fn recompose<V: VaultView>(
     plan: &ResolvedPlan,
     states: &[TargetState],
@@ -133,7 +140,34 @@ pub(super) fn recompose<V: VaultView>(
     if let Some(cycle) = lineage.content_cycle() {
         return Ok(Recomposed::Invalid(PlanFault::content_cycle(cycle)));
     }
-    let composition = compose(&plan.operations, &recorded, &before)?;
+    let recomposed = recompose_writing(ListWrites::Items, plan, states, lineage, &before)?;
+    let writes_lists = || {
+        plan.operations
+            .iter()
+            .any(|operation| edit::writes_a_list(&operation.kind))
+    };
+    if matches!(recomposed, Recomposed::Invalid(_))
+        && writes_lists()
+        && let sound @ Recomposed::Sound(_) =
+            recompose_writing(ListWrites::Whole, plan, states, lineage, &before)?
+    {
+        return Ok(sound);
+    }
+    Ok(recomposed)
+}
+
+/// Compose `plan`'s operations in their recorded order over `before`, every
+/// list written as `lists` says, and hold the result to the plan's
+/// transitions and conditions.
+fn recompose_writing<V: VaultView>(
+    lists: ListWrites,
+    plan: &ResolvedPlan,
+    states: &[TargetState],
+    lineage: &Lineage,
+    before: &BeforeStates<'_, V>,
+) -> Result<Recomposed, Unread<V::Error>> {
+    let recorded: Vec<usize> = (0..plan.operations.len()).collect();
+    let composition = compose_writing(&plan.operations, &recorded, before, lists)?;
     let unseen = |file: &NormalizedPath| before.unseen.contains(file);
     let mut disagreeing: Vec<DocumentPath> = Vec::new();
     // An operation that does not act refuses the plan whatever files it
@@ -154,9 +188,9 @@ pub(super) fn recompose<V: VaultView>(
         states,
         lineage,
         &composition,
-        &before,
+        before,
     ));
-    disagreeing.extend(conditions_differ(plan, &composition, &before)?);
+    disagreeing.extend(conditions_differ(plan, &composition, before)?);
     if inactive || !disagreeing.is_empty() {
         return Ok(Recomposed::Invalid(disagreement(disagreeing)));
     }

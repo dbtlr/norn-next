@@ -931,6 +931,22 @@ option preserves order. For example, two `--push` options append values in
 the order given. To combine different operations on one field, put them
 in an authored plan and use `norn apply`.
 
+Setting a list over a list writes only the items that differ. The items that
+stand still keep their quoting, and every comment stays where it is. A comment
+on a line of its own belongs to the item below it, or to the item above when it
+is indented past that item's `-`. If a comment cannot stay with its item, for
+example because the new list leaves that item out or moves it, the host refuses
+the change and writes nothing. Edit the comment first, or name the item with
+`--pop`, which removes a block list's item together with the comment on its
+line. A list with no comments is rewritten whole, with only the quoting it needs,
+when its items cannot be edited one by one or the edit would pass the size limit
+of the frontmatter.
+
+A plan can also rename a field. The operation
+`{"kind":"rename_frontmatter","fields":{"path":"a.md","field":"old","to":"new"}}`
+changes the name and leaves the value, its comments and its place as they are.
+It is refused where the note already has the new field.
+
 ## Edit text
 
 `--replace OLD` requires exactly one occurrence. `--replace-body` keeps the
@@ -1051,6 +1067,14 @@ Skipped findings (4)
     Value "person"
 ```
 
+A fix changes only the list item or field name it is about. The comments and the
+other items' quoting stay as written, except that a list with no comments is
+rewritten whole when its items cannot be edited one by one or the edit would pass
+the size limit of the frontmatter. A fix to a list item, a value's shape or a
+field name that would lose a comment is skipped as `judge_would_refuse` with a
+note that says so, and the rest of the note is still repaired. A removal the
+schema declares deletes the field together with its comments and is not skipped.
+
 Anything else that explains the skip, such as the value found, the answers that
 tied or the fix a lower threshold would make, is indented under its row. A finding
 about the whole document names no field, link or tag.
@@ -1094,12 +1118,12 @@ use `norn --vault notes vault reload` to activate them.
 Save the `report.plan` object from a JSON preview intact, preserving map
 order and number types. Keep plan files private as they can include document
 content. Apply a saved plan with the norn version that made it or a newer one. An
-older version refuses a plan with a key it does not know. A newer version can
-refuse a plan too, when the vault holds links it reads differently, such as
-`[[note\|text]]`. Nothing is written. Run the preview again. `apply` accepts one
-native JSON plan from a file or piped stdin. With `-C DIR`, relative plan paths
-start at `DIR`. The plan names its vault even when the file lives elsewhere. An
-optional `--vault` must match.
+older version refuses a plan with a key or an operation it does not know. A newer
+version can refuse a plan too, when the vault holds links it reads differently,
+such as `[[note\|text]]`. Nothing is written. Run the preview again.
+`apply` accepts one native JSON plan from a file or piped stdin. With `-C DIR`,
+relative plan paths start at `DIR`. The plan names its vault even when the file
+lives elsewhere. An optional `--vault` must match.
 
 ```sh
 norn apply plan.json --dry-run

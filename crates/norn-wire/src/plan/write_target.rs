@@ -1,7 +1,7 @@
 //! Which documents a frontmatter operation writes.
 //!
 //! **A target is one path, or every document a predicate list matches.** The
-//! four frontmatter kinds take either: `set --where` is a target on the
+//! five frontmatter kinds take either: `set --where` is a target on the
 //! operation rather than a verb of its own. On the wire a target is exactly
 //! one of two keys, `path` or `where`, sitting among the fields that name it,
 //! so a frontmatter operation's `path` is the key every other kind names its

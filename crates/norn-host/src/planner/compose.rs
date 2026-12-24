@@ -13,7 +13,7 @@ use norn_wire::{
 };
 
 use super::control::{control_path, unreadable_as_role};
-use super::edit;
+use super::edit::{self, ListWrites};
 use super::lineage::{Carried, Lineage};
 use super::links::{self, wire_family};
 use super::view::{Body, Entry, VaultView, document_path, identity_of, wire_hash};
@@ -192,9 +192,19 @@ pub(crate) fn compose<V: VaultView>(
     order: &[usize],
     view: &V,
 ) -> Result<Composition, V::Error> {
+    compose_writing(operations, order, view, ListWrites::Items)
+}
+
+/// [`compose`], every list an operation writes written as `lists` says.
+pub(crate) fn compose_writing<V: VaultView>(
+    operations: &[Operation],
+    order: &[usize],
+    view: &V,
+    lists: ListWrites,
+) -> Result<Composition, V::Error> {
     let lineage = Lineage::of(operations, order, view.normalizer());
     let carried = Carried::of(operations, &lineage, view.normalizer());
-    let mut vault = Simulated::over(view, carried);
+    let mut vault = Simulated::over(view, carried, lists);
     let mut unresolvable = Vec::new();
     for &position in order {
         if let Err(detail) = vault.apply(&operations[position].kind)? {
@@ -241,7 +251,7 @@ pub(crate) fn compose<V: VaultView>(
                 .iter()
                 .map(|&position| &operations[position].kind)
                 .collect();
-            edit::rewritten_names(&kinds, bytes)
+            edit::rewritten_names(&kinds, bytes, lists)
         });
         let acted = outcomes.iter().any(Result::is_ok);
         for (position, outcome) in positions.into_iter().zip(outcomes) {
@@ -339,6 +349,8 @@ struct Simulated<'view, V> {
     /// The files the plan carries byte for byte, read streamed and never
     /// held ([`Carried`]).
     carried: Carried,
+    /// How each list written is spelled.
+    lists: ListWrites,
     targets: BTreeMap<DocumentPath, ComposedTarget>,
     /// The spelling each identity was first read at.
     read_at: BTreeMap<NormalizedPath, DocumentPath>,
@@ -379,10 +391,11 @@ enum Place {
 }
 
 impl<'view, V: VaultView> Simulated<'view, V> {
-    fn over(view: &'view V, carried: Carried) -> Self {
+    fn over(view: &'view V, carried: Carried, lists: ListWrites) -> Self {
         Simulated {
             view,
             carried,
+            lists,
             targets: BTreeMap::new(),
             read_at: BTreeMap::new(),
             spelled: BTreeMap::new(),
@@ -695,6 +708,7 @@ impl<'view, V: VaultView> Simulated<'view, V> {
             ),
             OperationKind::SetFrontmatter { .. }
             | OperationKind::RemoveFrontmatter { .. }
+            | OperationKind::RenameFrontmatter { .. }
             | OperationKind::PushFrontmatter { .. }
             | OperationKind::PopFrontmatter { .. }
             | OperationKind::ReplaceBody { .. }
@@ -777,9 +791,11 @@ impl<'view, V: VaultView> Simulated<'view, V> {
             Ok(bytes) => bytes,
             Err(detail) => return Ok(Err(detail)),
         };
-        Ok(edit::edited(kind, &bytes).map(|edited| {
-            self.target(&spelling).after = After::Bytes(edited);
-        }))
+        Ok(
+            edit::edited_writing(kind, &bytes, self.lists).map(|edited| {
+                self.target(&spelling).after = After::Bytes(edited);
+            }),
+        )
     }
 
     /// Move the document at `from` to `to`.
@@ -1062,6 +1078,7 @@ pub(crate) fn touches(kind: &OperationKind) -> impl Iterator<Item = &DocumentPat
         | OperationKind::InsertAfterHeading { path, .. } => (Some(path), None),
         OperationKind::SetFrontmatter { target, .. }
         | OperationKind::RemoveFrontmatter { target, .. }
+        | OperationKind::RenameFrontmatter { target, .. }
         | OperationKind::PushFrontmatter { target, .. }
         | OperationKind::PopFrontmatter { target, .. } => (target.as_path(), None),
         OperationKind::MoveDocument { from, to } => (Some(from), Some(to)),

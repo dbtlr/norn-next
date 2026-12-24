@@ -189,6 +189,7 @@ pub(super) fn kind_name(kind: &OperationKind) -> &'static str {
         OperationKind::RewriteWikilink { .. } => "rewrite_wikilink",
         OperationKind::SetFrontmatter { .. } => "set_frontmatter",
         OperationKind::RemoveFrontmatter { .. } => "remove_frontmatter",
+        OperationKind::RenameFrontmatter { .. } => "rename_frontmatter",
         OperationKind::PushFrontmatter { .. } => "push_frontmatter",
         OperationKind::PopFrontmatter { .. } => "pop_frontmatter",
         OperationKind::ReplaceBody { .. } => "replace_body",
@@ -281,6 +282,10 @@ pub(super) fn operation_cases() -> Vec<(OperationKind, Vec<Publication>)> {
         ),
         (
             OperationKind::remove_frontmatter(field_target(), "status"),
+            replace(),
+        ),
+        (
+            OperationKind::rename_frontmatter(field_target(), "status", "state"),
             replace(),
         ),
         (

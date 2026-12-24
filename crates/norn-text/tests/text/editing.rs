@@ -993,7 +993,7 @@ fn type_changing_sets_comment_guards_anchor_removal_and_sequence_spelling() {
             "tags",
             Value::Sequence(vec!["z".into()])
         ),
-        Ok("---\ntags: [z]\nother: x\n---\n".to_string())
+        Ok("---\ntags: [z] # note\nother: x\n---\n".to_string())
     );
     assert_eq!(
         set(
@@ -1144,10 +1144,10 @@ fn list_push_on_absent_null_aliased_and_refused_fields() {
         );
     }
 
-    // Aliased block list falls back to whole rewrite only when uncommented.
+    // An aliased block list is pushed onto only when uncommented.
     assert_eq!(
         Document::parse("---\ntags:\n  - &x a\n  - *x\n---\n").push_to_list("tags", &string("c")),
-        Ok("---\ntags:\n  - a\n  - a\n  - c\n---\n".to_string())
+        Ok("---\ntags:\n  - &x a\n  - *x\n  - c\n---\n".to_string())
     );
     for commented in [
         "---\ntags: [a] # keep\n---\n",
@@ -1239,5 +1239,405 @@ fn list_pop_removes_matches_preserves_comments_empties_to_flow_and_refuses_inval
             field: "title".into(),
             kind: "string"
         })
+    );
+}
+
+fn strings(items: &[&str]) -> Value {
+    Value::Sequence(items.iter().map(|item| string(item)).collect())
+}
+
+/// **A list set writes only the items it changes.** Comments on the key line,
+/// on an item and between items stay, and so do the other items' quoting,
+/// indent, order and terminators; a replaced item keeps its own quoting as a
+/// floor, as a scalar set does.
+#[test]
+fn a_list_set_replaces_only_the_items_it_changes() {
+    for (source, items, expected) in [
+        // One item, with a comment on the key line, on it and on its neighbour.
+        (
+            "---\nk: # ask Sam\n  - crimson # from the audit\n  - 'blue' # keep\n---\n",
+            &["red", "blue"][..],
+            "---\nk: # ask Sam\n  - red # from the audit\n  - 'blue' # keep\n---\n",
+        ),
+        // Several items, a comment between two of them, CRLF throughout.
+        (
+            "---\r\nk:\r\n- \"a\"\r\n# between\r\n- b # b\r\n- 'c'\r\nz: 1\r\n---\r\n",
+            &["x", "b", "y"][..],
+            "---\r\nk:\r\n- \"x\"\r\n# between\r\n- b # b\r\n- 'y'\r\nz: 1\r\n---\r\n",
+        ),
+        // A flow list on one line, and one over several with comments inside.
+        (
+            "---\n\"k\": [ crimson,'blue' ,\"c\" ] # note\n---\n",
+            &["red", "blue", "c"][..],
+            "---\n\"k\": [ red,'blue' ,\"c\" ] # note\n---\n",
+        ),
+        (
+            "---\r\nk: [a, # about a\r\n  'b', # about b\r\n  c d]\r\n---\r\n",
+            &["x", "b", "y, z"][..],
+            "---\r\nk: [x, # about a\r\n  'b', # about b\r\n  'y, z']\r\n---\r\n",
+        ),
+        (
+            "---\nk:\n  # below\n  [a, 'b']\n---\n",
+            &["x", "b"][..],
+            "---\nk:\n  # below\n  [x, 'b']\n---\n",
+        ),
+        // Items taken away and moved around one that stays with its comment.
+        (
+            "---\nk:\n  - alice\n  # lead\n  - 'bob'\n  - carol\n---\n",
+            &["carol", "bob"][..],
+            "---\nk:\n  - carol\n  # lead\n  - 'bob'\n---\n",
+        ),
+        // A value over several lines gives them up; its neighbours stay.
+        (
+            "---\nk:\n  - \"two\n    lines\"\n  - 'b' # b\n---\n",
+            &["x", "b"][..],
+            "---\nk:\n  - x\n  - 'b' # b\n---\n",
+        ),
+        // A flow collection gives up its own bytes to a scalar.
+        (
+            "---\nk:\n  - [[s#h]] # lead\n  - 'b'\n---\n",
+            &["[[s#h]]", "b"][..],
+            "---\nk:\n  - '[[s#h]]' # lead\n  - 'b'\n---\n",
+        ),
+        // An aliased neighbour is not touched.
+        (
+            "---\nk:\n  - &x 'a' # a\n  - b\n  - *x\n---\n",
+            &["a", "c", "a"][..],
+            "---\nk:\n  - &x 'a' # a\n  - c\n  - *x\n---\n",
+        ),
+        // A `#` in content is no comment.
+        (
+            "---\nk: [C#, 'a # b', c]\n---\n",
+            &["C#", "a # b", "d"][..],
+            "---\nk: [C#, 'a # b', d]\n---\n",
+        ),
+        // Items added and taken away leave the rest as it stands.
+        (
+            "---\nk:\n  - 'a' # a\n  # on b\n  - b\n---\n",
+            &["a", "n", "b", "z"][..],
+            "---\nk:\n  - 'a' # a\n  - n\n  # on b\n  - b\n  - z\n---\n",
+        ),
+        // Items changing places leave a commented one beside its comment.
+        (
+            "---\nk:\n  - a # a\n  - b\n---\n",
+            &["b", "a"][..],
+            "---\nk:\n  - b\n  - a # a\n---\n",
+        ),
+        (
+            "---\nk: [a, b] # note\n---\n",
+            &["b", "a"][..],
+            "---\nk: [b, a] # note\n---\n",
+        ),
+        (
+            "---\nk:\n  - 'a' # a\n  # on b\n  - b\n---\n",
+            &["a", "n", "b"][..],
+            "---\nk:\n  - 'a' # a\n  - n\n  # on b\n  - b\n---\n",
+        ),
+        (
+            "---\nk:\n  - 'a' # a\n  - b\n  - c\n---\n",
+            &["a", "c"][..],
+            "---\nk:\n  - 'a' # a\n  - c\n---\n",
+        ),
+        (
+            "---\nk: ['a', b] # note\n---\n",
+            &["a", "b", "c"][..],
+            "---\nk: ['a', b, c] # note\n---\n",
+        ),
+        (
+            "---\nk: [a, 'b'] # note\n---\n",
+            &["n", "a", "b"][..],
+            "---\nk: [n, a, 'b'] # note\n---\n",
+        ),
+        (
+            "---\nk: [a, b, 'c'] # note\n---\n",
+            &["c"][..],
+            "---\nk: ['c'] # note\n---\n",
+        ),
+        (
+            "---\nk: ['a', b,] # note\n---\n",
+            &["a"][..],
+            "---\nk: ['a',] # note\n---\n",
+        ),
+        (
+            "---\nk: [a, b,] # note\n---\n",
+            &[][..],
+            "---\nk: [] # note\n---\n",
+        ),
+        (
+            "---\nk: [] # note\n---\n",
+            &["a", "b"][..],
+            "---\nk: [a, b] # note\n---\n",
+        ),
+        (
+            "---\nk: # note\n  - a\n---\n",
+            &[][..],
+            "---\nk: [] # note\n---\n",
+        ),
+        // An item that stands still while others move around it, in lists of
+        // one length and of two, and among equal items.
+        (
+            "---\nk: # keep\n  - a\n  - b\n  - 'c' # c\n  - d\n  - e\n---\n",
+            &["d", "e", "c", "a", "b"][..],
+            "---\nk: # keep\n  - d\n  - e\n  - 'c' # c\n  - a\n  - b\n---\n",
+        ),
+        (
+            "---\nk: ['a', \"b\", 'c']\n---\n",
+            &["c", "b", "a"][..],
+            "---\nk: [c, \"b\", a]\n---\n",
+        ),
+        (
+            "---\nk: [a, 'b', \"a\"]\n---\n",
+            &["b", "a"][..],
+            "---\nk: ['b', \"a\"]\n---\n",
+        ),
+        (
+            "---\nk:\n  - a\n  - 'b'\n  - \"a\" # keep\n---\n",
+            &["b", "a"][..],
+            "---\nk:\n  - 'b'\n  - \"a\" # keep\n---\n",
+        ),
+        // A value replaced by one that stands elsewhere has not moved.
+        (
+            "---\nk: [crimson, # audit\n  'red']\n---\n",
+            &["red", "red"][..],
+            "---\nk: [red, # audit\n  'red']\n---\n",
+        ),
+        // A comment indented past the `-` continues the item above it: an
+        // item added lands below it, and one taken away below it leaves it.
+        (
+            "---\r\nk:\r\n  - a # first\r\n\r\n      # second\r\n  # on b\r\n  - b\r\n---\r\n",
+            &["a", "n", "b"][..],
+            "---\r\nk:\r\n  - a # first\r\n\r\n      # second\r\n  - n\r\n  # on b\r\n  - b\r\n---\r\n",
+        ),
+        (
+            "---\nk:\n  - 'a' # first\n      # second\n  - b\n\n  - c\n---\n",
+            &["a"][..],
+            "---\nk:\n  - 'a' # first\n      # second\n\n---\n",
+        ),
+    ] {
+        assert_eq!(
+            set(source, "k", strings(items)),
+            Ok(expected.to_string()),
+            "{source:?}"
+        );
+    }
+}
+
+/// **A list set that cannot keep a comment with its item writes nothing**: one
+/// taking away or moving an item with a comment on it, above it or indented
+/// past its `-` below it, one replacing and resizing at once, and one
+/// replacing an item whose own lines hold a comment. The same sets over an
+/// uncommented list write.
+#[test]
+fn a_list_set_that_cannot_keep_a_comment_refuses() {
+    for (source, items) in [
+        ("---\nk:\n  - a # a\n  - b\n---\n", &["b"][..]),
+        ("---\nk:\n  - a # a\n---\n", &[][..]),
+        ("---\nk:\n  - b\n  - a # a\n---\n", &["a", "b"][..]),
+        ("---\nk:\n  - a # a\n  - b\n---\n", &["x", "y", "z"][..]),
+        ("---\nk: [a, # a\n  b]\n---\n", &["a"][..]),
+        ("---\nk: [a, # a\n  b]\n---\n", &["b"][..]),
+        ("---\nk:\n  - | # why\n    a\n  - b\n---\n", &["x", "b"][..]),
+        ("---\nk:\n  - &x a # a\n  - *x\n---\n", &["x", "a"][..]),
+        // Moved, where one item stands in the place of one.
+        (
+            "---\nk:\n  - a # a\n  - b\n  - c\n  - d\n---\n",
+            &["d", "b", "c", "a"][..],
+        ),
+        (
+            "---\nk: [a, # a\n  b, c, d]\n---\n",
+            &["d", "b", "c", "a"][..],
+        ),
+        ("---\nk:\n  - a # a\n  - b\n  - c\n---\n", &["c", "b"][..]),
+        // Above the item: taken away, moved, and the last one left.
+        (
+            "---\r\nk:\r\n  - a\r\n  # on b\r\n  - b\r\n  - c\r\n---\r\n",
+            &["a", "c"][..],
+        ),
+        (
+            "---\nk:\n  # on b\n  - b\n  # on a\n  - a\n---\n",
+            &["a", "b"][..],
+        ),
+        ("---\nk:\n  # on b\n  - b\n---\n", &[][..]),
+        // Below the item, indented past its `-`.
+        ("---\nk:\n  - a\n      # a\n  - b\n---\n", &["b"][..]),
+        ("---\nk:\n- b\n- a\n  # a\nz: 1\n---\n", &["b"][..]),
+        // No item stands above such a comment for an added one to follow.
+        ("---\nk:\n      # on a\n  - a\n---\n", &["n", "a"][..]),
+    ] {
+        assert_eq!(
+            set(source, "k", strings(items)),
+            Err(EditError::CommentWouldBeLost { field: "k".into() }),
+            "{source:?} to {items:?}"
+        );
+        let bare: String = source
+            .lines()
+            .map(|line| line.split('#').next().unwrap_or_default().trim_end())
+            .filter(|line| !line.is_empty())
+            .map(|line| format!("{line}\n"))
+            .collect();
+        let written = set(&bare, "k", strings(items)).expect("an uncommented list is written");
+        assert_eq!(
+            Document::parse(&written)
+                .frontmatter()
+                .and_then(Value::as_map)
+                .and_then(|map| map.get("k")),
+            Some(&strings(items)),
+            "{bare:?}"
+        );
+    }
+}
+
+/// **A comment is found after every line break the reader knows.** One after a
+/// quoted flow item is not taken for the item, and one continuing a block item
+/// stays with it.
+#[test]
+fn a_list_set_keeps_comments_after_every_line_break() {
+    for end in ["\n", "\r\n", "\r", "\u{85}", "\u{2028}", "\u{2029}"] {
+        let inside = |value: &str| {
+            format!("---\nk: ['b',{end}  {value}{end}# audit{end}  , 'c'] # keep\n---\n")
+        };
+        assert_eq!(
+            set(&inside("'crimson'"), "k", strings(&["b", "red", "c"])),
+            Ok(inside("'red'")),
+            "{end:?}"
+        );
+        assert_eq!(
+            set(&inside("crimson"), "k", strings(&["b", "red", "c"])),
+            Ok(inside("red")),
+            "{end:?}"
+        );
+        assert_eq!(
+            set(&inside("'crimson'"), "k", strings(&["b", "c"])),
+            Err(EditError::CommentWouldBeLost { field: "k".into() }),
+            "{end:?}"
+        );
+        let below = |added: &str| {
+            format!("---\nk:{end}  - 'a' # a{end}      # more{end}{added}  - b{end}z: 1\n---\n")
+        };
+        assert_eq!(
+            set(&below(""), "k", strings(&["a", "n", "b"])),
+            Ok(below(&format!("  - n{end}"))),
+            "{end:?}"
+        );
+    }
+}
+
+/// **An item edit past the bound tries the whole rewrite**, whose plain
+/// spelling can fit, and answers for the bound where that cannot be written
+/// either.
+#[test]
+fn a_list_set_past_the_bound_is_rewritten_whole_where_that_fits() {
+    let filled = |list: &str| {
+        let fill = "x".repeat(norn_text::FRONTMATTER_MAX_BYTES - list.len() - "d: \n".len());
+        format!("---\n{list}d: {fill}\n---\n")
+    };
+    let source = filled("k: [\"a\", b]\n");
+    let whole = source.replace("[\"a\", b]", "[red, b]");
+    assert!(set(&source, "k", strings(&["red", "b"])) == Ok(whole));
+    for (source, items) in [
+        (filled("k: [\"a\", b] # c\n"), ["red", "b"]),
+        (filled("k: [\"a\", b]\n"), ["crimson", "b"]),
+    ] {
+        assert!(matches!(
+            set(&source, "k", strings(&items)),
+            Err(EditError::FrontmatterPastBound { .. })
+        ));
+    }
+}
+
+/// **A document asked to write its flat lists whole writes the bytes a list
+/// set once wrote**: every item respelled, and the comments in the entry gone.
+/// A push onto a flow list writes through the same rewrite.
+#[test]
+fn a_document_writing_lists_whole_respells_every_item() {
+    let source = "---\nk: # ask Sam\n- 'a' # a\n- b\nf: ['x', y]\n---\n";
+    let whole = Document::parse(source).writing_lists_whole();
+    assert_eq!(
+        whole.set_field("k", &strings(&["a", "c"])),
+        Ok("---\nk:\n  - a\n  - c\nf: ['x', y]\n---\n".to_string())
+    );
+    assert_eq!(
+        whole.push_to_list("f", &string("z")),
+        Ok("---\nk: # ask Sam\n- 'a' # a\n- b\nf: [x, y, z]\n---\n".to_string())
+    );
+}
+
+/// **A rename writes the key and nothing else**: the value's text, the
+/// comments and the field's place stay, whatever shape the value has. The key
+/// keeps its quoting as a floor and gains one where the name needs it.
+#[test]
+fn a_rename_changes_the_key_alone() {
+    for (source, to, expected) in [
+        (
+            "---\na: 1\nold: \"x\"  # agreed with Kim\nz: 2\n---\n",
+            "new",
+            "---\na: 1\nnew: \"x\"  # agreed with Kim\nz: 2\n---\n",
+        ),
+        (
+            "---\r\n# above\r\n'old' : # list\r\n- 'a' # a\r\n# between\r\n- b\r\n---\r\n",
+            "new",
+            "---\r\n# above\r\n'new' : # list\r\n- 'a' # a\r\n# between\r\n- b\r\n---\r\n",
+        ),
+        (
+            "---\nold: |+ # kept\n  text\n\nz: 2\n---\n",
+            "a: b",
+            "---\n'a: b': |+ # kept\n  text\n\nz: 2\n---\n",
+        ),
+        ("---\nold:\n---\n", "123", "---\n'123':\n---\n"),
+        ("---\nold : 1\n---\n", "a:", "---\n'a:' : 1\n---\n"),
+        (
+            "---\nold: &x [a, b]\nz: *x\n---\n",
+            "new",
+            "---\nnew: &x [a, b]\nz: *x\n---\n",
+        ),
+    ] {
+        assert_eq!(
+            Document::parse(source).rename_field("old", to),
+            Ok(expected.to_string()),
+            "{source:?}"
+        );
+    }
+    let refused = |source: &str, field: &str, to: &str| {
+        Document::parse(source)
+            .rename_field(field, to)
+            .expect_err("a refused rename")
+    };
+    assert_eq!(
+        refused("---\nold: 1\nnew: 2\n---\n", "old", "new"),
+        EditError::FieldPresent {
+            field: "new".into()
+        }
+    );
+    assert_eq!(
+        refused("---\nold: 1\n---\n", "gone", "new"),
+        EditError::FieldAbsent {
+            field: "gone".into()
+        }
+    );
+    assert_eq!(
+        refused("---\nold: [\n---\n", "old", "new"),
+        EditError::FrontmatterUnreadable
+    );
+    assert!(matches!(
+        refused("---\nold: 1\n? k\n: 2\n---\n", "old", "new"),
+        EditError::FrontmatterNotEditable { .. }
+    ));
+}
+
+/// **A comment is looked for only in the bytes a set gives up.** A long list
+/// of values opening with `#`, more than a comment check judges one by one,
+/// loses an item without being taken for a commented one.
+#[test]
+fn a_long_list_of_hash_values_gives_up_items_freely() {
+    let names: Vec<String> = (0..100).map(|index| format!("#t{index}")).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let block: String = names.iter().map(|name| format!("  - '{name}'\n")).collect();
+    let source = format!("---\nk: # note\n{block}---\n");
+    assert_eq!(
+        set(&source, "k", strings(&names[60..])),
+        Ok(format!(
+            "---\nk: # note\n{}---\n",
+            &block[block.find("  - '#t60'").expect("the item")..]
+        ))
     );
 }

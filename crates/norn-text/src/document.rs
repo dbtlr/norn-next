@@ -11,12 +11,13 @@ use crate::frontmatter::extract::{
 use crate::frontmatter::fields::{
     Field, SplitRefusal, ValueStyle, classify_value, field_spans, is_null_token, reparse,
 };
+use crate::frontmatter::items::item_edits;
 use crate::frontmatter::list::{
-    BlockItem, block_item_lines, entry_carries_comment, key_line_value_point,
+    BlockItem, block_item_lines, entry_carries_comment, key_line, key_line_value_point,
 };
 use crate::frontmatter::render::{
-    RenderError, Scalar, ScalarStyle, is_collection, is_nested, render_block_item, render_entry,
-    render_flow_sequence, render_key, render_scalar_in_span,
+    RenderError, Scalar, ScalarContext, ScalarStyle, is_collection, is_nested, render_block_item,
+    render_entry, render_flow_sequence, render_key, render_key_over, render_scalar_in_span,
 };
 use crate::heading::Heading;
 use crate::line_ending::LineEnding;
@@ -85,16 +86,20 @@ pub enum EditError {
     FieldAbsent {
         field: String,
     },
+    /// A rename named a field the document already holds.
+    FieldPresent {
+        field: String,
+    },
     /// A list edit addressed a field holding something other than a list.
     FieldNotAList {
         field: String,
         kind: &'static str,
     },
     /// An edit would have to rewrite the field whole — a list edit that cannot
-    /// splice an item, or a set changing what the field holds or writing or
-    /// replacing a nested value — and the field's entry carries a comment that
-    /// rewrite would drop. Nothing is written: a comment is the author's, and no edit
-    /// loses one silently.
+    /// keep each comment with its item, or a set changing what the field holds
+    /// or replacing a map — and the field's entry carries a comment that
+    /// rewrite would drop. Nothing is written: a comment is the author's, and
+    /// no edit loses one silently.
     CommentWouldBeLost {
         field: String,
     },
@@ -161,12 +166,15 @@ impl fmt::Display for EditError {
                 write!(f, "the field {field:?} cannot be edited in place")
             }
             EditError::FieldAbsent { field } => write!(f, "the field {field:?} is not present"),
+            EditError::FieldPresent { field } => {
+                write!(f, "the field {field:?} is already present")
+            }
             EditError::FieldNotAList { field, kind } => {
                 write!(f, "the field {field:?} holds a {kind}, not a list")
             }
             EditError::CommentWouldBeLost { field } => write!(
                 f,
-                "the field {field:?} carries a comment this edit would drop, so it was refused"
+                "the field {field:?} carries a comment this edit cannot keep, so it was refused"
             ),
             EditError::ListValueAbsent { field, value } => {
                 write!(f, "the list {field:?} holds no element equal to {value:?}")
@@ -354,6 +362,9 @@ pub struct Document<'a> {
     /// refuses, carrying this cause.
     split_refusal: Option<SplitRefusal>,
     diagnostics: Vec<Diagnostic>,
+    /// Whether a list set over a list respells the whole list
+    /// ([`Document::writing_lists_whole`]).
+    lists_whole: bool,
 }
 
 impl<'a> Document<'a> {
@@ -387,6 +398,7 @@ impl<'a> Document<'a> {
         }
         Document {
             split_refusal,
+            lists_whole: false,
             source,
             byte_order_mark: extraction.byte_order_mark,
             line_ending: LineEnding::of(source),
@@ -811,13 +823,17 @@ impl<'a> Document<'a> {
     /// and an edit that does not read back as intended refuses.
     ///
     /// `value` may be any shape the model holds, over whatever the field
-    /// holds. A scalar over a scalar replaces the value's bytes, and a flat
-    /// sequence over a flat sequence rewrites the list where it stands in the
-    /// author's flow or block spelling. Every other set — one changing what
-    /// the field holds, or writing or replacing a nested value — replaces the
-    /// field's whole entry, a collection written in block style, and refuses
-    /// with [`EditError::CommentWouldBeLost`] where the entry carries a
-    /// comment it would drop. A field already holding `value` — equal under
+    /// holds. A scalar over a scalar replaces the value's bytes, and a list
+    /// over a list writes only the items it changes: every item that stands
+    /// still keeps its bytes, and an item replaced in place by a scalar keeps
+    /// its quoting as a floor and the comment beside it. A list whose items
+    /// cannot be edited one by one, whose edit would grow the block past the
+    /// bound below, or that has a comment on an item taken away or moved is
+    /// rewritten whole, a flat one in the author's flow or block spelling.
+    /// Every other set — one changing what the field holds, or replacing a
+    /// map — replaces the field's whole entry, a collection written in block
+    /// style. A whole rewrite refuses with [`EditError::CommentWouldBeLost`]
+    /// where the entry carries a comment. A field already holding `value` — equal under
     /// the value model's equality, at every depth — is left as it is written,
     /// and the document comes back unchanged, even from a block whose entries
     /// no other set could locate.
@@ -827,19 +843,76 @@ impl<'a> Document<'a> {
     /// which is the bound speaking rather than the splice going wrong.
     pub fn set_field(&self, field: &str, value: &Value) -> Result<String, EditError> {
         let edited = self.spliced_set(field, value)?;
-        refuse_past_bound(&edited)?;
         let mut expected = self.mapping()?.unwrap_or_default();
         expected.insert(field, value.clone());
-        self.verify(&edited, field, &expected)?;
+        let proven = |edited: String| {
+            refuse_past_bound(&edited)?;
+            self.verify(&edited, field, &expected)?;
+            Ok(edited)
+        };
+        let refused = match proven(edited) {
+            Ok(edited) => return Ok(edited),
+            Err(refused) => refused,
+        };
+        // An item edited alone can take away an anchor another item names, or
+        // keep quoting the block has no room for. Written whole, the list
+        // spells its aliases out and its items plainly.
+        let Some(located) = self.field(field).filter(|field| field.style.is_sequence()) else {
+            return Err(refused);
+        };
+        self.whole_entry_edit(located, value)
+            .and_then(|(range, entry)| proven(splice(self.source, range, &entry)))
+            .map_err(|whole| match refused {
+                EditError::FrontmatterPastBound { .. } => refused,
+                _ => whole,
+            })
+    }
+
+    /// This document, writing a list set over a list as one respelling of the
+    /// whole list: every item at the least quoting that reads back. A flat
+    /// list over a flat list drops the comments inside the entry; a nested one
+    /// refuses where there are any.
+    ///
+    /// It gives the bytes a plan resolved by a build that wrote lists so
+    /// recorded, and nothing else asks for it. Every push, pop and tag rewrite
+    /// that writes a list as a set does is written so too.
+    #[must_use]
+    pub fn writing_lists_whole(mut self) -> Self {
+        self.lists_whole = true;
+        self
+    }
+
+    /// Rename `field` to `to`, returning the whole edited document.
+    ///
+    /// Only the key's bytes change: the value's text, the comments and the
+    /// field's place in the block stay, and the key keeps its quoting as a
+    /// floor. A document already holding `to` refuses with
+    /// [`EditError::FieldPresent`], and the result is re-read and proven as a
+    /// set is.
+    pub fn rename_field(&self, field: &str, to: &str) -> Result<String, EditError> {
+        let located = self.located(field)?;
+        let mut expected = self.mapping()?.unwrap_or_default();
+        if expected.contains_key(to) {
+            return Err(EditError::FieldPresent {
+                field: to.to_string(),
+            });
+        }
+        expected.rename(field, to);
+        let start = located.line_range.start;
+        let Some((line, after_colon)) = key_line(self.source, start) else {
+            return Err(self.absent_or_not_editable(field));
+        };
+        let before_colon = &line[..after_colon - 1];
+        let written = before_colon.trim_end();
+        let key = render_key_over(to, before_colon)?;
+        let edited = splice(self.source, start..start + written.len(), &key);
+        refuse_past_bound(&edited)?;
+        self.verify(&edited, to, &expected)?;
         Ok(edited)
     }
 
-    /// Remove `field`, returning the whole edited document.
-    ///
-    /// The field's whole entry goes, continuation lines included. The blank
-    /// lines and comments around it stay: they are the document's, not the
-    /// field's.
-    pub fn remove_field(&self, field: &str) -> Result<String, EditError> {
+    /// The bytes of `field`, or why no edit can address them.
+    fn located(&self, field: &str) -> Result<&Field, EditError> {
         if self.frontmatter_broken() {
             return Err(EditError::FrontmatterUnreadable);
         }
@@ -848,9 +921,17 @@ impl<'a> Document<'a> {
                 cause: cause.clone(),
             });
         }
-        let Some(located) = self.field(field) else {
-            return Err(self.absent_or_not_editable(field));
-        };
+        self.field(field)
+            .ok_or_else(|| self.absent_or_not_editable(field))
+    }
+
+    /// Remove `field`, returning the whole edited document.
+    ///
+    /// The field's whole entry goes, continuation lines included. The blank
+    /// lines and comments around it stay: they are the document's, not the
+    /// field's.
+    pub fn remove_field(&self, field: &str) -> Result<String, EditError> {
+        let located = self.located(field)?;
         let mut edited = String::with_capacity(self.source.len() - located.line_range.len());
         edited.push_str(&self.source[..located.line_range.start]);
         edited.push_str(&self.source[located.line_range.end..]);
@@ -1212,10 +1293,9 @@ impl<'a> Document<'a> {
     /// line; comments, the other items' quoting and layout and the key's
     /// spelling are not touched. Every other list — a flow list, a block list
     /// whose items cannot be proven one by one — and an absent or null field,
-    /// which becomes a one-element list, are written whole by
-    /// [`Document::set_field`], and only where the entry carries no comment: a
-    /// comment the rewrite would drop refuses with
-    /// [`EditError::CommentWouldBeLost`] instead. Either way the result is
+    /// which becomes a one-element list, are written by
+    /// [`Document::set_field`], and only where the entry carries no comment:
+    /// one refuses with [`EditError::CommentWouldBeLost`] instead. Either way the result is
     /// re-read and proven as a set is.
     pub fn push_to_list(&self, field: &str, value: &Value) -> Result<String, EditError> {
         let mut items = self.list_items(field)?.unwrap_or_default();
@@ -1235,8 +1315,8 @@ impl<'a> Document<'a> {
         self.verified_list(edited, field, items)
     }
 
-    /// Write `items` over `field` whole, as [`Document::set_field`] does, where
-    /// the field's entry carries no comment the rewrite would drop.
+    /// Write `items` over `field` as [`Document::set_field`] does, where the
+    /// field's entry carries no comment.
     fn rewrite_list(&self, field: &str, items: Vec<Value>) -> Result<String, EditError> {
         if let Some(located) = self.field(field)
             && self.entry_carries_comment(located)
@@ -1279,9 +1359,9 @@ impl<'a> Document<'a> {
     /// as the empty list. A comment on a matching item's own lines — trailing
     /// one of them, or between two of them — goes with those lines: it
     /// annotates the item being removed. Comments on every other line stay.
-    /// Every other list is written whole by [`Document::set_field`], only
-    /// where its entry carries no comment; a comment that rewrite would drop
-    /// refuses with [`EditError::CommentWouldBeLost`]. Either way the result
+    /// Every other list is written by [`Document::set_field`], only where its
+    /// entry carries no comment; one refuses with
+    /// [`EditError::CommentWouldBeLost`]. Either way the result
     /// is re-read and proven as a set is.
     pub fn pop_from_list(&self, field: &str, value: &Value) -> Result<String, EditError> {
         let Some(items) = self.list_items(field)? else {
@@ -1476,7 +1556,7 @@ impl<'a> Document<'a> {
                     field: located.name.clone(),
                 });
             };
-            let mut rendered = render_scalar_in_span(scalar, style)?;
+            let mut rendered = render_scalar_in_span(scalar, style, ScalarContext::Block)?;
             if located.style == ValueStyle::EmptyValue {
                 // The span is the point just past the colon, so the separating
                 // space is part of what the splice writes.
@@ -1485,39 +1565,73 @@ impl<'a> Document<'a> {
             return Ok((range.clone(), rendered));
         }
 
-        // A flat sequence over a flat sequence rewrites the list where it
-        // stands, keeping the author's flow or block spelling; a comment
-        // inside the entry goes with it.
-        let flat_list = |value: &Value| matches!(value, Value::Sequence(_)) && !is_nested(value);
-        if let Value::Sequence(items) = value
+        // A list over a list writes the items it changes.
+        if let (Value::Sequence(items), Some(Value::Sequence(held))) = (value, held)
+            && let Some(block) = self.frontmatter_range.clone()
             && located.style.is_sequence()
-            && let Some(scalars) = Scalar::all(items)
-            && held.is_some_and(flat_list)
+            && !self.lists_whole
+            && let Some(edits) = item_edits(
+                self.source,
+                block,
+                located,
+                held,
+                items,
+                self.line_ending.as_str(),
+            )
         {
-            let entry = if located.style == ValueStyle::FlowSequence {
-                format!(
-                    "{}: {}{}",
-                    render_key(&located.name)?,
-                    render_flow_sequence(&scalars)?,
-                    self.line_ending.as_str()
-                )
-            } else {
-                render_entry(&located.name, value, self.line_ending)?
-            };
-            return Ok((located.line_range.clone(), entry));
+            let entry = located.line_range.clone();
+            let edits: Vec<(Range<usize>, &str)> = edits
+                .iter()
+                .map(|(range, text)| {
+                    (
+                        range.start - entry.start..range.end - entry.start,
+                        text.as_str(),
+                    )
+                })
+                .collect();
+            return Ok((
+                entry.clone(),
+                splice_all(&self.source[entry.clone()], &edits),
+            ));
         }
+        self.whole_entry_edit(located, value)
+    }
 
-        // Every other set changes what the field holds — a collection over a
-        // scalar, a stub or another shape of collection, a scalar over a
-        // collection — or writes a nested value, and replaces the whole entry,
-        // the collection in block style. A comment anywhere in the entry, its
-        // key line included, would be dropped silently, so it refuses instead.
-        if self.entry_carries_comment(located) {
+    /// The edit replacing `located`'s whole entry with `value`: a flat list
+    /// over a flat list in the author's flow or block spelling, and every
+    /// other collection in block style. A comment anywhere in the entry, its
+    /// key line included, would be dropped silently, so it refuses instead,
+    /// but for a document asked to write its flat lists so
+    /// ([`Document::writing_lists_whole`]).
+    fn whole_entry_edit(
+        &self,
+        located: &Field,
+        value: &Value,
+    ) -> Result<(Range<usize>, String), EditError> {
+        let held = match &self.frontmatter {
+            Some(Value::Map(map)) => map.get(&located.name),
+            _ => None,
+        };
+        let flat = |value: &Value| matches!(value, Value::Sequence(_)) && !is_nested(value);
+        let flat_over_flat = located.style.is_sequence() && flat(value) && held.is_some_and(flat);
+        if !(flat_over_flat && self.lists_whole) && self.entry_carries_comment(located) {
             return Err(EditError::CommentWouldBeLost {
                 field: located.name.clone(),
             });
         }
-        let entry = render_entry(&located.name, value, self.line_ending)?;
+        let entry = match value {
+            Value::Sequence(items)
+                if flat_over_flat && located.style == ValueStyle::FlowSequence =>
+            {
+                format!(
+                    "{}: {}{}",
+                    render_key(&located.name)?,
+                    render_flow_sequence(&Scalar::all(items).expect("a flat list"))?,
+                    self.line_ending.as_str()
+                )
+            }
+            _ => render_entry(&located.name, value, self.line_ending)?,
+        };
         Ok((located.line_range.clone(), entry))
     }
 

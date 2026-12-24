@@ -361,6 +361,10 @@ const SOURCES: &[(&str, &str)] = &[
         include_str!("../../src/frontmatter/fields.rs"),
     ),
     (
+        "src/frontmatter/items.rs",
+        include_str!("../../src/frontmatter/items.rs"),
+    ),
+    (
         "src/frontmatter/list.rs",
         include_str!("../../src/frontmatter/list.rs"),
     ),

@@ -1,7 +1,7 @@
 //! The bytes of a list field: where a block list's items are, where its key
 //! line takes a value, and whether an entry carries a comment.
 //!
-//! A push or a pop splices one item's lines rather than rewriting the field,
+//! A push, a pop or a set splices single items rather than rewriting the field,
 //! so every byte it does not change — comments, the other items' quoting and
 //! layout, the key's spelling — stays. What this module names is only the
 //! bytes; the document's re-read after the splice is what proves them.
@@ -43,6 +43,25 @@ pub(crate) fn block_item_lines(
     field: &Field,
     items: &[Value],
 ) -> Option<Vec<BlockItem>> {
+    let found = located_block_items(content, field)?;
+    let proven = found.len() == items.len()
+        && found
+            .iter()
+            .zip(items)
+            .all(|(item, value)| reads_as_item(content, item, value));
+    proven.then_some(found)
+}
+
+/// Whether the lines of `item`, re-read alone, are a list holding exactly
+/// `value`.
+pub(crate) fn reads_as_item(content: &str, item: &BlockItem, value: &Value) -> bool {
+    matches!(reparse(&content[item.lines.clone()]),
+        Some(Value::Sequence(read)) if read.len() == 1 && &read[0] == value)
+}
+
+/// The items [`block_item_lines`] proposes, by the shape of their lines alone:
+/// none is re-read, so a caller proves the ones it edits.
+pub(crate) fn located_block_items(content: &str, field: &Field) -> Option<Vec<BlockItem>> {
     if field.style != ValueStyle::BlockSequence {
         return None;
     }
@@ -72,12 +91,7 @@ pub(crate) fn block_item_lines(
             indent: start..start + indent,
         });
     }
-    let proven = found.len() == items.len()
-        && found.iter().zip(items).all(|(item, value)| {
-            matches!(reparse(&content[item.lines.clone()]),
-                Some(Value::Sequence(read)) if read.len() == 1 && &read[0] == value)
-        });
-    proven.then_some(found)
+    Some(found)
 }
 
 /// Whether `body` — a line from its first non-blank byte — opens a block-list
@@ -100,11 +114,17 @@ pub(crate) fn key_line_value_point(content: &str, line_start: usize) -> Option<R
 }
 
 /// Whether the entry of `field` carries a comment anywhere: on its key line,
-/// inside a multi-line value, or between a block list's items. `block` is
-/// the range of the frontmatter's YAML in `content`.
+/// inside a multi-line value, or between a block list's items
+/// ([`carries_comment`] over the whole entry).
+pub(crate) fn entry_carries_comment(content: &str, block: Range<usize>, field: &Field) -> bool {
+    carries_comment(content, block, std::slice::from_ref(&field.line_range))
+}
+
+/// Whether any of `ranges`, in order and apart, carries a comment. `block` is
+/// the range of the frontmatter's YAML in `content`, and holds every one.
 ///
 /// **A `#` is a comment exactly when truncating the text after it leaves the
-/// block reading as the same value.** Every `#` in the entry's bytes is a
+/// block reading as the same value.** Every `#` in the ranges' bytes is a
 /// candidate, whatever stands before it; the block is re-read with the text
 /// between that `#` and the next line break deleted — the `#` and the break
 /// stay — and compared with the block as written. A bare `#`, with no text
@@ -139,13 +159,17 @@ pub(crate) fn key_line_value_point(content: &str, line_start: usize) -> Option<R
 ///
 /// Every candidate is probed at once first, and a block that still reads
 /// the same holds a comment; only otherwise is each judged alone, stopping at
-/// the first comment. An entry with no `#` is not re-read. A probed block is
+/// the first comment. Ranges with no `#` cost no re-read. A probed block is
 /// re-read past the size gate, because a bare `#`'s probe grows it, and the
 /// bound that admitted the block says nothing about what its bytes mean.
-pub(crate) fn entry_carries_comment(content: &str, block: Range<usize>, field: &Field) -> bool {
+pub(crate) fn carries_comment(content: &str, block: Range<usize>, ranges: &[Range<usize>]) -> bool {
     let yaml = &content[block.clone()];
-    let entry = field.line_range.start - block.start..field.line_range.end - block.start;
-    let candidates: Vec<Range<usize>> = comment_candidates(yaml, entry).collect();
+    let candidates: Vec<Range<usize>> = ranges
+        .iter()
+        .flat_map(|range| {
+            comment_candidates(yaml, range.start - block.start..range.end - block.start)
+        })
+        .collect();
     if candidates.is_empty() {
         return false;
     }
@@ -181,8 +205,8 @@ pub(crate) fn entry_carries_comment(content: &str, block: Range<usize>, field: &
             .any(|candidate| reads_as_written(std::slice::from_ref(candidate)))
 }
 
-/// The most comment candidates [`entry_carries_comment`] judges one by one.
-/// An entry holding more is taken to carry a comment, because each judgment
+/// The most comment candidates [`carries_comment`] judges one by one.
+/// Bytes holding more are taken to carry a comment, because each judgment
 /// is a re-read of the whole block: past this many the cost would grow with
 /// the block rather than stay bounded, and a refused rewrite costs less than
 /// a dropped comment.
@@ -210,7 +234,7 @@ fn comment_candidates(yaml: &str, entry: Range<usize>) -> impl Iterator<Item = R
 
 /// The key line starting at `line_start`, without its terminator, and the
 /// offset in it just past the key's `:`.
-fn key_line(content: &str, line_start: usize) -> Option<(&str, usize)> {
+pub(crate) fn key_line(content: &str, line_start: usize) -> Option<(&str, usize)> {
     let line = trim_yaml_line_break(split_yaml_lines_inclusive(&content[line_start..]).next()?);
     let (_, after_colon, _) = parse_top_level_key(line)?;
     Some((line, after_colon))
