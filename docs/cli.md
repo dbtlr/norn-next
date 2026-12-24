@@ -199,7 +199,9 @@ request. Attach values that start with a hyphen, as in `--status=-draft`.
 Command and global options take precedence. Use `--eq tag:work` for a field
 named `tag`, `--eq on:VALUE` for a field named `on`, `--eq contains:x` for a
 field named `contains` (likewise `starts-with`, `ends-with` and `tag-exact`) and
-`--eq fields:x` for the reserved name `fields`. Use `--where` for names
+`--eq fields:x` for the reserved name `fields`. On `validate`, `--field` and
+`--target` [select findings](#select-findings-about-one-field-or-link), so
+compare fields of those names with `--eq field:x` and `--eq target:x`. Use `--where` for names
 containing a colon. Only `--where` reads brackets as a list.
 For `set` and `repair`, use explicit filters such as `--eq` and `--where`.
 
@@ -688,6 +690,72 @@ If you filtered by `--code` with a pattern in norn 0.48, such as
 and any glob. Now repeat `--kind` for each value, and the only patterns are the
 four families.
 
+### Select findings about one field or link
+
+`--field NAME` selects the findings about one frontmatter field, and
+`--target TEXT` the findings about links written to one target:
+
+```sh
+norn --vault notes validate --field owner
+norn --vault notes validate --field owner --field status --summary
+norn --vault notes validate --target 'projects/old plan'
+norn --vault notes validate --target '[[old plan#Goals]]' --severity warning
+```
+
+These filters judge each finding. Filters such as `--missing` and `--eq` judge
+the document it stands in. Take a note that has neither the `owner` nor the
+`status` its rule requires, and one broken link:
+
+| Filter | Selects from that note |
+|---|---|
+| `--field owner` | The missing `owner` alone |
+| `--missing owner` | All three findings, because the note has no `owner` |
+| `--eq field:x` | Nothing, unless the note has a field called `field` holding `x` |
+
+`--field` selects the `field/*` kinds, and the name must match exactly,
+including case. It does not select a broken link or an undeclared tag that the
+field holds, because those findings are about the link or the tag. A field the
+vault does not know is refused with exit 21 and any similar names. A known field
+with no findings is an ordinary empty answer.
+
+`--target` selects every `link/*` finding, and `field/wrong-target-type` by the
+link it holds. It compares the link's address, as the finding shows it, and
+resolves nothing, so it finds a broken link whose note does not exist.
+
+- `--target gone` matches `[[gone]]`, `[[gone#Part]]` and `[[gone#^id]]`. With
+  a `#`, as in `--target 'gone#Part'`, it matches only that whole address.
+- Case, folder and extension must match what the note says. `gone` does not
+  match `[[Gone]]`, `[[folder/gone]]` or `[text](gone.md)`.
+- For a Markdown link, keep any percent-encoding in the path, but write the
+  heading or block decoded: `--target 'old%20plan.md#Next Steps'` matches
+  `[plan](old%20plan.md#Next%20Steps)`. Write backslash escapes and entities as
+  the characters they stand for: `--target 'R&D.md'` matches `[r](R&amp;D.md)`.
+- To match others like a finding, copy the `target` of a `link/*` finding, or
+  `target_type.link` of a `field/wrong-target-type`. Quote it exactly, including
+  any `|`, single bracket or space.
+- A whole wikilink works too. `--target '[[gone|Lost]]'` is `--target gone`: the
+  brackets and the display text are left out.
+- Any other text holding `[[`, `]]` or `](`, such as `[[gone`, is refused with
+  exit 2.
+
+Do not copy an address that itself holds `[[`, `]]` or `](`, as the link
+`[plan]([[gone]])` does. `--target '[[gone]]'` selects the links to `gone` and
+not that one. Select its finding with `--path` and `--kind` instead.
+
+Repeat either option to accept any of its values. Different options must all
+match, so `--field project --target gone` selects findings about both, and
+`--kind`, `--rule`, `--severity` and every document filter narrow it further. A
+comma does not separate values.
+
+In norn 0.48, `--field` returned nothing for a field it did not know, and
+`--target` worked differently:
+
+| norn 0.48 | Now |
+|---|---|
+| `--target a,b` | `--target a --target b` |
+| `--target gone` left the heading or block out of the comparison | `--target gone` still matches any heading or block |
+| `--target 'gone#Part'` and `--target '[[gone]]'` matched nothing | They match that address, and the same links as `gone` |
+
 ### Select links to a missing heading or block
 
 A link whose note exists but lacks the heading or the block it names is one of
@@ -911,8 +979,9 @@ ambiguous or retargeted, including in files the plan did not write.
 ## Repair findings
 
 `repair` plans one batch of fixes. Narrow the selection with the same
-explicit document filters, `--kind`, `--severity` and `--rule` as `validate`. The
-host refuses an unsupported selection before planning any changes. A repair of
+explicit document filters, `--kind`, `--field`, `--target`, `--severity` and
+`--rule` as `validate`. The host refuses an unsupported selection before planning
+any changes. A repair of
 `--kind link/missing-anchor` covers missing headings and missing blocks. Only a
 missing heading has a suggested fix.
 
@@ -931,6 +1000,26 @@ norn --vault notes repair --kind link/broken --kind link/missing-heading --dry-r
 norn --vault notes repair --rule tasks --threshold declared --limit 20 --dry-run
 norn --vault notes repair --kind link/broken --threshold suggested --dry-run
 ```
+
+To fix one thing at a time, select the
+[field or the link](#select-findings-about-one-field-or-link) it is about. Where
+notes lack both `owner` and `status`, this fills in `owner` and leaves `status`
+reported:
+
+```sh
+norn --vault notes repair --field owner --dry-run
+norn --vault notes repair --target 'old plan' --dry-run
+```
+
+Only the selected findings are planned. Their fixes can still reach further, and
+the report says so:
+
+- A fix for a broken link changes every link to that address in the note,
+  whatever heading each one names. When `--target 'old plan#Goals'` also changes
+  a plain `[[old plan]]`, the fix carries a note with the number of other links.
+  A fix for a missing heading changes only the links that name that heading.
+- A field fix that would make another field required is skipped, and the skipped
+  finding names that field.
 
 The default threshold, `derived`, includes fixes declared in the schema
 and fixes with a unique answer. Use `declared` for schema fixes alone.

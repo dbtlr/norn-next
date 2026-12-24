@@ -116,6 +116,27 @@ impl Snapshot {
         Ok(known)
     }
 
+    /// Hold every one of `fields` to the field universe, or refuse the first
+    /// outside it with the known fields near it
+    /// ([`PageRefusal::UnknownField`]).
+    pub(crate) fn known_fields(
+        &self,
+        fields: &[String],
+        declared: &ContentModel,
+        lookups: &mut Lookups,
+    ) -> Result<(), PageRefusal> {
+        for field in fields {
+            if !self.is_known(field, declared, lookups)? {
+                let universe = self.field_universe(declared, lookups)?;
+                return Err(PageRefusal::UnknownField {
+                    field: field.clone(),
+                    did_you_mean: suggest::did_you_mean(field, universe.iter().map(String::as_str)),
+                });
+            }
+        }
+        Ok(())
+    }
+
     /// The field universe: every key the schema names, in a declaration or a
     /// rule, and every key a document carries.
     fn field_universe(

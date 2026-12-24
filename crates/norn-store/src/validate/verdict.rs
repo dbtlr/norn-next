@@ -24,6 +24,8 @@ impl VerdictKey {
             &params.vault,
             &params.predicates,
             &params.kinds,
+            &params.fields,
+            &params.targets,
             params.severity,
             &params.rule,
         ))

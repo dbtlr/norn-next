@@ -54,7 +54,8 @@
 //! `UNION ALL` and ordered together ([`ValidateStatement::MergedPage`]). Each
 //! arm already hands its findings back in that order, so SQLite merges the
 //! arms' orders instead of sorting them, and a bounded read costs the rows it
-//! hands back. Where a document part drives the batch, the read is one arm
+//! hands back, or the findings it passes where the selection names a field or a
+//! link, which leaves no part to drive from its source. Where a document part drives the batch, the read is one arm
 //! instead, each document seeking every kind read at its path. A part keeping
 //! its documents in the answer's path order drives it from the part's source
 //! at the batch's place, so a continuation costs its batch however many
@@ -83,6 +84,18 @@
 //! the pinned declaration does not declare is refused by name**
 //! ([`PageRefusal::UnknownRule`]), never answered with an empty page, which
 //! would say the rule holds everywhere.
+//!
+//! # A field or a written link selects the findings about it
+//!
+//! `fields` keeps the `field/` findings about any field it names, and
+//! `targets` the findings about a link written to any address it names: every
+//! `link/` finding, and a `field/wrong-target-type` by the link it holds. Each
+//! judges the finding, where a document part judges the document it stands at,
+//! so a document missing two fields has one finding under each. The `subject`
+//! module describes the test. **A field outside the field universe is refused**
+//! ([`PageRefusal::UnknownField`]), as a rule is: a misspelled one answered
+//! with an empty page would say the field is clean. A selection naming kinds
+//! that can be about no field or link it names reads nothing.
 //!
 //! # A page carries each rule set its findings cite once
 //!
@@ -115,14 +128,15 @@
 //! A summary answers how many findings the request admits, one tally per kind
 //! and severity, in that order, from one aggregate statement over the index
 //! that holds the findings in that order and covers every column a tally
-//! reads, so it reads no finding row. Its cells are each one seek of that
-//! index, grouped in the index's order; where a document part that keeps what
+//! reads, so it reads no finding row unless the request selects by what a
+//! finding is about. Its cells are each one seek of that index, grouped in the index's order; where a document part that keeps what
 //! it seeks drives it, the documents matched each take one seek per cell, and
 //! the groups are sorted. It answers every tally at once, so it takes no page
 //! bound and continues no cursor.
 
 mod batch;
 mod statement;
+mod subject;
 mod verdict;
 
 use norn_db::EmittedPlan;
@@ -146,6 +160,7 @@ pub use batch::{RepairBatch, RepairSelection};
 pub(crate) use statement::compose_rule_sets;
 use statement::{Findings, compose_findings};
 pub use statement::{VALIDATE_STATEMENTS, ValidateStatement};
+use subject::Subject;
 use verdict::VerdictKey;
 pub(crate) use verdict::Verdicts;
 
@@ -295,10 +310,34 @@ struct Narrowing {
     rule: Option<String>,
     kinds: Vec<&'static str>,
     severities: Option<Vec<&'static str>>,
+    /// What the findings are about, and `None` for every finding.
+    subject: Option<Subject>,
     conjunction: Conjunction,
 }
 
 impl Narrowing {
+    /// Which way a page's drive reads the answer's path order, for a part that
+    /// keeps its documents in that order to drive from its source
+    /// ([`Snapshot::drive_page`]); `None` leaves no part to.
+    ///
+    /// Such a source seeks every kind at each document it hands back, and
+    /// stops once the page fills. Findings about one subject may be few among
+    /// many, so a page of them could read the whole source once per kind. It
+    /// walks the findings instead, testing each one's subject before its
+    /// document, and a part keeping few documents still drives it from what it
+    /// matched. So beside any document part a page costs little more than one
+    /// with none.
+    fn source_order(&self) -> Option<bool> {
+        self.subject.is_none().then_some(false)
+    }
+
+    /// Whether the request is known to select no finding before one is read:
+    /// its conjunction matches no document, or no kind it names can be about
+    /// what it selects.
+    fn selects_nothing(&self) -> bool {
+        self.conjunction.matches_nothing || self.kinds.is_empty()
+    }
+
     /// The parts that judge the document row at a finding's path, which are
     /// the parts a page's driver is chosen among: every part but a path
     /// part, which judges the finding's own path.
@@ -325,6 +364,8 @@ impl Narrowing {
 struct Selected<'a> {
     predicates: &'a [Predicate],
     kinds: &'a [FindingSelector],
+    fields: &'a [String],
+    targets: &'a [String],
     severity: Option<Severity>,
     rule: Option<&'a str>,
 }
@@ -348,7 +389,9 @@ impl Snapshot {
     /// And refused as a cursor that names no position among a validate's
     /// findings ([`PageRefusal::CursorNotTaken`]), as any cursor on a
     /// summary, which is not paged ([`PageRefusal::SummaryNotPaged`]), and as
-    /// a rule `declared` does not declare ([`PageRefusal::UnknownRule`]).
+    /// a rule `declared` does not declare ([`PageRefusal::UnknownRule`]), a
+    /// field nothing in the vault names ([`PageRefusal::UnknownField`]) and a
+    /// target that names no link ([`PageRefusal::UnreadableTarget`]).
     pub fn validate(
         &self,
         params: &ValidateParams,
@@ -404,6 +447,8 @@ impl Snapshot {
             &Selected {
                 predicates: &params.predicates,
                 kinds: &params.kinds,
+                fields: &params.fields,
+                targets: &params.targets,
                 severity: params.severity,
                 rule: params.rule.as_deref(),
             },
@@ -469,10 +514,12 @@ impl Snapshot {
     }
 
     /// The selection compiled: refused where `declared` is not the schema the
-    /// snapshot pins or declares no rule `selected` names, and otherwise
-    /// the conjunction, the kinds and the severities it narrows the findings
-    /// by. A validate and a repair batch compile their selections here, so the
-    /// two refuse and narrow alike.
+    /// snapshot pins or declares no rule `selected` names, where a field it
+    /// names is outside the field universe or a target names no link, and
+    /// otherwise the conjunction, the kinds, the severities and the subject it
+    /// narrows the findings by. The kinds are those that can be about the
+    /// subject. A validate and a repair batch compile their selections here,
+    /// so the two refuse and narrow alike.
     fn narrow(
         &self,
         selected: &Selected<'_>,
@@ -487,6 +534,23 @@ impl Snapshot {
                 rule: rule.to_string(),
             });
         }
+        self.known_fields(selected.fields, declared, lookups)?;
+        let links = selected
+            .targets
+            .iter()
+            .map(|target| {
+                declared
+                    .link_target(target)
+                    .ok_or_else(|| PageRefusal::UnreadableTarget {
+                        target: target.clone(),
+                    })
+            })
+            .collect::<Result<Vec<String>, PageRefusal>>()?;
+        let subject = Subject::of(selected.fields, &links);
+        let mut kinds = kinds_read(selected.kinds);
+        if let Some(subject) = &subject {
+            kinds.retain(|kind| subject.reaches(kind));
+        }
         let conjunction = self.compile_conjunction(
             selected.predicates,
             ResolvesPart::NotApplicable,
@@ -496,7 +560,7 @@ impl Snapshot {
         Ok(Narrowing {
             fingerprint: self.fingerprint(lookups)?.unwrap_or_default(),
             rule: selected.rule.map(str::to_string),
-            kinds: kinds_read(selected.kinds),
+            kinds,
             severities: selected
                 .severity
                 .map(|floor| {
@@ -507,6 +571,7 @@ impl Snapshot {
                         .collect()
                 })
                 .filter(|admitted: &Vec<&'static str>| admitted.len() < Severity::ALL.len()),
+            subject,
             conjunction,
         })
     }
@@ -521,7 +586,7 @@ impl Snapshot {
         lookups: &mut Lookups,
         work: &mut ValidateWork,
     ) -> Result<(Vec<FindingBase>, Option<FindingBase>), StoreError> {
-        let sections: Vec<KindSection> = if narrowing.conjunction.matches_nothing {
+        let sections: Vec<KindSection> = if narrowing.selects_nothing() {
             Vec::new()
         } else {
             sections(&narrowing.kinds, at)
@@ -534,7 +599,7 @@ impl Snapshot {
         let driven = self.drive_page(
             &pages,
             &narrowing.document_parts(),
-            Some(false),
+            narrowing.source_order(),
             limit + 1,
             sections,
             limit + 1,
@@ -559,14 +624,15 @@ impl Snapshot {
         lookups: &mut Lookups,
         work: &mut ValidateWork,
     ) -> Result<bool, StoreError> {
-        if narrowing.conjunction.matches_nothing {
+        if narrowing.selects_nothing() {
             return Ok(false);
         }
         let retained = self
             .validation_verdicts()
-            // A glob without a literal prefix can exclude every error in the
-            // vault. Repeating that walk for every page makes a drain quadratic.
-            .filter(|_| !narrowing.conjunction.filters.is_empty())
+            // A glob without a literal prefix, or what a finding is about, can
+            // exclude every error in the vault. Repeating that walk for every
+            // page makes a drain quadratic.
+            .filter(|_| !narrowing.conjunction.filters.is_empty() || narrowing.subject.is_some())
             .map(|verdicts| {
                 (
                     verdicts,
@@ -585,6 +651,7 @@ impl Snapshot {
             rule: narrowing.rule.as_deref(),
             kinds: &narrowing.kinds,
             severities: Some(&error),
+            subject: narrowing.subject.as_ref(),
             after: None,
             filters: &narrowing.conjunction.filters,
             driver: None,
@@ -621,7 +688,7 @@ impl Snapshot {
         lookups: &mut Lookups,
         work: &mut ValidateWork,
     ) -> Result<Vec<KindTally>, StoreError> {
-        if narrowing.conjunction.matches_nothing {
+        if narrowing.selects_nothing() {
             return Ok(Vec::new());
         }
         let statement = match narrowing.rule {
@@ -634,6 +701,7 @@ impl Snapshot {
             rule: narrowing.rule.as_deref(),
             kinds: &narrowing.kinds,
             severities: narrowing.severities.as_deref(),
+            subject: narrowing.subject.as_ref(),
             after: None,
             filters: &narrowing.conjunction.filters,
             driver: None,
@@ -776,6 +844,7 @@ impl FindingPages<'_> {
             rule: self.narrowing.rule.as_deref(),
             kinds: std::slice::from_ref(&kind),
             severities: self.narrowing.severities.as_deref(),
+            subject: None,
             after: section
                 .1
                 .as_ref()
@@ -825,6 +894,7 @@ impl Paged for FindingPages<'_> {
             rule: self.narrowing.rule.as_deref(),
             kinds,
             severities: self.narrowing.severities.as_deref(),
+            subject: self.narrowing.subject.as_ref(),
             after: section
                 .1
                 .as_ref()

@@ -1241,6 +1241,7 @@ mod schema {
                     "vault/ambiguous-target",
                     "vault/unknown-target",
                     "vault/unknown-rule",
+                    "vault/unknown-field",
                     "vault/reload-busy",
                     "vault/reload-failed",
                     "vault/cursor-order-changed",
@@ -1253,6 +1254,7 @@ mod schema {
                     "request/out-of-bound",
                     "request/part-not-taken",
                     "request/cursor-not-taken",
+                    "request/unreadable-target",
                     "request/plan-invalid",
                     "request/unsatisfied",
                     "engine/not-enabled",
@@ -1314,6 +1316,7 @@ mod schema {
                     "vault/ambiguous-target",
                     "vault/unknown-target",
                     "vault/unknown-rule",
+                    "vault/unknown-field",
                     "vault/reload-busy",
                     "vault/reload-failed",
                     "vault/cursor-order-changed",
@@ -1326,6 +1329,7 @@ mod schema {
                     "request/out-of-bound",
                     "request/part-not-taken",
                     "request/cursor-not-taken",
+                    "request/unreadable-target",
                     "request/plan-invalid",
                     "request/unsatisfied",
                     "engine/not-enabled",
@@ -2503,6 +2507,8 @@ mod schema {
                         "mode",
                         "predicates",
                         "kinds",
+                        "fields",
+                        "targets",
                         "severity",
                         "rule",
                         "limit",
@@ -3194,6 +3200,7 @@ mod round_trip {
             ReasonCode::VaultAmbiguousTarget,
             ReasonCode::VaultUnknownTarget,
             ReasonCode::VaultUnknownRule,
+            ReasonCode::VaultUnknownField,
             ReasonCode::VaultReloadBusy,
             ReasonCode::VaultReloadFailed,
             ReasonCode::VaultCursorOrderChanged,
@@ -3206,6 +3213,7 @@ mod round_trip {
             ReasonCode::RequestOutOfBound,
             ReasonCode::RequestPartNotTaken,
             ReasonCode::RequestCursorNotTaken,
+            ReasonCode::RequestUnreadableTarget,
             ReasonCode::RequestPlanInvalid,
             ReasonCode::RequestUnsatisfied,
             ReasonCode::EngineNotEnabled,
@@ -3350,6 +3358,9 @@ mod round_trip {
             )),
             ErrorDetail::unreadable_bound("due", "not-a-date"),
             ErrorDetail::unknown_rule("tasks"),
+            ErrorDetail::unknown_field("stauts", vec!["status".to_string()]),
+            ErrorDetail::unknown_field("due", Vec::new()),
+            ErrorDetail::unreadable_target("[[gone"),
             ErrorDetail::out_of_bound(RequestBound::page_rows(5_000, 1_024)),
             ErrorDetail::out_of_bound(RequestBound::page_rows(0, 1_024)),
             ErrorDetail::out_of_bound(RequestBound::membership_values("status", 257, 256)),
@@ -12569,6 +12580,53 @@ mod round_trip {
                 let vault = VaultAddress::name(name("notes"));
                 round_trip(&ValidateParams::new(vault.clone()).with_kinds(kinds.clone()));
                 round_trip(&RepairParams::new(vault, ApplyMode::Preview).with_kinds(kinds));
+            }
+        }
+        // fields_and_targets_are_additive_lists_beside_kinds
+        {
+            // The bytes a request naming neither had before either existed,
+            // written out rather than built.
+            let validate = r#"{"vault":{"by":"name","name":"notes"},"predicates":[],"kinds":[],"severity":null,"rule":null,"summary":false,"limit":null,"after":null}"#;
+            let repair = r#"{"vault":{"by":"name","name":"notes"},"mode":"preview"}"#;
+            let vault = VaultAddress::name(name("notes"));
+            let bare = ValidateParams::new(vault.clone());
+            assert_eq!(wire(&bare), validate);
+            assert_eq!(
+                serde_json::from_str::<ValidateParams>(validate).unwrap(),
+                bare
+            );
+            let mending = RepairParams::new(vault, ApplyMode::Preview);
+            assert_eq!(wire(&mending), repair);
+            assert_eq!(
+                serde_json::from_str::<RepairParams>(repair).unwrap(),
+                mending
+            );
+
+            let about = bare
+                .with_fields(["owner", "status"])
+                .with_targets(["gone#Part"]);
+            assert_eq!(
+                wire(&about),
+                validate.replace(
+                    r#""kinds":[],"#,
+                    r#""kinds":[],"fields":["owner","status"],"targets":["gone#Part"],"#
+                )
+            );
+            round_trip(&about);
+            let mending = mending.with_fields(["owner"]).with_targets(["gone"]);
+            assert_eq!(
+                wire(&mending),
+                repair.replace(
+                    r#""preview""#,
+                    r#""preview","fields":["owner"],"targets":["gone"]"#
+                )
+            );
+            round_trip(&mending);
+            let schema = serde_json::to_value(schemars::schema_for!(ValidateParams)).unwrap();
+            for optional in ["fields", "targets"] {
+                assert!(schema["properties"][optional].is_object(), "{optional}");
+                let required = schema["required"].as_array().unwrap();
+                assert!(!required.contains(&optional.into()), "{optional}");
             }
         }
         // a_family_covers_every_kind_under_its_prefix

@@ -40,6 +40,7 @@ use norn_wire::{
 use sha2::{Digest, Sha256};
 
 mod batch;
+mod subject;
 mod verdict;
 
 // ---- fixtures ----
@@ -54,6 +55,19 @@ fn declared() -> ContentModel {
         .declare_rule(SchemaRule::new("open", Severity::Warning))
         .declare_rule(SchemaRule::new("idle", Severity::Warning))
         .declare_rule(SchemaRule::new("bulk", Severity::Warning))
+        .reading_link_targets(link_target)
+}
+
+/// The address `text` names, as the host reads one through the text layer:
+/// the text inside one whole wikilink, its alias dropped, or the text itself.
+fn link_target(text: &str) -> Option<String> {
+    if !["[[", "]]", "]("].iter().any(|mark| text.contains(mark)) {
+        return (!text.trim().is_empty()).then(|| text.to_string());
+    }
+    let [link] = norn_text::parse_wikilinks_in_text(text).try_into().ok()?;
+    let inner = text.strip_prefix("[[")?.strip_suffix("]]")?;
+    let address = inner.split('|').next()?;
+    (link.raw == text && !address.is_empty()).then(|| address.to_string())
 }
 
 /// A tag the vault's declared tag facet does not admit, on the document at

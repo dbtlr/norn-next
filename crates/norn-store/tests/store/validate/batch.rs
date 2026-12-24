@@ -34,11 +34,13 @@ fn repairing() -> RepairParams {
 }
 
 /// The repair that selects what `selection` validates: the same predicates,
-/// kinds, severity floor and rule.
+/// kinds, fields, targets, severity floor and rule.
 pub(super) fn selecting(selection: &ValidateParams) -> RepairParams {
     let mut params = repairing()
         .with_predicates(selection.predicates.clone())
-        .with_kinds(selection.kinds.clone());
+        .with_kinds(selection.kinds.clone())
+        .with_fields(selection.fields.clone())
+        .with_targets(selection.targets.clone());
     if let Some(floor) = selection.severity {
         params = params.with_severity(floor);
     }

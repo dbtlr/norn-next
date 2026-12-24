@@ -267,6 +267,8 @@ fn malformed_validate_selections_exit_two_before_any_dispatch() {
         vec!["validate", "--kind", "nope"],
         vec!["validate", "--severity", "fatal"],
         vec!["validate", "--rule", ""],
+        vec!["validate", "--field", ""],
+        vec!["validate", "--target", ""],
         vec!["validate", "--summary", "--limit", "2"],
         vec!["validate", "--summary", "--cursor", "abc"],
         vec!["validate", "--fields", "rows"],
@@ -1172,5 +1174,261 @@ fn a_wrong_target_type_answers_alike_on_every_surface() {
         "{}",
         text.stdout_text()
     );
+    assert_eq!(served.terminate().0.code(), Some(0));
+}
+
+/// **A field and a written link select the findings about them, alike on the
+/// CLI, MCP and the wire**: as rows, on one cursor, as a summary and as the
+/// repair they plan. `--missing owner` selects documents, `--field owner`
+/// findings, and `--eq` still compares a frontmatter field called `field` or
+/// `target`. An unknown field exits 21 with the field it may have meant, a text
+/// that is no link exits 2, and neither writes. A repair of one field writes
+/// that field alone, and a rebuilt index answers the same findings after it.
+#[test]
+fn findings_are_selected_by_field_and_link_target_alike_on_every_surface() {
+    const NOTE: &str = "---\ntype: task\n---\n[[gone#Part|Lost]] [[gone]] [[other]] [[Gone]]\n";
+    let (fixture, served, port, bearer) = host("cli-finding-subjects", "");
+    let root = fixture.sandbox.work_dir().join("notes");
+    std::fs::create_dir_all(root.join(".norn")).unwrap();
+    std::fs::write(
+        root.join(".norn/schema.yaml"),
+        "version: 1\nrules:\n  tasks:\n    severity: error\n    match: {frontmatter: {type: task}}\n    \
+         required:\n      owner: {default: sam}\n  states:\n    severity: warning\n    match: \
+         {frontmatter: {type: task}}\n    required:\n      status: {default: todo}\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("a.md"), NOTE).unwrap();
+    std::fs::write(
+        root.join("b.md"),
+        "---\ntype: page\nfield: x\ntarget: y\n---\n[[gone]]\n",
+    )
+    .unwrap();
+    assert_eq!(register(port, &bearer, "notes", &root).status, 200);
+    let settled = || {
+        support::eventually("every finding to stand on a Ready vault", || {
+            let answer = json_of(&call::<ValidateParams>(
+                port,
+                &bearer,
+                Verb::Validate,
+                &validating(json!([])),
+            ));
+            answer["reading"]["trust"]["state"] == "ready"
+                && answer["report"]["page"]["rows"]
+                    .as_array()
+                    .is_some_and(|rows| rows.len() >= 6)
+        });
+    };
+    settled();
+    let run = |args: &[&str], exit| {
+        let argv = [&["--vault", "notes", "--format", "json"], args].concat();
+        cli(&fixture, port, &argv, exit)
+    };
+    let named = |answer: &Value| -> Vec<Value> {
+        answer["report"]["page"]["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| json!([row["path"], row["target"]]))
+            .collect()
+    };
+    let missing = json!([{"op":"missing","key":"owner"}]);
+    // The flags, the fields, targets and predicates they send, the findings
+    // answered in order, and the exit of the verdict.
+    type Case<'a> = (&'a [&'a str], Value, Value, Value, Vec<Value>, i32);
+    let cases: Vec<Case<'_>> = vec![
+        (
+            &["--field", "owner"],
+            json!(["owner"]),
+            json!([]),
+            json!([]),
+            vec![json!(["a.md", "owner"])],
+            4,
+        ),
+        // The verdict is of the field asked about, on one host.
+        (
+            &["--field", "status"],
+            json!(["status"]),
+            json!([]),
+            json!([]),
+            vec![json!(["a.md", "status"])],
+            0,
+        ),
+        (
+            &["--field", "status", "--field", "owner"],
+            json!(["status", "owner"]),
+            json!([]),
+            json!([]),
+            vec![json!(["a.md", "owner"]), json!(["a.md", "status"])],
+            4,
+        ),
+        (
+            &["--target", "gone"],
+            json!([]),
+            json!(["gone"]),
+            json!([]),
+            vec![
+                json!(["a.md", "gone#Part"]),
+                json!(["a.md", "gone"]),
+                json!(["b.md", "gone"]),
+            ],
+            0,
+        ),
+        (
+            &["--target", "[[gone#Part|Any]]", "--target", "other"],
+            json!([]),
+            json!(["[[gone#Part|Any]]", "other"]),
+            json!([]),
+            vec![json!(["a.md", "gone#Part"]), json!(["a.md", "other"])],
+            0,
+        ),
+        (
+            &["--missing", "owner", "--target", "gone"],
+            json!([]),
+            json!(["gone"]),
+            missing.clone(),
+            vec![
+                json!(["a.md", "gone#Part"]),
+                json!(["a.md", "gone"]),
+                json!(["b.md", "gone"]),
+            ],
+            0,
+        ),
+        // Every finding of the documents with no owner.
+        (
+            &["--missing", "owner"],
+            json!([]),
+            json!([]),
+            missing,
+            vec![
+                json!(["a.md", "owner"]),
+                json!(["a.md", "status"]),
+                json!(["a.md", "gone#Part"]),
+                json!(["a.md", "gone"]),
+                json!(["a.md", "other"]),
+                json!(["a.md", "Gone"]),
+                json!(["b.md", "gone"]),
+            ],
+            4,
+        ),
+        // Frontmatter equality on fields of these names.
+        (
+            &["--eq", "field:x", "--eq", "target:y"],
+            json!([]),
+            json!([]),
+            json!([{"op":"eq","key":"field","value":"x"},{"op":"eq","key":"target","value":"y"}]),
+            vec![json!(["b.md", "gone"])],
+            0,
+        ),
+        (
+            &["--field", "owner", "--target", "gone"],
+            json!(["owner"]),
+            json!(["gone"]),
+            json!([]),
+            vec![],
+            0,
+        ),
+    ];
+    for (flags, fields, targets, predicates, expected, exit) in &cases {
+        let mut body = validating(predicates.clone());
+        body["fields"] = fields.clone();
+        body["targets"] = targets.clone();
+        let native = json_of(&call::<ValidateParams>(
+            port,
+            &bearer,
+            Verb::Validate,
+            &body,
+        ));
+        assert_eq!(&named(&native), expected, "{flags:?}");
+        let validate = [&["validate"], *flags].concat();
+        assert_eq!(json_out(&run(&validate, *exit)), native, "{flags:?}");
+        assert_eq!(mcp(port, &bearer, "validate", &body), native, "{flags:?}");
+
+        let (mut paged, mut cursor) = (Vec::new(), None::<String>);
+        loop {
+            let mut args = [&validate[..], &["--limit", "1"]].concat();
+            if let Some(cursor) = &cursor {
+                args.extend(["--cursor", cursor.as_str()]);
+            }
+            let page = json_out(&run(&args, *exit));
+            paged.extend(named(&page));
+            cursor = page["report"]["page"]["next"].as_str().map(str::to_owned);
+            if cursor.is_none() {
+                break;
+            }
+        }
+        assert_eq!(&paged, expected, "{flags:?} paged");
+
+        body["summary"] = json!(true);
+        let summary = json_out(&run(&[&validate[..], &["--summary"]].concat(), *exit));
+        let counted: u64 = summary["report"]["by_kind"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tally| tally["count"].as_u64().unwrap())
+            .sum();
+        assert_eq!(counted, expected.len() as u64, "{flags:?}");
+        assert_eq!(mcp(port, &bearer, "validate", &body), summary, "{flags:?}");
+
+        let preview = json_out(&run(&[&["repair"], *flags, &["--dry-run"]].concat(), 0));
+        let called = mcp(
+            port,
+            &bearer,
+            "repair_preview",
+            &json!({"vault":address("notes"),"predicates":predicates,"fields":fields,
+                "targets":targets}),
+        );
+        let plan = |answer: &Value| answer["report"]["plan"].clone();
+        assert_eq!(plan(&called), plan(&preview), "{flags:?}");
+        let source = &preview["report"]["plan"]["provenance"];
+        let cited: usize = source["citations"].as_array().map_or(0, |citations| {
+            citations
+                .iter()
+                .map(|citation| citation["findings"].as_array().unwrap().len())
+                .sum()
+        });
+        let skipped = source["skipped"].as_array().map_or(0, Vec::len);
+        assert_eq!(cited + skipped, expected.len(), "{flags:?}: {preview}");
+    }
+
+    // Elsewhere an undeclared `--field` is still an equality.
+    let found = json_out(&run(&["find", "--field", "x"], 0));
+    assert_eq!(found["report"]["page"]["rows"][0]["path"], "b.md");
+
+    for (flag, value, exit, says) in [
+        ("--field", "onwer", 21, "did you mean `owner`?"),
+        ("--target", "[[gone", 2, "names no link"),
+    ] {
+        for args in [
+            vec!["validate", flag, value],
+            vec!["validate", flag, value, "--summary"],
+            vec!["repair", flag, value, "--dry-run"],
+            vec!["repair", flag, value, "--yes"],
+        ] {
+            let argv = [&["--vault", "notes"], &args[..]].concat();
+            let refused = cli(&fixture, port, &argv, exit);
+            let said = refused.stderr_text();
+            assert!(said.contains(says), "{args:?}: {said}");
+        }
+    }
+    let answered = mcp(port, &bearer, "repair_preview", &{
+        json!({"vault":address("notes"),"fields":["onwer"]})
+    });
+    assert!(answered.get("report").is_none(), "{answered}");
+    assert!(answered.to_string().contains("owner"), "{answered}");
+    assert_eq!(std::fs::read_to_string(root.join("a.md")).unwrap(), NOTE);
+
+    run(&["repair", "--field", "owner", "--yes"], 0);
+    assert_eq!(
+        std::fs::read_to_string(root.join("a.md")).unwrap(),
+        NOTE.replace("type: task\n", "type: task\nowner: sam\n")
+    );
+    let everything = |exit| named(&json_out(&run(&["validate"], exit)));
+    let left = everything(0);
+    assert_eq!(left.len(), 6, "{left:?}");
+    assert!(!left.contains(&json!(["a.md", "owner"])), "{left:?}");
+    assert!(left.contains(&json!(["a.md", "status"])), "{left:?}");
+    run(&["vault", "rebuild"], 0);
+    settled();
+    assert_eq!(everything(0), left);
     assert_eq!(served.terminate().0.code(), Some(0));
 }

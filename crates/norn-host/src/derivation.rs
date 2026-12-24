@@ -43,7 +43,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use norn_config::schema::typed::{
-    link_key, requested_link_end, requested_link_key, requested_link_start, requested_link_text,
+    link_key, requested_link_address, requested_link_end, requested_link_key, requested_link_start,
+    requested_link_text,
 };
 use norn_config::schema::{
     Breach, FieldType, FindingIdentity, ForbiddenFix, Judgment, Offset, Rule, RuleFinding,
@@ -1567,7 +1568,9 @@ impl Declared {
     pub(crate) fn unpinned() -> Self {
         Declared {
             schema: VaultSchema::default(),
-            content_model: Arc::new(ContentModel::none()),
+            content_model: Arc::new(
+                ContentModel::none().reading_link_targets(requested_link_address),
+            ),
         }
     }
 
@@ -1607,7 +1610,7 @@ impl Declared {
 /// order has nothing to place it by.
 fn content_model(schema: &VaultSchema, fingerprint: String) -> ContentModel {
     let declared = schema.fields().fold(
-        ContentModel::under(fingerprint),
+        ContentModel::under(fingerprint).reading_link_targets(requested_link_address),
         |declared, (key, field)| {
             declared.declare_field(
                 key,

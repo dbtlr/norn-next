@@ -2482,6 +2482,7 @@ mod tests {
             1,
             Ok(super::super::broken_links::Answer {
                 link: LinkKey::new(rows[0].path.clone(), LinkFamily::Wikilink, "old"),
+                field: None,
                 before: destination.clone(),
                 to: destination,
                 evidence: super::super::broken_links::Evidence::Moved(
@@ -2543,6 +2544,7 @@ mod tests {
             1,
             Ok(super::super::broken_links::Answer {
                 link: LinkKey::new(rows[0].path.clone(), LinkFamily::Wikilink, "old"),
+                field: None,
                 before: destination.clone(),
                 to: destination,
                 evidence: super::super::broken_links::Evidence::Similar {

@@ -212,9 +212,9 @@
 //! for documents it keeps, so the page walks on — or a part keeping many
 //! documents of which few hold the rows the page selects, which stand among
 //! many at documents the part rejects: a validate's findings of one kind,
-//! severity or rule, or a field sort's section of documents carrying its
-//! key, where the count is of documents and not of those rows, so the page
-//! walks on past the ceiling. Such a page pays its rounds to the ceiling
+//! severity or rule, or about one field or link target, or a field sort's
+//! section of documents carrying its key, where the count is of documents and
+//! not of those rows, so the page walks on past the ceiling. Such a page pays its rounds to the ceiling
 //! first — windows counted in its own rows, and counts — which, as each
 //! round but the last walks its whole window, come to a few times the rows
 //! the page passes; then each row past the ceiling's rounds is walked once
@@ -524,7 +524,8 @@ impl Snapshot {
     ///
     /// A part that keeps its documents in the page's order — `descending`
     /// names which way the page reads the answer's path order, and is `None`
-    /// for a page in any other order — drives it from its source, choosing the
+    /// for a page in any other order and for one selecting findings by field or
+    /// link target — drives it from its source, choosing the
     /// most selective such part (with ties broken by request order), unless a
     /// part in another order keeps few and fewer documents
     /// ([`Snapshot::driver_beside`]). Where none

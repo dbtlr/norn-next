@@ -710,6 +710,11 @@ pub(crate) fn page_refusal(refusal: PageRefusal) -> PageRefused {
         }
         PageRefusal::UnknownTarget { target } => ErrorDetail::unknown_target(target),
         PageRefusal::UnknownRule { rule } => ErrorDetail::unknown_rule(rule),
+        PageRefusal::UnknownField {
+            field,
+            did_you_mean,
+        } => ErrorDetail::unknown_field(field, did_you_mean),
+        PageRefusal::UnreadableTarget { target } => ErrorDetail::unreadable_target(target),
         PageRefusal::PartNotTaken { part, answer } => {
             ErrorDetail::part_not_taken(part, Some(answer))
         }
@@ -1856,6 +1861,8 @@ mod page_refusal_tests {
         AmbiguousTarget,
         UnknownTarget,
         UnknownRule,
+        UnknownField,
+        UnreadableTarget,
         PartNotTaken,
         CountCursorExpired,
         CountResultBusy,
@@ -1886,7 +1893,9 @@ mod page_refusal_tests {
                 Shape::UnknownPart => Some(Shape::AmbiguousTarget),
                 Shape::AmbiguousTarget => Some(Shape::UnknownTarget),
                 Shape::UnknownTarget => Some(Shape::UnknownRule),
-                Shape::UnknownRule => Some(Shape::PartNotTaken),
+                Shape::UnknownRule => Some(Shape::UnknownField),
+                Shape::UnknownField => Some(Shape::UnreadableTarget),
+                Shape::UnreadableTarget => Some(Shape::PartNotTaken),
                 Shape::PartNotTaken => Some(Shape::CountCursorExpired),
                 Shape::CountCursorExpired => Some(Shape::CountResultBusy),
                 Shape::CountResultBusy => Some(Shape::CountResultCapacity),
@@ -1934,6 +1943,8 @@ mod page_refusal_tests {
             PageRefusal::AmbiguousTarget(_) => Shape::AmbiguousTarget,
             PageRefusal::UnknownTarget { .. } => Shape::UnknownTarget,
             PageRefusal::UnknownRule { .. } => Shape::UnknownRule,
+            PageRefusal::UnknownField { .. } => Shape::UnknownField,
+            PageRefusal::UnreadableTarget { .. } => Shape::UnreadableTarget,
             PageRefusal::PartNotTaken { .. } => Shape::PartNotTaken,
             PageRefusal::Store(StoreError::Damaged { .. }) => Shape::StoreDamaged,
             PageRefusal::Store(
@@ -2121,6 +2132,21 @@ mod page_refusal_tests {
                 },
                 ReasonCode::VaultUnknownRule,
                 ErrorDetail::unknown_rule("chores"),
+            ),
+            (
+                PageRefusal::UnknownField {
+                    field: "stauts".to_string(),
+                    did_you_mean: vec!["status".to_string()],
+                },
+                ReasonCode::VaultUnknownField,
+                ErrorDetail::unknown_field("stauts", vec!["status".to_string()]),
+            ),
+            (
+                PageRefusal::UnreadableTarget {
+                    target: "[[gone".to_string(),
+                },
+                ReasonCode::RequestUnreadableTarget,
+                ErrorDetail::unreadable_target("[[gone"),
             ),
             (
                 PageRefusal::PartNotTaken {

@@ -569,9 +569,10 @@
 //! `engine/…` is a fact about the vault's engine: a rung not enabled, an
 //! engine that does not stand, an answer that failed.
 //! `request/…` is a fact about the request's own shape, judged apart from
-//! any vault: a count it named outside the bound that count holds to, a part
-//! it carries that the answer it asks for does not take, or a cursor that
-//! names no position among the rows the request pages.
+//! any vault, such as a count it named outside the bound that count holds to, a
+//! part it carries that the answer it asks for does not take, a cursor that
+//! names no position among the rows the request pages, or a link target that
+//! names no link.
 //! `serve/…` is a fact about the server's own handling of the request: a body
 //! it could not read as the route's shape or that is over its bound, a bearer
 //! it did not accept, a hello it refused, a token file it cannot read, which

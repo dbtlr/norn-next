@@ -66,6 +66,8 @@ use norn_wire::{
 pub(super) struct Answer {
     /// The finding's link, held where its document stood before any route.
     pub(super) link: LinkKey,
+    /// The top-level field holding the link, and `None` for a body link.
+    pub(super) field: Option<String>,
     /// The destination's before-state path, where a moved hash is observed.
     pub(super) before: DocumentPath,
     /// The destination, mapped to where the settled routes land it.
@@ -156,6 +158,7 @@ fn read_moves<R: Reading>(
             row.id,
             Ok(Answer {
                 link,
+                field: found.field.clone(),
                 before: to.clone(),
                 to: to.clone(),
                 evidence: Evidence::Moved(
@@ -233,6 +236,7 @@ pub(super) fn read<R: Reading>(
                     crate::planner::links::wire_family(found.family),
                     &found.address,
                 ),
+                field: found.field.clone(),
                 before: target.path.clone(),
                 to: target.path.clone(),
                 evidence: Evidence::VaultScheme,
@@ -319,6 +323,7 @@ pub(super) fn read<R: Reading>(
                             .expect("a candidate document path");
                         Ok(Answer {
                             link,
+                            field: found.field.clone(),
                             before: to.clone(),
                             to,
                             evidence: Evidence::Similar { note },

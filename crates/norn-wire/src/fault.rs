@@ -105,6 +105,7 @@ impl ErrorDetail {
             | ErrorDetail::OutOfBound { .. }
             | ErrorDetail::PartNotTaken { .. }
             | ErrorDetail::CursorNotTaken { .. }
+            | ErrorDetail::UnreadableTarget { .. }
             | ErrorDetail::PlanInvalid { .. }
             | ErrorDetail::Unsatisfied { .. }
             | ErrorDetail::UnreadableBound { .. } => FaultClass::Request,
@@ -115,6 +116,7 @@ impl ErrorDetail {
             | ErrorDetail::UnknownVault { .. }
             | ErrorDetail::UnknownTarget { .. }
             | ErrorDetail::UnknownRule { .. }
+            | ErrorDetail::UnknownField { .. }
             | ErrorDetail::TokenUnknownLabel { .. } => FaultClass::Missing,
             ErrorDetail::AmbiguousRoot { .. }
             | ErrorDetail::AmbiguousTarget { .. }
@@ -261,6 +263,7 @@ mod tests {
             | ReasonCode::RequestOutOfBound
             | ReasonCode::RequestPartNotTaken
             | ReasonCode::RequestCursorNotTaken
+            | ReasonCode::RequestUnreadableTarget
             | ReasonCode::RequestPlanInvalid
             | ReasonCode::RequestUnsatisfied
             | ReasonCode::VaultUnreadableBound => Request,
@@ -269,6 +272,7 @@ mod tests {
             | ReasonCode::HostUnknownVault
             | ReasonCode::VaultUnknownTarget
             | ReasonCode::VaultUnknownRule
+            | ReasonCode::VaultUnknownField
             | ReasonCode::TokenUnknownLabel => Missing,
             ReasonCode::VaultAmbiguousRoot
             | ReasonCode::VaultAmbiguousTarget

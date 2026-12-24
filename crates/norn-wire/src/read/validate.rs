@@ -26,9 +26,16 @@
 //! answered with an empty page, because an empty page would say the rule
 //! holds everywhere.
 //!
+//! **A request may select findings by what they are about.** `fields` selects
+//! the `field/` findings about a frontmatter field, and `targets` the findings
+//! about a link written to a target, whether or not it names a document. Each
+//! judges the finding, as `kinds` and `rule` do, where a predicate judges the
+//! document: `missing` keeps every finding of a document without the field.
+//!
 //! **Both shapes carry the selection's error verdict.** `has_errors` answers
 //! whether an error-severity finding stands anywhere the request selects —
-//! every predicate, kind, severity floor and rule applied — independently of
+//! every predicate, kind, field, target, severity floor and rule applied —
+//! independently of
 //! the page's bound and cursor: every page of one selection and its summary
 //! answer the same verdict, read on the snapshot the report was answered
 //! from, so an error on an earlier or a later page is reported on this one.
@@ -278,6 +285,25 @@ pub struct ValidateParams {
     /// The kinds to report, each a kind, the shorthand or a family. A finding
     /// several entries select is reported once. Empty reports every kind.
     pub kinds: Vec<FindingSelector>,
+    /// The frontmatter fields whose findings to report, by exact name: a finding
+    /// of a `field/` kind about any of them. A finding about a link or a tag
+    /// a field holds is about that link or tag, and is not selected. Empty
+    /// reports findings whatever they are about. A field that is not in the
+    /// schema and that no document carries is refused.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<String>,
+    /// The written link targets whose findings to report: a finding of a `link/`
+    /// kind, or of `field/wrong-target-type`, about a link written to any of
+    /// them. Text without `#` matches the link with any heading or block, and
+    /// text with one matches that whole address. A whole `[[link]]` is
+    /// read without its brackets and alias, and other text is compared to the
+    /// byte with the address a finding shows: a Markdown link's path keeps its
+    /// percent-encoding, its heading or block is percent-decoded, and backslash
+    /// escapes and entities are resolved in both. Empty reports findings
+    /// whatever they are about. Other text holding a link's own syntax, such as
+    /// `[[gone` or `a](b`, names no link and is refused.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub targets: Vec<String>,
     /// The severity to report at or above. `null` reports every severity.
     pub severity: Option<Severity>,
     /// The one schema rule whose findings to report: those citing it. `null`
@@ -303,6 +329,8 @@ impl ValidateParams {
             vault,
             predicates: Vec::new(),
             kinds: Vec::new(),
+            fields: Vec::new(),
+            targets: Vec::new(),
             severity: None,
             rule: None,
             summary: false,
@@ -325,6 +353,22 @@ impl ValidateParams {
         kinds: impl IntoIterator<Item = impl Into<FindingSelector>>,
     ) -> Self {
         self.kinds = kinds.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// The request reporting the findings about any of the frontmatter
+    /// fields `fields` alone.
+    #[must_use]
+    pub fn with_fields(mut self, fields: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.fields = fields.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// The request reporting the findings about a link written to any of
+    /// `targets` alone.
+    #[must_use]
+    pub fn with_targets(mut self, targets: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.targets = targets.into_iter().map(Into::into).collect();
         self
     }
 
