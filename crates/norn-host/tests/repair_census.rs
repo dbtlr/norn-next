@@ -21,7 +21,7 @@
 //!   that ran is in the record too.
 //! - **every drive the batch read settles on** (`Snapshot::drive_page`): a
 //!   part keeping its documents in path order drives the batch from its
-//!   source; excluding parts alone walk it, asking nothing; and a part keeping
+//!   source, unless the selection names a severity; excluding parts alone walk it, asking nothing; and a part keeping
 //!   its documents in no path order — a range, a full-text match, a links-to
 //!   part and the wider membership — drives it from what it matched at the
 //!   first count, walks two rounds of its budget and then drives it from what
@@ -1119,6 +1119,12 @@ fn repairs_over_every_arm(host: &attach::ServingHost, address: &VaultAddress) ->
                 );
                 continue;
             }
+            // A severity can be rare, so a part's source never drives beside
+            // one: the batch walks the severity's own findings.
+            let reach = match reach {
+                Reach::Ordered if selection.severity.is_some() => Reach::FilledInRound,
+                reach => reach,
+            };
             let (report, record) = repair(first);
             assert_eq!(
                 Reach::of(&record),

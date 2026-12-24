@@ -1158,7 +1158,7 @@ const OPTION_TESTS: &[(&str, &[&str])] = &[
     ("explain", &["search_matches_the_native_and_mcp_answers_and_explains_only_on_request"]),
     ("kind", &["the_filtered_verdict_decides_exits_zero_three_and_four_with_both_facts_kept"]),
     ("field", &["findings_are_selected_by_field_and_link_target_alike_on_every_surface"]),
-    ("severity", &["the_filtered_verdict_decides_exits_zero_three_and_four_with_both_facts_kept"]),
+    ("severity", &["the_filtered_verdict_decides_exits_zero_three_and_four_with_both_facts_kept", "a_severity_selects_itself_alone_on_every_surface"]),
     ("rule", &["the_filtered_verdict_decides_exits_zero_three_and_four_with_both_facts_kept"]),
     ("summary", &["the_filtered_verdict_decides_exits_zero_three_and_four_with_both_facts_kept", "a_summary_answers_every_number_alike_on_every_surface"]),
     ("dry-run", &["explicit_modes_ci_and_no_input_never_prompt_and_a_no_op_needs_no_approval", "every_dry_run_labels_its_forecast_and_an_applied_write_carries_none"]),

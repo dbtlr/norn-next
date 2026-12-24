@@ -505,7 +505,8 @@ pub(crate) struct Findings {
     /// note#My Part, not note#My%20Part. Repeat for several targets.
     #[option]
     pub(crate) target: Vec<String>,
-    /// Select findings at this severity or above (error or warning).
+    /// Select findings at exactly this severity, error or warning. Omit it for
+    /// both. warning leaves errors out, so check for them separately.
     #[option]
     pub(crate) severity: Option<String>,
     /// Select only findings citing this schema rule.

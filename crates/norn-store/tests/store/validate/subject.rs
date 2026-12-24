@@ -320,7 +320,7 @@ fn a_field_and_a_target_select_what_a_finding_is_about_by_every_read() {
 }
 
 /// **A finding filter narrows beside every other filter**: kinds, a family, a
-/// severity floor, a rule, and parts judging the finding's path and its
+/// severity, a rule, and parts judging the finding's path and its
 /// document. A document filter keeps its own meaning: `missing owner` keeps
 /// every finding of a document with no owner, and `owner` the findings about
 /// the owner of any document.
@@ -344,7 +344,7 @@ fn a_finding_filter_combines_with_every_other_filter() {
             |stood| stood.link == Some("gone"),
         ),
     ];
-    let narrowed: [(Narrow, Admits); 12] = [
+    let narrowed: [(Narrow, Admits); 13] = [
         (
             |params| params.with_kinds([FindingSelector::Family(FindingFamily::Field)]),
             |stood| stood.kind.as_str().starts_with("field/"),
@@ -358,6 +358,10 @@ fn a_finding_filter_combines_with_every_other_filter() {
         (
             |params| params.with_severity(Error),
             |stood| stood.severity == Error,
+        ),
+        (
+            |params| params.with_severity(Severity::Warning),
+            |stood| stood.severity == Severity::Warning,
         ),
         (
             |params| params.with_rule("open"),
@@ -642,4 +646,109 @@ fn a_broad_document_filter_adds_little_to_a_narrow_finding_filter() {
     // `a.md` and `notes/c.md` alone are open, whatever stands in `bulk/`.
     let few = || asked().with_predicates([Predicate::equal_to("status", "open")]);
     assert_eq!(steps(&small, &few()), steps(&large, &few()));
+}
+
+/// **A page of a rare severity costs what the findings at it do**, whatever a
+/// document filter beside it keeps. Few notes hold a finding at the severity
+/// asked for and every note one at the other, so a page the filter drove from
+/// its source would seek every kind at each note it keeps. Held for either
+/// severity, on a page and a repair batch, at two vault sizes, and with the
+/// answers the unfiltered selection gives.
+#[test]
+fn a_rare_severity_beside_a_broad_part_costs_what_it_does_alone() {
+    let vault = |label: &str, notes: usize, rare: Severity| {
+        let common = if rare == Error { Warning } else { Error };
+        let mut held = Validating::new(label);
+        let declared = declared();
+        let at = |note: usize| format!("bulk/{note:04}.md");
+        let documents: Vec<_> = (0..notes)
+            .map(|note| {
+                document(&at(note), &format!("hash-rare-{note}"), "a body\n").with_frontmatter(
+                    Some(map(vec![
+                        ("status", string("filed")),
+                        ("half", string(if note % 2 == 0 { "even" } else { "odd" })),
+                    ])),
+                    &declared,
+                )
+            })
+            .collect();
+        let mut request = held.store.begin_request();
+        write_documents(&mut request, &documents);
+        super::record_findings(
+            &mut request,
+            (0..notes).flat_map(|note| {
+                let filed = |severity| {
+                    judged(
+                        RequiredMissing,
+                        severity,
+                        &at(note),
+                        Some("owner"),
+                        &["bulk"],
+                        None,
+                    )
+                };
+                // The last three odd notes, so a source reads the vault first.
+                let few = note % 2 == 1 && note + 6 > notes;
+                [Some(filed(common)), few.then(|| filed(rare))]
+                    .into_iter()
+                    .flatten()
+                    .collect::<Vec<_>>()
+            }),
+        );
+        drop(request);
+        held
+    };
+    for rare in [Error, Warning] {
+        let (small, large) = (
+            vault(&format!("rare-{rare}-small"), 200, rare),
+            vault(&format!("rare-{rare}-large"), 800, rare),
+        );
+        // A small page, whose budget is far fewer notes than either vault holds.
+        let asked = || {
+            validating()
+                .with_severity(rare)
+                .with_limit(5)
+                .with_predicates([Predicate::path("bulk/**")])
+        };
+        let steps = |held: &Validating, params: &ValidateParams| {
+            let page = held.validate(params);
+            // A first batch also tallies the whole selection, which costs what
+            // the part matched. A continuation reads its findings alone.
+            let batches = selecting(params).with_limit(1);
+            let first = held.batch(&batches);
+            let continued = first.next.map_or(0, |after| {
+                held.batch(&batches.with_after(after)).work.vm_steps
+            });
+            [page.work.vm_steps, continued]
+        };
+        let alone = steps(&large, &asked());
+        for (part, kept) in [
+            (Predicate::equal_to("status", "filed"), 3),
+            (Predicate::has("status"), 3),
+            (Predicate::equal_to("half", "odd"), 3),
+            // Half the notes, and none of them holds the severity.
+            (Predicate::equal_to("half", "even"), 0),
+        ] {
+            let beside = asked().with_predicates([Predicate::path("bulk/**"), part.clone()]);
+            let rows = page_rows(&large.validate(&beside));
+            assert_eq!(rows.len(), kept, "{part:?} at {rare}");
+            assert!(rows.iter().all(|row| row.severity == rare), "{rows:?}");
+            let (at_small, at_large) = (steps(&small, &beside), steps(&large, &beside));
+            for ((at_small, at_large), alone) in at_small.into_iter().zip(at_large).zip(alone) {
+                assert!(
+                    at_large <= alone * 6 && at_large <= at_small * 2,
+                    "{part:?} at {rare}: {at_large} steps, {at_small} in a quarter of the \
+                     vault, {alone} without it"
+                );
+            }
+        }
+    }
+}
+
+/// The rows of a page.
+fn page_rows(answered: &norn_store::Validated) -> Vec<norn_wire::FindingRow> {
+    match &answered.answer {
+        Validation::Findings { rows, .. } => rows.clone(),
+        Validation::Summary { .. } => panic!("a page answers rows"),
+    }
 }

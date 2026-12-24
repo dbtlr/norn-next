@@ -524,8 +524,8 @@ impl Snapshot {
     ///
     /// A part that keeps its documents in the page's order — `descending`
     /// names which way the page reads the answer's path order, and is `None`
-    /// for a page in any other order and for one selecting findings by field or
-    /// link target — drives it from its source, choosing the
+    /// for a page in any other order and for one selecting findings by severity,
+    /// field or link target — drives it from its source, choosing the
     /// most selective such part (with ties broken by request order), unless a
     /// part in another order keeps few and fewer documents
     /// ([`Snapshot::driver_beside`]). Where none

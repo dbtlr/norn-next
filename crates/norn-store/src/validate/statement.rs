@@ -53,8 +53,8 @@ pub enum ValidateStatement {
     /// at `(fingerprint, kind, severity)` where the request admits one
     /// severity. A path part bounds the seek by its glob's folded range, and
     /// nothing sorts. Where the selection names what a finding is about, each
-    /// finding the seek reaches is tested for it, and no document part drives
-    /// the statement from its source. A document part that keeps what it seeks
+    /// finding the seek reaches is tested for it. Where it names that or a
+    /// severity, no document part drives the statement from its source. A document part that keeps what it seeks
     /// drives the statement instead, each of its documents reaching its findings by one
     /// seek at its path: one keeping its documents in the answer's path order
     /// from the page's place, so only one document's findings are ordered
@@ -215,8 +215,8 @@ pub(crate) struct Findings<'a> {
     /// The kinds read: the one kind of a page's section, every kind a summary
     /// tallies, and the kind of each arm a merged read merges.
     pub(crate) kinds: &'a [&'a str],
-    /// The severities admitted, as stored; `None` where every severity is.
-    pub(crate) severities: Option<&'a [&'a str]>,
+    /// The one severity admitted, as stored; `None` where every severity is.
+    pub(crate) severity: Option<&'a str>,
     /// What the findings read are about, tested at each finding's own row;
     /// `None` for every finding, and for a window, which counts the findings
     /// its walk passes.
@@ -579,7 +579,7 @@ fn compose_verdict(
 
 /// One arm of a statement: a `SELECT` of `kinds` — the one kind of a page's
 /// section and of each arm of a merge, and every kind a summary tallies —
-/// under the fingerprint, the rule, the severities and the place the
+/// under the fingerprint, the rule, the severity and the place the
 /// statement reads from, with its parameters numbered in `binder`.
 ///
 /// **A path part judges the finding's own path**, so it reaches a finding
@@ -608,7 +608,7 @@ fn compose_verdict(
 /// a finding standing where no document row does never satisfies. Where some
 /// such part keeps what it seeks, the matched documents drive the statement:
 /// `CROSS JOIN` keeps them the outer loop, and each one's findings are one
-/// seek at its path. **On a page that names no field or link, a part that keeps
+/// seek at its path. **On a page that names no severity, field or link, a part that keeps
 /// its documents in the answer's path order drives it from the page's place**
 /// ([`Filter::source`]):
 /// its documents are read from the lower bound on, inclusive, since the
@@ -697,8 +697,8 @@ fn compose_arm(
     // cell is a seek of its own and a path part's range bounds each; a page
     // names them where it narrows by one.
     let every_severity: Vec<&str> = Severity::ALL.iter().map(Severity::as_str).collect();
-    let severities = match (rows, findings.severities) {
-        (_, Some(severities)) => Some(severities),
+    let severities = match (rows, &findings.severity) {
+        (_, Some(severity)) => Some(std::slice::from_ref(severity)),
         (false, None) => Some(every_severity.as_slice()),
         (true, None) => None,
     };

@@ -33,10 +33,9 @@
 //! names the last finding's kind, path, ordinal and id, where the next page
 //! resumes.
 //! The kinds are those the request's selectors cover, each once however many
-//! cover it, or every kind where it names no selector; a severity
-//! floor admits the severities at it or above, and where that is one severity
-//! the section seeks the findings of that severity alone. [`ValidateStatement`]
-//! names what each statement reads.
+//! cover it, or every kind where it names no selector. A severity selects the
+//! findings at that severity and no other, so the section seeks those alone.
+//! [`ValidateStatement`] names what each statement reads.
 //!
 //! Each finding is answered as the row the finding row accessor reads, which
 //! is the one a find's findings column reads: its bounded candidate head, the
@@ -46,7 +45,7 @@
 //! # A repair batch is the findings merged into one path order
 //!
 //! A batch reads the same selection a page does — the same compilation, the
-//! same refusals, the same kinds, severity floor, rule and conjunction — but
+//! same refusals, the same kinds, severity, rule and conjunction — but
 //! in `(path COLLATE NOCASE, path, position, id)` order across every kind
 //! read, and it resumes strictly after a path rather than after a finding.
 //! **The merge is one statement**: a compound `SELECT` with one arm per kind,
@@ -55,8 +54,8 @@
 //! arm already hands its findings back in that order, so SQLite merges the
 //! arms' orders instead of sorting them, and a bounded read costs the rows it
 //! hands back, or the findings it passes where the selection names a field or a
-//! link, which leaves no part to drive from its source. Where a document part drives the batch, the read is one arm
-//! instead, each document seeking every kind read at its path. A part keeping
+//! link. Naming either, or a severity, leaves no part to drive from its source.
+//! Where a document part drives the batch, the read is one arm instead, each document seeking every kind read at its path. A part keeping
 //! its documents in the answer's path order drives it from the part's source
 //! at the batch's place, so a continuation costs its batch however many
 //! documents the part matched, unless a part in another order keeps fewer
@@ -309,7 +308,8 @@ struct Narrowing {
     /// The one rule whose findings are read, and `None` for every finding.
     rule: Option<String>,
     kinds: Vec<&'static str>,
-    severities: Option<Vec<&'static str>>,
+    /// The one severity read, as stored, and `None` for every severity.
+    severity: Option<&'static str>,
     /// What the findings are about, and `None` for every finding.
     subject: Option<Subject>,
     conjunction: Conjunction,
@@ -321,14 +321,14 @@ impl Narrowing {
     /// ([`Snapshot::drive_page`]); `None` leaves no part to.
     ///
     /// Such a source seeks every kind at each document it hands back, and
-    /// stops once the page fills. Findings about one subject may be few among
-    /// many, so a page of them could read the whole source once per kind. It
-    /// walks the findings instead, testing each one's subject before its
-    /// document, and a part keeping few documents still drives it from what it
-    /// matched. So beside any document part a page costs little more than one
-    /// with none.
+    /// stops once the page fills. Findings about one subject, or at one
+    /// severity, may be few among many, so a page of them could read the whole
+    /// source once per kind. It walks the findings instead, which a severity
+    /// seeks alone and a subject is tested on before the document, and a part
+    /// keeping few documents still drives it from what it matched. So beside
+    /// any document part a page costs little more than one with none.
     fn source_order(&self) -> Option<bool> {
-        self.subject.is_none().then_some(false)
+        (self.subject.is_none() && self.severity.is_none()).then_some(false)
     }
 
     /// Whether the request is known to select no finding before one is read:
@@ -516,7 +516,7 @@ impl Snapshot {
     /// The selection compiled: refused where `declared` is not the schema the
     /// snapshot pins or declares no rule `selected` names, where a field it
     /// names is outside the field universe or a target names no link, and
-    /// otherwise the conjunction, the kinds, the severities and the subject it
+    /// otherwise the conjunction, the kinds, the severity and the subject it
     /// narrows the findings by. The kinds are those that can be about the
     /// subject. A validate and a repair batch compile their selections here,
     /// so the two refuse and narrow alike.
@@ -561,16 +561,7 @@ impl Snapshot {
             fingerprint: self.fingerprint(lookups)?.unwrap_or_default(),
             rule: selected.rule.map(str::to_string),
             kinds,
-            severities: selected
-                .severity
-                .map(|floor| {
-                    Severity::ALL
-                        .into_iter()
-                        .filter(|severity| severity.is_at_least(floor))
-                        .map(|severity| severity.as_str())
-                        .collect()
-                })
-                .filter(|admitted: &Vec<&'static str>| admitted.len() < Severity::ALL.len()),
+            severity: selected.severity.map(|severity| severity.as_str()),
             subject,
             conjunction,
         })
@@ -615,7 +606,8 @@ impl Snapshot {
     /// Whether an error-severity finding stands anywhere `narrowing` admits:
     /// one existence statement ([`ValidateStatement::Verdict`]) unless this
     /// store already judged this selection at the same snapshot identity.
-    /// Every severity floor admits error. Only work run here is counted, and
+    /// A selection of warnings alone holds no error, so it runs no statement.
+    /// Only work run here is counted, and
     /// the boolean never adds a row to `rows_read`.
     fn errors_stand(
         &self,
@@ -624,7 +616,8 @@ impl Snapshot {
         lookups: &mut Lookups,
         work: &mut ValidateWork,
     ) -> Result<bool, StoreError> {
-        if narrowing.selects_nothing() {
+        let error = Severity::Error.as_str();
+        if narrowing.selects_nothing() || narrowing.severity.is_some_and(|only| only != error) {
             return Ok(false);
         }
         let retained = self
@@ -644,13 +637,12 @@ impl Snapshot {
         {
             return Ok(has_errors);
         }
-        let error = [Severity::Error.as_str()];
         let composed = compose_findings(&Findings {
             statement: ValidateStatement::Verdict,
             fingerprint: &narrowing.fingerprint,
             rule: narrowing.rule.as_deref(),
             kinds: &narrowing.kinds,
-            severities: Some(&error),
+            severity: Some(error),
             subject: narrowing.subject.as_ref(),
             after: None,
             filters: &narrowing.conjunction.filters,
@@ -700,7 +692,7 @@ impl Snapshot {
             fingerprint: &narrowing.fingerprint,
             rule: narrowing.rule.as_deref(),
             kinds: &narrowing.kinds,
-            severities: narrowing.severities.as_deref(),
+            severity: narrowing.severity,
             subject: narrowing.subject.as_ref(),
             after: None,
             filters: &narrowing.conjunction.filters,
@@ -843,7 +835,7 @@ impl FindingPages<'_> {
             fingerprint: &self.narrowing.fingerprint,
             rule: self.narrowing.rule.as_deref(),
             kinds: std::slice::from_ref(&kind),
-            severities: self.narrowing.severities.as_deref(),
+            severity: self.narrowing.severity,
             subject: None,
             after: section
                 .1
@@ -893,7 +885,7 @@ impl Paged for FindingPages<'_> {
             fingerprint: &self.narrowing.fingerprint,
             rule: self.narrowing.rule.as_deref(),
             kinds,
-            severities: self.narrowing.severities.as_deref(),
+            severity: self.narrowing.severity,
             subject: self.narrowing.subject.as_ref(),
             after: section
                 .1

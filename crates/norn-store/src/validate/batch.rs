@@ -87,7 +87,7 @@ pub struct RepairSelection<'a> {
     /// The written link targets whose findings are selected; empty selects
     /// whatever link a finding is about.
     pub targets: &'a [String],
-    /// The severity selected at or above; `None` selects every severity.
+    /// The one severity selected; `None` selects every severity.
     pub severity: Option<Severity>,
     /// The one rule whose findings are selected; `None` selects every finding.
     pub rule: Option<&'a str>,
@@ -379,7 +379,7 @@ impl Snapshot {
             fingerprint: &narrowing.fingerprint,
             rule: narrowing.rule.as_deref(),
             kinds: &narrowing.kinds,
-            severities: narrowing.severities.as_deref(),
+            severity: narrowing.severity,
             subject: narrowing.subject.as_ref(),
             after: Some(after),
             filters: &narrowing.conjunction.filters,

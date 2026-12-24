@@ -74,7 +74,7 @@ fn every_page_and_the_summary_answer_the_selections_error_verdict() {
         // An error on the last page only, behind earlier warning-only pages.
         (validating().with_kinds(warning_kinds), true),
         // The errors stand outside the selection: another kind, another
-        // path, another document's fields, or a severity floor's reach.
+        // path, another document's fields, or the other severity.
         (
             validating().with_kinds([FindingKind::PathNamesNoDocument]),
             false,
@@ -92,6 +92,13 @@ fn every_page_and_the_summary_answer_the_selections_error_verdict() {
             true,
         ),
         (validating().with_severity(Severity::Error), true),
+        (validating().with_severity(Severity::Warning), false),
+        (
+            validating()
+                .with_kinds(warning_kinds)
+                .with_severity(Severity::Warning),
+            false,
+        ),
         // Nothing selected at all.
         (
             validating().with_predicates([Predicate::equal_to("status", "none")]),
@@ -125,7 +132,8 @@ fn every_page_and_the_summary_answer_the_selections_error_verdict() {
             params.clone().with_limit(1),
             params.clone().summarized(),
         ] {
-            // A selection its compilation proves empty asks nothing.
+            // A selection its compilation proves empty asks nothing, and
+            // neither does one of warnings alone.
             let ran = verdicts_run(&validating_store, &asked);
             assert!(ran == 1 || (!expected && ran == 0), "{ran} for {asked:?}");
         }
@@ -268,7 +276,7 @@ fn the_verdict_seeks_the_error_cells_and_stops_at_one(
         (validating().with_limit(1), SUMMARY_SEEK, false),
         (validating().summarized(), SUMMARY_SEEK, false),
         (
-            validating().with_severity(Severity::Warning),
+            validating().with_severity(Severity::Error),
             SUMMARY_SEEK,
             false,
         ),
