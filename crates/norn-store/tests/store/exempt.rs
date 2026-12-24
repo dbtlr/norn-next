@@ -120,7 +120,7 @@ fn reload(store: &mut Store, old: &ContentModel, new: &ContentModel) {
             &pin,
             false,
             false,
-            |_| Ok(Vec::new()),
+            |_| Ok(norn_store::ReloadJudgment::default()),
             |_| {},
         )
         .expect("the reload");
@@ -359,7 +359,7 @@ fn exemption_cost() {
                         &pin,
                         false,
                         false,
-                        |_| Ok(Vec::new()),
+                        |_| Ok(norn_store::ReloadJudgment::default()),
                         |_| {},
                     )
                     .unwrap();

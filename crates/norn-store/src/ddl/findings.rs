@@ -1,5 +1,5 @@
 //! The findings pillar — structured statements that vault state is wrong or
-//! cannot be resolved, and the one table in the schema the vault schema shapes.
+//! cannot be resolved, shaped by the vault schema as `link_target_types` is.
 //!
 //! # Schema-dependent, and keyed for it
 //!
@@ -38,13 +38,18 @@
 //! is the order they were filed in, decides only between findings that share
 //! everything before it.
 //!
-//! **One link holds at most one finding.** The kinds a finding about a link
-//! is filed under exclude one another, so `findings_one_per_link` holds
-//! `(fingerprint, path, ordinal)` unique wherever `ordinal` is set, and a
-//! second finding about a link is refused where it is written. Two findings at
-//! one path under one fingerprint therefore share a position only where both
-//! are about the document, and the id decides only between those. The index is
-//! partial, so no read that does not name a set ordinal can seek it.
+//! **One link holds at most one finding per concern, and there are two.** The
+//! kinds a link's health is filed under exclude one another, and whether the
+//! note a frontmatter link names has a type its rules allow is a second
+//! question, answered whatever the link's health is. So
+//! `findings_one_per_link_concern` holds `(fingerprint, path, ordinal)` unique
+//! for each concern wherever `ordinal` is set, and a second finding about a
+//! link's one concern is refused where it is written. Two findings at one path
+//! under one fingerprint therefore share a position only where both are about
+//! the document, or about one link's two concerns, which their kinds tell
+//! apart; the id decides only between findings about the document. A link's
+//! two are filed together, its health first. The index is partial, so no read
+//! that does not name a set ordinal can seek it.
 //!
 //! **The indexes order `position`, never `ordinal`.** `position` is a
 //! generated column, `coalesce(ordinal, -1)`, which no write names, and every
@@ -133,8 +138,9 @@
 //!
 //! A finding cites a rule and carries a value where rule judgment in
 //! derivation files one, through [`crate::FindingFacts::rules`] and
-//! [`crate::FindingFacts::value`]; every other producer's findings cite no
-//! rule and carry no value.
+//! [`crate::FindingFacts::value`], and where the store judges a link's target
+//! type ([`crate::health`]); every other producer's findings cite no rule and
+//! carry no value.
 //!
 //! # The offending value is a head, at rest as on the wire
 //!
@@ -149,6 +155,16 @@
 //! rest is one the wire reads. The combined expectation a value breached — a closed set, a
 //! limit, the allowed paths — is never stored with it: it is a function of
 //! the rules the finding cites.
+//!
+//! # A wrong target type carries its link and what its rules allow
+//!
+//! `target_type` holds, for a `field/wrong-target-type` finding and no other,
+//! which a `CHECK` states, the link as written and the head of the types
+//! allowed, as the canonical JSON of the wire's [`norn_wire::WrongTargetType`].
+//! The names are bounded where the finding is judged, so the column's bytes
+//! grow with the link as written, as a link finding's `target` does, and never
+//! with the rules. The `type` found is the finding's value, and none where the
+//! note has none.
 //!
 //! # `generation` is what a repair plan cites
 //!
@@ -211,7 +227,7 @@
 //! as it stood. The scan is the one resolver's ([`crate::TargetClass`]), so a
 //! finding's class is the class a find's `resolves` part reads on that root.
 //!
-//! The class-bearing findings are the link-health findings the store judges
+//! The class-bearing findings are the findings about a link the store judges
 //! inside every changeset ([`crate::health`]): a finding about a
 //! suffix-addressed link is filed under the classes its keys open, and a
 //! change to any of them discards it and re-decides the link. Every finding
@@ -295,7 +311,7 @@
 //! reached by exact paths or directory ranges, and a path key never ends in the separator, so
 //! no path key is a class key either.
 //!
-//! The path-keyed findings are the link-health findings about a
+//! The path-keyed findings are the store's findings about a
 //! path-addressed link, filed under the paths it spells, which the store
 //! re-decides when a changeset writes or kills one of them. Every finding the
 //! host files carries no path key.
@@ -439,6 +455,7 @@ fn findings() -> String {
     let value_head_bytes = norn_wire::VALUE_HEAD_BYTES;
     let shortest_cut = value_head_bytes - (char::MAX_LEN_UTF8 - 1);
     let hash_spelling = format!("sha256:{}", "[0-9a-f]".repeat(SHA256_HEX_DIGITS));
+    let wrong_target_type = norn_wire::FindingKind::WrongTargetType.as_str();
     format!(
         "CREATE TABLE findings (
     id                       INTEGER PRIMARY KEY,
@@ -460,6 +477,7 @@ fn findings() -> String {
     value_head               TEXT    CHECK (length(CAST(value_head AS BLOB)) <= {value_head_bytes}),
     value_bytes              INTEGER CHECK (value_bytes >= length(CAST(value_head AS BLOB))),
     value_hash               TEXT    CHECK (value_hash GLOB '{hash_spelling}'),
+    target_type              TEXT    CHECK ((target_type IS NOT NULL) = (kind = '{wrong_target_type}')),
     CHECK ((span_line IS NULL) = (span_column IS NULL)
        AND (span_line IS NULL) = (span_offset IS NULL)),
     CHECK ((value_head IS NULL) = (value_bytes IS NULL)
@@ -483,8 +501,8 @@ const STATEMENTS: &[&str] = &[
     vault_schema_fingerprint, kind, path COLLATE NOCASE, path, position
 )",
     "CREATE INDEX findings_path ON findings(path, vault_schema_fingerprint, position, kind)",
-    "CREATE UNIQUE INDEX findings_one_per_link ON findings(
-    vault_schema_fingerprint, path, ordinal
+    "CREATE UNIQUE INDEX findings_one_per_link_concern ON findings(
+    vault_schema_fingerprint, path, ordinal, (target_type IS NOT NULL)
 ) WHERE ordinal IS NOT NULL",
     "CREATE INDEX findings_rule_set ON findings(rule_set) WHERE rule_set IS NOT NULL",
     "CREATE TABLE finding_classes (

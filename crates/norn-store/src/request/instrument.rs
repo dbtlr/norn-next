@@ -193,6 +193,13 @@ impl<'a> Request<'a> {
             ExplainedStatement::LinkHealthTotals => health::totals_sql(key),
             ExplainedStatement::LinkHealthSuffixes => explained_suffixes()?.0,
             ExplainedStatement::LinkHealthAnchors => health::anchors_sql(),
+            ExplainedStatement::LinkHealthTargetTypes => health::target_types_sql(),
+            ExplainedStatement::LinkHealthTargetTypedLinks => {
+                health::links_sql(key, Selected::TargetTyped)
+            }
+            ExplainedStatement::LinkHealthEveryTargetTypedLink => {
+                health::links_sql(key, Selected::EveryTargetTyped)
+            }
             ExplainedStatement::LinkHealthWrittenLinks => health::links_sql(key, Selected::Written),
             ExplainedStatement::LinkHealthEveryLink => health::links_sql(key, Selected::Every),
             ExplainedStatement::LinkHealthJudgedDiscard => health::judged_discard_sql(),
@@ -417,12 +424,25 @@ impl<'a> Request<'a> {
                     LINK_HEALTH_CHUNK,
                 )),
             ),
-            ExplainedStatement::LinkHealthEveryLink => database.emitted_plan(
+            ExplainedStatement::LinkHealthEveryLink
+            | ExplainedStatement::LinkHealthEveryTargetTypedLink => database.emitted_plan(
                 &sql,
                 params_from_iter(health::every_parameters(
                     &explained_after(EXPLAINED_PAGE_CURSOR_LEAF),
                     LINK_HEALTH_CHUNK,
                 )),
+            ),
+            ExplainedStatement::LinkHealthTargetTypedLinks => database.emitted_plan(
+                &sql,
+                params_from_iter(health::key_parameters(
+                    EXPLAINED_PAGE_CURSOR_LEAF,
+                    &explained_after(EXPLAINED_PAGE_CURSOR_LEAF),
+                    LINK_HEALTH_CHUNK,
+                )),
+            ),
+            ExplainedStatement::LinkHealthTargetTypes => database.emitted_plan(
+                &sql,
+                params_from_iter(health::ids_parameters(&[EXPLAINED_DOCUMENT_ROW])?),
             ),
             ExplainedStatement::LinkHealthAnchoredLinks => database.emitted_plan(
                 &sql,
@@ -583,6 +603,18 @@ pub enum ExplainedStatement<'a> {
     /// arm of the re-decision [`Request::apply_increment`] runs for an
     /// in-place rewrite that moved an anchor value.
     LinkHealthAnchoredLinks,
+    /// The links a judgment judges selected by one key a retyped document is
+    /// named by: a page of the links held under exactly that key that the
+    /// rules hold to a target type, beside every key each is held under — the
+    /// type arm of the re-decision [`Request::apply_increment`] runs for an
+    /// in-place rewrite that moved a `type`.
+    LinkHealthTargetTypedLinks,
+    /// Every link the rules hold to a target type, a page at a time: what an
+    /// in-database reload that kept link health judges again.
+    LinkHealthEveryTargetTypedLink,
+    /// The `type` each document a constrained link names holds, for the
+    /// documents that answer one.
+    LinkHealthTargetTypes,
     /// The last document id in a bounded full-text batch.
     FullTextLast,
     /// Index stored bodies by document-id cursor without reading them into Rust.
@@ -805,7 +837,7 @@ pub const POINT_READS: usize = 13;
 ///
 /// It is the length of [`ExplainedStatement::all`], which is the enumeration
 /// every other census is checked against.
-pub const STATEMENTS: usize = 63;
+pub const STATEMENTS: usize = 66;
 
 impl<'a> ExplainedStatement<'a> {
     /// Every statement this seam names, in slot order, each bound to a subject
@@ -901,6 +933,9 @@ impl<'a> ExplainedStatement<'a> {
             Self::ReloadUnreadableCount,
             Self::ReloadHasUnjudgedDocuments,
             Self::ReloadKeyRawValues,
+            Self::LinkHealthTargetTypedLinks,
+            Self::LinkHealthEveryTargetTypedLink,
+            Self::LinkHealthTargetTypes,
         ]
     }
 
@@ -976,6 +1011,9 @@ impl<'a> ExplainedStatement<'a> {
             Self::ReloadUnreadableCount => 60,
             Self::ReloadHasUnjudgedDocuments => 61,
             Self::ReloadKeyRawValues => 62,
+            Self::LinkHealthTargetTypedLinks => 63,
+            Self::LinkHealthEveryTargetTypedLink => 64,
+            Self::LinkHealthTargetTypes => 65,
         };
         assert!(
             slot < STATEMENTS,
@@ -1061,6 +1099,9 @@ impl<'a> ExplainedStatement<'a> {
             | Self::LinkHealthClassLinks
             | Self::LinkHealthPathLinks
             | Self::LinkHealthAnchoredLinks
+            | Self::LinkHealthTargetTypedLinks
+            | Self::LinkHealthEveryTargetTypedLink
+            | Self::LinkHealthTargetTypes
             | Self::LinkHealthHeads
             | Self::LinkHealthTotals
             | Self::LinkHealthSuffixes

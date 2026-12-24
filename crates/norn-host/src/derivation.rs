@@ -38,7 +38,7 @@
 //! ([`Provenance::WatcherRemoval`]) — is concluded where the tree is read,
 //! which is orchestration.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -46,14 +46,15 @@ use norn_config::schema::typed::{
     link_key, requested_link_end, requested_link_key, requested_link_start, requested_link_text,
 };
 use norn_config::schema::{
-    Breach, FieldType, FindingIdentity, ForbiddenFix, Offset, Rule, RuleFinding, RuleWork, Shape,
-    TypedValue, UndeclaredTags, VaultSchema,
+    Breach, FieldType, FindingIdentity, ForbiddenFix, Judgment, Offset, Rule, RuleFinding,
+    RuleWork, Shape, TypedValue, UndeclaredTags, VaultSchema,
 };
 use norn_store::{
     AnchorReadings, BlockFact, Change, ContentModel, DerivationVersion, DiscardScope,
     DocumentFacts, DocumentPath, FieldDeclaration, FindingFacts, FrontmatterValue, HeadingFact,
     HeldBlock, LinkAnchor, LinkFact, LinkFamily, LinkKey, OffsetSpelling, Provenance,
-    ReloadDocument, Span, StoreError, TagFact, TagSource, TextPlace, TypedOrder,
+    ReloadDocument, ReloadJudgment, Span, StoreError, TagFact, TagSource, TargetTypes, TextPlace,
+    TypedOrder,
 };
 use norn_text::{BlockRefusal, Document, SourceSpan, Value};
 use norn_wire::{
@@ -426,21 +427,23 @@ const CAUSES: [Cause; 18] = [
 ///
 /// Quarantine, the unread block, the tag facet and rule judgment are the
 /// producers recording findings today. Link health's five kinds — broken,
-/// ambiguous, missing heading, missing block, vault scheme — are named here because they have no cause in
-/// this crate. The store judges link health in SQL and files
-/// those findings itself — inside the changeset, or once over every stored link
-/// on a from-zero build — over per-document facts this
-/// crate's derivation already writes, so no per-document act here ever
-/// concludes one. A kind minted for another producer is named here too, which
-/// is the one line that keeps the classification below a reading of the
-/// registry rather than a claim that every kind the registry holds is this
-/// crate's.
-const KINDS_NO_CAUSE_CARRIES: [FindingKind; 5] = [
+/// ambiguous, missing heading, missing block, vault scheme — and a wrong
+/// target type are named here because they have no cause in this crate. The
+/// store judges both in SQL and files those findings itself — inside the
+/// changeset, or once over every stored link on a from-zero build — over
+/// per-document facts this crate's derivation already writes, so no
+/// per-document act here ever concludes one. What the rules hold a field's
+/// links to is one of those facts ([`target_types`]); whether a link meets it
+/// is not. A kind minted for another producer is named here too, which is the
+/// one line that keeps the classification below a reading of the registry
+/// rather than a claim that every kind the registry holds is this crate's.
+const KINDS_NO_CAUSE_CARRIES: [FindingKind; 6] = [
     FindingKind::Broken,
     FindingKind::Ambiguous,
     FindingKind::MissingHeading,
     FindingKind::MissingBlock,
     FindingKind::VaultScheme,
+    FindingKind::WrongTargetType,
 ];
 
 // Every kind [`FindingKind::ALL`] advertises is carried by one cause or is
@@ -509,7 +512,8 @@ const fn same_kind(left: FindingKind, right: FindingKind) -> bool {
 
 /// Whether a finding of `kind` is one the derivation concludes of a
 /// document's bytes ([`plan_document`]), so a judgment of those bytes says
-/// whether it holds; a link's health is the store's to judge, and is not.
+/// whether it holds; a link's health and its note's type are the store's to
+/// judge, and are not.
 pub(crate) const fn judged_by_bytes(kind: FindingKind) -> bool {
     causes_carrying(kind) > 0
 }
@@ -962,6 +966,7 @@ impl PlannedFinding {
             detail: Some(self.detail),
             rules: self.rules,
             value: self.value,
+            target_type: None,
         }
     }
 }
@@ -1133,7 +1138,7 @@ fn plan_mapped_document(
     case: CaseFold,
 ) -> Plan {
     match mapped {
-        Ok(derived) => {
+        Ok(mut derived) => {
             let subject = derived.facts.path.clone();
             let mut findings = Vec::new();
             let mut rule_work = RuleWork::default();
@@ -1155,15 +1160,16 @@ fn plan_mapped_document(
                 // would be reported missing from a block that may hold it.
                 // The unread block's own finding is what stands instead.
                 None => {
-                    let (judged, work) = plan_rule_judgment(
+                    let judged = plan_rule_judgment(
                         path,
                         &subject,
                         derived.facts.frontmatter(),
                         declared.schema(),
                         case,
                     );
-                    findings.extend(judged);
-                    rule_work = work;
+                    findings.extend(judged.findings);
+                    derived.facts.target_types = judged.target_types;
+                    rule_work = judged.work;
                 }
             }
             Plan {
@@ -1183,18 +1189,19 @@ fn plan_mapped_document(
     }
 }
 
-/// Re-evaluate one stored document's schema rules and undeclared-tag findings
-/// in-database during a schema reload, without reading disk or re-parsing body
-/// Markdown.
+/// Re-evaluate one stored document's schema rules, target types and
+/// undeclared-tag findings in-database during a schema reload, without reading
+/// disk or re-parsing body Markdown.
 pub(crate) fn plan_reload_document(
     doc: &ReloadDocument,
     declared: &Declared,
     case: CaseFold,
-) -> Result<(Vec<FindingFacts>, RuleWork), StoreError> {
+) -> Result<(ReloadJudgment, RuleWork), StoreError> {
     if !doc.readable {
-        return Ok((Vec::new(), RuleWork::default()));
+        return Ok((ReloadJudgment::default(), RuleWork::default()));
     }
     let mut findings = Vec::new();
+    let mut target_types = BTreeMap::new();
     let mut rule_work = RuleWork::default();
 
     // Unread frontmatter blocks (`frontmatter IS NULL` with diagnostics) keep
@@ -1211,15 +1218,21 @@ pub(crate) fn plan_reload_document(
             .as_deref()
             .map(norn_store::frontmatter_of_projection)
             .transpose()?;
-        let (judged, work) = plan_rule_judgment(
+        let judged = plan_rule_judgment(
             Path::new(doc.path.as_str()),
             &doc.path,
             frontmatter.as_ref(),
             declared.schema(),
             case,
         );
-        findings.extend(judged.into_iter().map(PlannedFinding::into_finding_facts));
-        rule_work = work;
+        findings.extend(
+            judged
+                .findings
+                .into_iter()
+                .map(PlannedFinding::into_finding_facts),
+        );
+        target_types = judged.target_types;
+        rule_work = judged.work;
     }
 
     if declared.schema().tags().reports_undeclared() {
@@ -1238,12 +1251,104 @@ pub(crate) fn plan_reload_document(
         );
     }
 
-    Ok((findings, rule_work))
+    Ok((
+        ReloadJudgment {
+            findings,
+            target_types,
+        },
+        rule_work,
+    ))
+}
+
+/// What judging a document against the schema's rules and field declarations
+/// concludes: the findings it files, what the notes its fields' links reach
+/// are held to, and the work that cost.
+#[derive(Default)]
+struct RuleJudgment {
+    findings: Vec<PlannedFinding>,
+    target_types: BTreeMap<String, TargetTypes>,
+    work: RuleWork,
+}
+
+/// What `judgment` holds the notes each field's links reach to, as the store
+/// takes it: the constraint alone, since only the store knows which note a
+/// link reaches and what its `type` is.
+fn target_types(judgment: &Judgment) -> BTreeMap<String, TargetTypes> {
+    judgment
+        .target_types()
+        .iter()
+        .map(|held_to| {
+            (
+                held_to.field.clone(),
+                TargetTypes {
+                    allowed: held_to.allowed.clone(),
+                    rules: held_to.rules.clone(),
+                    severity: held_to.severity,
+                },
+            )
+        })
+        .collect()
+}
+
+/// What the rules hold the notes each field's links reach to in the document
+/// at `path` whose frontmatter block came to `block`, as its derivation answers
+/// it: nothing where the block was not read or the document is exempt.
+pub(crate) fn block_target_types(
+    path: &DocumentPath,
+    block: &HeldBlock,
+    declared: &Declared,
+    case: CaseFold,
+) -> BTreeMap<String, TargetTypes> {
+    let HeldBlock::Read(frontmatter) = block else {
+        return BTreeMap::new();
+    };
+    let judged = plan_rule_judgment(
+        Path::new(path.as_str()),
+        path,
+        Some(frontmatter),
+        declared.schema(),
+        case,
+    );
+    crate::evidence::count_rule_work(judged.work);
+    judged.target_types
+}
+
+/// The `type` a target type is compared with in the document at `path` whose
+/// frontmatter block came to `block`, as the store reads it.
+pub(crate) enum BlockType {
+    /// The document is exempt or its block was not read, so no type of it is
+    /// wrong.
+    Unjudged,
+    /// The type's text, or `None` for a missing one and for a list or a map,
+    /// neither of which any rule allows.
+    Judged(Option<String>),
+}
+
+impl BlockType {
+    pub(crate) fn of(
+        path: &DocumentPath,
+        block: &HeldBlock,
+        declared: &Declared,
+        case: CaseFold,
+    ) -> Self {
+        let frontmatter = match block {
+            HeldBlock::Read(value) => Some(value),
+            HeldBlock::None => None,
+            HeldBlock::Unread => return BlockType::Unjudged,
+        };
+        if declared.schema().exempts(path.as_str(), case) {
+            return BlockType::Unjudged;
+        }
+        let fields = authored_fields(frontmatter);
+        let held = fields.entries().iter().find(|(key, _)| key == "type");
+        BlockType::Judged(held.and_then(|(_, value)| value.scalar_text()))
+    }
 }
 
 /// Judge a document's frontmatter and path against the vault schema's field
 /// declarations and rules ([`VaultSchema::judge`]): one finding per field,
-/// constraint kind and offending value, and the work the judgment paid.
+/// constraint kind and offending value, what each field's links are held to,
+/// and the work the judgment paid.
 ///
 /// **The judgment reads this document alone.** Its inputs are the path, the
 /// frontmatter the facts were derived from and the schema, so its findings
@@ -1262,21 +1367,23 @@ fn plan_rule_judgment(
     frontmatter: Option<&FrontmatterValue>,
     schema: &VaultSchema,
     case: CaseFold,
-) -> (Vec<PlannedFinding>, RuleWork) {
+) -> RuleJudgment {
     if schema.fields().next().is_none() && schema.rules().next().is_none() {
-        return (Vec::new(), RuleWork::default());
+        return RuleJudgment::default();
     }
     if schema.exempts(subject.as_str(), case) {
-        return (Vec::new(), RuleWork::default());
+        return RuleJudgment::default();
     }
     let judgment = schema.judge(subject.as_str(), &authored_fields(frontmatter), case);
-    let work = judgment.work();
-    let findings = judgment
-        .into_findings()
-        .into_iter()
-        .map(|finding| rule_finding(path, subject, finding))
-        .collect();
-    (findings, work)
+    RuleJudgment {
+        target_types: target_types(&judgment),
+        work: judgment.work(),
+        findings: judgment
+            .into_findings()
+            .into_iter()
+            .map(|finding| rule_finding(path, subject, finding))
+            .collect(),
+    }
 }
 
 /// Judge the document at `subject` whose frontmatter block came to `block`
@@ -1307,13 +1414,14 @@ pub(crate) fn judge_block(
         HeldBlock::None => None,
         HeldBlock::Unread => return (Vec::new(), RuleWork::default()),
     };
-    plan_rule_judgment(
+    let judged = plan_rule_judgment(
         Path::new(subject.as_str()),
         subject,
         frontmatter,
         declared.schema(),
         case,
-    )
+    );
+    (judged.findings, judged.work)
 }
 
 /// What the frontmatter block of the document `bytes` spell came to, read as
@@ -1613,6 +1721,11 @@ fn schema_rule(rule: &Rule) -> SchemaRule {
         .max_length()
         .fold(declared, |declared, (field, limit)| {
             declared.with_max_length(field, limit)
+        });
+    let declared = rule
+        .target_type()
+        .fold(declared, |declared, (field, allowed)| {
+            declared.with_target_type(field, allowed.to_vec())
         });
     match rule.allowed_paths() {
         Some(allowed) => declared.with_allowed_paths(RuleAllowedPaths::new(
@@ -2238,15 +2351,15 @@ mod tests {
                     // would be reported missing from a block that may hold it.
                     // The unread block's own finding is what stands instead.
                     None => {
-                        let (judged, work) = plan_rule_judgment(
+                        let judged = plan_rule_judgment(
                             path,
                             &subject,
                             derived.facts.frontmatter(),
                             declared.schema(),
                             case,
                         );
-                        findings.extend(judged);
-                        rule_work = work;
+                        findings.extend(judged.findings);
+                        rule_work = judged.work;
                     }
                 }
                 findings.extend(plan_tag_facet(

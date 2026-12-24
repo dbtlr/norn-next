@@ -55,6 +55,13 @@ pub(crate) enum Selected {
     /// anchored-link index, `link_anchor_keys_value`, at the value's kind and
     /// text and the key. Read a page at a time.
     Anchored,
+    /// By one key a note whose `type` moved is named by: an equality seek of
+    /// `link_target_types_key`, the constrained links alone. Read a page at a
+    /// time.
+    TargetTyped,
+    /// Every link the rules hold to a target type, each once at its least key:
+    /// a walk of `link_target_types_key`. Read a page at a time.
+    EveryTargetTyped,
     /// By their row ids: an equality seek of `links` per id. Read whole.
     Links,
 }
@@ -133,7 +140,9 @@ impl After {
 /// [`crate::request::stored_link_row`] reads them; then the holding
 /// document's path, the link's row id and ordinal, the key and its segment
 /// count, the holding document's generation, and the driver row a page
-/// resumes past, which a whole read leaves `NULL`. A link the selection
+/// resumes past, which a whole read leaves `NULL`; then whether any directory
+/// is marked, the holding document's exemption, and what the rules hold the
+/// link's note to beside the key, `NULL` for an unconstrained link. A link the selection
 /// reaches is read with every key it is held under, whichever of them reached
 /// it.
 ///
@@ -148,20 +157,24 @@ pub(crate) fn links_sql(key: SuffixKey, selected: Selected) -> String {
                 l.span_line, l.span_column, l.span_offset, l.anchor_text, l.anchor_marked,
                 l.field, l.address, d.path, l.id, l.ordinal, k.{link_key}, k.segments, d.generation"
     );
+    let state = "EXISTS(SELECT 1 FROM directory_marks WHERE path_key >= ''), d.validation_exempt,
+                t.allowed, t.rules, t.severity";
+    let keys = "LEFT JOIN link_keys AS k ON k.link = l.id
+         LEFT JOIN link_target_types AS t ON t.link = k.link AND t.key = k.key";
     let driver = match selected {
         Selected::Documents => {
             return format!(
-                "SELECT {columns}, NULL, NULL, NULL, EXISTS(SELECT 1 FROM directory_marks WHERE path_key >= ''), d.validation_exempt
+                "SELECT {columns}, NULL, NULL, NULL, {state}
          FROM json_each(?1) AS j CROSS JOIN documents AS d CROSS JOIN links AS l
-         LEFT JOIN link_keys AS k ON k.link = l.id
+         {keys}
          WHERE d.path = j.value AND l.document = d.id"
             );
         }
         Selected::Links => {
             return format!(
-                "SELECT {columns}, NULL, NULL, NULL, EXISTS(SELECT 1 FROM directory_marks WHERE path_key >= ''), d.validation_exempt
+                "SELECT {columns}, NULL, NULL, NULL, {state}
          FROM json_each(?1) AS j CROSS JOIN links AS l CROSS JOIN documents AS d
-         LEFT JOIN link_keys AS k ON k.link = l.id
+         {keys}
          WHERE l.id = j.value AND d.id = l.document"
             );
         }
@@ -219,11 +232,30 @@ pub(crate) fn links_sql(key: SuffixKey, selected: Selected) -> String {
                  WHERE s.kind = ?6 AND s.value = ?7 AND s.key = ?1 AND s.link > ?3
                  ORDER BY s.link LIMIT ?5"
             .to_string(),
+        Selected::TargetTyped => {
+            "SELECT s.link AS link, s.key AS after_text, s.link AS after_first,
+                        0 AS after_second
+                 FROM link_target_types AS s
+                 WHERE s.key = ?1 AND s.link > ?3
+                 ORDER BY s.link LIMIT ?5"
+                .to_string()
+        }
+        // A link held under two keys is read at the first alone.
+        Selected::EveryTargetTyped => {
+            "SELECT s.link AS link, s.key AS after_text, s.link AS after_first,
+                        0 AS after_second
+                 FROM link_target_types AS s
+                 WHERE (s.key, s.link) > (?2, ?3)
+                   AND NOT EXISTS (SELECT 1 FROM link_target_types AS earlier
+                       WHERE earlier.link = s.link AND earlier.key < s.key)
+                 ORDER BY s.key, s.link LIMIT ?5"
+                .to_string()
+        }
     };
     format!(
-        "SELECT {columns}, p.after_text, p.after_first, p.after_second, EXISTS(SELECT 1 FROM directory_marks WHERE path_key >= ''), d.validation_exempt
+        "SELECT {columns}, p.after_text, p.after_first, p.after_second, {state}
          FROM ({driver}) AS p CROSS JOIN links AS l CROSS JOIN documents AS d
-         LEFT JOIN link_keys AS k ON k.link = l.id
+         {keys}
          WHERE l.id = p.link AND d.id = l.document"
     )
 }
@@ -233,10 +265,10 @@ pub(crate) fn every_parameters(after: &After, limit: usize) -> Vec<Value> {
     paged(Value::Null, after, limit)
 }
 
-/// Discard only the link-health findings about a page's links, by the same
-/// fingerprint, path and ordinal that make each link's finding unique.
+/// Discard only the store's own findings about a page's links, by the same
+/// fingerprint, path and ordinal that make each link's findings unique.
 pub(crate) fn judged_discard_sql() -> String {
-    let kinds = crate::health::LINK_HEALTH_KINDS
+    let kinds = crate::health::STORE_JUDGED_KINDS
         .iter()
         .map(|kind| format!("'{}'", kind.as_str()))
         .collect::<Vec<_>>()
@@ -344,8 +376,8 @@ pub(crate) fn documents_parameters(documents: &[&str]) -> Result<Vec<Value>, Sto
     Ok(vec![path_list(documents)?])
 }
 
-/// The values [`links_sql`] binds over links, and [`discard_sql`] over
-/// findings: their row ids.
+/// The values [`links_sql`] binds over links, [`discard_sql`] over findings
+/// and [`target_types_sql`] over documents: their row ids.
 pub(crate) fn ids_parameters(ids: &[i64]) -> Result<Vec<Value>, StoreError> {
     Ok(vec![Value::Text(canonical_json(
         &FrontmatterValue::Sequence(ids.iter().copied().map(FrontmatterValue::Int).collect()),
@@ -661,6 +693,29 @@ pub(crate) fn anchors_sql() -> String {
         held = anchor_held("l", "json_extract(j.value, '$[1]')"),
         carries = carries_anchor("l"),
     )
+}
+
+/// [`crate::ExplainedStatement::LinkHealthTargetTypes`]: the `type` each
+/// document whose row id `?1` lists holds, as its id, the container its value
+/// stands in, the text of a scalar one, and the canonical JSON of a list or a
+/// map. A document with no `type` answers no container, and one holding null
+/// a scalar with no text.
+///
+/// **A document whose `type` is no answer to a target type answers no row**:
+/// one exempt from validation, one whose bytes were not read, and one whose
+/// frontmatter block nothing read, whose fields are unknown rather than
+/// absent.
+///
+/// Each document is one primary-key seek, and two of its field rows' key.
+pub(crate) fn target_types_sql() -> String {
+    "SELECT d.id, p.container, v.raw,
+            CASE WHEN p.container <> 'scalar' THEN d.frontmatter -> '$.type' END
+     FROM json_each(?1) AS j CROSS JOIN documents AS d
+     LEFT JOIN document_fields AS p ON p.document = d.id AND p.key = 'type' AND p.ordinal = 0
+     LEFT JOIN document_fields AS v ON v.document = d.id AND v.key = 'type' AND v.ordinal = 1
+     WHERE d.id = j.value AND d.validation_exempt = 0 AND d.body IS NOT NULL
+       AND (d.frontmatter IS NOT NULL OR d.frontmatter_diagnostic_count = 0)"
+        .to_string()
 }
 
 /// The values [`anchors_sql`] binds: the `[link, target]` pairs.

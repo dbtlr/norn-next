@@ -41,8 +41,10 @@
 //! fold, and 0 elsewhere. The changeset writes it under its pinned
 //! declaration and an in-database reload rewrites it where the exemption
 //! moved, so link health reads it off the holding row beside each link and
-//! files no finding about a link an exempt document holds. It defaults to 0,
-//! which is a declaration exempting nothing.
+//! files no finding about a link an exempt document holds, and a target type
+//! reads it off the row of the note a link reaches and files none about an
+//! exempt one's type. It defaults to 0, which is a declaration exempting
+//! nothing.
 //!
 //! # The directory is derived from the path, and indexed for the folder inventory
 //!

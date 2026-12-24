@@ -195,7 +195,8 @@ pub mod induced_failure {
     }
 
     /// Record a finding through no caller's door: one the store judges and
-    /// files itself — a link-health finding, or one about a link — which
+    /// files itself — a link's health, its note's type, or any other about a
+    /// link — which
     /// [`crate::Request::record_finding`] refuses
     /// ([`StoreError::StoreJudged`]).
     ///

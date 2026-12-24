@@ -3,8 +3,9 @@
 //!
 //! Rules are additive and none overrides another. Per field: a closed set is
 //! the intersection of every contributing rule's, a field is required where
-//! any rule requires it and forbidden where any forbids it, and its length
-//! limit is the smallest stated. A path is allowed only where every
+//! any rule requires it and forbidden where any forbids it, its length limit
+//! is the smallest stated, and the types its links may reach are the
+//! intersection of every contributing rule's. A path is allowed only where every
 //! contributing rule's `allowed_paths` admits it. The severity is the highest
 //! of the contributing rules'.
 
@@ -30,6 +31,15 @@ pub struct FieldConstraint<'s> {
     forbidden_by: Vec<&'s Rule>,
     one_of: Option<OneOfIntersection<'s>>,
     max_length: Option<(u64, Vec<&'s Rule>)>,
+    target_type: Option<TargetTypeIntersection<'s>>,
+}
+
+/// The `type` names every rule constraining a field's links allows the note
+/// one of them reaches.
+#[derive(Clone, Debug)]
+pub struct TargetTypeIntersection<'s> {
+    names: BTreeSet<&'s str>,
+    rules: Vec<&'s Rule>,
 }
 
 /// The values every rule closing a field over a set admits.
@@ -82,6 +92,20 @@ impl VaultSchema {
                     .get_or_insert_with(|| (*limit, Vec::new()));
                 *smallest = (*smallest).min(*limit);
                 limiting.push(rule);
+            }
+            for (field, names) in &rule.target_type {
+                let intersection = fields
+                    .entry(field)
+                    .or_default()
+                    .target_type
+                    .get_or_insert_with(|| TargetTypeIntersection {
+                        names: names.iter().map(String::as_str).collect(),
+                        rules: Vec::new(),
+                    });
+                intersection
+                    .names
+                    .retain(|name| names.iter().any(|stated| stated == name));
+                intersection.rules.push(rule);
             }
         }
         CombinedConstraint { rules, fields }
@@ -138,14 +162,18 @@ impl<'s> CombinedConstraint<'s> {
 
     /// Every way the combined constraint is empty — no document could meet
     /// it — whatever the document holds: a field required and forbidden, a
-    /// closed-set intersection with no member, and the allowed paths of two
-    /// or more rules sharing no document path under `case`. Each names every
-    /// contributing rule in name order.
+    /// closed-set intersection with no member, target types with no name in
+    /// common, and the allowed paths of two or more rules sharing no document
+    /// path under `case`. Each names every contributing rule in name order.
     ///
     /// An empty intersection is reported whether or not the field is
     /// required, carrying which: schema read refuses one on a required field
     /// alone, and a finding reports one on an unrequired field only where the
-    /// document holds an element the closed sets judge. Schema read asks this
+    /// document holds an element the closed sets judge. Target types with no
+    /// name in common are refused by schema read whether or not the field is
+    /// required, and are no conflict finding: a document they meet on may link
+    /// to no note of any type, which each such link's own finding says.
+    /// Schema read asks this
     /// of groups of rules that always select together; rule judgment decides
     /// placement itself ([`VaultSchema::judge`]). One rule's allowed paths
     /// are no set to share: schema read refuses a rule whose allowed paths
@@ -169,6 +197,14 @@ impl<'s> CombinedConstraint<'s> {
     pub(super) fn field_conflicts(&self) -> Vec<RulesConflict> {
         let mut conflicts = Vec::new();
         for (field, constraint) in &self.fields {
+            if let Some(intersection) = &constraint.target_type
+                && intersection.names.is_empty()
+            {
+                conflicts.push(RulesConflict::EmptyTargetType {
+                    field: field.to_string(),
+                    rules: names(&intersection.rules),
+                });
+            }
             if !constraint.required_by.is_empty() && !constraint.forbidden_by.is_empty() {
                 conflicts.push(RulesConflict::RequiredAndForbidden {
                     field: field.to_string(),
@@ -241,6 +277,24 @@ impl<'s> FieldConstraint<'s> {
             .iter()
             .flat_map(|(_, rules)| rules.iter().copied())
     }
+
+    /// The types the field's links may reach, where a contributing rule
+    /// states any.
+    pub fn target_type(&self) -> Option<&TargetTypeIntersection<'s>> {
+        self.target_type.as_ref()
+    }
+}
+
+impl<'s> TargetTypeIntersection<'s> {
+    /// Each name every contributing rule allows, in byte order.
+    pub fn names(&self) -> impl Iterator<Item = &'s str> + '_ {
+        self.names.iter().copied()
+    }
+
+    /// The rules constraining the field's links, in name order.
+    pub fn rules(&self) -> impl Iterator<Item = &'s Rule> + '_ {
+        self.rules.iter().copied()
+    }
 }
 
 impl<'s> OneOfIntersection<'s> {
@@ -292,6 +346,13 @@ pub enum RulesConflict {
         /// Every rule closing or requiring it, in name order.
         rules: Vec<String>,
     },
+    /// Target types over one field that share no name.
+    EmptyTargetType {
+        /// The field.
+        field: String,
+        /// Every rule constraining the field's links, in name order.
+        rules: Vec<String>,
+    },
     /// Allowed paths that share no document path: one rule's admitting none,
     /// or several rules' sharing none.
     DisjointPlacement {
@@ -306,6 +367,7 @@ impl RulesConflict {
         match self {
             RulesConflict::RequiredAndForbidden { rules, .. }
             | RulesConflict::EmptyOneOf { rules, .. }
+            | RulesConflict::EmptyTargetType { rules, .. }
             | RulesConflict::DisjointPlacement { rules } => rules,
         }
     }
@@ -331,6 +393,11 @@ impl fmt::Display for RulesConflict {
                 } else {
                     ""
                 },
+                named(rules)
+            ),
+            RulesConflict::EmptyTargetType { field, rules } => write!(
+                formatter,
+                "the `target_type` names of `{field}` share no type under the rules {}",
                 named(rules)
             ),
             RulesConflict::DisjointPlacement { rules } if rules.len() == 1 => write!(

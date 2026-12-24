@@ -287,12 +287,19 @@ where
     // A link finding the resolved plan no longer holds is dropped: only the
     // whole resolution says which links the plan changed.
     let landing = repair::Landing::of(
-        &resolution.plan.operations,
-        &resolution.plan.conditions,
+        &resolution.plan,
         &resolution.forecast.links,
         planned.removed_fields,
     );
-    let skipped = repair::skipped_still_held(planned.skipped, batch.rows, batch.links, &landing);
+    let mut types = repair::TypesAfter::new(&ground.declared, case, &planned.composed, snapshot);
+    let skipped = repair::skipped_still_held(
+        planned.skipped,
+        batch.rows,
+        batch.links,
+        &landing,
+        &mut types,
+    )
+    .map_err(refused)?;
     Ok(Repaired {
         plan: resolution.plan,
         forecast: resolution.forecast,

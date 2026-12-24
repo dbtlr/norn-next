@@ -19,15 +19,18 @@
 //! document derived whole holds or lacks, judged against the type and shape
 //! the schema declares the field with or against the combined constraint of
 //! the schema rules selecting the document; the field is the
-//! finding's `target`. `link/…` is a fact about one link a document holds —
-//! broken, ambiguous, missing the heading or block its target names, or
+//! finding's `target`. One of them, `field/wrong-target-type`, is judged
+//! against the note a link in the field names. `link/…` is a fact about one
+//! link a document holds — broken, ambiguous, missing the heading or block its target names, or
 //! resolving through a `vault://` scheme Obsidian cannot open.
 //! The document it stands in still derives whole.
 //!
-//! **Rule judgment in derivation files the schema-judged kinds.** The nine
-//! kinds — the seven `field/…` kinds, `document/misplaced` and
-//! `document/rules-conflict` — are concluded per document, in the document's
-//! own changeset, from its path and frontmatter and the vault schema.
+//! **Rule judgment in derivation files nine schema-judged kinds.** They —
+//! every `field/…` kind but `field/wrong-target-type`, `document/misplaced`
+//! and `document/rules-conflict` — are concluded per document, in the
+//! document's own changeset, from its path and frontmatter and the vault
+//! schema. A wrong target type moves with the note a link names too, so it is
+//! concluded where the link's health is, and it never gates a write.
 //!
 //! **A rule kind's severity is its rules'.** A finding judged against the
 //! schema rules cites every rule contributing to the constraint it breaches
@@ -197,11 +200,11 @@ pub enum FindingKind {
     /// `link/vault-scheme` — a link in the document resolves through
     /// `vault://`, a scheme Obsidian cannot open; the `/` form names the same
     /// document in both. It is filed for a `vault://` link of either family
-    /// that names exactly one document, and it is the link's
-    /// only finding: a broken or ambiguous `vault://` link keeps that kind,
-    /// and one whose target lacks its `#heading` or `#^block` files
-    /// `link/missing-heading` or `link/missing-block` alone, because the store
-    /// holds one finding per link and that one takes precedence. The document derives
+    /// that names exactly one document, and it is the link's only finding
+    /// about its health: a broken or ambiguous `vault://` link keeps that
+    /// kind, and one whose target lacks its `#heading` or `#^block` files
+    /// `link/missing-heading` or `link/missing-block` instead, because a link
+    /// has one health finding and that one takes precedence. The document derives
     /// whole; the link is the finding's `target`, and its row carries the one
     /// document it resolves to.
     #[serde(rename = "link/vault-scheme")]
@@ -249,6 +252,20 @@ pub enum FindingKind {
     /// limiting the field.
     #[serde(rename = "field/too-long")]
     TooLong,
+    /// `field/wrong-target-type` — a wikilink the field holds names one note
+    /// whose `type` the rules selecting the document do not allow there, or
+    /// which has no `type`. One finding per link, compared exactly, case
+    /// included. The field is the finding's `target`, the note its one
+    /// candidate, the note's `type` its value — a list or a map by its
+    /// canonical JSON, and none where the note has no `type` or a null one —
+    /// and it carries the link as written beside the types allowed
+    /// (`target_type`). It cites every rule stating a target type for the
+    /// field. A link naming no note or several, a note whose frontmatter could
+    /// not be read, and a document or note exempt from validation raise none.
+    /// It says nothing about whether the link itself is healthy, so it stands
+    /// beside a finding about its heading, block or scheme.
+    #[serde(rename = "field/wrong-target-type")]
+    WrongTargetType,
     /// `field/type-mismatch` — a value the field holds, or an element of the
     /// list it holds, does not read as the type the schema declares the field
     /// with. One finding per distinct offending value, which is the finding's
@@ -305,7 +322,7 @@ impl FindingKind {
     /// Reading a kind back and enumerating the registry both walk this list,
     /// so a variant absent here is unreadable and unadvertisable — the schema
     /// suite holds this list equal to the enum itself.
-    pub const ALL: [FindingKind; 23] = [
+    pub const ALL: [FindingKind; 24] = [
         FindingKind::PathBytesNotUtf8,
         FindingKind::PathNamesNoDocument,
         FindingKind::BodyBytesNotUtf8,
@@ -325,6 +342,7 @@ impl FindingKind {
         FindingKind::Forbidden,
         FindingKind::NotOneOf,
         FindingKind::TooLong,
+        FindingKind::WrongTargetType,
         FindingKind::TypeMismatch,
         FindingKind::ShapeMismatch,
         FindingKind::FieldRulesConflict,
@@ -354,6 +372,7 @@ impl FindingKind {
             FindingKind::Forbidden => "field/forbidden",
             FindingKind::NotOneOf => "field/not-one-of",
             FindingKind::TooLong => "field/too-long",
+            FindingKind::WrongTargetType => "field/wrong-target-type",
             FindingKind::TypeMismatch => "field/type-mismatch",
             FindingKind::ShapeMismatch => "field/shape-mismatch",
             FindingKind::FieldRulesConflict => "field/rules-conflict",
@@ -397,6 +416,7 @@ impl FindingKind {
             | FindingKind::Forbidden
             | FindingKind::NotOneOf
             | FindingKind::TooLong
+            | FindingKind::WrongTargetType
             | FindingKind::FieldRulesConflict => Severity::Warning,
             // Judged against the field declarations, which state no severity.
             FindingKind::TypeMismatch | FindingKind::ShapeMismatch => Severity::Warning,
@@ -436,14 +456,15 @@ impl FindingKind {
             | FindingKind::MissingBlock
             | FindingKind::VaultScheme
             // A schema judgment reads a document that derived whole — its path
-            // and its frontmatter — so the finding stands beside the row it
-            // judged.
+            // and its frontmatter, or the note one of its links names — so the
+            // finding stands beside the row it judged.
             | FindingKind::Misplaced
             | FindingKind::DocumentRulesConflict
             | FindingKind::RequiredMissing
             | FindingKind::Forbidden
             | FindingKind::NotOneOf
             | FindingKind::TooLong
+            | FindingKind::WrongTargetType
             | FindingKind::TypeMismatch
             | FindingKind::ShapeMismatch
             | FindingKind::FieldRulesConflict => FindingScope::Document,

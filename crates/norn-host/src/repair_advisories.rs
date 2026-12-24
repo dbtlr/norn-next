@@ -222,7 +222,8 @@ fn near_duplicates(
 /// the rename is then the only fix repair has for it.
 #[derive(Default)]
 struct RuleSpellings<'s> {
-    /// Keys whose selectors, defaults or closed sets depend on a declaration.
+    /// Keys whose selectors, defaults, closed sets or target types depend on a
+    /// declaration.
     statements: BTreeSet<&'s str>,
     /// Rule keys, rename targets, creation-default keys and the tag carrier.
     named: BTreeSet<String>,
@@ -240,6 +241,8 @@ fn rule_read_keys(schema: &VaultSchema) -> RuleSpellings<'_> {
             .extend(rule.selector().frontmatter().map(|(key, _)| key));
         keys.statements.extend(rule.required().map(|(key, _)| key));
         keys.statements.extend(rule.one_of().map(|(key, _)| key));
+        keys.statements
+            .extend(rule.target_type().map(|(key, _)| key));
         keys.named.extend(
             rule.selector()
                 .frontmatter()
@@ -264,6 +267,8 @@ fn rule_read_keys(schema: &VaultSchema) -> RuleSpellings<'_> {
             .extend(rule.one_of().map(|(key, _)| key.to_string()));
         keys.named
             .extend(rule.max_length().map(|(key, _)| key.to_string()));
+        keys.named
+            .extend(rule.target_type().map(|(key, _)| key.to_string()));
     }
     for rule in schema.creation_rules() {
         keys.named.extend(
@@ -467,9 +472,12 @@ fn empty_combinations(
                     RulesConflict::DisjointPlacement { .. } => {
                         HygieneConflict::disjoint_placement()
                     }
+                    // A document leaving the field out, or linking to no note
+                    // in it, meets both rules.
                     RulesConflict::EmptyOneOf {
                         required: false, ..
-                    } => continue,
+                    }
+                    | RulesConflict::EmptyTargetType { .. } => continue,
                 };
                 combinations.add(RepairAdvisory::schema_hygiene(
                     SchemaHygiene::empty_combination(

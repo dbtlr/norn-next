@@ -15,9 +15,12 @@
 //! the applier, so `new` without a required field, a `set` outside a
 //! `one_of` and a move to a disallowed path each refuse by the finding the
 //! derivation would file. Every schema finding gates whatever its severity,
-//! the field declarations' type and shape mismatches included. A link's
-//! health is not a schema violation: the store judges it with the changeset,
-//! and a link a plan breaks surfaces as a finding.
+//! the field declarations' type and shape mismatches included. What a link
+//! resolves to is not a violation a document's bytes hold: the store judges a
+//! link's health, and the type of the note it reaches against a rule's
+//! `target_type`, with the changeset. So a link a plan breaks, or leaves
+//! reaching a note of a type its rules do not allow, surfaces as a finding and
+//! never refuses the plan.
 //!
 //! **A violation's identity** is its kind, the field it stands on, the
 //! offending value it names and the combined constraint it breaches:

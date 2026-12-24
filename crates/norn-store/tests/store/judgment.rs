@@ -282,7 +282,7 @@ fn the_complete_judgment_seeks_each_page_and_its_findings_without_sorting() {
             ],
             ExplainedStatement::LinkHealthJudgedDiscard => vec![(
                 "f",
-                "findings_one_per_link",
+                "findings_one_per_link_concern",
                 "(vault_schema_fingerprint=? AND path=? AND ordinal=?)",
             )],
             _ => unreachable!(),

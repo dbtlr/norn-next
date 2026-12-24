@@ -41,6 +41,7 @@ const COLUMNS: &[(&str, &str)] = &[
     ),
     ("link_keys", "id link document key segments"),
     ("link_anchor_keys", "link key kind value"),
+    ("link_target_types", "link key allowed rules severity"),
     (
         "blocks",
         "id document ordinal block_id span_line span_column span_offset",
@@ -61,7 +62,7 @@ const COLUMNS: &[(&str, &str)] = &[
     ("rule_sets", "id vault_schema_fingerprint rules"),
     (
         "findings",
-        "id vault_schema_fingerprint generation kind severity path target span_line span_column span_offset candidates_total message detail ordinal position rule_set value_head value_bytes value_hash",
+        "id vault_schema_fingerprint generation kind severity path target span_line span_column span_offset candidates_total message detail ordinal position rule_set value_head value_bytes value_hash target_type",
     ),
     ("finding_classes", "finding class_key"),
     ("finding_paths", "finding path_key"),
@@ -367,7 +368,7 @@ fn projection(table: &str) -> (Vec<String>, String) {
                 fields.extend(["ld.path".into(), "l.ordinal".into()]);
                 source.push_str(" JOIN links l ON l.id=t.link AND l.document=t.document JOIN documents ld ON ld.id=l.document");
             }
-            "link" if table == "link_anchor_keys" => {
+            "link" if matches!(table, "link_anchor_keys" | "link_target_types") => {
                 fields.extend(["ld.path".into(), "l.ordinal".into()]);
                 source
                     .push_str(" JOIN links l ON l.id=t.link JOIN documents ld ON ld.id=l.document");
@@ -454,6 +455,8 @@ mod tests {
              INSERT INTO link_keys(id,link,document,key,segments) VALUES ({a},{a},{a},'beta/',1);
              INSERT INTO link_anchor_keys(link,key,kind,value)
              VALUES ({a},'beta/','reading','top'),({a},'beta/','slug','Top');
+             INSERT INTO link_target_types(link,key,allowed,rules,severity)
+             VALUES ({a},'beta/','[\"project\"]','[\"rule-a\"]','warning');
              INSERT INTO rule_sets(id,vault_schema_fingerprint,rules)
              VALUES ({a},'fingerprint','[\"rule-a\"]'),({b},'fingerprint','[\"rule-b\"]');
              INSERT INTO findings(id,vault_schema_fingerprint,generation,kind,severity,path,
@@ -614,7 +617,11 @@ mod tests {
             (
                 "link_keys",
                 "PRAGMA foreign_keys=OFF; UPDATE link_keys SET link=2, document=2;
-                 UPDATE link_anchor_keys SET link=2",
+                 UPDATE link_anchor_keys SET link=2; UPDATE link_target_types SET link=2",
+            ),
+            (
+                "link_target_types",
+                "UPDATE link_target_types SET allowed='[]'",
             ),
             (
                 "link_anchor_keys",
@@ -721,6 +728,7 @@ mod tests {
             "PRAGMA foreign_keys=OFF; UPDATE blocks SET document=999",
             "PRAGMA foreign_keys=OFF; UPDATE link_keys SET document=2",
             "PRAGMA foreign_keys=OFF; UPDATE link_anchor_keys SET link=999",
+            "PRAGMA foreign_keys=OFF; UPDATE link_target_types SET link=999",
             "PRAGMA foreign_keys=OFF; UPDATE finding_classes SET finding=999",
             "PRAGMA foreign_keys=OFF; UPDATE findings SET rule_set=999",
         ] {

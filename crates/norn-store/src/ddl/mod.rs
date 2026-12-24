@@ -33,13 +33,18 @@
 //!
 //! **Schema-dependent tables carry the vault-schema fingerprint they were
 //! derived under**, so a schema edit re-derives exactly the tables it keys.
-//! `findings` is that set today, with the rule sets its findings cite and the
+//! `findings` is that set, with the rule sets its findings cite and the
 //! rows a validate selecting by rule seeks: whether vault state violates a rule
 //! is a question the vault schema asks, so a finding derived under one schema
 //! says nothing under another. `content_quarantines` goes with them without a
 //! key of its own: a hash stands only beside the content finding about its
 //! place and is ended with it, so the discard a schema edit runs over findings
 //! takes it too.
+//!
+//! `link_target_types` holds what the schema's rules hold a link to, and
+//! carries no key of its own either: a pin that moves the fingerprint empties
+//! it in the pin's transaction, so what stands in it was derived under the
+//! schema pinned now.
 //!
 //! **The field pillar is a parse fact with one schema-dependent column.** Its
 //! rows record what a document's frontmatter says, and its `typed` column
@@ -82,9 +87,11 @@ pub(crate) mod vault_files;
 /// anchored-link index, `link_anchor_keys` (4), the death prune's index of
 /// broken findings in the order they were filed, `findings_broken_filed` (5),
 /// each document's validation exemption, `documents.validation_exempt` (6),
-/// and the folder a document stands in, `documents.directory`, with its index
-/// (7).
-pub const STORE_SCHEMA_VERSION: i64 = 7;
+/// the folder a document stands in, `documents.directory`, with its index
+/// (7), and the types a frontmatter link's note may have,
+/// `link_target_types`, with the finding column a wrong one is stated in,
+/// `findings.target_type` (8).
+pub const STORE_SCHEMA_VERSION: i64 = 8;
 
 /// The areas, in execution order. `meta` is first, and it is the substrate's
 /// table rather than this tree's, because it is what an open reads to decide

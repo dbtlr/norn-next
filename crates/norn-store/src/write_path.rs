@@ -20,8 +20,9 @@
 //! document delete, the tombstone record, the row probe and the reads of the
 //! row and anchor values an upsert replaces — the findings
 //! writes and directory-mark probe, the rule-set writes a finding citing rules makes, the generation and
-//! pinned-scalar writes, and the discard a schema pin runs over findings
-//! stamped under another fingerprint. One registered
+//! pinned-scalar writes, and the discards a schema pin runs over findings
+//! stamped under another fingerprint and over the target types the previous
+//! schema's rules held links to. One registered
 //! statement is run by a trigger rather than prepared:
 //! [`WriteStatement::CollectRuleSet`] is the body of
 //! `findings_collect_rule_set`, and [`WriteStatement::EndContentQuarantine`] the body
@@ -106,11 +107,13 @@ registry! {
     FirstBodyLinkLine,
     /// Whether a standing document holds any frontmatter-sourced links.
     HasFrontmatterLinks,
-    /// Whether a standing document holds any outgoing link-health findings.
+    /// Whether a standing document holds any finding the store judges about its links.
     HasLinkFindings,
-    /// Subject discard excluding link-health kinds, for body- and link-unchanged upserts.
+    /// Subject discard excluding the kinds the store judges, for body- and
+    /// link-unchanged upserts.
     DiscardSubjectNonLink,
-    /// Subject discard targeting only link-health kinds, for mixed-batch fallback.
+    /// Subject discard targeting only the kinds the store judges, for
+    /// mixed-batch fallback.
     DiscardSubjectLinkOnly,
     /// The replacement of a standing document's link rows, discarded before
     /// they are written. The five fact discards below are one per table.
@@ -126,6 +129,9 @@ registry! {
     /// One value an anchored link's anchor is matched by, under one of its
     /// keys: a row of the anchored-link index.
     InsertLinkAnchorKey,
+    /// What the rules hold the notes one field's links reach to, under every
+    /// key each of those links is held under.
+    InsertTargetTypes,
     InsertHeading,
     InsertBlock,
     InsertTag,
@@ -149,6 +155,9 @@ registry! {
     ReplacedSlugs,
     /// The block ids of the document an in-place rewrite replaces.
     ReplacedBlockIds,
+    /// The `type` of the document an in-place rewrite replaces, where any link
+    /// in the store is held to a target type; no row where none is.
+    ReplacedType,
     /// Whether a directory's unreadable finding already stands at its subject.
     DirectoryMarkAt,
     /// One finding row, stamped with the generation and fingerprint it lands
@@ -198,8 +207,11 @@ registry! {
     /// The discard a schema pin runs over findings stamped under another
     /// fingerprint.
     DiscardStaleFindings,
-    /// In-DB schema reload: discard schema-derived document findings (rules and
-    /// undeclared tags) under the previous fingerprint.
+    /// The discard a schema pin runs over what the previous schema's rules held
+    /// links to.
+    DiscardTargetTypes,
+    /// In-DB schema reload: discard schema-derived findings (rules, target
+    /// types and undeclared tags) under the previous fingerprint.
     DiscardReloadSchemaFindings,
     /// In-DB schema reload: discard link-health findings under the previous
     /// fingerprint when `ambiguity_ignore` changed.
@@ -357,13 +369,13 @@ impl WriteStatement {
                 "SELECT EXISTS (SELECT 1 FROM links WHERE document = ?1 AND field IS NOT NULL)"
             }
             Self::HasLinkFindings => {
-                "SELECT EXISTS (SELECT 1 FROM findings WHERE path = ?1 AND kind IN (?2, ?3, ?4, ?5, ?6))"
+                "SELECT EXISTS (SELECT 1 FROM findings WHERE path = ?1 AND kind IN (?2, ?3, ?4, ?5, ?6, ?7))"
             }
             Self::DiscardSubjectNonLink => {
-                "DELETE FROM findings WHERE path = ?1 AND kind NOT IN (?2, ?3, ?4, ?5, ?6) RETURNING kind, path"
+                "DELETE FROM findings WHERE path = ?1 AND kind NOT IN (?2, ?3, ?4, ?5, ?6, ?7) RETURNING kind, path"
             }
             Self::DiscardSubjectLinkOnly => {
-                "DELETE FROM findings WHERE path = ?1 AND kind IN (?2, ?3, ?4, ?5, ?6) RETURNING kind, path"
+                "DELETE FROM findings WHERE path = ?1 AND kind IN (?2, ?3, ?4, ?5, ?6, ?7) RETURNING kind, path"
             }
             Self::DiscardLinks => "DELETE FROM links WHERE document = ?1",
             Self::DiscardHeadings => "DELETE FROM headings WHERE document = ?1",
@@ -383,6 +395,12 @@ impl WriteStatement {
             }
             Self::InsertLinkAnchorKey => {
                 "INSERT INTO link_anchor_keys (link, key, kind, value) VALUES (?1, ?2, ?3, ?4)"
+            }
+            Self::InsertTargetTypes => {
+                "INSERT INTO link_target_types (link, key, allowed, rules, severity)
+                 SELECT k.link, k.key, ?3, ?4, ?5
+                 FROM links AS l CROSS JOIN link_keys AS k
+                 WHERE l.document = ?1 AND l.field = ?2 AND k.link = l.id"
             }
             Self::InsertHeading => {
                 "INSERT INTO headings (
@@ -432,19 +450,30 @@ impl WriteStatement {
             Self::ReplacedRow => {
                 "SELECT id, suffix_key, path_key, admitting_segments,
                         body IS NOT NULL AND content_hash IS NOT NULL,
-                        body_hash, body_offset, generation, validation_exempt
+                        body_hash, body_offset, generation, validation_exempt,
+                        frontmatter_projection_hash,
+                        frontmatter IS NULL AND frontmatter_diagnostic_count > 0
                  FROM documents WHERE path = ?1"
             }
             Self::ReplacedReadings => "SELECT reading FROM headings WHERE document = ?1",
             Self::ReplacedSlugs => "SELECT slug FROM headings WHERE document = ?1",
             Self::ReplacedBlockIds => "SELECT block_id FROM blocks WHERE document = ?1",
+            // The value's canonical JSON, a null one read as none, beside
+            // whether a block nothing read leaves it unknown.
+            Self::ReplacedType => {
+                "SELECT frontmatter IS NULL AND frontmatter_diagnostic_count > 0,
+                        nullif(frontmatter -> '$.type', 'null')
+                 FROM documents
+                 WHERE id = ?1 AND EXISTS (SELECT 1 FROM link_target_types WHERE link > 0)"
+            }
             Self::InsertFinding => {
                 "INSERT INTO findings (
                      vault_schema_fingerprint, generation, kind, severity, path, target,
                      span_line, span_column, span_offset, candidates_total, message, detail,
-                     ordinal, rule_set, value_head, value_bytes, value_hash
+                     ordinal, rule_set, value_head, value_bytes, value_hash, target_type
                  ) VALUES (
-                     ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17
+                     ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
+                     ?18
                  )"
             }
             Self::InsertFindingCandidate => {
@@ -511,6 +540,7 @@ impl WriteStatement {
                 "DELETE FROM findings
                  WHERE vault_schema_fingerprint < ?1 OR vault_schema_fingerprint > ?1"
             }
+            Self::DiscardTargetTypes => "DELETE FROM link_target_types WHERE link > 0",
             Self::DiscardReloadSchemaFindings => {
                 "DELETE FROM findings
                  WHERE vault_schema_fingerprint = ?1
@@ -522,6 +552,7 @@ impl WriteStatement {
                        'field/forbidden',
                        'field/not-one-of',
                        'field/too-long',
+                       'field/wrong-target-type',
                        'field/type-mismatch',
                        'field/shape-mismatch',
                        'field/rules-conflict'
@@ -739,6 +770,7 @@ mod tests {
                 | FindingKind::Forbidden
                 | FindingKind::NotOneOf
                 | FindingKind::TooLong
+                | FindingKind::WrongTargetType
                 | FindingKind::TypeMismatch
                 | FindingKind::ShapeMismatch
                 | FindingKind::FieldRulesConflict => (true, false, false),

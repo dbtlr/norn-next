@@ -36,14 +36,20 @@ const PROFILE: &str = "tiny";
 
 /// One rule: a task holds a `status` (defaulting to `todo`) and belongs in
 /// `tasks/` or `filed/`; a misplaced one is routed to `filed/`, a folder the
-/// vault does not yet hold, so the route makes it. The tag facet declares `draft`.
-const SCHEMA: &str = "version: 1\ntags: {declared: [draft], undeclared: report}\nrules:\n  tasks:\n    match: {frontmatter: {type: task}}\n    required:\n      status: {default: todo}\n    allowed_paths: {paths: ['zz-repair/tasks/**', 'zz-repair/filed/**'], route: 'zz-repair/filed/'}\n";
+/// vault does not yet hold, so the route makes it. Its owner is a note of type
+/// `person`, which every note in `people/` defaults to. The tag facet declares `draft`.
+const SCHEMA: &str = "version: 1\ntags: {declared: [draft], undeclared: report}\nrules:\n  tasks:\n    match: {frontmatter: {type: task}}\n    required:\n      status: {default: todo}\n    allowed_paths: {paths: ['zz-repair/tasks/**', 'zz-repair/filed/**'], route: 'zz-repair/filed/'}\n    target_type: {owner: person}\n  people:\n    match: {path: 'zz-repair/people/**'}\n    required:\n      type: {default: person}\n";
 
-/// The documents the repair works on: two tasks missing their `status`, a task
+/// The documents the repair works on: two tasks missing their `status`, one of
+/// them owned by a note with no type, which that note's rule defaults; a task
 /// outside both folders, and its link holder; three 5C targets and one holder
 /// needing move-following, similarity, closest-heading and tag rewrites.
-const DOCUMENTS: [(&str, &str); 8] = [
-    ("tasks/a.md", "---\ntype: task\n---\n# A\n"),
+const DOCUMENTS: [(&str, &str); 9] = [
+    (
+        "tasks/a.md",
+        "---\ntype: task\nowner: \"[[people/p]]\"\n---\n# A\n",
+    ),
+    ("people/p.md", "# P\n"),
     ("tasks/b.md", "---\ntype: task\n---\n# B\n"),
     ("loose/m.md", "---\ntype: task\nstatus: todo\n---\n# M\n"),
     ("h.md", "Up: [m](loose/m.md)\n"),
@@ -218,7 +224,8 @@ fn assert_store_is_a_build_from_zero(sandbox: &Sandbox, vault: &attach::Vault, l
 }
 
 /// **A crash at any publication of a repair plan, then a re-send.** The repair
-/// plans six publications: two field fixes, one holder with four 5C fixes,
+/// plans seven publications: three field fixes, one of them the type that ends
+/// another document's wrong target type, one holder with four 5C fixes,
 /// and a routed move that creates the document in `filed/` (making the folder),
 /// respells the holder's link and
 /// removes the original. For each, every counted stage the publication passes
@@ -236,8 +243,8 @@ fn a_repair_plan_a_crash_cut_short_at_any_publication_is_finished_by_sending_it_
     };
     let publications = targets.len();
     assert_eq!(
-        publications, 6,
-        "two field fixes, a 5C holder and a route's three: {targets:?}"
+        publications, 7,
+        "three field fixes, a 5C holder and a route's three: {targets:?}"
     );
     let wanted = tree_bytes(baseline.path());
     assert_eq!(
@@ -250,6 +257,16 @@ fn a_repair_plan_a_crash_cut_short_at_any_publication_is_finished_by_sending_it_
         "all four 5C rewrites landed in the holder"
     );
     assert_store_is_a_build_from_zero(&baseline_box, &baseline, "the uninterrupted apply");
+    let owned = norn_store::DocumentPath::new("zz-repair/tasks/a.md").expect("path");
+    let standing = |vault: &attach::Vault| {
+        let findings = vault.store().begin_request().stored_findings(&owned);
+        findings.expect("reading findings")
+    };
+    assert_eq!(
+        standing(&baseline),
+        [],
+        "the owner's new type ends the finding on the task it owns"
+    );
 
     // Representative reachable crash points across every distinct publication
     // stage in this repair plan: first field fix (`swap` + `parent-sync`),

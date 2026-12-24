@@ -14,8 +14,8 @@
 //! rows mean.
 //!
 //! Its verbs translate cleanly to SQL and carry no business logic beyond how a
-//! query is composed, save two exceptions. One is link health, judged in SQL
-//! and filed inside every changeset
+//! query is composed, save two exceptions. One is link health and the type of
+//! the document a link names, judged in SQL and filed inside every changeset
 //! ([`Request::apply_increment`]), save a from-zero build's, which judges every
 //! stored link once after its facts have landed. The other is the similarity measure
 //! ([`similarity`]): the stem fold, the padded trigram set, the Jaccard score,
@@ -198,7 +198,7 @@ pub use facts::{
     FeedDocument, FeedTombstone, FindingFacts, HeadingFact, IndexedTerm, Invalidation, LinkAnchor,
     LinkFact, LinkFamily, PillarReport, Provenance, SchemaPin, Span, StoredDocument, StoredFacts,
     StoredFinding, StoredLink, StoredLinkKey, StoredPathOrder, StoredRuleSet, StoredSuffixKeys,
-    StoredTag, StoredTarget, StoredTombstone, TagFact, TagSource, VaultSchemaPin,
+    StoredTag, StoredTarget, StoredTombstone, TagFact, TagSource, TargetTypes, VaultSchemaPin,
 };
 #[cfg(feature = "induced-failure")]
 pub use faults::induced_failure;
@@ -254,8 +254,8 @@ pub use path::{
 };
 pub use request::{
     DiscardScope, ExplainedStatement, FINDING_ID_CHUNK, FeedCursor, FindingCursor, InventoryEntry,
-    MAX_PAGE, POINT_READS, ReloadDocument, Request, RuleSetCursor, STATEMENTS, SchemaReloadError,
-    SchemaReloadOutcome, SchemaReloadPin, SchemaReloadPlan, SubjectScope,
+    MAX_PAGE, POINT_READS, ReloadDocument, ReloadJudgment, Request, RuleSetCursor, STATEMENTS,
+    SchemaReloadError, SchemaReloadOutcome, SchemaReloadPin, SchemaReloadPlan, SubjectScope,
 };
 pub use resolve::{AmbiguityIgnore, TargetClass};
 pub use search::{

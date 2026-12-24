@@ -58,9 +58,9 @@
 //! the bar for every document with frontmatter regardless of where its facts
 //! came from.
 //!
-//! The link-health counters — [`Counter::LinksRedecided`], [`Counter::LinksJudged`],
-//! [`Counter::LinkHealthKeysResolved`], [`Counter::LinkHealthCandidatesRead`]
-//! — name the store's own judgment, which no applier composes: the store
+//! The link counters — [`Counter::LinksRedecided`], [`Counter::LinksJudged`],
+//! [`Counter::LinkHealthKeysResolved`], [`Counter::LinkHealthCandidatesRead`],
+//! [`Counter::TargetTypesJudged`] — name the store's own judgment, which no applier composes: the store
 //! judges the links a changeset reaches, or every link once after a from-zero
 //! build, against the documents it holds
 //! and files what it finds, identically under either mark. They
@@ -114,6 +114,10 @@ pub(crate) enum Counter {
     /// total the first time the changeset resolves it, and the head's rows at
     /// every other resolution.
     LinkHealthCandidatesRead,
+    /// Links held to a target type: each constrained link a judgment reached
+    /// that named exactly one document, one whose `type` is not judged, as an
+    /// exempt document's is not, included.
+    TargetTypesJudged,
 }
 
 impl Counter {
@@ -142,6 +146,7 @@ impl Counter {
         Counter::LinksJudged,
         Counter::LinkHealthKeysResolved,
         Counter::LinkHealthCandidatesRead,
+        Counter::TargetTypesJudged,
     ];
 
     /// The name the counter is compared by. A harness matches readings on these
@@ -171,6 +176,7 @@ impl Counter {
             Counter::LinksJudged => "links_judged",
             Counter::LinkHealthKeysResolved => "link_health_keys_resolved",
             Counter::LinkHealthCandidatesRead => "link_health_candidates_read",
+            Counter::TargetTypesJudged => "target_types_judged",
         }
     }
 }
@@ -236,6 +242,11 @@ impl DerivationCounters {
     /// Candidates this request's re-decision read.
     pub fn link_health_candidates_read(&self) -> u64 {
         self.value(Counter::LinkHealthCandidatesRead)
+    }
+
+    /// Links this request held to a target type.
+    pub fn target_types_judged(&self) -> u64 {
+        self.value(Counter::TargetTypesJudged)
     }
 
     /// Fact rows deleted before replacement or withdrawal.

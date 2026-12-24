@@ -10,17 +10,17 @@ use norn_db::rusqlite::{Connection, params, params_from_iter};
 use crate::counters::Counter;
 use crate::ddl;
 use crate::error::{self, StoreError};
-use crate::facts::{FindingFacts, TagSource};
+use crate::facts::{FindingFacts, TagSource, TargetTypes};
 use crate::fields::{ContentModel, FieldContainer, OffsetSpelling, TAG_CARRIER};
 use crate::health;
-use crate::increment::refuse_a_declaration_the_store_does_not_pin;
+use crate::increment::{refuse_a_declaration_the_store_does_not_pin, write_target_types};
 use crate::path::DocumentPath;
 use crate::write_path::WriteStatement;
 
 use super::{
     Invalidation, Request, SchemaPin, TYPED_VALUE_DISCARD_SQL, count_redecision,
-    discard_collecting_directories, folded_value_discard_sql, redecide_directories, unix_seconds,
-    write_finding_stamped,
+    discard_collecting_directories, discard_target_types, folded_value_discard_sql,
+    redecide_directories, unix_seconds, write_finding_stamped,
 };
 
 /// Page size when streaming stored documents, vault files, or field presence
@@ -122,6 +122,15 @@ pub struct ReloadDocument {
     pub tags: Vec<(String, TagSource)>,
 }
 
+/// What the host concludes of one [`ReloadDocument`] under the new schema.
+#[derive(Clone, Debug, Default)]
+pub struct ReloadJudgment {
+    pub findings: Vec<FindingFacts>,
+    /// What the notes each field's links reach are held to, as
+    /// [`crate::DocumentFacts::target_types`] holds it.
+    pub target_types: BTreeMap<String, TargetTypes>,
+}
+
 /// Summary of work performed by [`Request::apply_schema_reload`].
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct SchemaReloadOutcome {
@@ -161,7 +170,8 @@ impl Request<'_> {
     /// `content_quarantines` intact) by re-stamping their fingerprint and
     /// generation in place, preserves link-health findings when
     /// `ambiguity_ignore` did not change, and clears only field keys whose
-    /// typed order or non-carrier folding rule changed.
+    /// typed order or non-carrier folding rule changed. What the previous
+    /// schema's rules held links to goes with the findings that judged it.
     ///
     /// Refused while the store is still under construction or has deferred
     /// link-health judgment, or when `plan.new_model` does not carry
@@ -213,8 +223,9 @@ impl Request<'_> {
             // A previous reload pinned this schema but failed before
             // `apply_schema_reload` finished. Advance the pin generation (which
             // also invalidates any stale token), mark the retry pending, clear
-            // schema/link findings and typed/folded columns idempotently, and
-            // return a full refill plan.
+            // schema/link findings, target types and typed/folded columns
+            // idempotently, and return a full refill plan.
+            discard_target_types(&transaction)?;
             let retry_generation = norn_db::meta::next_generation(&transaction)?;
             norn_db::meta::put_meta(
                 &transaction,
@@ -281,6 +292,7 @@ impl Request<'_> {
             generation,
         )?;
 
+        discard_target_types(&transaction)?;
         let old_matches_pin = pinned_fingerprint.is_some()
             && plan
                 .old_model
@@ -395,9 +407,11 @@ impl Request<'_> {
     /// Runs in a single atomic write transaction: updates `admitting_segments`
     /// when `ambiguity_ignore` changed, refills changed typed/folded field
     /// columns in bounded pages, streams documents (without bodies) to
-    /// `evaluate_document`, files returned rule/tag findings, advances
+    /// `evaluate_document`, files returned rule/tag findings, holds each
+    /// document's links to the target types returned, advances
     /// `documents.generation` and `vault_files.generation`, and runs one
-    /// single-pass link-health judgment when link health was not preserved.
+    /// single-pass link judgment: of every link when link health was not
+    /// preserved, and of the links held to a target type when it was.
     ///
     /// When `pin.pin.repinned` is `false`, returns an empty outcome immediately
     /// without re-filing duplicate findings.
@@ -407,7 +421,7 @@ impl Request<'_> {
         pin: &SchemaReloadPin,
         read_frontmatter_and_rules: bool,
         read_tags: bool,
-        mut evaluate_document: impl FnMut(&ReloadDocument) -> Result<Vec<FindingFacts>, E>,
+        mut evaluate_document: impl FnMut(&ReloadDocument) -> Result<ReloadJudgment, E>,
         mut on_progress: impl FnMut(u64),
     ) -> Result<SchemaReloadOutcome, SchemaReloadError<E>> {
         self.refuse_in_db_reload_during_construction("applying an in-DB schema reload")?;
@@ -447,6 +461,7 @@ impl Request<'_> {
         let now = unix_seconds();
 
         let mut outcome = SchemaReloadOutcome::default();
+        let mut holds_target_types = false;
 
         if !pin.preserve_link_health {
             outcome.admitting_updated = update_admitting_segments(&transaction, declared)?;
@@ -505,8 +520,15 @@ impl Request<'_> {
                     if doc.readable {
                         outcome.readable_documents += 1;
                     }
-                    let findings = evaluate_document(doc).map_err(SchemaReloadError::Evaluate)?;
-                    for finding in &findings {
+                    let judgment = evaluate_document(doc).map_err(SchemaReloadError::Evaluate)?;
+                    for (field, held_to) in &judgment.target_types {
+                        holds_target_types = true;
+                        let mut insert = transaction
+                            .prepare_cached(WriteStatement::InsertTargetTypes.sql())
+                            .map_err(|error| error::sql("preparing a target type write", error))?;
+                        write_target_types(&mut insert, doc.id, field, held_to)?;
+                    }
+                    for finding in &judgment.findings {
                         write_finding_stamped(
                             &transaction,
                             finding,
@@ -570,6 +592,23 @@ impl Request<'_> {
         } else {
             None
         };
+        // Every wrong target type went with the pin, so the links held to one
+        // now are judged for it, after the documents whose exemption moved: a
+        // link both reach is judged twice and filed once.
+        let target_types_judged = if pin.preserve_link_health && holds_target_types {
+            let visited = outcome.documents_visited;
+            let mut checkpoint = || on_progress(visited);
+            Some(health::judge_target_types_in_transaction(
+                &transaction,
+                &self.read_work,
+                declared.ambiguity_ignore(),
+                fingerprint,
+                derive_generation,
+                &mut checkpoint,
+            )?)
+        } else {
+            None
+        };
 
         norn_db::meta::delete_meta(&transaction, ddl::meta::VAULT_SCHEMA_RELOAD_PENDING)?;
         {
@@ -582,7 +621,7 @@ impl Request<'_> {
 
         self.counters
             .add(Counter::FindingsWritten, outcome.findings_written);
-        if let Some(judged) = link_redecided {
+        for judged in [link_redecided, target_types_judged].into_iter().flatten() {
             self.counters.add(Counter::LinksJudged, judged.links);
             self.counters
                 .add(Counter::FindingsDiscarded, judged.discarded);
@@ -591,6 +630,8 @@ impl Request<'_> {
                 .add(Counter::LinkHealthKeysResolved, judged.keys_resolved);
             self.counters
                 .add(Counter::LinkHealthCandidatesRead, judged.candidates_read);
+            self.counters
+                .add(Counter::TargetTypesJudged, judged.target_types);
         }
 
         Ok(outcome)
@@ -1250,7 +1291,7 @@ mod tests {
                 &pin1,
                 false,
                 false,
-                |_| Ok(Vec::new()),
+                |_| Ok(ReloadJudgment::default()),
                 |_| {},
             )
             .unwrap();
@@ -1270,7 +1311,7 @@ mod tests {
                 true,
                 |_| {
                     called += 1;
-                    Ok(Vec::new())
+                    Ok(ReloadJudgment::default())
                 },
                 |_| {},
             )
@@ -1334,7 +1375,7 @@ mod tests {
                 &pin1,
                 false,
                 false,
-                |_| Ok(Vec::new()),
+                |_| Ok(ReloadJudgment::default()),
                 |_| {},
             );
         assert!(matches!(
@@ -1350,7 +1391,7 @@ mod tests {
                 &retry_pin,
                 false,
                 false,
-                |_| Ok(Vec::new()),
+                |_| Ok(ReloadJudgment::default()),
                 |_| {},
             )
             .unwrap();
@@ -1390,7 +1431,7 @@ mod tests {
                 true,
                 |_| {
                     replay_calls += 1;
-                    Ok(Vec::new())
+                    Ok(ReloadJudgment::default())
                 },
                 |_| {},
             )
@@ -1466,7 +1507,7 @@ mod tests {
                 &retry,
                 false,
                 false,
-                |_| Ok(Vec::new()),
+                |_| Ok(ReloadJudgment::default()),
                 |_| {},
             )
             .unwrap();
@@ -1513,6 +1554,7 @@ mod tests {
                 detail: None,
                 rules: BTreeSet::new(),
                 value: None,
+                target_type: None,
             },
             replaces: None,
             bytes_hash: Some("hash-bad".into()),
@@ -1533,6 +1575,7 @@ mod tests {
                 detail: None,
                 rules: BTreeSet::new(),
                 value: None,
+                target_type: None,
             },
             replaces: None,
             bytes_hash: None,
@@ -1567,7 +1610,7 @@ mod tests {
                 &pin1,
                 false,
                 false,
-                |_| Ok(Vec::new()),
+                |_| Ok(ReloadJudgment::default()),
                 |_| {},
             )
             .unwrap();
@@ -1608,7 +1651,7 @@ mod tests {
                 &pin2,
                 false,
                 false,
-                |_| Ok(Vec::new()),
+                |_| Ok(ReloadJudgment::default()),
                 |_| {},
             )
             .unwrap();
@@ -1697,7 +1740,7 @@ mod tests {
                 &pin1,
                 false,
                 false,
-                |_| Ok(Vec::new()),
+                |_| Ok(ReloadJudgment::default()),
                 |_| {},
             )
             .unwrap();
@@ -1794,7 +1837,7 @@ mod tests {
                 &pin2,
                 false,
                 false,
-                |_| Ok(Vec::new()),
+                |_| Ok(ReloadJudgment::default()),
                 |_| {},
             )
             .unwrap();

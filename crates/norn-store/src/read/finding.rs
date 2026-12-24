@@ -9,9 +9,10 @@
 //! of those findings and nothing else. So the head and the hint a finding
 //! carries are the same on every verb that carries it.
 //!
-//! **A rule finding's citation and value are read off the row too.** The row
+//! **A rule finding's citation and value are read off the row too**, and so
+//! are the link and the allowed types of a wrong target type. The row
 //! carries the identity of the rule set it cites and the head of the value it
-//! judged, both as the pillar stores them. Resolving a set to its rules is
+//! judged, as the pillar stores them. Resolving a set to its rules is
 //! the response's, once per set it holds rather than once per row, and every
 //! verb answering finding rows resolves through [`Snapshot::rule_sets`].
 //!
@@ -44,7 +45,9 @@ use crate::error::{self, StoreError};
 use crate::facts::{LinkFamily, Span};
 use crate::find::{FindStatement, compose_finding_candidates, compose_finding_classes};
 use crate::path::ClassKey;
-use crate::request::{Reading, optional_span, optional_value_head, unreadable};
+use crate::request::{
+    Reading, optional_span, optional_target_type, optional_value_head, unreadable,
+};
 use crate::store::Snapshot;
 use crate::validate::{ValidateStatement, compose_rule_sets};
 
@@ -52,7 +55,8 @@ use crate::validate::{ValidateStatement, compose_rule_sets};
 /// the alias `f`.
 pub(crate) const FINDING_ROW_COLUMNS: &str = "f.id, f.kind, f.severity, f.path, f.target, \
      f.span_line, f.span_column, f.span_offset, f.candidates_total, f.message, f.generation, \
-     f.ordinal, f.position, f.rule_set, f.value_head, f.value_bytes, f.value_hash";
+     f.ordinal, f.position, f.rule_set, f.value_head, f.value_bytes, f.value_hash, \
+     f.target_type";
 
 /// The link a merged read joins to a finding, under the lookup alias `lk`,
 /// named for the reader that takes them by name ([`linked_finding_base`]): the
@@ -86,6 +90,7 @@ pub(crate) struct FindingBase {
     /// The rule set the finding cites, and `None` for one citing none.
     pub(crate) rule_set: Option<i64>,
     value: Option<norn_wire::ValueHead>,
+    target_type: Option<norn_wire::WrongTargetType>,
     /// The link the finding is about, where the statement joined it: only a
     /// repair batch's merged reads do, so it is `None` on every other read.
     pub(crate) link: Option<FindingLink>,
@@ -176,6 +181,10 @@ pub(crate) fn finding_base(row: &Row<'_>) -> Reading<FindingBase> {
         Ok(value) => value,
         Err(damaged) => return Ok(Err(damaged)),
     };
+    let target_type = match optional_target_type(row, 17)? {
+        Ok(target_type) => target_type,
+        Err(damaged) => return Ok(Err(damaged)),
+    };
     Ok(Ok(FindingBase {
         id: row.get(0)?,
         kind: row.get(1)?,
@@ -190,6 +199,7 @@ pub(crate) fn finding_base(row: &Row<'_>) -> Reading<FindingBase> {
         position: row.get(12)?,
         rule_set: row.get(13)?,
         value,
+        target_type,
         link: None,
     }))
 }
@@ -438,8 +448,12 @@ fn finding_row(
         Some(rule_set) => row.citing(rule_set),
         None => row,
     };
-    Ok(match base.value {
+    let row = match base.value {
         Some(value) => row.with_value(value),
+        None => row,
+    };
+    Ok(match base.target_type {
+        Some(target_type) => row.with_target_type(target_type),
         None => row,
     })
 }

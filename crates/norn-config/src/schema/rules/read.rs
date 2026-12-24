@@ -30,6 +30,7 @@ const RULE_KEYS: &[&str] = &[
     "forbidden",
     "one_of",
     "max_length",
+    "target_type",
     "allowed_paths",
 ];
 
@@ -171,6 +172,10 @@ fn read_rule(name: &str, rule: &Value, declared: &Declared<'_>) -> Result<Rule, 
             Ok((field, limit))
         })
         .collect::<Result<_, VaultSchemaError>>()?;
+    let target_type = field_map(&section, rule, "target_type")?
+        .into_iter()
+        .map(|(field, value, at_path)| Ok((field, read_target_type(&at_path, value)?)))
+        .collect::<Result<_, VaultSchemaError>>()?;
     let allowed_paths = match at(rule, "allowed_paths") {
         None => None,
         Some(value) => Some(read_allowed_paths(
@@ -189,6 +194,7 @@ fn read_rule(name: &str, rule: &Value, declared: &Declared<'_>) -> Result<Rule, 
         forbidden,
         one_of,
         max_length,
+        target_type,
         allowed_paths,
     })
 }
@@ -501,6 +507,33 @@ fn read_closed_set(
         synonyms,
         synonym_values,
     })
+}
+
+/// The `type` names one field's links may reach: one name, or a non-empty
+/// list of them, each a scalar by its text.
+fn read_target_type(at_path: &str, value: &Value) -> Result<Vec<String>, VaultSchemaError> {
+    const WANTED: &str = "a type name or a non-empty list of type names";
+    let empty = |found: &str| VaultSchemaError::Section {
+        at: at_path.to_string(),
+        wanted: WANTED,
+        found: found.to_string(),
+    };
+    let names = match value {
+        Value::Sequence(names) if names.is_empty() => return Err(empty("an empty list")),
+        Value::Sequence(names) => names.as_slice(),
+        name => std::slice::from_ref(name),
+    };
+    names
+        .iter()
+        .map(|name| {
+            let name =
+                yaml_scalar_text(name).ok_or_else(|| section_error(at_path, WANTED, name))?;
+            if name.is_empty() {
+                return Err(empty("an empty name"));
+            }
+            Ok(name)
+        })
+        .collect()
 }
 
 fn read_allowed_paths(

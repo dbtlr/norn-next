@@ -345,6 +345,7 @@ fn finding(at: &str, kind: FindingKind) -> FindingFacts {
         detail: None,
         rules: BTreeSet::new(),
         value: None,
+        target_type: None,
     }
 }
 

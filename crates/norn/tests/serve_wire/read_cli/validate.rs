@@ -886,3 +886,200 @@ fn missing_headings_and_blocks_are_selected_apart_or_together_by_every_surface()
     }
     assert_eq!(served.terminate().0.code(), Some(0));
 }
+
+/// **A wrong target type answers alike on every surface.** One finding stands
+/// for each link that reaches a note of another type, of another case, of a
+/// listed type, or with no type or a null one, at the highest severity of the
+/// rules it cites, and none for a right one. Rows, a summary and each filter
+/// answer the same from the CLI, MCP and the wire. The type found is the
+/// finding's value, and a note with none leaves the value null, apart from a
+/// type spelled `null` or `missing`. `describe` reports the constraint as the
+/// schema writes it, and a repair skips every finding.
+#[test]
+fn a_wrong_target_type_answers_alike_on_every_surface() {
+    let (fixture, served, port, bearer) = host("cli-target-type", "");
+    let root = fixture.sandbox.work_dir().join("notes");
+    std::fs::create_dir_all(root.join(".norn")).unwrap();
+    for (path, text) in [
+        (
+            ".norn/schema.yaml",
+            "version: 1\nrules:\n  filed:\n    match: {path: 'y*'}\n    severity: error\n    \
+             target_type: {parent: [initiative, phase]}\n  task:\n    match: {frontmatter: {type: \
+             task}}\n    target_type: {project: project, parent: [phase, initiative]}\n",
+        ),
+        (
+            "x.md",
+            "---\ntype: task\nproject:\n  - \"[[right]]\"\n  - \"[[case]]\"\n  - \"[[list]]\"\n  - \
+             \"[[null]]\"\n  - \"see [[none#Gone|that]]\"\n  - \"[[word]]\"\n  - \"[[gone]]\"\n---\n",
+        ),
+        ("y.md", "---\ntype: task\nparent: \"[[right]]\"\n---\n"),
+        ("right.md", "---\ntype: project\n---\n"),
+        ("case.md", "---\ntype: Project\n---\n"),
+        ("list.md", "---\ntype: [project]\n---\n"),
+        ("null.md", "---\ntype:\n---\n"),
+        ("none.md", "# None\n"),
+        ("word.md", "---\ntype: \"null\"\n---\n"),
+    ] {
+        std::fs::write(root.join(path), text).unwrap();
+    }
+    assert_eq!(register(port, &bearer, "notes", &root).status, 200);
+    let run = |args: &[&str], exit| {
+        let argv = [&["--vault", "notes", "--format", "json"], args].concat();
+        json_out(&cli(&fixture, port, &argv, exit))
+    };
+    support::eventually("every finding to stand on a Ready vault", || {
+        let answer = json_of(&call::<ValidateParams>(
+            port,
+            &bearer,
+            Verb::Validate,
+            &validating(json!([])),
+        ));
+        answer["reading"]["trust"]["state"] == "ready"
+            && answer["report"]["page"]["rows"].as_array().map(Vec::len) == Some(8)
+    });
+    let kind = "field/wrong-target-type";
+    let about = |row: &Value| {
+        json!([
+            row["path"],
+            row["target"],
+            row["target_type"]["link"],
+            row["head"]["candidates"][0]["path"],
+            row["value"]["text"],
+            row["severity"]
+        ])
+    };
+    let of_x = [
+        json!(["x.md", "project", "case", "case.md", "Project", "warning"]),
+        json!([
+            "x.md",
+            "project",
+            "list",
+            "list.md",
+            "[\"project\"]",
+            "warning"
+        ]),
+        json!(["x.md", "project", "null", "null.md", null, "warning"]),
+        json!(["x.md", "project", "none#Gone", "none.md", null, "warning"]),
+        json!(["x.md", "project", "word", "word.md", "null", "warning"]),
+    ];
+    let of_y = [json!([
+        "y.md", "parent", "right", "right.md", "project", "error"
+    ])];
+    let all = [&of_x[..], &of_y[..]].concat();
+    for (flags, patch, exit, expected) in [
+        (vec!["--kind", kind], json!({"kinds":[kind]}), 4, &all[..]),
+        (
+            vec!["--rule", "task", "--kind", kind],
+            json!({"rule":"task","kinds":[kind]}),
+            4,
+            &all[..],
+        ),
+        (
+            vec!["--rule", "filed"],
+            json!({"rule":"filed"}),
+            4,
+            &of_y[..],
+        ),
+        (
+            vec!["--severity", "error"],
+            json!({"severity":"error"}),
+            4,
+            &of_y[..],
+        ),
+        (
+            vec!["--severity", "warning", "--kind", kind],
+            json!({"severity":"warning","kinds":[kind]}),
+            4,
+            &all[..],
+        ),
+        (
+            vec!["--has-finding", kind, "--kind", kind],
+            json!({"predicates":[{"op":"has_finding","kind":kind}],"kinds":[kind]}),
+            4,
+            &all[..],
+        ),
+    ] {
+        let mut body = validating(json!([]));
+        for (key, value) in patch.as_object().unwrap() {
+            body[key] = value.clone();
+        }
+        let validate = [&["validate"], &flags[..]].concat();
+        let native = json_of(&call::<ValidateParams>(
+            port,
+            &bearer,
+            Verb::Validate,
+            &body,
+        ));
+        let rows = native["report"]["page"]["rows"].as_array().unwrap();
+        assert_eq!(
+            rows.iter().map(about).collect::<Vec<_>>(),
+            expected,
+            "{flags:?}"
+        );
+        assert_eq!(mcp(port, &bearer, "validate", &body), native, "{flags:?}");
+        assert_eq!(run(&validate, exit), native, "{flags:?}");
+        for row in rows.iter().filter(|row| row["path"] == "y.md") {
+            assert_eq!(
+                row["target_type"]["allowed"],
+                json!({"types":["initiative","phase"],"total":2})
+            );
+        }
+
+        body["summary"] = json!(true);
+        let summary = run(&[&validate[..], &["--summary"]].concat(), exit);
+        assert_eq!(mcp(port, &bearer, "validate", &body), summary, "{flags:?}");
+        let counted: u64 = summary["report"]["by_kind"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|tally| tally["kind"] == kind)
+            .map(|tally| tally["count"].as_u64().unwrap())
+            .sum();
+        assert_eq!(counted, expected.len() as u64, "{flags:?}: {summary}");
+    }
+
+    let found = run(&["find", "--has-finding", kind], 0);
+    let paths: Vec<&Value> = found["report"]["page"]["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| &row["path"])
+        .collect();
+    assert_eq!(paths, ["x.md", "y.md"]);
+
+    let described = run(&["describe", "--facets", "rule"], 0);
+    let called = mcp(
+        port,
+        &bearer,
+        "describe",
+        &json!({"vault":address("notes"),"facets":["rule"]}),
+    );
+    assert_eq!(called["report"], described["report"]);
+    let rules = described.to_string();
+    assert!(
+        rules.contains(r#""target_type":{"parent":["phase","initiative"],"project":["project"]}"#),
+        "{rules}"
+    );
+
+    let preview = run(&["repair", "--kind", kind, "--dry-run"], 0);
+    let skipped = preview["report"]["plan"]["provenance"]["skipped"]
+        .as_array()
+        .unwrap();
+    assert_eq!(skipped.len(), all.len(), "{preview}");
+    for skip in skipped {
+        assert_eq!(skip["reason"], "no_declared_fix", "{preview}");
+    }
+
+    let text = cli(
+        &fixture,
+        port,
+        &["--vault", "notes", "validate", "--kind", kind],
+        4,
+    );
+    assert!(
+        text.stdout_text().contains("names a note with no type"),
+        "{}",
+        text.stdout_text()
+    );
+    assert_eq!(served.terminate().0.code(), Some(0));
+}

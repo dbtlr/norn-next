@@ -563,6 +563,7 @@ fn finding_about_foo(resolution: &TargetClass, class: &[String]) -> FindingFacts
         detail: None,
         rules: BTreeSet::new(),
         value: None,
+        target_type: None,
     }
 }
 
@@ -713,6 +714,7 @@ fn finding_filed_under(class_keys: &[&str]) -> FindingFacts {
         detail: None,
         rules: BTreeSet::new(),
         value: None,
+        target_type: None,
     }
 }
 

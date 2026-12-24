@@ -1387,6 +1387,7 @@ mod schema {
                     "field/forbidden",
                     "field/not-one-of",
                     "field/too-long",
+                    "field/wrong-target-type",
                     "field/type-mismatch",
                     "field/shape-mismatch",
                     "field/rules-conflict",
@@ -3036,8 +3037,8 @@ mod schema {
 
 mod round_trip {
     use norn_wire::{
-        Addressing, AdvisoriesOmitted, Advisory, AdvisoryValueType, AmbiguousEnd, Anchor,
-        AnswerAdvisory, AnswerReading, AnswerShape, AppliedTarget, ApplyMode, ApplyParams,
+        Addressing, AdvisoriesOmitted, Advisory, AdvisoryValueType, AllowedTypes, AmbiguousEnd,
+        Anchor, AnswerAdvisory, AnswerReading, AnswerShape, AppliedTarget, ApplyMode, ApplyParams,
         ApplyReport, Attention, AuthorCondition, AuthoredPlan, AuthoredValue, BlockRow, BodyText,
         BuildStep, CANDIDATE_HEAD, Candidate, CandidateHead, ChangesetOutcome, CheckFinding,
         CheckLevel, Citation, CitedFinding, Collection, CollectionPage, CollectionSelector, Column,
@@ -3075,7 +3076,7 @@ mod round_trip {
         ValidateReport, ValueCandidate, ValueCandidateHead, ValueHead, ValueMap, Variables,
         VaultAddress, VaultAnswer, VaultChange, VaultName, VaultReplace, VaultRoot, VaultSetParams,
         VaultSetReport, VaultStatus, VaultTransition, Verb, WarmingPhase, WatcherLossCause,
-        WriteTarget, is_refused_character, is_refused_segment, leaf_stem,
+        WriteTarget, WrongTargetType, is_refused_character, is_refused_segment, leaf_stem,
     };
     use serde::de::value::{Error as ValueError, F64Deserializer};
     use serde::de::{DeserializeOwned, IntoDeserializer};
@@ -4095,6 +4096,30 @@ mod round_trip {
         .with_value(ValueHead::of("someday", value_hash()))
     }
 
+    /// A wrong target type: the field, the note its link names, that note's
+    /// type, the link as written and the types allowed.
+    fn wrong_target_type_row() -> FindingRow {
+        FindingRow::new(
+            9,
+            FindingKind::WrongTargetType,
+            Severity::Warning,
+            path("tasks/a.md"),
+            Some("parent".to_string()),
+            None,
+            CandidateHead::new([Candidate::new(path("notes/roadmap.md"), "roadmap")], 1)
+                .expect("a head of one"),
+            None,
+            "a link in a field names a note of a type its rules do not allow",
+            13,
+        )
+        .citing(3)
+        .with_value(ValueHead::of("note", value_hash()))
+        .with_target_type(WrongTargetType::new(
+            "roadmap#Goals",
+            AllowedTypes::of(["initiative", "phase"]),
+        ))
+    }
+
     /// Every nested collection a request pages.
     fn collection_selectors() -> Vec<CollectionSelector> {
         vec![
@@ -4364,6 +4389,10 @@ mod round_trip {
                 RuleClosedSet::new(["1".to_string(), "2".to_string()], []),
             )
             .with_max_length("title", 80)
+            .with_target_type(
+                "parent",
+                vec!["phase".to_string(), "initiative".to_string()],
+            )
             .with_allowed_paths(RuleAllowedPaths::new(
                 ["projects/**".to_string()],
                 Some("projects/{{path.project}}/".to_string()),
@@ -9491,6 +9520,55 @@ mod round_trip {
                 assert_eq!(row(value_length, rule_set), at_rest, "{value_length}");
             }
         }
+        // a_wrong_target_type_names_its_link_and_the_types_allowed_and_no_other_row_does
+        {
+            let row = wrong_target_type_row();
+            round_trip(&row);
+            let json = serde_json::to_value(&row).expect("JSON");
+            assert_eq!(
+                json["target_type"],
+                serde_json::json!({
+                    "link": "roadmap#Goals",
+                    "allowed": { "types": ["initiative", "phase"], "total": 2 },
+                })
+            );
+            let bare = serde_json::to_value(rule_finding_row()).expect("JSON");
+            assert!(bare.get("target_type").is_none(), "{bare}");
+        }
+        // an_allowed_type_head_holds_whole_names_within_the_value_bound
+        {
+            let none = AllowedTypes::of([]);
+            assert_eq!((none.types().len(), none.total()), (0, 0));
+            round_trip(&none);
+            let long = "x".repeat(200);
+            let whole = "y".repeat(56);
+            let head = AllowedTypes::of([long.as_str(), whole.as_str()]);
+            assert_eq!(head.types(), [long.clone(), whole.clone()]);
+            assert!(!head.is_truncated());
+            // The name that does not fit ends the head, so what it carries is
+            // a prefix of the names and never a gap in them.
+            let head = AllowedTypes::of([long.as_str(), &"y".repeat(57), "z"]);
+            assert_eq!(head.types(), std::slice::from_ref(&long));
+            assert_eq!(head.total(), 3);
+            assert!(head.is_truncated());
+            round_trip(&head);
+            let past = serde_json::json!({ "types": [long, whole, "z"], "total": 3 });
+            let short = serde_json::json!({ "types": ["a", "b"], "total": 1 });
+            for refused in [past, short] {
+                assert!(serde_json::from_value::<AllowedTypes>(refused).is_err());
+            }
+            let row = |count: usize| {
+                let names: Vec<String> = (0..count).map(|at| format!("type-{at:04}")).collect();
+                wire(
+                    &wrong_target_type_row().with_target_type(WrongTargetType::new(
+                        "roadmap",
+                        AllowedTypes::of(names.iter().map(String::as_str)),
+                    )),
+                )
+                .len()
+            };
+            assert_eq!(row(1_000), row(9_999), "a row does not grow with its rules");
+        }
         // a_rule_set_names_its_rules_in_byte_order_each_once
         {
             assert_eq!(
@@ -12544,6 +12622,7 @@ mod round_trip {
                     "field/shape-mismatch",
                     "field/too-long",
                     "field/type-mismatch",
+                    "field/wrong-target-type",
                     "link/ambiguous",
                     "link/broken",
                     "link/missing-block",
@@ -12562,6 +12641,7 @@ mod round_trip {
                 FindingKind::Forbidden,
                 FindingKind::NotOneOf,
                 FindingKind::TooLong,
+                FindingKind::WrongTargetType,
                 FindingKind::TypeMismatch,
                 FindingKind::ShapeMismatch,
                 FindingKind::FieldRulesConflict,

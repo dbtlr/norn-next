@@ -36,6 +36,16 @@
 //! where it resolves to one document; a `link/vault-scheme` finding is about
 //! a `vault://` link resolving to one document, and holds on the same terms.
 //!
+//! **A wrong target type is judged again wherever the plan touches it.** It is
+//! about two documents, and a repair writes either: a default fills a missing
+//! `type`, a synonym replaces one, a forbidden one goes, a route moves a
+//! document into or out of a rule's area or an exemption, and a rename takes
+//! the field the link stands in. So where the plan writes the link's holder or
+//! the note it names afterwards, or changes which note that is, both are read
+//! as the plan leaves them ([`TypesAfter`]) and judged by the derivation's own
+//! reading of the rules, and the finding is dropped where it no longer holds.
+//! One the plan touches neither end of stands as it was read.
+//!
 //! **Declared limit: a missing anchor whose link now names another single
 //! document stands.** A link resolving to the document it named — at its path,
 //! or at the destination of that document's own route — keeps its finding,
@@ -62,7 +72,8 @@
 //! address and leaves others as written, a finding on that address may stay
 //! listed though it no longer holds.** It is dropped only where it holds under
 //! neither reading, so one that holds under the reading that does not match its
-//! link stays. None is dropped that holds.
+//! link stays. A finding may stay the same way where the cascade can respell
+//! none of them, as in a flow list. None is dropped that holds.
 //!
 //! **A declared forbidden removal drops the link findings its field holds.**
 //! Derivation records the top-level frontmatter field on each frontmatter
@@ -74,14 +85,16 @@
 //! and stay subject to the resolution change set alone.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 
-use norn_store::FindingLink;
+use norn_store::{FindingLink, HeldBlock, TargetTypes};
 use norn_wire::{
-    DocumentPath, FindingKind, FindingRow, LinkAdvisory, LinkFamily, LinkKey, Operation,
-    OperationKind, PlanCondition, Resolves, SkippedFinding,
+    CaseFold, DocumentPath, FindingKind, FindingRow, LinkAdvisory, LinkFamily, LinkKey, Operation,
+    OperationKind, PlanCondition, ResolvedPlan, Resolves, SkippedFinding,
 };
 
-use crate::planner::links::wire_family;
+use crate::derivation::{BlockType, Declared, block_target_types, frontmatter_block};
+use crate::planner::links::{LinkIndex, wire_family};
 
 /// What the plan changes about where links stand: the batch's routes, the
 /// cascade's respellings, the resolution change set and the links the
@@ -92,6 +105,8 @@ pub(crate) struct Landing {
     removed_fields: BTreeSet<(DocumentPath, String)>,
     /// Where each routed document goes, by where it stood.
     routes: HashMap<DocumentPath, DocumentPath>,
+    /// Where each routed document stood, by where it goes.
+    came_from: HashMap<DocumentPath, DocumentPath>,
     /// What a cascade respells a link's address to, by the holder where the
     /// plan leaves it, the link's syntax and the address it was written with.
     respelled: HashMap<(DocumentPath, LinkFamily, String), String>,
@@ -101,14 +116,37 @@ pub(crate) struct Landing {
     /// The keys, at the after-state, the forecast advises on. A key a cascade
     /// respells that is advised on holds a link the batch left as written.
     advised: HashSet<(DocumentPath, LinkFamily, String)>,
+    /// Every path the plan writes, moves a document to or takes one from.
+    written: HashSet<DocumentPath>,
 }
 
 impl Landing {
-    /// What `operations`, a resolved plan's, route and respell, what its
-    /// `conditions` record the plan changes the resolution of, and what its
-    /// forecast `advisories` say of the links, beside the declared forbidden
+    /// What `plan` routes and respells, what its conditions record it changes
+    /// the resolution of and which documents it writes, and what its forecast
+    /// `advisories` say of the links, beside the declared forbidden
     /// `removed_fields` recorded by planning.
     pub(crate) fn of(
+        plan: &ResolvedPlan,
+        advisories: &[LinkAdvisory],
+        removed_fields: BTreeSet<(DocumentPath, String)>,
+    ) -> Self {
+        let written = plan
+            .transitions
+            .iter()
+            .map(|transition| transition.path.clone())
+            .collect();
+        Landing {
+            written,
+            ..Self::reading(
+                &plan.operations,
+                &plan.conditions,
+                advisories,
+                removed_fields,
+            )
+        }
+    }
+
+    fn reading(
         operations: &[Operation],
         conditions: &[PlanCondition],
         advisories: &[LinkAdvisory],
@@ -153,16 +191,26 @@ impl Landing {
             .collect();
         Landing {
             removed_fields,
+            came_from: routes
+                .iter()
+                .map(|(from, to)| (to.clone(), from.clone()))
+                .collect(),
             routes,
             respelled,
             resolutions,
             advised,
+            written: HashSet::new(),
         }
     }
 
     /// Where the document at `path` stands once the plan has landed.
     fn placed<'p>(&'p self, path: &'p DocumentPath) -> &'p DocumentPath {
         self.routes.get(path).unwrap_or(path)
+    }
+
+    /// Where the document the plan leaves at `path` stands before it.
+    fn stands<'p>(&'p self, path: &'p DocumentPath) -> &'p DocumentPath {
+        self.came_from.get(path).unwrap_or(path)
     }
 
     /// The readings of the change the plan makes to the resolution of `link`,
@@ -200,46 +248,161 @@ fn keyed(link: &LinkKey) -> (DocumentPath, LinkFamily, String) {
     (link.holder.clone(), link.syntax, link.address.clone())
 }
 
+/// What settling a wrong target type reads of the documents a repair plan
+/// leaves: what the rules hold each holder's links to, and the `type` of each
+/// note a link reaches. Each document is read and judged once, however many
+/// links it holds or is reached by.
+///
+/// A document is read from the bytes the plan's fixes leave it, or, for one no
+/// fix changes, from the block the index holds for it where it stands now. A
+/// route's cascade rewrites links alone, so a document it respells is read as
+/// its fixes leave it. A rule's names and a note's `type` are compared as text,
+/// so only a `type` that is itself a wikilink can read differently once a
+/// cascade respells it, and its finding may then stay listed though it no
+/// longer holds.
+pub(crate) struct TypesAfter<'a, I: ?Sized> {
+    declared: &'a Declared,
+    case: CaseFold,
+    composed: &'a BTreeMap<DocumentPath, Arc<[u8]>>,
+    index: &'a I,
+    held_to: HashMap<DocumentPath, BTreeMap<String, TargetTypes>>,
+    types: HashMap<DocumentPath, BlockType>,
+}
+
+impl<'a, I: LinkIndex + ?Sized> TypesAfter<'a, I> {
+    /// The readings of the documents a plan leaves, `composed` holding the
+    /// bytes its fixes leave each document they change
+    /// ([`super::Planned::composed`]).
+    pub(crate) fn new(
+        declared: &'a Declared,
+        case: CaseFold,
+        composed: &'a BTreeMap<DocumentPath, Arc<[u8]>>,
+        index: &'a I,
+    ) -> Self {
+        TypesAfter {
+            declared,
+            case,
+            composed,
+            index,
+            held_to: HashMap::new(),
+            types: HashMap::new(),
+        }
+    }
+
+    /// Read the block the document at `at`, a place the plan leaves it at,
+    /// holds there, which `landing` says where it stands now.
+    fn block(&self, at: &DocumentPath, landing: &Landing) -> Result<HeldBlock, I::Error> {
+        let composed = self.composed.get(at);
+        if let Some(block) = composed.and_then(|bytes| frontmatter_block(bytes)) {
+            return Ok(block);
+        }
+        let held = self.index.held_frontmatter(landing.stands(at))?;
+        Ok(held.map_or(HeldBlock::Unread, |held| held.block))
+    }
+
+    /// Whether the wrong target type `row`, about a link in `field`, holds
+    /// once the plan `landing` describes has landed, the link then resolving
+    /// to `after`, or as it did where that is `None`.
+    fn holds(
+        &mut self,
+        row: &FindingRow,
+        field: &str,
+        after: Option<&Resolves>,
+        landing: &Landing,
+    ) -> Result<bool, I::Error> {
+        let named = row.head.candidates().first().map(|named| &named.path);
+        let target = match after {
+            Some(Resolves::One { path, .. }) => path,
+            Some(_) => return Ok(false),
+            None => match named {
+                Some(named) => named,
+                None => return Ok(true),
+            },
+        };
+        let holder = landing.placed(&row.path);
+        let touched = |path: &DocumentPath| landing.written.contains(path);
+        if !touched(holder) && !touched(target) && Some(target) == named {
+            return Ok(true);
+        }
+        if !self.held_to.contains_key(holder) {
+            let block = self.block(holder, landing)?;
+            let held_to = block_target_types(&holder.into(), &block, self.declared, self.case);
+            self.held_to.insert(holder.clone(), held_to);
+        }
+        if !self.types.contains_key(target) {
+            let block = self.block(target, landing)?;
+            let found = BlockType::of(&target.into(), &block, self.declared, self.case);
+            self.types.insert(target.clone(), found);
+        }
+        let Some(held_to) = self.held_to[holder].get(field) else {
+            return Ok(false);
+        };
+        Ok(match &self.types[target] {
+            BlockType::Unjudged => false,
+            BlockType::Judged(None) => true,
+            BlockType::Judged(Some(found)) => !held_to.allowed.contains(found),
+        })
+    }
+}
+
 /// `skipped` less the link findings the plan `landing` describes leaves no
 /// longer holding, in the order it was given.
 ///
 /// `rows` are the batch's findings, which say each skipped finding's kind and
 /// holder, and `links` the link each link finding is about, by the finding's
 /// id. A skipped finding that is no link finding, or whose link the batch did
-/// not hand back, is kept.
-pub(crate) fn skipped_still_held(
+/// not hand back, is kept. A wrong target type is judged again through
+/// `types`.
+pub(crate) fn skipped_still_held<I: LinkIndex + ?Sized>(
     skipped: Vec<SkippedFinding>,
     rows: &[FindingRow],
     links: &BTreeMap<u64, FindingLink>,
     landing: &Landing,
-) -> Vec<SkippedFinding> {
+    types: &mut TypesAfter<'_, I>,
+) -> Result<Vec<SkippedFinding>, I::Error> {
     let by_id: HashMap<u64, &FindingRow> = rows.iter().map(|row| (row.id, row)).collect();
-    skipped
-        .into_iter()
-        .filter(|skip| {
-            let (Some(row), Some(link)) = (by_id.get(&skip.finding), links.get(&skip.finding))
-            else {
-                return true;
-            };
-            standing(row, link, landing)
-        })
-        .collect()
+    let mut kept = Vec::new();
+    for skip in skipped {
+        let holds = match (by_id.get(&skip.finding), links.get(&skip.finding)) {
+            (Some(row), Some(link)) => standing(row, link, landing, types)?,
+            _ => true,
+        };
+        if holds {
+            kept.push(skip);
+        }
+    }
+    Ok(kept)
 }
 
 /// Whether the link finding `row`, about `link`, still holds once the plan
 /// `landing` describes has landed: where any reading of the link says it does,
 /// since a finding is dropped only where every reading drops it.
-fn standing(row: &FindingRow, link: &FindingLink, landing: &Landing) -> bool {
+fn standing<I: LinkIndex + ?Sized>(
+    row: &FindingRow,
+    link: &FindingLink,
+    landing: &Landing,
+    types: &mut TypesAfter<'_, I>,
+) -> Result<bool, I::Error> {
     if link.field.as_ref().is_some_and(|field| {
         landing
             .removed_fields
             .contains(&(row.path.clone(), field.clone()))
     }) {
-        return false;
+        return Ok(false);
     }
-    landing
-        .readings(&row.path, link)
-        .any(|change| change.is_none_or(|(_, after)| holds_after(row.kind, after)))
+    for change in landing.readings(&row.path, link) {
+        let after = change.map(|(_, after)| after);
+        let holds = match (row.kind, &link.field) {
+            (FindingKind::WrongTargetType, Some(field)) => {
+                types.holds(row, field, after, landing)?
+            }
+            (kind, _) => after.is_none_or(|after| holds_after(kind, after)),
+        };
+        if holds {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Whether a link finding of `kind` still holds about a link that resolves to
@@ -266,6 +429,20 @@ mod tests {
     use norn_wire::{LinkRewrite, SkipReason};
 
     use super::*;
+
+    /// [`skipped_still_held`] over an index holding no document, which no
+    /// case here reads: each is about a link's health.
+    fn settled(
+        skipped: Vec<SkippedFinding>,
+        rows: &[FindingRow],
+        links: &BTreeMap<u64, FindingLink>,
+        landing: &Landing,
+    ) -> Vec<SkippedFinding> {
+        let (declared, composed) = (Declared::unpinned(), BTreeMap::new());
+        let index = crate::planner::links::testing::IndexedFiles::of(&[]);
+        let mut types = TypesAfter::new(&declared, CaseFold::Exact, &composed, &index);
+        skipped_still_held(skipped, rows, links, landing, &mut types).expect("an index in memory")
+    }
 
     fn path(text: &str) -> DocumentPath {
         DocumentPath::new(text).expect("a document path")
@@ -351,8 +528,8 @@ mod tests {
             .iter()
             .map(|(id, ..)| SkippedFinding::new(*id, SkipReason::NoDeclaredFix))
             .collect();
-        let landing = Landing::of(operations, conditions, advisories, BTreeSet::new());
-        skipped_still_held(skipped, &rows, &links, &landing)
+        let landing = Landing::reading(operations, conditions, advisories, BTreeSet::new());
+        settled(skipped, &rows, &links, &landing)
             .into_iter()
             .map(|skip| skip.finding)
             .collect()
@@ -628,11 +805,11 @@ mod tests {
             ),
         ];
 
-        let kept: Vec<u64> = skipped_still_held(
+        let kept: Vec<u64> = settled(
             skipped,
             &rows,
             &links,
-            &Landing::of(&[], &conditions, &[], BTreeSet::new()),
+            &Landing::reading(&[], &conditions, &[], BTreeSet::new()),
         )
         .into_iter()
         .map(|skip| skip.finding)

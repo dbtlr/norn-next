@@ -4,7 +4,8 @@
 //! `ordinal` fixing their order within that document, and the token's own
 //! fields. They are **schema-independent** — the vault schema shapes none of
 //! what a document says — so none of them carries a vault-schema fingerprint,
-//! and a schema edit re-derives none of them.
+//! and a schema edit re-derives none of them. One table beside them is not:
+//! `link_target_types`, which states what the schema's rules hold a link to.
 //!
 //! # Ordinal is the emission order, and it is the row's identity
 //!
@@ -164,7 +165,32 @@
 //! key leads with those columns, so a re-derivation's delete reaches a
 //! document's anchor rows by seek. The table is `WITHOUT ROWID` because the
 //! primary key is the whole row.
-
+//!
+//! # `link_target_types` holds what the rules hold a link's note to
+//!
+//! A schema rule may say which `type` a note reached by a frontmatter field's
+//! wikilink may have, and whether one has it moves with the note reached. So
+//! a link the rules selecting its document constrain is held here under each
+//! key `link_keys` holds it under, beside the constraint: the names every
+//! contributing rule allows and the rules' own names, each a canonical JSON
+//! list in byte order, and the highest of the rules' severities. A link no
+//! rule constrains has no row, so a vault whose schema states no target type
+//! holds an empty table.
+//!
+//! **A note's `type` moving re-decides the links held here and no other.**
+//! `link_target_types_key` orders `(key, link)`, and a re-decision seeks it by
+//! equality at each key that could name the note, as it seeks
+//! `link_anchor_keys_value` for a moved anchor: a link into the note that no
+//! rule constrains is never read. The constraint stands beside the key rather
+//! than in a table of its own because most links have one key, and a second
+//! table would need its rows discarded wherever a link's are.
+//!
+//! **Its rows are the key row's**, by the same foreign key and cascade, so
+//! every act that replaces or withdraws a document's links takes them. They
+//! are the one schema-dependent state here: a pin that moves the fingerprint
+//! empties the table in its own transaction, and the derivation that follows
+//! writes each document's again.
+//!
 //! # `headings` is addressed two ways
 //!
 //! A heading anchor matches a heading by its **text**, which `reading` holds
@@ -266,6 +292,16 @@ const STATEMENTS: &[&str] = &[
     FOREIGN KEY (link, key) REFERENCES link_keys(link, key) ON DELETE CASCADE
 ) WITHOUT ROWID",
     "CREATE INDEX link_anchor_keys_value ON link_anchor_keys(kind, value, key, link)",
+    "CREATE TABLE link_target_types (
+    link     INTEGER NOT NULL,
+    key      TEXT    NOT NULL,
+    allowed  TEXT    NOT NULL,
+    rules    TEXT    NOT NULL,
+    severity TEXT    NOT NULL,
+    PRIMARY KEY (link, key),
+    FOREIGN KEY (link, key) REFERENCES link_keys(link, key) ON DELETE CASCADE
+) WITHOUT ROWID",
+    "CREATE INDEX link_target_types_key ON link_target_types(key, link)",
     "CREATE TABLE headings (
     id               INTEGER PRIMARY KEY,
     document         INTEGER NOT NULL REFERENCES documents(id) ON DELETE CASCADE,

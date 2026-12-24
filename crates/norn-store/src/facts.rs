@@ -239,6 +239,20 @@ pub struct TagFact {
     pub span: Option<Span>,
 }
 
+/// What the rules selecting a document hold the notes its wikilinks in one
+/// frontmatter field reach to: the constraint the host's rule judgment
+/// concludes per field, which the store judges wherever it judges the links.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TargetTypes {
+    /// The `type` names a note may have, compared exactly; empty where the
+    /// rules share none, which allows no type.
+    pub allowed: BTreeSet<String>,
+    /// Every rule contributing to the constraint, by name; never empty.
+    pub rules: BTreeSet<String>,
+    /// The highest severity of those rules.
+    pub severity: Severity,
+}
+
 /// Everything one document says, as the store takes it.
 ///
 /// A document's frontmatter and field rows are read, never assigned: a
@@ -306,6 +320,11 @@ pub struct DocumentFacts {
     pub blocks: Vec<BlockFact>,
     /// Tags in the order they were read, both homes.
     pub tags: Vec<TagFact>,
+    /// What the notes the frontmatter `links` of each field reach are held to,
+    /// by the field ([`LinkFact::field`]): the one thing here that is not what
+    /// the document says, since the pinned schema's rules decide it. Empty
+    /// where no rule selecting the document constrains a field it holds.
+    pub target_types: std::collections::BTreeMap<String, TargetTypes>,
     /// Whether `headings`, `blocks`, body `links` (`field.is_none()`), and body
     /// `tags` (`TagSource::Body`) were derived deterministically from `body`
     /// under the store's `DERIVATION_VERSION` — and all prior readable rows in
@@ -357,6 +376,7 @@ impl DocumentFacts {
             headings: Vec::new(),
             blocks: Vec::new(),
             tags: Vec::new(),
+            target_types: std::collections::BTreeMap::new(),
             body_facts_derived: false,
             fields: FieldRows::default(),
             fields_schema: None,
@@ -565,6 +585,10 @@ pub struct StoredLinkKey {
     pub key: String,
     /// How many segments a suffix address spells, and `None` beside a path.
     pub segments: Option<u64>,
+    /// What the rules hold the note the link names to, as
+    /// `link_target_types` holds it beside the key, and `None` for a link no
+    /// rule constrains.
+    pub target_types: Option<TargetTypes>,
 }
 
 /// One stored link row: the link as written and its address kind beside it.
@@ -776,12 +800,12 @@ pub struct FindingFacts {
     /// [`FindingFacts::path`], and `None` for a finding about the document
     /// itself. A path's findings stand in this order, a finding about the
     /// document ahead of every finding about one of its links. A link holds at
-    /// most one finding under one schema fingerprint, so a second finding
-    /// about a link that holds one is refused where it is written.
+    /// most one finding about its health and one about its note's type under
+    /// one schema fingerprint, so a second about either is refused where it is
+    /// written.
     ///
-    /// The link-health findings the link-health unit of Layer 3 files carry
-    /// it; every finding the host files today is about its document and
-    /// carries `None`.
+    /// The findings the store judges about a link carry it; every finding the
+    /// host files is about its document and carries `None`.
     pub ordinal: Option<u64>,
     /// The candidates, in deterministic resolution-ladder order, bounded at
     /// [`CANDIDATE_HEAD`].
@@ -799,7 +823,8 @@ pub struct FindingFacts {
     /// that cites none.
     ///
     /// Rule judgment in derivation fills both this and
-    /// [`FindingFacts::value`]; every other producer files them empty.
+    /// [`FindingFacts::value`], and so does the store's judgment of a link's
+    /// target type; every other producer files them empty.
     ///
     /// **Held as a set, once per schema fingerprint.** The write files the
     /// names under the one rule set of that fingerprint holding exactly them,
@@ -820,6 +845,10 @@ pub struct FindingFacts {
     /// ([`norn_wire::ValueHead`]), never the whole, so a finding's bytes at
     /// rest do not grow with the value.
     pub value: Option<String>,
+    /// The link a wrong target type is about and the head of the types its
+    /// rules allow, and `None` for every other finding. The store alone files
+    /// one.
+    pub target_type: Option<norn_wire::WrongTargetType>,
 }
 
 /// A finding's candidate list is a **bounded head**: the first five in
@@ -861,6 +890,9 @@ pub struct StoredFinding {
     /// The head of the offending value the finding judged, and `None` for a
     /// finding about no value.
     pub value: Option<norn_wire::ValueHead>,
+    /// The link and the allowed types of a wrong target type, and `None` for
+    /// every other finding.
+    pub target_type: Option<norn_wire::WrongTargetType>,
     /// The vault-schema fingerprint this finding was derived under, which is
     /// what a schema edit invalidates it by.
     pub vault_schema_fingerprint: String,

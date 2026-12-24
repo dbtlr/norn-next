@@ -44,6 +44,7 @@ mod repair_advisories;
 mod repair_crash;
 mod search;
 mod serving_policy;
+mod target_type;
 mod verbs;
 #[cfg(feature = "induced-failure")]
 mod write_errors;

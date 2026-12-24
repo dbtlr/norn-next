@@ -2203,3 +2203,97 @@ fn a_vault_with_every_5c_fix(
     moved_on_disk(&host, &vault, "old.md", "new.md");
     (sandbox, vault, host, lease)
 }
+
+/// The rules the wrong target type cases repair under: a task's `project` and
+/// `lead` link to a project and a person, `owner` is renamed to `keeper`, which
+/// no rule constrains, and a task belongs outside `inbox/`, beyond the reach of
+/// the rule there. A note in `people/` defaults to a person and one in
+/// `plans/` to a plan, and a `proj` is a project.
+const LINKED_TYPES: &str = "version: 1\nrules:\n  tasks:\n    match: {frontmatter: {type: task}}\n    target_type: {project: project, lead: person, owner: person}\n    forbidden: {owner: {rename_to: keeper}, scratch: remove}\n    allowed_paths: {paths: ['zz-repair/tasks/**'], route: 'zz-repair/tasks/'}\n  inbox:\n    match: {path: 'zz-repair/inbox/**'}\n    target_type: {area: area}\n  people:\n    match: {path: 'zz-repair/people/**'}\n    required: {type: {default: person}}\n  plans:\n    match: {path: 'zz-repair/plans/**'}\n    required: {type: {default: plan}}\n  projects:\n    match: {path: 'zz-repair/projects/**'}\n    one_of: {type: {values: [project, note], synonyms: {proj: project}}}\n";
+
+/// **No repair fixes a wrong target type, and none lists one its own plan
+/// ends.** Each is skipped for having no declared fix, unless the plan gives
+/// the note reached a type the rules allow, renames or removes the field the
+/// link stands in, or routes the holder out of the rule: then it is neither
+/// fixed nor skipped. Where the plan's default is another wrong type, or
+/// touches neither note, it is skipped as it stands. What the preview skips is
+/// what a validate reports once the plan is applied.
+#[test]
+fn a_repair_skips_a_wrong_target_type_unless_its_own_plan_ends_it() {
+    let (_sandbox, vault, host) = a_vault_under(
+        "host-repair-target-type",
+        LINKED_TYPES,
+        &[
+            (
+                "tasks/a.md",
+                b"---\ntype: task\nlead: \"[[people/p]]\"\nproject: [\"[[projects/x]]\", \"[[projects/y]]\", \"[[plans/q]]\"]\n---\n# A\n",
+            ),
+            (
+                "tasks/b.md",
+                b"---\ntype: task\nowner: \"[[projects/y]]\"\nscratch: \"[[projects/y]]\"\n---\n# B\n",
+            ),
+            (
+                "inbox/c.md",
+                b"---\ntype: task\narea: \"[[projects/y]]\"\nproject: \"[[projects/y]]\"\n---\n# C\n",
+            ),
+            ("people/p.md", b"# P\n"),
+            ("plans/q.md", b"# Q\n"),
+            ("projects/x.md", b"---\ntype: proj\n---\n# X\n"),
+            ("projects/y.md", b"---\ntype: note\n---\n# Y\n"),
+        ],
+    );
+    let _lease = attach::attach_and_wait(&host, vault.name());
+    let wrong = |rows: Vec<norn_wire::FindingRow>| -> BTreeMap<u64, (String, String, String)> {
+        rows.into_iter()
+            .filter(|row| row.kind == FindingKind::WrongTargetType)
+            .map(|row| {
+                let about = row.target_type.expect("what the finding is about");
+                let holder = row.path.as_str().rsplit('/').next().unwrap().to_string();
+                (row.id, (holder, row.target.expect("its field"), about.link))
+            })
+            .collect()
+    };
+    let before = wrong(findings_beneath(&host, &vault));
+    assert_eq!(before.len(), 7, "{before:?}");
+
+    let plan = previewed(host.repair(repairing_beneath(&vault, ApplyMode::Preview)));
+    let skipped: BTreeSet<(String, String, String)> = provenance(&plan)
+        .skipped
+        .iter()
+        .filter_map(|skipped| {
+            let about = before.get(&skipped.finding)?.clone();
+            assert_eq!(skipped.reason, SkipReason::NoDeclaredFix, "{about:?}");
+            Some(about)
+        })
+        .collect();
+    let named = |holder: &str, field: &str, link: &str| {
+        (holder.to_string(), field.to_string(), link.to_string())
+    };
+    assert_eq!(
+        skipped,
+        BTreeSet::from([
+            named("a.md", "project", "plans/q"),
+            named("a.md", "project", "projects/y"),
+            named("c.md", "project", "projects/y"),
+        ])
+    );
+
+    let ApplyReport::Applied { .. } =
+        planned(host.repair(repairing_beneath(&vault, ApplyMode::Apply)))
+    else {
+        panic!("the repair applies");
+    };
+    let after: BTreeSet<_> = wrong(findings_beneath(&host, &vault))
+        .into_values()
+        .collect();
+    assert_eq!(after, skipped, "what is skipped is what still stands");
+
+    let alone = previewed(
+        host.repair(
+            repairing_beneath(&vault, ApplyMode::Preview)
+                .with_kinds([FindingSelector::Kind(FindingKind::WrongTargetType)]),
+        ),
+    );
+    assert_eq!(alone.operations, vec![]);
+    assert_eq!(provenance(&alone).skipped.len(), 3);
+}
