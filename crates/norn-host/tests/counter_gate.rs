@@ -3427,9 +3427,14 @@ fn a_repair_continuation_costs_the_same_at_both_scales_for_every_rule_narrowing(
             of("F_d raised")
         ));
     }
-    if of("annotation bytes raised") < base * 3 / 2 {
+    // Each skipped finding carries its whole value, beside what it is about,
+    // which the raise leaves as it was.
+    let [held, _, raised] = CONTINUATIONS.map(|configuration| configuration.gate.value_bytes);
+    let grown = CONTINUATION_SKIPPED * (raised - held);
+    if of("annotation bytes raised") < base + grown {
         failures.push(format!(
-            "raising the annotation bytes moved it from {base} bytes to {} only",
+            "raising the annotation bytes moved it from {base} bytes to {}, and it is to grow \
+             by {grown}",
             of("annotation bytes raised")
         ));
     }

@@ -123,7 +123,7 @@ fn refusal(error: &ErrorEnvelope) -> Option<String> {
     plan::refusal(Verb::VaultMigrate, error)
 }
 
-fn human(answer: &Selected, _: &ViewContext) -> Result<String, Error> {
+fn human(answer: &Selected, context: &ViewContext) -> Result<String, Error> {
     match &answer.report {
         MigrateReport::AlreadyCurrent => {
             let label = if answer.mode == ApplyMode::Preview {
@@ -141,7 +141,7 @@ fn human(answer: &Selected, _: &ViewContext) -> Result<String, Error> {
             reload_refused,
             ..
         } => {
-            let mut text = plan::apply_text(report)?;
+            let mut text = plan::apply_text(report, context)?;
             if let Some(refusal) = reload_refused {
                 text.push_str(&format!(
                     "Warning: files written, but reload refused. {} ({})\n",

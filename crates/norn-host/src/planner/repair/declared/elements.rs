@@ -356,6 +356,12 @@ pub(super) fn after_reshape(
     let mut notes = Vec::new();
     let mut folds = derived::FoldCache::default();
     let mut any = false;
+    // An element fix judges a copy of the row under the kind the reshape
+    // exposes. The finding skipped is still the row's own.
+    let skipped = |mut skip: Box<SkippedFinding>| {
+        skip.kind = Some(row.kind);
+        Reshaped::Skipped(skip)
+    };
     for held in state
         .holds
         .iter()
@@ -398,7 +404,7 @@ pub(super) fn after_reshape(
                 }
             }
             _ => {
-                return Reshaped::Skipped(Box::new(
+                return skipped(Box::new(
                     derived::excluded(&element_row, document.schema())
                         .unwrap_or_else(|| crate::planner::repair::skipped(&element_row)),
                 ));
@@ -406,7 +412,7 @@ pub(super) fn after_reshape(
         };
         let replacement = match proposal {
             Proposed::Replace(replacement) => replacement,
-            Proposed::Skipped(skip) => return Reshaped::Skipped(skip),
+            Proposed::Skipped(skip) => return skipped(skip),
         };
         let Some(replaced) = replaced(
             &working,

@@ -2138,6 +2138,11 @@ mod schema {
                     vec![
                         "finding",
                         "reason",
+                        "path",
+                        "kind",
+                        "field",
+                        "link",
+                        "tag",
                         "value",
                         "candidates",
                         "required_fields",
@@ -5050,9 +5055,13 @@ mod round_trip {
             7,
             vec![
                 SkippedFinding::new(42, SkipReason::AmbiguousLink)
+                    .at(path("notes/e.md"), FindingKind::Ambiguous)
+                    .with_link("a#Goals")
                     .with_candidates(SkippedCandidates::documents(two_documents))
                     .with_note("the target names two documents"),
                 SkippedFinding::new(43, SkipReason::Tie)
+                    .at(path("notes/a.md"), FindingKind::NotOneOf)
+                    .with_field("status")
                     .with_value(a_value("someday"))
                     .with_candidates(SkippedCandidates::values(two_values)),
                 SkippedFinding::new(44, SkipReason::BelowThreshold)
@@ -5064,7 +5073,15 @@ mod round_trip {
                     .with_note("a guess"),
                 SkippedFinding::new(45, SkipReason::BringsInRequiredFields)
                     .with_required_fields(two_fields),
-                SkippedFinding::new(46, SkipReason::NoDeclaredFix),
+                SkippedFinding::new(46, SkipReason::NoDeclaredFix)
+                    .at(path("notes/a.md"), FindingKind::WrongTargetType)
+                    .with_field("project")
+                    .with_link("projects/x"),
+                SkippedFinding::new(47, SkipReason::NoDeclaredFix)
+                    .at(path("notes/a.md"), FindingKind::UndeclaredTag)
+                    .with_tag("draft"),
+                // As a plan saved before a skip said what it is about.
+                SkippedFinding::new(48, SkipReason::NoDeclaredFix),
             ],
         )
         .with_citations(vec![
@@ -5155,11 +5172,13 @@ mod round_trip {
                 r#"{{"operation":"repair-1","findings":[{{"finding":40,"confidence":"declared"}},"#,
                 r#"{{"finding":41,"value":{{"text":"someday","byte_length":7,"hash":"{seven}"}},"confidence":"suggested","notes":["closest closed-set member"]}}]}},"#,
                 r#"{{"operation":"repair-2","findings":[{{"finding":39,"confidence":"derived"}}]}}],"#,
-                r#""skipped":[{{"finding":42,"reason":"ambiguous_link","candidates":{{"of":"documents","head":{{"candidates":[{{"path":"notes/a.md","suffix":"notes/a"}},{{"path":"notes/b.md","suffix":"notes/b"}}],"total":2}}}},"note":"the target names two documents"}},"#,
-                r#"{{"finding":43,"reason":"tie","value":{{"text":"someday","byte_length":7,"hash":"{seven}"}},"candidates":{{"of":"values","head":{{"candidates":[{{"value":{{"text":"done","byte_length":4,"hash":"{seven}"}},"rule":"closed-status"}},{{"value":{{"text":"closed","byte_length":6,"hash":"{seven}"}}}}],"total":2}}}}}},"#,
+                r#""skipped":[{{"finding":42,"reason":"ambiguous_link","path":"notes/e.md","kind":"link/ambiguous","link":"a#Goals","candidates":{{"of":"documents","head":{{"candidates":[{{"path":"notes/a.md","suffix":"notes/a"}},{{"path":"notes/b.md","suffix":"notes/b"}}],"total":2}}}},"note":"the target names two documents"}},"#,
+                r#"{{"finding":43,"reason":"tie","path":"notes/a.md","kind":"field/not-one-of","field":"status","value":{{"text":"someday","byte_length":7,"hash":"{seven}"}},"candidates":{{"of":"values","head":{{"candidates":[{{"value":{{"text":"done","byte_length":4,"hash":"{seven}"}},"rule":"closed-status"}},{{"value":{{"text":"closed","byte_length":6,"hash":"{seven}"}}}}],"total":2}}}}}},"#,
                 r#"{{"finding":44,"reason":"below_threshold","proposed":{{"kind":"str_replace","fields":{{"path":"notes/a.md","old_str":"draft","new_str":"final"}}}},"note":"a guess"}},"#,
                 r#"{{"finding":45,"reason":"brings_in_required_fields","required_fields":{{"fields":[{{"field":"owner","default":{{"text":"unassigned","byte_length":10,"hash":"{seven}"}}}},{{"field":"due"}}],"total":3}}}},"#,
-                r#"{{"finding":46,"reason":"no_declared_fix"}}],"#,
+                r#"{{"finding":46,"reason":"no_declared_fix","path":"notes/a.md","kind":"field/wrong-target-type","field":"project","link":"projects/x"}},"#,
+                r#"{{"finding":47,"reason":"no_declared_fix","path":"notes/a.md","kind":"document/undeclared-tag","tag":"draft"}},"#,
+                r#"{{"finding":48,"reason":"no_declared_fix"}}],"#,
                 r#""remaining":12,"cursor":"{cursor}"}},"#,
                 r#""footnote":"finish the draft"}}"#
             ),

@@ -24,7 +24,7 @@ MCP · `validate`
 {"vault":{"by":"name","name":"notes"},"predicates":[],"kinds":[],"targets":["projects/old plan"],"summary":false}
 ```
 
-`old plan` also matches `old plan#Goals`. `old plan#Goals` matches only that heading. Case, folder and extension must match the link, not the note’s name. Write a Markdown link’s heading decoded: `#My Part`, not `#My%20Part`. To match a finding’s link, copy its `target`, or `target_type.link` for `field/wrong-target-type`, unless it holds `[[`, `]]` or `](`: use `--path` and `--kind` for those.
+`old plan` also matches `old plan#Goals`. `old plan#Goals` matches only that heading. Case, folder and extension must match the link, not the note’s name. Write a Markdown link’s heading decoded: `#My Part`, not `#My%20Part`. To match a finding’s link, copy its `target`, or `target_type.link` for `field/wrong-target-type`, unless it holds `[[`, `]]` or `](`: use `--path` and `--kind` for those. A skipped repair in `report.plan.provenance.skipped` names its `path`, `kind` and the `field` or `link` to copy into either filter, or its `tag`.
 
 Repeat a filter for any of several values. Different filters must all match. An unknown field is refused: check `did_you_mean`.
 

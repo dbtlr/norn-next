@@ -195,6 +195,7 @@ mod tests {
     use crate::derivation::Declared;
     use crate::planner::control::SchemaPlace;
     use crate::planner::links::testing::TreeStore;
+    use crate::planner::repair::testing::assert_identified;
     use crate::planner::repair::{Over, Planned, Repairing, plan};
     use crate::planner::view::TreeView;
     use norn_wire::{
@@ -272,7 +273,7 @@ mod tests {
             TreeView::open(scratch.root(), &Default::default(), &SchemaPlace::default()).unwrap();
         let store = TreeStore::over(scratch.root());
         let index = store.index();
-        plan(
+        let planned = plan(
             &rows,
             &std::collections::BTreeMap::new(),
             &repairing,
@@ -281,7 +282,33 @@ mod tests {
                 index: &index,
             },
         )
-        .unwrap()
+        .unwrap();
+        assert_identified(&rows, &planned.skipped);
+        planned
+    }
+
+    /// Two spellings of one heading share a fix, and a skipped fix still names
+    /// each finding's own link.
+    #[test]
+    fn a_fix_two_links_share_is_skipped_under_each_links_own_text() {
+        let planned = planned(
+            "[a](tar&#103;et#biograp%2568)\n\n[b](target#biograp%68)\n",
+            "# Biography\n",
+            Confidence::Suggested,
+            false,
+        );
+        let skipped: Vec<_> = planned
+            .skipped
+            .iter()
+            .map(|skip| (skip.finding, skip.reason, skip.link.as_deref()))
+            .collect();
+        assert_eq!(
+            skipped,
+            [
+                (1, SkipReason::LinkNotRewritable, Some("target#biograp%68")),
+                (2, SkipReason::LinkNotRewritable, Some("target#biograph")),
+            ]
+        );
     }
 
     /// Required fields introduced by an anchor edit take precedence over other refusals.

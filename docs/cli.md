@@ -1037,6 +1037,37 @@ Review guesses carefully before approving a batch with `suggested`.
 The report explains skipped fixes and lists any schema advisories separately.
 An advisory never changes a file.
 
+Each skipped finding has a row with its note, its kind, the field, link or tag it
+is about and the reason it was skipped:
+
+```text
+Skipped findings (4)
+  notes/b.md  document/undeclared-tag  tag: draft                    no_declared_fix
+  notes/b.md  link/broken              link: gone                    no_declared_fix
+  tasks/a.md  field/required-missing   field: owner                  no_declared_fix
+  tasks/a.md  field/wrong-target-type  field: project, link: people  no_declared_fix
+    Value "person"
+```
+
+Anything else that explains the skip, such as the value found, the answers that
+tied or the fix a lower threshold would make, is indented under its row. A finding
+about the whole document names no field, link or tag.
+
+To see one of these findings again, copy its field to `--field` or its link to
+`--target`, unless the link [holds `[[`, `]]` or
+`](`](#select-findings-about-one-field-or-link):
+
+```sh
+norn --vault notes validate --field owner
+norn --vault notes validate --target gone
+```
+
+In JSON, each entry of `report.plan.provenance.skipped` holds `finding`, `reason`,
+`path` and `kind`, with `field`, `link` and `tag` where they apply. JSON has the exact
+text to copy, because the table escapes control characters. The path is where the
+note stood when the plan was made, even if the same plan moves it. For
+`directory/unreadable`, it is the folder.
+
 `--limit` counts findings. A batch includes every selected finding in its
 last document, even if that exceeds the limit. Repeat the selection with
 `--cursor` and the value from `report.plan.provenance.cursor` to continue
@@ -1060,9 +1091,11 @@ use `norn --vault notes vault reload` to activate them.
 
 Save the `report.plan` object from a JSON preview intact, preserving map
 order and number types. Keep plan files private as they can include document
-content. `apply` accepts one native JSON plan from a file or piped stdin.
-With `-C DIR`, relative plan paths start at `DIR`. The plan names its
-vault even when the file lives elsewhere. An optional `--vault` must match.
+content. Apply a saved plan with the norn version that made it or a newer one. An
+older version refuses a plan with a key it does not know. `apply` accepts one
+native JSON plan from a file or piped stdin. With `-C DIR`, relative plan paths
+start at `DIR`. The plan names its vault even when the file lives elsewhere. An
+optional `--vault` must match.
 
 ```sh
 norn apply plan.json --dry-run

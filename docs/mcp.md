@@ -499,6 +499,26 @@ values, and must match every filter given. An unknown field is refused as
 link as `request/unreadable-target`. See
 [how the text is compared](cli.md#select-findings-about-one-field-or-link).
 
+`repair` and `repair_preview` list each finding they skipped in
+`report.plan.provenance.skipped`, so you need no second call to identify it:
+
+```json
+{"finding":7,"reason":"no_declared_fix","path":"tasks/a.md","kind":"field/required-missing","field":"owner"}
+```
+
+`path` is where the note stood when the plan was made, even if the plan moves it.
+For `directory/unreadable`, `path` is the folder.
+`field` is present on every `field/*` finding, and `link` on every `link/*` finding
+and on `field/wrong-target-type`. Pass `field` in `fields` or `link` in `targets` to
+select that finding. Do not pass a link that holds `[[`, `]]` or `](`. One that is a
+whole wikilink selects the links that wikilink names instead, as `[[gone]]` selects
+the links to `gone`, and any other is refused. For those findings, use a path
+predicate with `kinds`, such as
+`"predicates":[{"op":"path","glob":"tasks/a.md"}],"kinds":["link/broken"]`. `tag` is present on every `document/undeclared-tag` finding and
+names the tag without its `#`. A finding about the whole document has none of the
+three. A plan saved by an older norn can lack all of these keys and still applies. An
+older norn refuses a plan that has them.
+
 A `field/wrong-target-type` finding stands on the note whose frontmatter field
 links to a note of a type its schema rules do not allow. Its `target` is the
 field, `value` the type found, or null where the note has none, and `head` the

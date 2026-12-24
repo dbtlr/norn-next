@@ -111,11 +111,15 @@ pub(super) fn compose(
             ),
             Ok(()) => None,
         };
+        // The rows of one fix share its decision, never what each is about: two
+        // spellings of one heading hold two link texts.
         for &at in &fix.rows {
-            composed.decided[at] = skipped.as_ref().map(|skip| {
-                let mut skip = skip.clone();
-                skip.finding = reckoned.rows[at].id;
-                skip
+            composed.decided[at] = skipped.clone().map(|shared| SkippedFinding {
+                candidates: shared.candidates,
+                required_fields: shared.required_fields,
+                proposed: shared.proposed,
+                note: shared.note,
+                ..skip(&reckoned.rows[at], shared.reason)
             });
         }
         if skipped.is_none() {

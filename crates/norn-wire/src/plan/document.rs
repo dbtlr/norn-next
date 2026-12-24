@@ -90,6 +90,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
 use crate::address::VaultAddress;
 use crate::cursor::Cursor;
 use crate::document::{DocumentPath, LinkFamily, written_protocol};
+use crate::finding::FindingKind;
 use crate::finding_row::{
     CandidateHead, RequiredFieldHead, ValueCandidateHead, ValueHead, plan_candidate_head,
     plan_candidate_head_schema, plan_optional_value_head, plan_optional_value_head_schema,
@@ -584,10 +585,14 @@ impl SkippedCandidates {
     }
 }
 
-/// A finding a repair plan left alone, and why.
+// Every plan this build makes names `path` and `kind`. They are optional on
+// the read alone, because a plan saved before they existed still loads,
+// prints and applies.
+/// A finding a repair plan left alone, why, and what the finding is about.
 ///
 /// On the wire the parts that are absent are left out:
-/// `{"finding":42,"reason":"below_threshold","value":{…},"proposed":{…}}`.
+/// `{"finding":42,"reason":"no_declared_fix","path":"notes/a.md","kind":"field/required-missing","field":"owner"}`.
+/// Only a plan saved by an earlier build leaves out `path` and `kind`.
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SkippedFinding {
@@ -595,6 +600,25 @@ pub struct SkippedFinding {
     pub finding: u64,
     /// Why the plan left it alone.
     pub reason: SkipReason,
+    /// Where the finding was observed, before any move the same plan makes:
+    /// the note, or the folder of a `directory/unreadable` finding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<DocumentPath>,
+    /// The finding's kind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<FindingKind>,
+    /// The frontmatter field a `field/*` finding is about.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field: Option<String>,
+    /// The link a `link/*` or `field/wrong-target-type` finding is about, as
+    /// a finding shows it, without its alias. Pass it in `targets` to select the
+    /// finding, unless it holds a link's own syntax, such as `[[gone]]` or
+    /// `a](b`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
+    /// The tag a `document/undeclared-tag` finding is about, without its `#`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag: Option<String>,
     /// The finding's actual value, as its bounded head, and absent where the
     /// finding is about none: a missing required field. Where the reason is
     /// `too_common` or `too_short`, it is the query stem the similarity
@@ -632,12 +656,46 @@ impl SkippedFinding {
         SkippedFinding {
             finding,
             reason,
+            path: None,
+            kind: None,
+            field: None,
+            link: None,
+            tag: None,
             value: None,
             candidates: None,
             required_fields: None,
             proposed: None,
             note: None,
         }
+    }
+
+    /// The skip of a finding of `kind` observed at `path`.
+    #[must_use]
+    pub fn at(mut self, path: DocumentPath, kind: FindingKind) -> Self {
+        self.path = Some(path);
+        self.kind = Some(kind);
+        self
+    }
+
+    /// The skip of a finding about the frontmatter field `field`.
+    #[must_use]
+    pub fn with_field(mut self, field: impl Into<String>) -> Self {
+        self.field = Some(field.into());
+        self
+    }
+
+    /// The skip of a finding about the link written `link`.
+    #[must_use]
+    pub fn with_link(mut self, link: impl Into<String>) -> Self {
+        self.link = Some(link.into());
+        self
+    }
+
+    /// The skip of a finding about the tag `tag`.
+    #[must_use]
+    pub fn with_tag(mut self, tag: impl Into<String>) -> Self {
+        self.tag = Some(tag.into());
+        self
     }
 
     /// The skip over the finding's actual value `value`.

@@ -579,6 +579,9 @@ fn a_cited_repair_plan_applies_the_same_whatever_every_part_of_its_block_says() 
                     original.finding_generation.wrapping_add(1_000_000),
                     vec![
                         SkippedFinding::new(u64::MAX, SkipReason::Tie)
+                            .at(at("ghost.md"), FindingKind::Broken)
+                            .with_field("ghost")
+                            .with_link("ghost")
                             .with_value(altered.clone())
                             .with_candidates(candidates(&[("x", "nobody"), ("y", "nobody")]))
                             .with_required_fields(
@@ -882,6 +885,8 @@ fn a_list_repairs_the_element_with_a_synonym_and_the_other_stands_reported() {
         provenance(&plan).skipped,
         vec![
             SkippedFinding::new(bogus, SkipReason::NoDeclaredFix)
+                .at(at("a.md"), FindingKind::NotOneOf)
+                .with_field("status")
                 .with_value(norn_store::value_head("bogus"))
         ]
     );
@@ -1320,6 +1325,68 @@ fn a_previews_route_plan_lands_through_apply() {
     assert!(findings_beneath(&host, &vault).is_empty());
 }
 
+/// **A skipped finding names the note it was observed at, before any move the
+/// same plan makes**, and an apply of the plan keeps that name.
+#[test]
+fn a_skip_keeps_the_path_its_finding_was_observed_at_when_the_plan_moves_the_note() {
+    let schema = "version: 1\nrules:\n  tasks:\n    match: {frontmatter: {type: task}}\n    required:\n      owner:\n    allowed_paths: {paths: ['zz-repair/tasks/**'], route: 'zz-repair/tasks/'}\n";
+    let (_sandbox, vault, host) = a_vault_under(
+        "host-repair-skip-moved",
+        schema,
+        &[(
+            "loose/a.md",
+            b"---\ntype: task\n---\nSee [[nowhere-a#Part|A]].\n",
+        )],
+    );
+    let _lease = attach::attach_and_wait(&host, vault.name());
+    let preview = previewed(host.repair(repairing_beneath(&vault, ApplyMode::Preview)));
+    assert_eq!(
+        kinds(&preview),
+        vec![OperationKind::move_document(
+            at("loose/a.md"),
+            at("tasks/a.md")
+        )]
+    );
+    let named: Vec<_> = provenance(&preview)
+        .skipped
+        .iter()
+        .map(|skip| {
+            (
+                skip.path.clone().expect("a note"),
+                skip.kind.expect("a kind"),
+                skip.field.as_deref(),
+                skip.link.as_deref(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        named,
+        [
+            (
+                at("loose/a.md"),
+                FindingKind::RequiredMissing,
+                Some("owner"),
+                None
+            ),
+            (
+                at("loose/a.md"),
+                FindingKind::Broken,
+                None,
+                Some("nowhere-a#Part")
+            ),
+        ]
+    );
+
+    let ApplyReport::Applied { plan, .. } = planned(host.apply(ApplyParams::new(
+        ApplyMode::Apply,
+        PlanDocument::resolved(preview.clone()),
+    ))) else {
+        panic!("the preview's plan applies");
+    };
+    assert_eq!(plan, preview);
+    assert!(stands(&vault, "tasks/a.md") && !stands(&vault, "loose/a.md"));
+}
+
 /// The operation `repair-<n>`, setting `field` of the document at `name` to
 /// `value`.
 fn setting_value(n: usize, name: &str, field: &str, value: AuthoredValue) -> Operation {
@@ -1460,6 +1527,8 @@ fn a_derived_fix_below_the_threshold_is_skipped_in_preview_and_apply_alike() {
         provenance(&plan).skipped,
         vec![
             SkippedFinding::new(folded, SkipReason::BelowThreshold)
+                .at(at("a.md"), FindingKind::NotOneOf)
+                .with_field("status")
                 .with_value(norn_store::value_head("Done"))
                 .with_proposed(proposed)
         ]
