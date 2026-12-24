@@ -397,7 +397,7 @@
 //! [`HeadingRow::new`],
 //! [`BlockRow::new`], [`TagRow::new`], [`DocumentRow::new`],
 //! [`DocumentPath::new`], [`Candidate::new`], [`CandidateHead::new`],
-//! [`FindingRow::new`],
+//! [`FindingRow::new`], [`AllowedTypes::of`], [`WrongTargetType::new`],
 //! [`Sort::new`], [`RungSet::lexical`], [`RungSet::of`],
 //! [`RungSubtraction::none`], [`RungSubtraction::of`], [`Hit::new`],
 //! [`Tally::new`], [`CountSummary::new`], [`KeySummary::new`],
@@ -701,9 +701,9 @@ pub use error::{
 pub use fault::FaultClass;
 pub use finding::{FindingKind, FindingScope, Severity, UnknownFindingKind, UnknownSeverity};
 pub use finding_row::{
-    CANDIDATE_HEAD, Candidate, CandidateHead, DocumentPathHead, FindingRow, Hint, IllegalValueHead,
-    RequiredField, RequiredFieldHead, VALUE_HEAD_BYTES, ValueCandidate, ValueCandidateHead,
-    ValueHead,
+    AllowedTypes, CANDIDATE_HEAD, Candidate, CandidateHead, DocumentPathHead, FindingRow, Hint,
+    IllegalValueHead, RequiredField, RequiredFieldHead, VALUE_HEAD_BYTES, ValueCandidate,
+    ValueCandidateHead, ValueHead, WrongTargetType,
 };
 pub use finding_selector::FindingSelector;
 pub use glob::{

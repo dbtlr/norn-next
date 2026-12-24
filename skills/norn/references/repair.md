@@ -12,7 +12,7 @@ MCP · `repair_preview`
 
 `declared` selects schema fixes. Default `derived` includes unique answers. Opt into `suggested` only for guesses you will review. Inspect operations and `report.plan.provenance.skipped`. Skipped findings remain unresolved.
 
-A missing heading may get a guess, a missing block never does. Preview both kinds with their shorthand:
+A missing heading may get a guess, a missing block or `field/wrong-target-type` never does. Preview both missing kinds with their shorthand:
 
 ```sh
 norn repair --vault notes --kind link/missing-anchor --threshold suggested --dry-run --format json

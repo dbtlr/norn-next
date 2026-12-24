@@ -112,7 +112,8 @@ use reload::{
     reload_key_raw_values_sql,
 };
 pub use reload::{
-    ReloadDocument, SchemaReloadError, SchemaReloadOutcome, SchemaReloadPin, SchemaReloadPlan,
+    ReloadDocument, ReloadJudgment, SchemaReloadError, SchemaReloadOutcome, SchemaReloadPin,
+    SchemaReloadPlan,
 };
 mod inventory;
 pub use instrument::{ExplainedStatement, POINT_READS, STATEMENTS};
@@ -156,7 +157,7 @@ pub(crate) type Reading<T> = rusqlite::Result<Result<T, StoreError>>;
 /// reads them.
 const FINDING_COLUMNS: &str = "id, kind, severity, path, target, span_line, span_column,
             span_offset, candidates_total, message, detail, vault_schema_fingerprint, generation,
-            ordinal, value_head, value_bytes, value_hash";
+            ordinal, value_head, value_bytes, value_hash, target_type";
 
 /// The columns every reader of a document row selects, in the order
 /// [`stored_document`] reads them. A reader that wants the row's id or its body
@@ -350,11 +351,12 @@ impl<'a> Request<'a> {
     /// and no row-existence ordering matters; what takes a finding is a
     /// statement the store runs and counts.
     ///
-    /// # Link health is re-decided and recorded by the store itself
+    /// # Links are re-decided and their findings recorded by the store itself
     ///
-    /// **Link-health findings are the one family the store judges and
-    /// records**: broken, ambiguous, missing an anchor and vault-scheme, each
-    /// about one link. After every entry is written, the subject and path
+    /// **The store judges and records two families of findings, each about one
+    /// link**: its health — broken, ambiguous, missing an anchor and
+    /// vault-scheme — and, where the schema holds it to one, the wrong target
+    /// type of the document it names. After every entry is written, the subject and path
     /// discards have run and the findings handed over are recorded, the store
     /// re-decides every link the changeset reaches — each link a written
     /// document holds, each suffix-addressed link whose keys fall in an
@@ -506,7 +508,7 @@ impl<'a> Request<'a> {
             &reach.classes,
             &reach.paths,
             &reach.directories,
-            &crate::anchor::AnchorMoves::new(),
+            &crate::anchor::InPlaceMoves::default(),
             Some(&reach.documents),
         )?;
         transaction
@@ -627,9 +629,10 @@ impl<'a> Request<'a> {
     ///
     /// A scope reaching a finding only the store files is refused
     /// ([`StoreError::StoreJudged`]) before anything is discarded:
-    /// [`DiscardScope::EveryKind`], and a list naming a link-health kind. A
-    /// link-health finding is discarded and filed again by the changeset that
-    /// reaches its link, and nothing a caller records would file it again.
+    /// [`DiscardScope::EveryKind`], and a list naming a kind the store judges,
+    /// a link's health or a wrong target type. Such a finding is discarded and
+    /// filed again by the changeset that reaches its link, and nothing a caller
+    /// records would file it again.
     ///
     /// A finding goes **whole**, memberships included, and the count is findings
     /// rather than rows. After construction, a deletion that files no replacement
@@ -729,6 +732,7 @@ impl<'a> Request<'a> {
         norn_db::meta::put_meta(&transaction, ddl::meta::VAULT_SCHEMA_GENERATION, generation)?;
         norn_db::meta::delete_meta(&transaction, ddl::meta::VAULT_SCHEMA_RELOAD_PENDING)?;
 
+        discard_target_types(&transaction)?;
         let mut directories = BTreeSet::new();
         let discarded = discard_collecting_directories(
             &transaction,
@@ -1106,10 +1110,13 @@ impl<'a> Request<'a> {
                 DOCUMENT_LINK_KEYS_SQL,
                 params![id],
                 |row| {
-                    Ok(Ok(StoredLinkKey {
-                        link: row.get(0)?,
-                        key: row.get(1)?,
-                        segments: row.get(2)?,
+                    let target_types = crate::health::stored_target_types(row, 3)?;
+                    let (link, key, segments) = (row.get(0)?, row.get(1)?, row.get(2)?);
+                    Ok(target_types.map(|target_types| StoredLinkKey {
+                        link,
+                        key,
+                        segments,
+                        target_types,
                     }))
                 },
                 "reading a document's link keys",
@@ -1806,8 +1813,8 @@ impl<'a> Request<'a> {
         )
     }
 
-    /// The link-health findings about every link the documents at
-    /// `documents` hold: [`Request::judge_selected_links`] over those
+    /// The link-health and target-type findings about every link the documents
+    /// at `documents` hold: [`Request::judge_selected_links`] over those
     /// documents, against key summaries of its own.
     pub fn judge_link_health(
         &self,
@@ -1821,15 +1828,18 @@ impl<'a> Request<'a> {
         )
     }
 
-    /// The link-health findings about every link `selection` selects —
-    /// broken, ambiguous, or missing the place its anchor names — judged
+    /// The findings about every link `selection` selects — its health: broken,
+    /// ambiguous, missing the place its anchor names or vault-scheme; and a
+    /// wrong target type, where the schema holds the link to one — judged
     /// against the documents this store holds now under the ambiguity-ignore
     /// globs `declared` names, in the order of the holding path, then the
     /// link's ordinal. Nothing is written: the findings are handed back.
     ///
-    /// Each finding is a warning at the link's ordinal and span, carrying the
-    /// link as written as its target, and keyed by the link's keys and by the
-    /// classes its candidates are named in. An
+    /// Each finding stands at the link's ordinal and span, and is keyed by the
+    /// link's keys and by the classes its candidates are named in. A health
+    /// finding is a warning whose target is the link as written. A wrong target
+    /// type is filed at the highest severity of the rules it cites, its target
+    /// is the field, and it carries the link beside the types allowed. An
     /// ambiguous finding carries a head of at most [`crate::CANDIDATE_HEAD`]
     /// candidates beside the exact total, and a missing anchor's the one
     /// document it names. A link is judged alike whichever selection reaches
@@ -2135,7 +2145,7 @@ pub enum DiscardScope<'a> {
     /// may not stand where a row does is one nothing could read for as long as
     /// that row stands, and a finding that may is one the act that wrote the row
     /// re-derived. A caller's door refuses this arm, since it reaches the
-    /// link-health findings only the store files: a caller reaching
+    /// findings about links only the store files: a caller reaching
     /// [`Request::discard_findings_about`] or a changeset's
     /// [`crate::DerivedFinding::replaces`] names kinds instead, and this arm is
     /// how the whole form's plan is read back through
@@ -2146,14 +2156,15 @@ pub enum DiscardScope<'a> {
 }
 
 /// Refuse a finding a caller hands the store that only the store files: one
-/// of the link-health kinds, which the store judges inside every changeset
-/// ([`crate::health`]), or one about a link, which only such a finding is.
+/// of the kinds the store judges inside every changeset, a link's health or
+/// its note's type ([`crate::health`]), or one about a link, which only such a
+/// finding is.
 /// Every door a caller files a finding through reads this first:
 /// [`Request::record_finding`] and a changeset's [`crate::DerivedFinding`].
 pub(crate) fn check_callers_finding(finding: &FindingFacts) -> Result<(), StoreError> {
-    if crate::health::LINK_HEALTH_KINDS.contains(&finding.kind) {
+    if crate::health::STORE_JUDGED_KINDS.contains(&finding.kind) {
         return Err(StoreError::StoreJudged {
-            what: "a link-health finding",
+            what: "a link-health or target-type finding",
         });
     }
     if finding.ordinal.is_some() {
@@ -2175,21 +2186,21 @@ pub(crate) fn check_callers_finding(finding: &FindingFacts) -> Result<(), StoreE
 
 /// Refuse a discard a caller names whose scope reaches a finding only the
 /// store files: [`DiscardScope::EveryKind`], or a list naming one of the
-/// link-health kinds. Nothing a caller records files such a finding again,
+/// kinds the store judges. Nothing a caller records files such a finding again,
 /// so discard-then-record would end it for good; the changeset that reaches
 /// its link is what discards and re-files it. Every door a caller discards
 /// through reads this first: [`Request::discard_findings_about`] and a
 /// changeset's [`crate::DerivedFinding::replaces`].
 pub(crate) fn check_callers_discard(scope: DiscardScope<'_>) -> Result<(), StoreError> {
-    let reaches_link_health = match scope {
+    let reaches_store_judged = match scope {
         DiscardScope::EveryKind => true,
         DiscardScope::Kinds(kinds) => kinds
             .iter()
-            .any(|kind| crate::health::LINK_HEALTH_KINDS.contains(kind)),
+            .any(|kind| crate::health::STORE_JUDGED_KINDS.contains(kind)),
     };
-    if reaches_link_health {
+    if reaches_store_judged {
         return Err(StoreError::StoreJudged {
-            what: "a link-health finding",
+            what: "a link-health or target-type finding",
         });
     }
     Ok(())
@@ -2265,8 +2276,9 @@ pub(crate) fn check_finding_paths(finding: &FindingFacts) -> Result<(), StoreErr
 /// per name copies the finding's key beside it. **The offending value is kept
 /// as its head**: its first [`norn_wire::VALUE_HEAD_BYTES`], its length and
 /// its hash, which is taken here over the whole value being written. Rule
-/// judgment in derivation files the findings that cite rules and judge
-/// values; every other producer's carry neither.
+/// judgment in derivation and the store's judgment of a link's target type
+/// file the findings that cite rules and judge values; every other producer's
+/// carry neither.
 pub(crate) fn write_finding(
     transaction: &Connection,
     finding: &FindingFacts,
@@ -2295,6 +2307,9 @@ pub(crate) fn write_finding_stamped(
     let _timing = norn_db::profiling::span("store.write_finding");
     let rule_set = cited_rule_set(transaction, fingerprint, &finding.rules)?;
     let value = finding.value.as_deref().map(crate::hash::value_head);
+    let target_type = finding.target_type.as_ref().map(|target_type| {
+        serde_json::to_string(target_type).expect("a link and type names serialize")
+    });
 
     // Each statement is cached: a changeset's re-decision files a finding per
     // link it finds wanting, each through these same statements.
@@ -2319,6 +2334,7 @@ pub(crate) fn write_finding_stamped(
                 value.as_ref().map(norn_wire::ValueHead::text),
                 value.as_ref().map(norn_wire::ValueHead::byte_length),
                 value.as_ref().map(|value| value.hash().as_str()),
+                target_type,
             ])
         })
         .map_err(|error| error::sql("writing a finding", error))?;
@@ -2537,8 +2553,20 @@ fn redecide_directories(
         &BTreeSet::new(),
         &BTreeSet::new(),
         directories,
-        &crate::anchor::AnchorMoves::new(),
+        &crate::anchor::InPlaceMoves::default(),
     )
+}
+
+/// Empty what the previous schema's rules held links to, inside a pin's
+/// `transaction` and before anything is judged under the new pin: the
+/// derivation the pin owes holds each document's links to what its rules say
+/// now.
+fn discard_target_types(transaction: &Connection) -> Result<(), StoreError> {
+    transaction
+        .prepare_cached(WriteStatement::DiscardTargetTypes.sql())
+        .and_then(|mut discard| discard.execute([]))
+        .map(|_| ())
+        .map_err(|error| error::sql("discarding what links were held to", error))
 }
 
 fn count_redecision(counters: &mut DerivationCounters, redecided: &health::Redecided) {
@@ -2547,6 +2575,7 @@ fn count_redecision(counters: &mut DerivationCounters, redecided: &health::Redec
     counters.add(Counter::LinksRedecided, redecided.links);
     counters.add(Counter::LinkHealthKeysResolved, redecided.keys_resolved);
     counters.add(Counter::LinkHealthCandidatesRead, redecided.candidates_read);
+    counters.add(Counter::TargetTypesJudged, redecided.target_types);
 }
 
 /// Where the next page of [`Request::stored_findings_after`] starts.
@@ -2657,8 +2686,10 @@ const DOCUMENT_LINKS_SQL: &str = "SELECT family, embed, protocol, target, title,
 
 /// The statement [`Request::stored_facts`] reads a document's link keys with:
 /// each link row's keys by the link, in link order and then in key order.
-pub(crate) const DOCUMENT_LINK_KEYS_SQL: &str = "SELECT l.ordinal, k.key, k.segments
+pub(crate) const DOCUMENT_LINK_KEYS_SQL: &str =
+    "SELECT l.ordinal, k.key, k.segments, t.allowed, t.rules, t.severity
                  FROM links AS l JOIN link_keys AS k ON k.link = l.id
+                 LEFT JOIN link_target_types AS t ON t.link = k.link AND t.key = k.key
                  WHERE l.document = ?1 ORDER BY l.ordinal, k.key";
 
 /// The statement [`Request::stored_facts`] reads a document's headings with.
@@ -3506,6 +3537,10 @@ fn stored_finding(row: &Row<'_>) -> Reading<(i64, StoredFinding)> {
         Ok(value) => value,
         Err(damaged) => return Ok(Err(damaged)),
     };
+    let target_type = match optional_target_type(row, 17)? {
+        Ok(target_type) => target_type,
+        Err(damaged) => return Ok(Err(damaged)),
+    };
     Ok(DocumentPath::new(&path).map(|path| {
         (
             id,
@@ -3524,6 +3559,7 @@ fn stored_finding(row: &Row<'_>) -> Reading<(i64, StoredFinding)> {
                 detail,
                 rules: BTreeSet::new(),
                 value,
+                target_type,
                 vault_schema_fingerprint,
                 generation,
             },
@@ -3742,6 +3778,20 @@ pub(crate) fn optional_value_head(
     Ok(read())
 }
 
+/// The link and the allowed types a wrong target type carries, as the column
+/// at `at` holds them, and `None` for every other finding.
+pub(crate) fn optional_target_type(
+    row: &Row<'_>,
+    at: usize,
+) -> Reading<Option<norn_wire::WrongTargetType>> {
+    let written: Option<String> = row.get(at)?;
+    Ok(written
+        .map(|written| {
+            serde_json::from_str(&written).map_err(|_| unreadable("findings.target_type", &written))
+        })
+        .transpose())
+}
+
 /// The span a `table` row holds as `line`, `column` and `byte_offset`.
 fn written_span(table: &str, line: i64, column: i64, byte_offset: i64) -> Result<Span, StoreError> {
     let at = |written: i64, column: &str| position(written, &format!("{table}.{column}"));
@@ -3819,6 +3869,7 @@ mod tests {
                     detail: None,
                     rules: [format!("rule-{index}")].into_iter().collect(),
                     value: None,
+                    target_type: None,
                 })
                 .expect("recording a finding");
         }
@@ -3876,6 +3927,7 @@ mod tests {
             detail: None,
             rules: (0..rules).map(|rule| format!("rule-{rule:02}")).collect(),
             value: Some("x".repeat(value)),
+            target_type: None,
         };
         let mut request = store.begin_request();
         for (rules, value) in [
@@ -4006,6 +4058,7 @@ mod tests {
             detail: None,
             rules: [rule.to_string()].into_iter().collect(),
             value: None,
+            target_type: None,
         };
         let sets_with_fp = |store: &Store| -> Vec<(String, String)> {
             store

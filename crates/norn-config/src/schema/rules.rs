@@ -23,6 +23,7 @@
 //!     one_of:
 //!       status: { values: [todo, doing, done], synonyms: { complete: done } }
 //!     max_length: { title: 120 }
+//!     target_type: { project: project, parent: [phase, initiative] }
 //!     allowed_paths:
 //!       paths: ["projects/*/tasks/**"]
 //!       route: "projects/{{path.project}}/tasks/"
@@ -71,9 +72,11 @@
 //! `remove`, `{rename_to: <field>}`, or nothing, which is no fix. `one_of`
 //! maps a field to `{values: [...], synonyms: {written: member}}`, `values`
 //! never empty. `max_length` maps a field to a positive limit on each
-//! element's length in Unicode scalar values. `allowed_paths` lists the globs
-//! a selected document may stand at and, optionally, a `route`: the folder,
-//! ending in `/`, a misplaced document belongs in, its file name kept.
+//! element's length in Unicode scalar values. `target_type` maps a field to
+//! the `type` a note reached by one of its wikilinks may have: one name or a
+//! non-empty list of them, compared exactly as written. `allowed_paths` lists
+//! the globs a selected document may stand at and, optionally, a `route`: the
+//! folder, ending in `/`, a misplaced document belongs in, its file name kept.
 //!
 //! **Templates.** A default and a route read the template grammar restricted
 //! to `{{now}}`, `{{date}}`, `{{time}}` and `{{path.<name>}}` for a capture
@@ -113,6 +116,8 @@
 //!   own `match.path` does not define;
 //! - a `rename_to` onto a field the same rule forbids, or onto a field
 //!   another of its forbidden fields renames to;
+//! - a `target_type` on a field declared as a type that cannot hold a link —
+//!   any but `link` and `text`;
 //! - a neighbourhood of allowed paths past [`PLACEMENT_CEILING`];
 //! - a rule whose `allowed_paths` admit no document path, a **statically
 //!   unavoidable conflict** on every document it selects, naming that rule;
@@ -121,8 +126,9 @@
 //!   where their selectors are identical once any-of and `exclude.path` lists
 //!   are read as sets, capture names erased and a `match.path` of `**` read
 //!   as absent: a field required and forbidden, a closed-set intersection
-//!   with no member on a field one of them requires, or allowed paths with no
-//!   document path in common, naming every contributing rule in name order.
+//!   with no member on a field one of them requires, target types with no name
+//!   in common, or allowed paths with no document path in common, naming every
+//!   contributing rule in name order.
 //!
 //! Two rules may select one document together unless both select on a key
 //! declared `shape: single` with value sets sharing no equality key, and the
@@ -152,7 +158,11 @@
 //! [`CombinedConstraint::admits_path`], and files each finding the judgment
 //! concludes in the document's own changeset, citing its rules and naming its
 //! offending value, so a rule is a term of
-//! [`VaultSchema::rederives_documents`]. **The write gate judges a plan's
+//! [`VaultSchema::rederives_documents`]. **A `target_type` concludes nothing
+//! here**, since it judges the document a link reaches: the judgment answers
+//! what each field of the document is held to ([`TargetTypes`]), derivation
+//! hands that to the store as a fact of the document, and the store judges it
+//! wherever it judges the link. **The write gate judges a plan's
 //! documents by the same judgment**: `norn-host`'s applier runs the
 //! derivation on each composed result and refuses each violation whose
 //! identity ([`FindingIdentity`]) no document it was composed from held.
@@ -189,10 +199,12 @@ use std::fmt;
 
 use norn_wire::{AuthoredValue, Captures, CaseFold, Severity, ValueMap, fold_tag};
 
-pub use combined::{CombinedConstraint, FieldConstraint, OneOfIntersection, RulesConflict};
+pub use combined::{
+    CombinedConstraint, FieldConstraint, OneOfIntersection, RulesConflict, TargetTypeIntersection,
+};
 pub use defaults::{DefaultCandidate, DefaultsConflict, RuleDefaultsRefusal};
 pub use fill::{FillRefusal, PathBindings};
-pub use judge::{Breach, FindingIdentity, Judgment, RuleFinding, RuleWork};
+pub use judge::{Breach, FindingIdentity, Judgment, RuleFinding, RuleWork, TargetTypes};
 pub use placement::PLACEMENT_CEILING;
 
 pub(super) use checks::check_rules;
@@ -224,6 +236,7 @@ pub struct Rule {
     forbidden: BTreeMap<String, ForbiddenFix>,
     one_of: BTreeMap<String, ClosedSet>,
     max_length: BTreeMap<String, u64>,
+    target_type: BTreeMap<String, Vec<String>>,
     allowed_paths: Option<AllowedPaths>,
 }
 
@@ -275,6 +288,15 @@ impl Rule {
         self.max_length
             .iter()
             .map(|(field, limit)| (field.as_str(), *limit))
+    }
+
+    /// Each field whose links the rule constrains, in key order, with the
+    /// `type` names it allows the note a link reaches, as written, in the
+    /// order written; never empty.
+    pub fn target_type(&self) -> impl Iterator<Item = (&str, &[String])> {
+        self.target_type
+            .iter()
+            .map(|(field, types)| (field.as_str(), types.as_slice()))
     }
 
     /// Where a document the rule selects may stand, where the rule says.
@@ -709,6 +731,11 @@ pub enum RuleProblem {
         /// What they weigh: the route glob's weight times the rule's.
         weight: u64,
     },
+    /// A `target_type` on a field declared as a type that cannot hold a link.
+    TargetTypeField {
+        /// The field's declared type.
+        declared: FieldType,
+    },
     /// A `rename_to` onto a field the same rule forbids.
     RenameOntoForbidden {
         /// The rename's target.
@@ -819,6 +846,10 @@ impl fmt::Display for RuleProblem {
             RuleProblem::RouteWeight { weight } => write!(
                 formatter,
                 "routes through a folder that weighs {weight} with the rule's own `allowed_paths`, past the ceiling of {PLACEMENT_CEILING} on judging one against the other"
+            ),
+            RuleProblem::TargetTypeField { declared } => write!(
+                formatter,
+                "constrains the notes the field's links reach, and the field is declared {declared}, which holds no link"
             ),
             RuleProblem::RenameOntoForbidden { target } => write!(
                 formatter,
@@ -1037,6 +1068,12 @@ fn equality_key(field: &str, declared: FieldType, raw: &str) -> Option<TypedValu
 /// declared `tags`.
 fn is_tag_key(field: &str, declared: FieldType) -> bool {
     field == norn_text::TAGS_FIELD || declared == FieldType::Tags
+}
+
+/// Whether a field declared `declared` can hold a wikilink: a link field is
+/// one, and text may hold one anywhere in it.
+fn holds_links(declared: FieldType) -> bool {
+    matches!(declared, FieldType::Link | FieldType::Text)
 }
 
 /// Whether `value` leaves a required field unmet: absent or null.

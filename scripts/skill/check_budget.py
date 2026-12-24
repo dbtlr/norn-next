@@ -21,6 +21,7 @@ WORKFLOWS = {
     "find then move": ["read.md", "files.md"],
     "search then read": ["discover.md", "read.md"],
     "inspect schema then create": ["discover.md", "create.md", "validate.md"],
+    "check linked note types": ["link-types.md", "validate.md"],
     "write a creation rule": ["templates.md", "create.md"],
     "filter then validate": ["filters.md", "validate.md"],
     "validate and repair": ["validate.md", "repair.md"],

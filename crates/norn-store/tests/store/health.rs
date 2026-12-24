@@ -1503,11 +1503,14 @@ fn a_distinct_key_costs_its_resolution_a_constant() {
 // ---- the plan bars ----
 
 /// The statements the judgment runs, each of which the bar below judges.
-pub(crate) const LINK_HEALTH: [ExplainedStatement<'static>; 13] = [
+pub(crate) const LINK_HEALTH: [ExplainedStatement<'static>; 16] = [
     ExplainedStatement::LinkHealthLinks,
     ExplainedStatement::LinkHealthClassLinks,
     ExplainedStatement::LinkHealthPathLinks,
     ExplainedStatement::LinkHealthAnchoredLinks,
+    ExplainedStatement::LinkHealthTargetTypedLinks,
+    ExplainedStatement::LinkHealthEveryTargetTypedLink,
+    ExplainedStatement::LinkHealthTargetTypes,
     ExplainedStatement::LinkHealthHeads,
     ExplainedStatement::LinkHealthTotals,
     ExplainedStatement::LinkHealthSuffixes,
@@ -1567,6 +1570,7 @@ fn seeks(statement: ExplainedStatement<'_>, order: StoredPathOrder) -> Vec<Seek>
                 seek("l", Access::RowId, "(rowid=?)"),
                 seek("d", Access::RowId, "(rowid=?)"),
                 seek("k", Access::Index("link_keys_link"), "(link=?)"),
+                seek("t", Access::PrimaryKey, "(link=? AND key=?)"),
             ])
             .collect()
     };
@@ -1575,6 +1579,7 @@ fn seeks(statement: ExplainedStatement<'_>, order: StoredPathOrder) -> Vec<Seek>
             seek("d", Access::Index("documents_path"), "(path=?)"),
             seek("l", Access::Index("links_document_ordinal"), "(document=?)"),
             seek("k", Access::Index("link_keys_link"), "(link=?)"),
+            seek("t", Access::PrimaryKey, "(link=? AND key=?)"),
         ],
         ExplainedStatement::LinkHealthClassLinks => reached(vec![seek(
             "s",
@@ -1591,6 +1596,32 @@ fn seeks(statement: ExplainedStatement<'_>, order: StoredPathOrder) -> Vec<Seek>
             Access::Index("link_anchor_keys_value"),
             "(kind=? AND value=? AND key=? AND link>?)",
         )]),
+        ExplainedStatement::LinkHealthTargetTypedLinks => reached(vec![seek(
+            "s",
+            Access::Index("link_target_types_key"),
+            "(key=? AND link>?)",
+        )]),
+        ExplainedStatement::LinkHealthEveryTargetTypedLink => reached(vec![
+            seek(
+                "s",
+                Access::Index("link_target_types_key"),
+                "((key,link)>(?,?))",
+            ),
+            seek("earlier", Access::PrimaryKey, "(link=? AND key<?)"),
+        ]),
+        ExplainedStatement::LinkHealthTargetTypes => vec![
+            seek("d", Access::RowId, "(rowid=?)"),
+            seek(
+                "p",
+                Access::PrimaryKey,
+                "(document=? AND key=? AND ordinal=?)",
+            ),
+            seek(
+                "v",
+                Access::PrimaryKey,
+                "(document=? AND key=? AND ordinal=?)",
+            ),
+        ],
         ExplainedStatement::LinkHealthWrittenLinks => reached(vec![
             seek(
                 "dw",
@@ -1621,6 +1652,7 @@ fn seeks(statement: ExplainedStatement<'_>, order: StoredPathOrder) -> Vec<Seek>
             seek("l", Access::RowId, "(rowid=?)"),
             seek("d", Access::RowId, "(rowid=?)"),
             seek("k", Access::Index("link_keys_link"), "(link=?)"),
+            seek("t", Access::PrimaryKey, "(link=? AND key=?)"),
         ],
         ExplainedStatement::LinkHealthDiscard => vec![seek("findings", Access::RowId, "(rowid=?)")],
         ExplainedStatement::LinkHealthOccupied => vec![
@@ -1730,6 +1762,8 @@ fn judge(store: &mut Store, statement: ExplainedStatement<'_>, order: StoredPath
         ExplainedStatement::LinkHealthClassLinks
             | ExplainedStatement::LinkHealthPathLinks
             | ExplainedStatement::LinkHealthAnchoredLinks
+            | ExplainedStatement::LinkHealthTargetTypedLinks
+            | ExplainedStatement::LinkHealthEveryTargetTypedLink
             | ExplainedStatement::LinkHealthWrittenLinks
     );
     let details: Vec<&str> = read.rows().iter().map(|row| row.detail.as_str()).collect();

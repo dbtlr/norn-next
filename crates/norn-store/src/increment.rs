@@ -64,11 +64,13 @@ pub enum Change {
     /// path keys and the admitting count this write gives it, the names at
     /// the path stay. The entry then reads the replaced document's heading
     /// readings, heading slugs and block ids before it discards them, and
-    /// where they equal the ones it writes it moves nothing a link in another
-    /// document reads: the changeset re-decides only the links it holds
-    /// ([`IncrementOutcome::affected_classes`]). Where some differ, it
-    /// re-decides beside them only the anchored links that could name the
-    /// document and name a value that entered or left it. Every other upsert
+    /// where they equal the ones it writes, and its `type` stands, it moves
+    /// nothing a link in another document reads: the changeset re-decides only
+    /// the links it holds ([`IncrementOutcome::affected_classes`]). Where some
+    /// differ, it re-decides beside them only the anchored links that could
+    /// name the document and name a value that entered or left it, and where
+    /// its `type` moved, only the links that could name it and that the rules
+    /// hold to a target type. Every other upsert
     /// moves the names at its path.
     ///
     /// **It clears the path's tombstone.** A path being derived is a path that
@@ -165,7 +167,7 @@ pub struct DerivedFinding<'a> {
     /// document — where discard-then-record has no other door.
     ///
     /// A scope reaching a finding only the store files —
-    /// [`DiscardScope::EveryKind`], or a list naming a link-health kind — is
+    /// [`DiscardScope::EveryKind`], or a list naming a kind it judges — is
     /// refused ([`crate::StoreError::StoreJudged`]) before the changeset takes
     /// its lock, as [`crate::Request::discard_findings_about`] refuses it.
     pub replaces: Option<DiscardScope<'a>>,
@@ -240,10 +242,12 @@ pub struct IncrementOutcome {
     /// holding the same heading readings, heading slugs and block ids. No
     /// link another document holds reads anything such a rewrite moved, so
     /// the class's standing findings are the ones a re-decision would file
-    /// again. A rewrite that moves an anchor value names no class either: no
-    /// name moved, and the store re-decided the anchored links that could
-    /// name its document and name a moved value, which the anchored-link
-    /// index reaches by key and value.
+    /// again. A rewrite that moves an anchor value or the document's `type`
+    /// names no class either: no name moved, and the store re-decided the
+    /// anchored links that could name its document and name a moved value,
+    /// which the anchored-link index reaches by key and value, and the links
+    /// held to a target type that could name it, which `link_target_types`
+    /// reaches by key.
     ///
     /// The subject axis carries no field beside it: the paths whose findings
     /// went are the changeset's own entries, which the caller processed one by
@@ -503,7 +507,7 @@ pub(crate) fn apply(
             }
             .and_then(|reach| {
                 let discarded = if matches!(reach, Reach::UnchangedLinks) {
-                    let params = link_health_kind_params(subject);
+                    let params = store_judged_params(subject);
                     request::collect_discarded_directories(
                         statements.discard_subject_non_link()?,
                         params_from_iter(params),
@@ -550,7 +554,8 @@ pub(crate) fn apply(
                     any_written_links_changed = true;
                     for key in crate::link::keys_naming(subject, class_space) {
                         tally
-                            .anchor_moves
+                            .moves
+                            .anchors
                             .entry(key)
                             .or_default()
                             .extend(moved.iter().cloned());
@@ -574,10 +579,10 @@ pub(crate) fn apply(
         // re-decision over `generation`, clear link findings for the
         // unchanged-links entries too so `redecide` can re-judge every
         // document stamped with `generation` without colliding on
-        // `findings_one_per_link`.
+        // `findings_one_per_link_concern`.
         if any_written_links_changed {
             for path in &unchanged_links_paths {
-                let params = link_health_kind_params(path);
+                let params = store_judged_params(path);
                 tally.findings_discarded += request::collect_discarded_directories(
                     statements.discard_subject_link_only()?,
                     params_from_iter(params),
@@ -617,7 +622,7 @@ pub(crate) fn apply(
         || !tally.affected_classes.is_empty()
         || !tally.affected_paths.is_empty()
         || !tally.directories.is_empty()
-        || !tally.anchor_moves.is_empty();
+        || !tally.moves.is_empty();
     let redecided = if run_health && needs_health {
         #[cfg(feature = "induced-failure")]
         let _timing = norn_db::profiling::span("store.link_health");
@@ -629,7 +634,7 @@ pub(crate) fn apply(
             &tally.affected_classes,
             &tally.affected_paths,
             &tally.directories,
-            &tally.anchor_moves,
+            &tally.moves,
         )?
     } else {
         Redecided::default()
@@ -687,6 +692,7 @@ pub(crate) fn apply(
     counters.add(Counter::LinksRedecided, redecided.links);
     counters.add(Counter::LinkHealthKeysResolved, redecided.keys_resolved);
     counters.add(Counter::LinkHealthCandidatesRead, redecided.candidates_read);
+    counters.add(Counter::TargetTypesJudged, redecided.target_types);
 
     Ok(IncrementOutcome {
         generation,
@@ -725,10 +731,10 @@ struct Tally {
     findings_discarded: u64,
     affected_classes: BTreeSet<ClassKey>,
     affected_paths: BTreeSet<PathKey>,
-    /// The anchor values each in-place rewrite moved, under each key that
-    /// could name its document. No construction step admits an upsert, so a
-    /// from-zero build's requeue never carries one.
-    anchor_moves: crate::anchor::AnchorMoves,
+    /// The anchor values and the types in-place rewrites moved, under each key
+    /// that could name their documents. No construction step admits an upsert,
+    /// so a from-zero build's requeue never carries one.
+    moves: crate::anchor::InPlaceMoves,
     directories: BTreeSet<DirectoryPrefix>,
 }
 
@@ -758,6 +764,7 @@ pub(crate) struct Statements<'t> {
     insert_link: Option<CachedStatement<'t>>,
     insert_link_key: Option<CachedStatement<'t>>,
     insert_link_anchor_key: Option<CachedStatement<'t>>,
+    insert_target_types: Option<CachedStatement<'t>>,
     insert_heading: Option<CachedStatement<'t>>,
     insert_block: Option<CachedStatement<'t>>,
     insert_tag: Option<CachedStatement<'t>>,
@@ -767,9 +774,9 @@ pub(crate) struct Statements<'t> {
     record_tombstone: Option<CachedStatement<'t>>,
     /// The subject-scoped findings discard, over one changed path at a time.
     discard_subject: Option<CachedStatement<'t>>,
-    /// Subject discard keeping link-health findings intact.
+    /// Subject discard keeping the findings the store judges intact.
     discard_subject_non_link: Option<CachedStatement<'t>>,
-    /// Subject discard clearing only link-health findings.
+    /// Subject discard clearing only the findings the store judges.
     discard_subject_link_only: Option<CachedStatement<'t>>,
     /// The path-keyed findings discard, over one path key at a time.
     discard_path: Option<CachedStatement<'t>>,
@@ -784,6 +791,7 @@ pub(crate) struct Statements<'t> {
     replaced_readings: Option<CachedStatement<'t>>,
     replaced_slugs: Option<CachedStatement<'t>>,
     replaced_block_ids: Option<CachedStatement<'t>>,
+    replaced_type: Option<CachedStatement<'t>>,
 }
 
 /// The findings discards an increment prepares, each the text of a plan-seam
@@ -863,6 +871,7 @@ impl<'t> Statements<'t> {
             insert_link: None,
             insert_link_key: None,
             insert_link_anchor_key: None,
+            insert_target_types: None,
             insert_heading: None,
             insert_block: None,
             insert_tag: None,
@@ -880,6 +889,7 @@ impl<'t> Statements<'t> {
             replaced_readings: None,
             replaced_slugs: None,
             replaced_block_ids: None,
+            replaced_type: None,
         })
     }
 
@@ -1066,6 +1076,15 @@ impl<'t> Statements<'t> {
         )
     }
 
+    fn insert_target_types(&mut self) -> Result<&mut CachedStatement<'t>, StoreError> {
+        prepare_registered(
+            &mut self.insert_target_types,
+            self.transaction,
+            WriteStatement::InsertTargetTypes,
+            "preparing a target type write",
+        )
+    }
+
     fn insert_heading(&mut self) -> Result<&mut CachedStatement<'t>, StoreError> {
         prepare_registered(
             &mut self.insert_heading,
@@ -1218,6 +1237,15 @@ impl<'t> Statements<'t> {
             "preparing the read of replaced block ids",
         )
     }
+
+    fn replaced_type(&mut self) -> Result<&mut CachedStatement<'t>, StoreError> {
+        prepare_registered(
+            &mut self.replaced_type,
+            self.transaction,
+            WriteStatement::ReplacedType,
+            "preparing the read of a replaced type",
+        )
+    }
 }
 
 /// Write one document's facts, replacing everything derived from it.
@@ -1267,6 +1295,8 @@ fn upsert(
                 body_offset: row.get(6)?,
                 generation: row.get(7)?,
                 exempt: row.get(8)?,
+                projection_hash: row.get(9)?,
+                unread_block: row.get(10)?,
             })
         })
         .optional()
@@ -1337,6 +1367,16 @@ fn upsert(
     // document with an identical body hash cannot move any heading/block anchor.
     let mut reach = match &replaced {
         Some(row) if row.in_place(facts, admitting, exempt) => {
+            // What the links held to a type read is beside the reach, not of
+            // it: a retyped document's own links stand as they did.
+            let reprojected =
+                row.projection_hash != projection_hash || row.unread_block != unread_block(facts);
+            if reprojected && moved_type(statements, row.document, facts)? {
+                tally
+                    .moves
+                    .types
+                    .extend(crate::link::keys_naming(&facts.path, SuffixKey::Comparison));
+            }
             if preserved_body_delta.is_some() {
                 Reach::OwnLinks
             } else {
@@ -1452,7 +1492,7 @@ fn upsert(
             let judged_under_current_schema =
                 in_place_same_body.is_some_and(|row| row.generation >= schema_generation);
             let has_standing_link_findings = if judged_under_current_schema && shifted {
-                let params = link_health_kind_params(&facts.path);
+                let params = store_judged_params(&facts.path);
                 statements
                     .has_link_findings()?
                     .query_row(params_from_iter(params), |row| row.get::<_, bool>(0))
@@ -1534,8 +1574,12 @@ enum Reach {
     Anchors(BTreeSet<crate::anchor::AnchorValue>),
     /// An in-place rewrite that moved no anchor value: every link another
     /// document holds reads the same inputs before and after it, so its
-    /// standing finding is the one a re-decision would file again. Only the
+    /// standing findings are the ones a re-decision would file again. Only the
     /// written document's own links are re-decided.
+    ///
+    /// **A moved `type` is beside this**, whatever the reach: the links the
+    /// rules hold to a target type read it, and the entry names them in the
+    /// changeset's [`crate::anchor::InPlaceMoves`] itself.
     OwnLinks,
     /// An in-place rewrite whose body and outgoing links are unchanged (with
     /// no shifted standing link findings): neither incoming nor outgoing links
@@ -1557,6 +1601,10 @@ struct Replaced {
     generation: i64,
     /// Whether the declaration the row was derived under exempted it.
     exempt: bool,
+    projection_hash: Option<String>,
+    /// Whether it holds a frontmatter block nothing read, whose fields are
+    /// unknown rather than absent.
+    unread_block: bool,
 }
 
 impl Replaced {
@@ -1638,6 +1686,46 @@ fn moved_anchors(
             .collect(),
     )?;
     Ok(moved)
+}
+
+/// Whether `facts` carry a frontmatter block nothing read.
+fn unread_block(facts: &DocumentFacts) -> bool {
+    facts.frontmatter().is_none() && facts.frontmatter_diagnostic_count > 0
+}
+
+/// Whether writing `facts` over the stored `document` moves the `type` a
+/// target type reads: its value, whether it holds one, or whether it is known
+/// at all. A null `type` is none.
+///
+/// **False where no link in the store is held to a target type**, which one
+/// existence seek answers, so a vault whose schema states none compares no
+/// type. A link another entry of the changeset writes is judged with that
+/// entry's own links, whatever this answers.
+fn moved_type(
+    statements: &mut Statements<'_>,
+    document: i64,
+    facts: &DocumentFacts,
+) -> Result<bool, StoreError> {
+    let replaced: Option<(bool, Option<String>)> = statements
+        .replaced_type()?
+        .query_row(params![document], |row| Ok((row.get(0)?, row.get(1)?)))
+        .optional()
+        .map_err(|error| error::sql("reading the type an upsert replaces", error))?;
+    let Some(replaced) = replaced else {
+        return Ok(false);
+    };
+    let written = match facts.frontmatter() {
+        // The last write of a repeated key is the one that stands.
+        Some(json::FrontmatterValue::Map(entries)) => entries
+            .iter()
+            .rev()
+            .find(|(key, _)| key == "type")
+            .map(|(_, value)| json::canonical_json(value))
+            .transpose()?
+            .filter(|spelled| spelled != "null"),
+        _ => None,
+    };
+    Ok(replaced != (unread_block(facts), written))
 }
 
 /// The from-zero content and structure steps in NORN-467 append facts through
@@ -1782,6 +1870,31 @@ fn insert_link_rows(
             }
         }
     }
+    if part.frontmatter() {
+        for (field, held_to) in &facts.target_types {
+            write_target_types(statements.insert_target_types()?, document, field, held_to)?;
+        }
+    }
+    Ok(())
+}
+
+/// Hold the links standing in `field` of `document` to `held_to`, once each
+/// under every key it is held under.
+pub(crate) fn write_target_types(
+    insert: &mut CachedStatement<'_>,
+    document: i64,
+    field: &str,
+    held_to: &crate::TargetTypes,
+) -> Result<(), StoreError> {
+    insert
+        .execute(params![
+            document,
+            field,
+            crate::rule_set::spelling(&held_to.allowed)?,
+            crate::rule_set::spelling(&held_to.rules)?,
+            held_to.severity.as_str(),
+        ])
+        .map_err(|error| error::sql("writing what a field's links are held to", error))?;
     Ok(())
 }
 
@@ -2137,15 +2250,12 @@ fn subject(change: &Change) -> &DocumentPath {
 /// A path named twice discards twice, and the second run finds nothing: the
 /// entry ahead of it took the rows, and the caller records what holds now once
 /// the whole changeset has committed.
-fn link_health_kind_params(path: &DocumentPath) -> [&str; 6] {
-    [
-        path.as_str(),
-        crate::health::LINK_HEALTH_KINDS[0].as_str(),
-        crate::health::LINK_HEALTH_KINDS[1].as_str(),
-        crate::health::LINK_HEALTH_KINDS[2].as_str(),
-        crate::health::LINK_HEALTH_KINDS[3].as_str(),
-        crate::health::LINK_HEALTH_KINDS[4].as_str(),
-    ]
+fn store_judged_params(path: &DocumentPath) -> impl Iterator<Item = &str> {
+    std::iter::once(path.as_str()).chain(
+        crate::health::STORE_JUDGED_KINDS
+            .into_iter()
+            .map(|kind| kind.as_str()),
+    )
 }
 
 fn discard_the_subject(

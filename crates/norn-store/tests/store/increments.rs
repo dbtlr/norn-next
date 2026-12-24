@@ -291,12 +291,14 @@ fn inserted_links_and_findings_keep_their_own_children_after_rollback() {
                 norn_store::StoredLinkKey {
                     link: 0,
                     key: key.clone(),
-                    segments: Some(1)
+                    segments: Some(1),
+                    target_types: None,
                 },
                 norn_store::StoredLinkKey {
                     link: 1,
                     key,
-                    segments: Some(1)
+                    segments: Some(1),
+                    target_types: None,
                 },
             ]
         );
@@ -2813,7 +2815,7 @@ fn body_unchanged_derived_upsert_preserves_body_facts_and_matches_rebuild() {
 /// A changeset consisting solely of `Change::BeneathUnlistable` (and one mixed
 /// with an unchanged-links upsert) still stamps `written_generation` so
 /// `redecide` discards standing `Ambiguous` and `MissingHeading` class findings
-/// without colliding on `findings_one_per_link` or leaving stale findings.
+/// without colliding on `findings_one_per_link_concern` or leaving stale findings.
 #[test]
 fn beneath_unlistable_discards_standing_class_findings_without_collision() {
     use norn_store::{AnchorReadings, DocumentFacts, LinkAnchor, LinkFact, LinkFamily, Span};

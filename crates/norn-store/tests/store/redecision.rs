@@ -359,7 +359,7 @@ fn unpinned_declarations_and_callers_doors_are_refused() {
                     .begin_request()
                     .discard_findings_about(&path("a.md"), scope),
                 Err(StoreError::StoreJudged {
-                    what: "a link-health finding"
+                    what: "a link-health or target-type finding"
                 }),
                 "{scope:?}"
             );
@@ -395,7 +395,7 @@ fn unpinned_declarations_and_callers_doors_are_refused() {
                     &declared(),
                 ),
                 Err(StoreError::StoreJudged {
-                    what: "a link-health finding"
+                    what: "a link-health or target-type finding"
                 }),
                 "{scope:?}"
             );
@@ -421,7 +421,7 @@ fn unpinned_declarations_and_callers_doors_are_refused() {
     }
 }
 
-/// The findings only the store files: one of each link-health kind about the
+/// The findings only the store files: one of each kind it judges about the
 /// document, and one of a caller's kind about a link, each beside what its
 /// refusal names.
 fn store_judged(at: &str) -> Vec<(FindingFacts, &'static str)> {
@@ -430,12 +430,14 @@ fn store_judged(at: &str) -> Vec<(FindingFacts, &'static str)> {
         FindingKind::Ambiguous,
         FindingKind::MissingHeading,
         FindingKind::MissingBlock,
+        FindingKind::VaultScheme,
+        FindingKind::WrongTargetType,
     ]
     .into_iter()
     .map(|kind| {
         let mut finding = unread_block(at);
         finding.kind = kind;
-        (finding, "a link-health finding")
+        (finding, "a link-health or target-type finding")
     })
     .collect();
     let mut about_a_link = unread_block(at);

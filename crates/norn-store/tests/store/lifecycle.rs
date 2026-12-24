@@ -47,7 +47,7 @@ fn sidecar(path: &Path, suffix: &str) -> PathBuf {
 /// a durable store keeps its file across close.
 #[test]
 fn open_creates_reuses_pins_schema_and_keeps_durable_file() {
-    assert_eq!(ddl::STORE_SCHEMA_VERSION, 7);
+    assert_eq!(ddl::STORE_SCHEMA_VERSION, 8);
     let fingerprint = ddl::fingerprint();
     assert_eq!(
         fingerprint.len(),
@@ -269,7 +269,7 @@ fn schema_version_fingerprint_and_digest_mismatch_rebuild_from_zero() {
         let database = scratch.database();
         let mut store = Store::open(&database, StoredPathOrder::Sensitive, DERIVATION)
             .expect("creating a store");
-        induced_failure::record_store_schema_out_of_band(&mut store, 8, &ddl::fingerprint())
+        induced_failure::record_store_schema_out_of_band(&mut store, 9, &ddl::fingerprint())
             .expect("recording another version");
         drop(store);
 
@@ -278,7 +278,7 @@ fn schema_version_fingerprint_and_digest_mismatch_rebuild_from_zero() {
         match rebuilt.open_outcome() {
             OpenOutcome::RebuiltFromZero(RebuildReason::StoreSchemaVersion { expected, found }) => {
                 assert_eq!(*expected, ddl::STORE_SCHEMA_VERSION);
-                assert_eq!(*found, Some(8));
+                assert_eq!(*found, Some(9));
             }
             other => panic!("the store opened as {other:?} rather than rebuilding"),
         }

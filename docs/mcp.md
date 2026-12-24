@@ -482,6 +482,13 @@ finding kind or `link/missing-anchor`, which selects `link/missing-heading` and
 either finding once. Results name the kind itself, never the shorthand. See
 [what each kind means](cli.md#validate-documents).
 
+A `field/wrong-target-type` finding stands on the note whose frontmatter field
+links to a note of a type its schema rules do not allow. Its `target` is the
+field, `value` the type found, or null where the note has none, and `head` the
+linked note. Its `target_type` holds the `link` as written and the `allowed`
+types: `types` lists them as far as the row's bound goes, and `total` counts
+them all. See [how to write the rule](cli.md#check-the-type-of-the-note-a-field-links-to).
+
 To confirm a `vault_migrate_preview` that returns `migrated`, pass its
 `report.plan` intact as `expected` to `vault_migrate`, with the plan's
 `vault` as the request's `vault`. The host refuses if the migration has

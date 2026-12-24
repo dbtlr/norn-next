@@ -349,8 +349,9 @@ impl RuleAllowedPaths {
 /// rule does not declare it. Each constraint is keyed by field, in key order:
 /// `required` with the field's default as written, or `null` where it
 /// declares none; `forbidden` with the fix it declares, or `null`; `one_of`
-/// with the closed set; and `max_length` with the limit, in characters per
-/// value.
+/// with the closed set; `max_length` with the limit, in characters per
+/// value; and `target_type` with the `type` names a note one of the field's
+/// wikilinks reaches may have.
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[non_exhaustive]
 pub struct SchemaRule {
@@ -382,6 +383,10 @@ pub struct SchemaRule {
     /// Each field the rule limits in length, in characters per value.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub max_length: BTreeMap<String, u64>,
+    /// Each field whose wikilinks the rule constrains, with the `type` names
+    /// it allows the note a link reaches, in the order written.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub target_type: BTreeMap<String, Vec<String>>,
     /// Where a document the rule selects may stand.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowed_paths: Option<RuleAllowedPaths>,
@@ -400,13 +405,15 @@ impl SchemaRule {
             forbidden: BTreeMap::new(),
             one_of: BTreeMap::new(),
             max_length: BTreeMap::new(),
+            target_type: BTreeMap::new(),
             allowed_paths: None,
         }
     }
 
     /// Every frontmatter field a part of the rule names: what it selects by,
-    /// requires, forbids, renames a forbidden field to, closes over a set or
-    /// limits in length. A field two parts name comes twice.
+    /// requires, forbids, renames a forbidden field to, closes over a set,
+    /// limits in length or constrains the links of. A field two parts name
+    /// comes twice.
     pub fn fields(&self) -> impl Iterator<Item = &str> {
         // No wildcard, so a part added to a rule does not compile until this
         // says whether it names fields.
@@ -420,6 +427,7 @@ impl SchemaRule {
             forbidden,
             one_of,
             max_length,
+            target_type,
             allowed_paths: _,
         } = self;
         let renamed = forbidden.values().filter_map(|fix| match fix {
@@ -434,6 +442,7 @@ impl SchemaRule {
             .chain(renamed)
             .chain(one_of.keys())
             .chain(max_length.keys())
+            .chain(target_type.keys())
             .map(String::as_str)
     }
 
@@ -494,6 +503,14 @@ impl SchemaRule {
     #[must_use]
     pub fn with_max_length(mut self, field: impl Into<String>, limit: u64) -> Self {
         self.max_length.insert(field.into(), limit);
+        self
+    }
+
+    /// The same rule, allowing a note a wikilink of `field` reaches the types
+    /// `allowed`.
+    #[must_use]
+    pub fn with_target_type(mut self, field: impl Into<String>, allowed: Vec<String>) -> Self {
+        self.target_type.insert(field.into(), allowed);
         self
     }
 
@@ -777,6 +794,7 @@ impl Facet {
                 forbidden: _,
                 one_of: _,
                 max_length: _,
+                target_type: _,
                 allowed_paths: _,
             }) => name.clone(),
         };

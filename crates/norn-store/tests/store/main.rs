@@ -55,5 +55,6 @@ mod resolve;
 mod search;
 mod stems;
 mod tag_tree;
+mod target_type;
 mod validate;
 mod verification;

@@ -82,6 +82,16 @@
 //!
 //! A finding citing rules is reported at the highest of their severities.
 //!
+//! # What is answered and not judged
+//!
+//! **A target type is a constraint on another document**, so nothing here
+//! judges it: the judgment answers, for each field the document holds whose
+//! links some selecting rule constrains, the types allowed, the rules allowing
+//! them and their highest severity ([`TargetTypes`]). It is answered whatever
+//! else the field's value breaches, since a list in a single-shaped field and
+//! a link inside longer text both hold links. Rules whose types share no name
+//! allow none, which is an answer and no conflict.
+//!
 //! # What judging costs
 //!
 //! **Judging reads one document and the schema.** Its findings are a pure
@@ -118,7 +128,23 @@ use super::{Rule, higher, is_missing, value_in};
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Judgment {
     findings: Vec<RuleFinding>,
+    target_types: Vec<TargetTypes>,
     work: RuleWork,
+}
+
+/// The types the notes reached by the wikilinks of one field may have, under
+/// every rule selecting the document that constrains them.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TargetTypes {
+    /// The field, as the document's frontmatter spells it.
+    pub field: String,
+    /// The names every contributing rule allows, compared with a document's
+    /// `type` exactly; empty where the rules share none, which allows no type.
+    pub allowed: BTreeSet<String>,
+    /// Every rule constraining the field's links, by name; never empty.
+    pub rules: BTreeSet<String>,
+    /// The highest severity of those rules.
+    pub severity: Severity,
 }
 
 impl Judgment {
@@ -131,6 +157,17 @@ impl Judgment {
     /// The findings, taken out of the judgment.
     pub fn into_findings(self) -> Vec<RuleFinding> {
         self.findings
+    }
+
+    /// What the document's fields' links are held to, one per field it holds
+    /// that a selecting rule constrains, in key order.
+    pub fn target_types(&self) -> &[TargetTypes] {
+        &self.target_types
+    }
+
+    /// The findings and the target types, taken out of the judgment.
+    pub fn into_parts(self) -> (Vec<RuleFinding>, Vec<TargetTypes>) {
+        (self.findings, self.target_types)
     }
 
     /// What the judgment paid.
@@ -348,13 +385,15 @@ pub struct RuleWork {
     /// Rules that selected the document.
     pub rules_selected: u64,
     /// Constraint entries the selecting rules' combination read: one per
-    /// field required, forbidden or limited, and one per closed-set member.
+    /// field required, forbidden or limited, one per closed-set member, and one
+    /// per target type.
     pub constraint_entries: u64,
     /// Bytes of the declaration the judgment read, beside the globs whose
     /// characters [`RuleWork::pattern_characters`] counts: each
     /// `match.frontmatter` term evaluated, its key and every value it
     /// matches, and each constraint entry combined, a required, forbidden or
-    /// limited field by its name and a closed-set member as written.
+    /// limited field by its name and a closed-set member or a target type as
+    /// written.
     pub declaration_bytes: u64,
     /// Constraints judged: a field's presence against `required` or
     /// `forbidden`, one element against its type, a closed set or a limit, a
@@ -603,6 +642,7 @@ impl VaultSchema {
         let mut work = RuleWork::default();
         let entries = frontmatter.entries();
         let mut findings = Vec::new();
+        let mut target_types = Vec::new();
 
         // Every field's value read against its declaration: its type and
         // shape findings filed, and the elements the rules may judge kept.
@@ -635,6 +675,23 @@ impl VaultSchema {
                     &mut work,
                     &mut findings,
                 );
+                if let Some(target_type) = constraint.target_type()
+                    && !is_missing(value)
+                {
+                    target_types.push(TargetTypes {
+                        field: field.to_string(),
+                        allowed: target_type.names().map(str::to_string).collect(),
+                        rules: target_type
+                            .rules()
+                            .map(|rule| rule.name().to_string())
+                            .collect(),
+                        severity: target_type
+                            .rules()
+                            .fold(Severity::Warning, |severity, rule| {
+                                higher(severity, rule.severity())
+                            }),
+                    });
+                }
             }
             self.judge_placement(&combined, path, case, &mut work, &mut findings);
         }
@@ -645,7 +702,11 @@ impl VaultSchema {
             (left.field.is_none(), &left.field).cmp(&(right.field.is_none(), &right.field))
         });
         work.findings = findings.len() as u64;
-        Judgment { findings, work }
+        Judgment {
+            findings,
+            target_types,
+            work,
+        }
     }
 
     /// Judge `value` against `field`'s declaration, filing its type and shape
@@ -1023,15 +1084,16 @@ fn normal_form(value: &AuthoredValue) -> AuthoredValue {
 }
 
 /// The constraint entries `rule` states: one per field it requires, forbids
-/// or limits, and one per member of each closed set.
+/// or limits, one per member of each closed set, and one per target type.
 fn entries_of(rule: &Rule) -> u64 {
     let members: usize = rule.one_of.values().map(|set| set.values.len()).sum();
-    (rule.required.len() + rule.forbidden.len() + rule.max_length.len() + members) as u64
+    let types: usize = rule.target_type.values().map(Vec::len).sum();
+    (rule.required.len() + rule.forbidden.len() + rule.max_length.len() + members + types) as u64
 }
 
 /// The bytes of the constraint entries `rule` states: each field it
 /// requires, forbids or limits by its name, and each member of each closed
-/// set as written.
+/// set and each target type as written.
 fn bytes_of(rule: &Rule) -> u64 {
     let fields = rule
         .required
@@ -1039,8 +1101,10 @@ fn bytes_of(rule: &Rule) -> u64 {
         .chain(rule.forbidden.keys())
         .chain(rule.max_length.keys());
     let members = rule.one_of.values().flat_map(|set| &set.values);
+    let types = rule.target_type.values().flatten();
     fields
         .chain(members)
+        .chain(types)
         .map(|written| written.len() as u64)
         .sum()
 }

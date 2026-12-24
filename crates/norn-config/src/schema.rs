@@ -118,29 +118,21 @@
 //!
 //! # What the model does not express, and why
 //!
-//! **Graph-relationship constraints are not declarable.** A rule of the form
-//! *a document of type X must link to a document of type Y* is evaluated over
-//! the resolved link graph, and its truth moves when a document the rule is not
-//! about is added, renamed or deleted.
+//! **One graph relationship is declarable, and no other.** A rule's
+//! `target_type` says which `type` a note reached by a field's wikilink may
+//! have. Its truth moves when the note reached is edited, renamed, added or
+//! deleted, which are documents the rule is not about. Every other rule is a
+//! function of one document's own facts plus the schema, so the two keys
+//! derivation already maintains — that document's content hash and the schema
+//! fingerprint — reach every finding it can mint.
 //!
-//! Every rule this model declares is a function of one document's own facts
-//! plus the schema, so the two keys derivation already maintains — that
-//! document's content hash and the schema fingerprint — reach every finding
-//! the rule can mint. The findings pillar does carry a third axis for rules
-//! whose truth moves with another document: class-scoped maintenance, which is
-//! how an ambiguity finding written in one document is revisited when a second
-//! document joins or leaves its resolution class. That axis is keyed by a
-//! resolution class, and a graph rule's dependency is not one: the documents
-//! whose changes can falsify *X links to Y* are those the rule's own link
-//! resolved to and those a later edit makes it resolve to instead, which is
-//! not the set any suffix class opens.
-//!
-//! So the refusal is narrow and it is about this model as shipped: nothing
-//! here declares a rule whose invalidation the two document-level keys miss,
-//! and the ambiguity-ignore set this model *does* declare is not such a rule —
-//! it narrows which paths the resolution ladder counts, which is the read
-//! surface's to apply, and it mints no finding of its own. A graph rule
-//! arrives with the maintenance that revisits it, not before.
+//! So this model judges no target type itself. It answers what each field of a
+//! document is held to, which is a function of that document and the schema,
+//! and the store judges the links against it where it judges their health: in
+//! the changeset that moves either end, over an index of the constrained links
+//! by the names that could reach a document. A constraint that needs more of
+//! the graph than one resolved link — *a document of type X must link to some
+//! document of type Y* — has no such index, and is not declarable.
 //!
 //! # Where the model is consumed
 //!
@@ -185,6 +177,7 @@ pub use rules::{
     ElementProblem, FieldConstraint, FillRefusal, FindingIdentity, ForbiddenFix, Judgment,
     OneOfIntersection, PLACEMENT_CEILING, PathBindings, Route, Rule, RuleDefault,
     RuleDefaultsRefusal, RuleFinding, RuleProblem, RuleWork, RulesConflict, Selector,
+    TargetTypeIntersection, TargetTypes,
 };
 pub use template::{
     FillError, LocalTimestamp, NotALocalTimestamp, Template, TemplateError, TemplateValues,
@@ -367,10 +360,11 @@ impl VaultSchema {
     ///
     /// An exempt document **stays in the vault** — indexed, searchable,
     /// counted, addressable, editable and a link target, and a link to it
-    /// from a judged document is judged as ever. What it is spared is the
+    /// from a judged document has its health judged as ever. Its own `type`
+    /// breaks no rule's `target_type`, as it breaks no other rule. What it is spared is the
     /// findings it would originate: its schema rule, field declaration and
-    /// undeclared-tag findings and the link-health findings of its own
-    /// links, so neither a summary, a finding predicate nor a repair meets
+    /// undeclared-tag findings and the findings about its own links, their
+    /// health and the types of the notes they reach, so neither a summary, a finding predicate nor a repair meets
     /// them, and a write at an exempt path needs no force for them. What its
     /// bytes fail to say — an unreadable document, a frontmatter block
     /// nothing read, bytes or a path that are not UTF-8 — is still reported,
@@ -430,7 +424,9 @@ impl VaultSchema {
     ///   declaring one owes every document standing under it the
     ///   re-derivation that refills it, whether or not its bytes moved.
     /// - **A schema rule**, whose findings are judged per document
-    ///   ([`VaultSchema::judge`]).
+    ///   ([`VaultSchema::judge`]), save a `target_type`, whose constraint is
+    ///   derived per document and judged by the store against the document each
+    ///   link names.
     ///
     /// Creation rules and the inbox are no term: they say how a document is
     /// made, and no row a document's derivation writes reads them.

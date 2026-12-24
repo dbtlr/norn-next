@@ -83,15 +83,18 @@
 //! Planning records these removals only for admitted fixes whose operations
 //! enter the plan; a rename keeps the link in its new field and records no
 //! removal. A body link has no field, and any other link with no entry in
-//! the resolution change set keeps its finding.
+//! the resolution change set keeps its finding. A wrong target type is judged
+//! again over the two documents as the plan leaves them, since a fix may
+//! write either's `type`, move either or rename the field: no fix answers one,
+//! and one the plan's other fixes answer is dropped.
 //! **A declared limit**: a missing-anchor link that now resolves to
 //! another single document stands, since whether that document holds the
 //! anchor is the store's anchor predicate and not asked here.
 //! **A declared limit**: in a holder whose cascade respells some links of an
 //! address and leaves others as written, the plan does not say which of them a
 //! finding is about, so it is read both ways and dropped only where it holds
-//! under neither; one may stay listed though it no longer holds, and none is
-//! dropped that holds.
+//! under neither; one may stay listed though it no longer holds, as one may
+//! where the cascade can respell none of them, and none is dropped that holds.
 //! The skipped findings keep the batch's order.
 //!
 //! **A route's link cascade is judged by construction, not by generation.**
@@ -127,7 +130,7 @@ mod held_links;
 
 #[cfg(test)]
 pub(crate) use declared::blinded as blinding_the_respell_check;
-pub(crate) use held_links::{Landing, skipped_still_held};
+pub(crate) use held_links::{Landing, TypesAfter, skipped_still_held};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -174,6 +177,10 @@ pub(crate) struct Planned {
     /// once the plan lands, and whether the finding still stands there. The
     /// host holds the resolved plan to these claims ([`Claim`]).
     pub(crate) claims: Vec<Claim>,
+    /// The bytes the plan's fixes leave each document they change, by where
+    /// it stands once the plan has landed: what settling a wrong target type
+    /// reads the two documents it is about from.
+    pub(crate) composed: BTreeMap<DocumentPath, Arc<[u8]>>,
     /// The candidates this planner compared and the heading rows it read.
     pub(crate) work: crate::evidence::RepairSuggestionsCost,
 }

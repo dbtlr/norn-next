@@ -96,6 +96,23 @@ pub(crate) type AnchorValue = (AnchorKind, String);
 pub(crate) type AnchorMoves =
     std::collections::BTreeMap<String, std::collections::BTreeSet<AnchorValue>>;
 
+/// What in-place rewrites moved that a link another document holds reads:
+/// anchor values, and the `type` of the documents whose `type` moved.
+#[derive(Debug, Default)]
+pub(crate) struct InPlaceMoves {
+    pub(crate) anchors: AnchorMoves,
+    /// Each key that could name a document whose `type` moved, as
+    /// [`AnchorMoves`] is keyed: which value moved is not kept, since every
+    /// link held to a type and naming the document reads the whole of it.
+    pub(crate) types: std::collections::BTreeSet<String>,
+}
+
+impl InPlaceMoves {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.anchors.is_empty() && self.types.is_empty()
+    }
+}
+
 /// The values `anchor` is matched by, each once and in [`AnchorValue`]
 /// order: a heading anchor's text reading and its marked reading against a
 /// heading's reading, the anchor as written against a heading's slug, and a

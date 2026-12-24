@@ -789,6 +789,7 @@ pub fn path_names_no_document_for_target(
         detail: None,
         rules: BTreeSet::new(),
         value: None,
+        target_type: None,
     }
 }
 
@@ -810,6 +811,7 @@ pub fn unread_block(at: &str) -> FindingFacts {
         detail: Some("the block is not well-formed".to_string()),
         rules: BTreeSet::new(),
         value: None,
+        target_type: None,
     }
 }
 
@@ -838,6 +840,7 @@ pub fn keyed_by_paths(at: &str, keys: &[&str]) -> FindingFacts {
         detail: None,
         rules: BTreeSet::new(),
         value: None,
+        target_type: None,
     }
 }
 
@@ -858,6 +861,7 @@ pub fn violation(at: &str) -> FindingFacts {
         detail: Some(r#"{"field":"status"}"#.to_string()),
         rules: BTreeSet::new(),
         value: None,
+        target_type: None,
     }
 }
 

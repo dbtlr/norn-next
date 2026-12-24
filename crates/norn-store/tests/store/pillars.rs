@@ -695,11 +695,12 @@ fn a_findings_position_is_its_ordinal_with_the_documents_first() {
     );
 }
 
-/// **One link holds at most one finding.** The kinds a finding about a link is
-/// filed under exclude one another, so a second finding about a link that
-/// already holds one is refused where it is written, whatever its kind, and
-/// the first stands. Another link of the same document takes its own finding,
-/// and the findings about the document itself are as many as are filed.
+/// **One link holds at most one finding about its health and one about its
+/// note's type.** The kinds each concern is filed under exclude one another,
+/// so a second finding about a link's one concern is refused where it is
+/// written, whatever its kind, and the first stands. Another link of the same
+/// document takes its own findings, and the findings about the document itself
+/// are as many as are filed.
 #[test]
 fn a_second_finding_about_one_link_is_refused() {
     let scratch = Scratch::new("finding-one-per-link");
@@ -728,6 +729,18 @@ fn a_second_finding_about_one_link_is_refused() {
         assert_eq!(*operation, "writing a finding");
         assert!(message.contains("UNIQUE"), "{message}");
     }
+    let wrong_type = || {
+        let mut finding = about(FindingKind::WrongTargetType, Some(1));
+        finding.target_type = Some(norn_wire::WrongTargetType::new(
+            "[[b]]",
+            norn_wire::AllowedTypes::of(["project"]),
+        ));
+        finding
+    };
+    induced_failure::record_finding_out_of_band(&mut store, &wrong_type())
+        .expect("recording a wrong target type beside link 1's health");
+    induced_failure::record_finding_out_of_band(&mut store, &wrong_type())
+        .expect_err("a second wrong target type about link 1");
     for finding in [
         about(FindingKind::Broken, Some(2)),
         about(FindingKind::BodyBytesNotUtf8, None),
@@ -747,6 +760,7 @@ fn a_second_finding_about_one_link_is_refused() {
         stored,
         [
             (FindingKind::Broken.as_str().to_string(), Some(1)),
+            (FindingKind::WrongTargetType.as_str().to_string(), Some(1)),
             (FindingKind::Broken.as_str().to_string(), Some(2)),
             (FindingKind::BodyBytesNotUtf8.as_str().to_string(), None),
             (FindingKind::BodyBytesNotUtf8.as_str().to_string(), None),
@@ -1082,6 +1096,9 @@ fn barred_by(statement: ExplainedStatement<'_>) -> &'static str {
         | ExplainedStatement::LinkHealthClassLinks
         | ExplainedStatement::LinkHealthPathLinks
         | ExplainedStatement::LinkHealthAnchoredLinks
+        | ExplainedStatement::LinkHealthTargetTypedLinks
+        | ExplainedStatement::LinkHealthEveryTargetTypedLink
+        | ExplainedStatement::LinkHealthTargetTypes
         | ExplainedStatement::LinkHealthHeads
         | ExplainedStatement::LinkHealthTotals
         | ExplainedStatement::LinkHealthSuffixes
@@ -1860,6 +1877,9 @@ fn point_read_bar(statement: ExplainedStatement<'_>) -> Option<PointReadBar> {
         | ExplainedStatement::LinkHealthClassLinks
         | ExplainedStatement::LinkHealthPathLinks
         | ExplainedStatement::LinkHealthAnchoredLinks
+        | ExplainedStatement::LinkHealthTargetTypedLinks
+        | ExplainedStatement::LinkHealthEveryTargetTypedLink
+        | ExplainedStatement::LinkHealthTargetTypes
         | ExplainedStatement::LinkHealthHeads
         | ExplainedStatement::LinkHealthTotals
         | ExplainedStatement::LinkHealthSuffixes
@@ -4726,6 +4746,21 @@ fn write_bar(statement: WriteStatement) -> WriteBar {
             Access::Index("blocks_document_block_id"),
             "(document=?)",
         )],
+        ReplacedType => &[
+            ("documents", Access::RowId, "(rowid=?)"),
+            ("link_target_types", Access::PrimaryKey, "(link>?)"),
+        ],
+        InsertTargetTypes => &[
+            (
+                "links",
+                Access::Index("links_document_ordinal"),
+                "(document=?)",
+            ),
+            ("link_keys", Access::Index("link_keys_link"), "(link=?)"),
+        ],
+        // The whole table goes, by its key's range: what it holds is what the
+        // previous schema's rules said, and an empty table costs one seek.
+        DiscardTargetTypes => &[("link_target_types", Access::PrimaryKey, "(link>?)")],
         WithholdDocuments | WithheldPaths => &[
             ("documents", Access::RowId, "(rowid=?)"),
             (
@@ -5029,6 +5064,7 @@ fn single_row_parent_inserts_take_fewer_vm_steps_without_returning() {
         absent,
         absent,
         absent,
+        absent,
         absent
     ];
     for (named, bindings) in [
@@ -5142,14 +5178,17 @@ fn every_write_path_statement_scans_no_table_and_each_keyed_one_seeks() {
     {
         let scratch = Scratch::new("write-plans-cascade-control");
         let mut store = scratch.open();
-        // `link_anchor_keys` cascades from `link_keys` through the same
-        // index, so with it dropped that foreign key names no parent key and
-        // the discard cannot be prepared at all. The table goes first, so the
-        // control isolates the cascade into `link_keys`; the anchored-link
-        // index's own cascade seeks its primary key, which no drop removes,
-        // and the no-scan bar above holds it.
-        induced_failure::execute_out_of_band(&mut store, "DROP TABLE link_anchor_keys")
-            .expect("dropping link_anchor_keys");
+        // `link_anchor_keys` and `link_target_types` cascade from `link_keys`
+        // through the same index, so with it dropped their foreign keys name no
+        // parent key and the discard cannot be prepared at all. The tables go
+        // first, so the control isolates the cascade into `link_keys`; their
+        // own cascades seek their primary keys, which no drop removes, and the
+        // no-scan bar above holds them.
+        induced_failure::execute_out_of_band(
+            &mut store,
+            "DROP TABLE link_anchor_keys; DROP TABLE link_target_types",
+        )
+        .expect("dropping the tables keyed by a link's keys");
         induced_failure::execute_out_of_band(&mut store, "DROP INDEX link_keys_link")
             .expect("dropping link_keys_link");
         let statement = WriteStatement::DiscardLinks;

@@ -729,6 +729,65 @@ mod tests {
         );
     }
 
+    /// A schema stating a rule's `target_type` is a declaration this build
+    /// reads: over an index it wrote, it is compatible and owes no work, and a
+    /// constraint the grammar refuses blocks with the located refusal. An
+    /// index an earlier store schema wrote holds no constrained link, so it
+    /// owes the lossless rebuild.
+    #[test]
+    fn a_target_type_is_read_and_an_earlier_index_rebuilds() {
+        let stating = |allowed: &str| {
+            format!("version: 1\nrules:\n  task:\n    target_type: {{ project: {allowed} }}\n")
+        };
+        let installation = Installation::new("target-type");
+        installation.vault("notes", 1, Some(&stating("project")), None);
+        installation.store("notes", crate::DERIVATION_VERSION);
+        let report = installation.check();
+        let notes = only(&report);
+        assert_eq!(notes.compatibility, Compatibility::Compatible, "{notes:?}");
+        assert!(notes.findings.is_empty(), "{notes:?}");
+
+        #[cfg(feature = "induced-failure")]
+        {
+            let mut store = norn_store::Store::open(
+                installation.derived("notes").join(STORE_FILE),
+                norn_store::StoredPathOrder::Sensitive,
+                crate::DERIVATION_VERSION,
+            )
+            .unwrap();
+            norn_store::induced_failure::record_store_schema_out_of_band(
+                &mut store,
+                norn_store::ddl::STORE_SCHEMA_VERSION - 1,
+                &norn_store::ddl::fingerprint(),
+            )
+            .unwrap();
+            drop(store);
+            let report = installation.check();
+            let notes = only(&report);
+            assert_eq!(
+                notes.compatibility,
+                Compatibility::LosslessWork,
+                "{notes:?}"
+            );
+            assert!(
+                matches!(notes.work[..], [PlannedWork::RebuildIndex { .. }]),
+                "{notes:?}"
+            );
+        }
+
+        let installation = Installation::new("refused-target-type");
+        installation.vault("notes", 1, Some(&stating("[]")), None);
+        let report = installation.check();
+        let notes = only(&report);
+        assert_eq!(notes.compatibility, Compatibility::Blocked);
+        assert_eq!(notes.findings[0].subject, "schema");
+        assert!(
+            notes.findings[0].message.contains("target_type"),
+            "{:?}",
+            notes.findings[0]
+        );
+    }
+
     /// **The cost follows registrations, never documents**: a vault a hundred
     /// times larger costs the same reads.
     #[test]

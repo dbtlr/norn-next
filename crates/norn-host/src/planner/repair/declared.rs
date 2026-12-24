@@ -554,6 +554,12 @@ impl Decided<'_> {
             resolutions,
             respellable,
         );
+        if !composed.made.is_empty() {
+            let left = &composed.state;
+            planned
+                .composed
+                .insert(left.at.clone(), Arc::clone(&left.bytes));
+        }
         let claims = reckoned.settle(&mut composed);
         reckoned.propose_lowered(
             &mut composed,

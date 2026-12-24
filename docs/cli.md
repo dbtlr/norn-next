@@ -137,7 +137,8 @@ searchable, countable, editable and a link target. Norn does not report the
 schema rule, field type, undeclared tag or link findings it would raise,
 so they stay out of `validate`, summaries, finding filters and `repair`, and
 `new` or `edit` there needs no `--force` for them. A link from another
-document to an exempt one is judged as usual. Norn still reports a document
+document to an exempt one is judged as usual, except that [the exempt note's
+type](#check-the-type-of-the-note-a-field-links-to) is not checked. Norn still reports a document
 it cannot read and frontmatter it cannot parse, and refuses a write that
 would cause either. A document moved out of an exempt place is judged where
 it lands, even when its bytes are unchanged: a move into a folder whose rule
@@ -678,6 +679,65 @@ under `link-anchor-missing`. It is now `link/missing-block`, so use
 `--kind link/missing-anchor` to keep everything that filter found. Norn 0.48
 answered `--reason block-missing` with no findings, since that is not a reason it
 reports.
+
+### Check the type of the note a field links to
+
+A schema rule can say which `type` a note must have when a frontmatter field
+links to it:
+
+```yaml
+version: 1
+rules:
+  task:
+    match: { frontmatter: { type: task } }
+    target_type: { project: project, parent: [phase, initiative] }
+```
+
+`target_type` maps a field to one type name or a list of them. Here a task's
+`project` must link to a note whose `type` is `project`, and each link in
+`parent` to a phase or an initiative. The names are compared with the note's
+`type` exactly, case included. The schema is refused when a list or a name is
+empty, when a name is not a single value, when it declares the field as a type
+that holds no link, or when rules that always apply together leave a field no
+type in common.
+
+Three things are checked apart. Declaring a field `type: link` says its value is
+a link. Link findings such as `link/broken` say whether that link reaches one
+note. `target_type` says what `type` that note may have, and applies to every
+wikilink in the field, whether or not the schema declares the field. That
+includes links inside a map or a nested list, which norn 0.48 did not check.
+
+Each link that reaches a note of another type, or of none, files
+`field/wrong-target-type` on the note holding the link. It is a warning unless
+the rule sets a `severity`. When several rules constrain one field, the note's
+type must be in all their lists, and the one finding cites every rule. In JSON,
+`target` is the field, `value` is the type found, or null where the note has
+none, `head` names the note, and `target_type` holds the link as written and
+the types allowed.
+
+```sh
+norn --vault notes validate --kind field/wrong-target-type --format json
+norn --vault notes find --has-finding field/wrong-target-type
+```
+
+A link that is broken, ambiguous or names a file that is not a note is not
+checked for a type. Neither is a link to a note whose frontmatter cannot be
+read, or a link from or to a note [exempt from
+validation](#exempt-templates-from-validation). A link that names a heading its
+note lacks can have both findings. The finding stays current when only the
+linked note changes.
+
+This check never refuses a write, and `repair` lists its findings as skipped,
+because no fix can tell which note you meant. Run `norn vault reload` after
+editing the schema.
+
+In norn 0.48 this was `field_references`, whose findings had the code
+`frontmatter-reference-type`:
+
+| norn 0.48 | Now |
+|---|---|
+| `field_references: { project: { target_type: project } }` | `target_type: { project: project }` |
+| `--code frontmatter-reference-type` | `--kind field/wrong-target-type` |
 
 ## Preview and approve changes
 

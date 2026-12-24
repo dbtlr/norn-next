@@ -1,6 +1,9 @@
-//! Link health: the findings the store judges about a selection of links —
-//! **broken**, **ambiguous**, **missing heading**, **missing block** and
-//! **vault-scheme**, each a finding about exactly one link, at warning severity.
+//! Link health, and the type of the note a link names: the findings the store
+//! judges about a selection of links. A link's health is **broken**,
+//! **ambiguous**, **missing heading**, **missing block** or **vault-scheme**,
+//! at most one of them, at warning severity. A frontmatter link the schema's
+//! rules hold to a target type is judged for that too, and may have a **wrong
+//! target type** beside whatever its health is.
 //!
 //! # The rules are the ones every surface reads a link's health by
 //!
@@ -24,6 +27,29 @@
 //!   missing heading or a missing block by what the anchor names
 //!   ([`crate::anchor::missing_kind`]); its head is that one document, out of
 //!   one.
+//!
+//! # A link is held to a type only where the rules say so
+//!
+//! What a rule holds the notes a frontmatter field's links reach to is a
+//! constraint derivation records beside the link's keys
+//! (`link_target_types`), and this judgment reads it with the link. A
+//! constrained link resolving to exactly one document is judged against that
+//! document's `type`, read as its field rows hold it:
+//!
+//! - a scalar is allowed where its text is exactly one of the names every
+//!   contributing rule allows, case included, and is a wrong type otherwise;
+//! - a list or a map is a wrong type whatever it holds;
+//! - no `type`, or a null one, is a missing type, which no rule allows.
+//!
+//! The finding names the field as its target, the document as its one
+//! candidate, the type found as its value — none where it is missing — and
+//! the link as written beside the types allowed; it cites every contributing
+//! rule at the highest of their severities. A broken or ambiguous link names
+//! no one document, and a vault file holds no `type`, so neither is judged;
+//! nor is a document exempt from validation, or one whose frontmatter or bytes
+//! were not read, whose type is unknown and never wrong. The link's health
+//! decides nothing here and this decides nothing about its health, so a link
+//! to a missing heading of a wrongly typed note raises both.
 //!
 //! An embed is a link, and is judged as one. A finding stands at the holding
 //! document's path, at the link's ordinal and span, and carries the link as
@@ -73,10 +99,12 @@
 //! rows, a link and every key it is held under, so a link is judged alike
 //! whichever selection reached it.
 //!
-//! Five statements judge a selection, whatever it holds: the one reading the
+//! Six statements judge a selection, whatever it holds: the one reading the
 //! links and their keys, the keys' heads, the filled heads' totals, the
-//! anchors of the links naming one document, and the suffixes of the
-//! candidates the findings carry. A statement with nothing to read is not run.
+//! anchors of the links naming one document, the types of the documents
+//! constrained links name, each document once however many name it, and the
+//! suffixes of the candidates the findings carry. A statement with nothing to
+//! read is not run.
 //! With directory marks present, zero-target path links also probe their
 //! directory ancestors by indexed equality seeks. Selection carries the
 //! presence gate without an extra statement when no marks stand.
@@ -91,7 +119,9 @@
 //! no anchor value — the findings standing under the class, discarded a
 //! chunk at a time with the links they were about that no key of the class
 //! reaches, and the links the class selects; then the links each path key it
-//! changed selects, read a chunk at a time too. A class or a path key is
+//! changed selects, read a chunk at a time too; then, for an in-place rewrite,
+//! the links naming an anchor value it moved, and the constrained links that
+//! could name a document whose `type` it moved. A class or a path key is
 //! walked only where something is held under it: the classes and paths are
 //! asked about a chunk at a time first ([`statement::occupied_sql`]), so a
 //! mass delete's classes and paths that no link and no finding is held under
@@ -116,24 +146,29 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use norn_db::rusqlite::types::Value;
 use norn_db::rusqlite::{Connection, Transaction, params_from_iter};
-use norn_wire::{FindingKind, LinkHealth, TargetGap, VAULT_PROTOCOL};
+use norn_wire::{
+    AllowedTypes, FindingKind, LinkHealth, TargetGap, VAULT_PROTOCOL, WrongTargetType,
+};
 
-use crate::anchor::{AnchorKind, AnchorMoves, missing_kind};
+use crate::anchor::{AnchorKind, AnchorMoves, InPlaceMoves, missing_kind};
 use crate::error::StoreError;
-use crate::facts::{CANDIDATE_HEAD, CandidateFact, FindingFacts, LinkAnchor, LinkFact, StoredLink};
+use crate::facts::{
+    CANDIDATE_HEAD, CandidateFact, FindingFacts, LinkAnchor, LinkFact, StoredLink, TargetTypes,
+};
 use crate::path::{ClassKey, DirectoryPrefix, DocumentPath, PathKey, SuffixKey};
 use crate::read::SuffixSpellings;
 use crate::request::{self, ReadWork, Request, stored_link_row, unreadable};
 use crate::resolve::{self, AmbiguityIgnore};
 
 /// The kinds the store judges and files itself, and no caller records or
-/// discards.
-pub(crate) const LINK_HEALTH_KINDS: [FindingKind; 5] = [
+/// discards: a link's health, and its note's type.
+pub(crate) const STORE_JUDGED_KINDS: [FindingKind; 6] = [
     FindingKind::Broken,
     FindingKind::Ambiguous,
     FindingKind::MissingHeading,
     FindingKind::MissingBlock,
     FindingKind::VaultScheme,
+    FindingKind::WrongTargetType,
 ];
 
 /// The message every broken link's finding carries.
@@ -151,6 +186,14 @@ const MISSING_BLOCK: &str = "the document the link names holds no block its anch
 /// The message every vault-scheme link's finding carries.
 const VAULT_SCHEME: &str = "the link resolves through `vault://`, a scheme Obsidian cannot open; \
      the `/` form names the same document in both";
+
+/// The message of a finding about a note whose type the rules do not allow.
+const WRONG_TARGET_TYPE: &str =
+    "a link in a field names a note of a type its rules do not allow there";
+
+/// The message of a finding about a note with no type at all.
+const MISSING_TARGET_TYPE: &str =
+    "a link in a field names a note with no type, and its rules require one there";
 
 /// Which links a judgment judges.
 ///
@@ -205,6 +248,8 @@ struct Held {
     link: StoredLink,
     /// Each key the link index holds the link under, each once.
     keys: Vec<Key>,
+    /// What the rules hold the note the link names to, where any do.
+    target_types: Option<TargetTypes>,
 }
 
 /// One candidate a key names: its row id, its path, and its rung on the
@@ -269,6 +314,7 @@ pub struct KeySummaries {
     totals: HashMap<Key, (u64, u64)>,
     resolved: u64,
     candidates: u64,
+    target_types: u64,
 }
 
 impl KeySummaries {
@@ -283,6 +329,12 @@ impl KeySummaries {
     /// and each filled key's whole total the one time it is counted.
     pub fn candidates_read(&self) -> u64 {
         self.candidates
+    }
+
+    /// How many links the judgments taken against this set held to a target
+    /// type: each constrained link that named exactly one document.
+    pub fn target_types_judged(&self) -> u64 {
+        self.target_types
     }
 
     /// What `key` names, refused where no judgment against this set resolved
@@ -357,12 +409,12 @@ enum Verdict {
         total: u64,
     },
     /// The link names exactly this document, and is judged further only where
-    /// it carries an anchor.
+    /// it carries an anchor, a `vault://` address or a target type.
     One(Named),
 }
 
-/// The link-health findings about every link `selection` selects, judged
-/// against the documents the store holds now under the comparison key, less the places `ignore` keeps out of a class. Each key the links
+/// The link-health and target-type findings about every link `selection`
+/// selects, judged against the documents the store holds now under the comparison key, less the places `ignore` keeps out of a class. Each key the links
 /// hold that `summaries` does not yet hold is resolved and kept there, so a
 /// judgment taken in chunks resolves each key once. Each statement runs on
 /// `connection` and its steps are added to `work`.
@@ -397,6 +449,7 @@ pub(crate) fn judge(
             }
         }
     }
+    // The sort is stable, so a link's health stays ahead of its target type.
     findings.sort_by(|left, right| {
         (left.path.as_str(), left.ordinal).cmp(&(right.path.as_str(), right.ordinal))
     });
@@ -428,6 +481,11 @@ enum PagedBy<'a> {
     /// The anchored links held under exactly this key that name this value:
     /// the anchor arm's seek of the anchored-link index.
     Anchored(&'a str, AnchorKind, &'a str),
+    /// The links held under exactly this key that the rules hold to a target
+    /// type.
+    TargetTyped(&'a str),
+    /// Every link the rules hold to a target type.
+    EveryTargetTyped,
     /// Exactly one key the link index holds, of either kind: a path key, or
     /// a suffix key, which the index holds as written as it holds a path. The
     /// resolution change set reads the links one changed key holds this way
@@ -501,6 +559,29 @@ impl<'a> Pages<'a> {
         }
     }
 
+    /// The pages of the links held under exactly `key` that the rules hold to
+    /// a target type.
+    fn target_typed(key: &'a str) -> Self {
+        Pages {
+            selected: Selected::TargetTyped,
+            by: PagedBy::TargetTyped(key),
+            after: Some(After {
+                text: key.to_string(),
+                first: -1,
+                second: 0,
+            }),
+        }
+    }
+
+    /// The pages of every link the rules hold to a target type, each once.
+    fn every_target_typed() -> Self {
+        Pages {
+            selected: Selected::EveryTargetTyped,
+            by: PagedBy::EveryTargetTyped,
+            after: Some(After::written_start()),
+        }
+    }
+
     /// The pages of the links held under exactly `key`, of either kind,
     /// read as a path key's are: an equality seek of the link index.
     fn by_key(key: &'a str) -> Self {
@@ -528,13 +609,17 @@ impl<'a> Pages<'a> {
             PagedBy::Document(path) => {
                 statement::document_parameters(path, &after, LINK_HEALTH_CHUNK)
             }
-            PagedBy::Every => statement::every_parameters(&after, LINK_HEALTH_CHUNK),
+            PagedBy::Every | PagedBy::EveryTargetTyped => {
+                statement::every_parameters(&after, LINK_HEALTH_CHUNK)
+            }
             PagedBy::Written(generation) => {
                 statement::written_parameters(generation, &after, LINK_HEALTH_CHUNK)
             }
             PagedBy::Class(class) => statement::class_parameters(class, &after, LINK_HEALTH_CHUNK),
             PagedBy::Path(path) => statement::path_parameters(path, &after, LINK_HEALTH_CHUNK),
-            PagedBy::Key(key) => statement::key_parameters(key, &after, LINK_HEALTH_CHUNK),
+            PagedBy::Key(key) | PagedBy::TargetTyped(key) => {
+                statement::key_parameters(key, &after, LINK_HEALTH_CHUNK)
+            }
             PagedBy::Anchored(key, kind, value) => {
                 statement::anchored_parameters(key, kind, value, &after, LINK_HEALTH_CHUNK)
             }
@@ -568,7 +653,7 @@ pub(crate) fn judge_every_link(
     #[cfg(feature = "induced-failure")]
     let _timing = norn_db::profiling::span("store.link_health_once");
     let finished = !store.under_construction();
-    // Probe `findings_one_per_link` (`ordinal IS NOT NULL`) once in O(1) before
+    // Probe the findings about links (`ordinal IS NOT NULL`) once in O(1) before
     // paging so chunks can skip per-chunk `discard_judged` whenever no prior
     // link-health findings stand.
     let prior_link_findings = has_prior_link_findings(store.database.connection())?;
@@ -598,6 +683,7 @@ pub(crate) fn judge_every_link(
         };
         let resolved = summaries.keys_resolved();
         let candidates = summaries.candidates_read();
+        let target_types = summaries.target_types_judged();
         let findings = judge_links(&transaction, work, ignore, &links, &mut summaries)?;
         if finished && discarded != 0 && findings.is_empty() {
             // A snapshot can observe ended link findings even when there are
@@ -624,6 +710,10 @@ pub(crate) fn judge_every_link(
             Counter::LinkHealthCandidatesRead,
             summaries.candidates_read() - candidates,
         );
+        counters.add(
+            Counter::TargetTypesJudged,
+            summaries.target_types_judged() - target_types,
+        );
         summaries.keep_only_keys_of(&links);
         checkpoint();
     }
@@ -644,7 +734,54 @@ pub(crate) fn judge_every_link_in_transaction(
     #[cfg(feature = "induced-failure")]
     let _timing = norn_db::profiling::span("store.link_health_once");
     let prior_link_findings = has_prior_link_findings(transaction)?;
-    let mut pages = Pages::every();
+    judge_pages_in_transaction(
+        transaction,
+        work,
+        ignore,
+        (fingerprint, generation),
+        Pages::every(),
+        prior_link_findings,
+        checkpoint,
+    )
+}
+
+/// Judge again every link the rules hold to a target type, inside a
+/// caller-owned write transaction. Used by an in-database reload that kept
+/// link health: what the rules allow, whom they cite and which documents are
+/// judged at all may each have moved, and a constrained link's own findings
+/// are what any of them reaches, so the work is those links and the keys they
+/// hold.
+pub(crate) fn judge_target_types_in_transaction(
+    transaction: &Transaction<'_>,
+    work: &ReadWork,
+    ignore: &AmbiguityIgnore,
+    fingerprint: &str,
+    generation: i64,
+    checkpoint: &mut impl FnMut(),
+) -> Result<Redecided, StoreError> {
+    judge_pages_in_transaction(
+        transaction,
+        work,
+        ignore,
+        (fingerprint, generation),
+        Pages::every_target_typed(),
+        true,
+        checkpoint,
+    )
+}
+
+/// Judge the links `pages` reads, a page at a time, filing what is found under
+/// the fingerprint and generation of `stamp`, each page's standing findings
+/// discarded first where `discarding`.
+fn judge_pages_in_transaction(
+    transaction: &Transaction<'_>,
+    work: &ReadWork,
+    ignore: &AmbiguityIgnore,
+    (fingerprint, generation): (&str, i64),
+    mut pages: Pages<'_>,
+    discarding: bool,
+    checkpoint: &mut impl FnMut(),
+) -> Result<Redecided, StoreError> {
     let mut summaries = KeySummaries::default();
     let mut total = Redecided::default();
     while pages.after.is_some() {
@@ -658,13 +795,11 @@ pub(crate) fn judge_every_link_in_transaction(
         else {
             break;
         };
-        let discarded = if prior_link_findings {
+        let discarded = if discarding {
             discard_judged(transaction, &links, fingerprint)?
         } else {
             0
         };
-        let resolved = summaries.keys_resolved();
-        let candidates = summaries.candidates_read();
         let findings = judge_links(transaction, work, ignore, &links, &mut summaries)?;
         for finding in &findings {
             request::write_finding_stamped(transaction, finding, fingerprint, generation)?;
@@ -672,11 +807,10 @@ pub(crate) fn judge_every_link_in_transaction(
         total.links += links.len() as u64;
         total.discarded += discarded;
         total.findings += findings.len() as u64;
-        total.keys_resolved += summaries.keys_resolved() - resolved;
-        total.candidates_read += summaries.candidates_read() - candidates;
         summaries.keep_only_keys_of(&links);
         checkpoint();
     }
+    total.resolved_by(&summaries);
     Ok(total)
 }
 
@@ -703,19 +837,16 @@ pub(crate) fn judge_documents_in_transaction(
     for document in documents {
         let mut pages = Pages::document(document);
         while let Some(links) = pages.next(&writer, SuffixKey::Comparison)? {
-            let resolved = summaries.keys_resolved();
-            let candidates = summaries.candidates_read();
             let findings = judge_links(transaction, work, ignore, &links, &mut summaries)?;
             for finding in &findings {
                 request::write_finding_stamped(transaction, finding, fingerprint, generation)?;
             }
             total.links += links.len() as u64;
             total.findings += findings.len() as u64;
-            total.keys_resolved += summaries.keys_resolved() - resolved;
-            total.candidates_read += summaries.candidates_read() - candidates;
             summaries.keep_only_keys_of(&links);
         }
     }
+    total.resolved_by(&summaries);
     Ok(total)
 }
 
@@ -741,9 +872,22 @@ pub(crate) struct Redecided {
     /// Findings filed.
     pub(crate) findings: u64,
     /// Findings the re-decision discarded: under the classes the changeset
-    /// changed, beneath its directories, about each link the anchor arm
-    /// judged, and, in a construction rejudgment, about each link it judged.
+    /// changed, beneath its directories, about each link the arms of an
+    /// in-place rewrite judged, and, in a construction rejudgment, about each
+    /// link it judged.
     pub(crate) discarded: u64,
+    /// Constrained links held to a target type: those among
+    /// [`Redecided::links`] that named exactly one document.
+    pub(crate) target_types: u64,
+}
+
+impl Redecided {
+    /// Take from `summaries` what the judgments against it resolved and read.
+    fn resolved_by(&mut self, summaries: &KeySummaries) {
+        self.keys_resolved = summaries.keys_resolved();
+        self.candidates_read = summaries.candidates_read();
+        self.target_types = summaries.target_types_judged();
+    }
 }
 
 /// Re-decide the link health of every link the changeset that stamped
@@ -757,15 +901,18 @@ pub(crate) struct Redecided {
 /// 3. every path-addressed link whose key is one of `paths`, the same paths
 ///    as path keys;
 /// 4. every path-addressed link beneath one of `directories`;
-/// 5. last, for each key in `anchors` and each value moved under it, every
-///    anchored link held under that key whose anchor that value matches: the
-///    anchored links that could name a document whose anchor values an
-///    in-place rewrite moved, and that name a moved value.
+/// 5. for each key in the anchors `moves` holds and each value moved under
+///    it, every anchored link held under that key whose anchor that value
+///    matches: the anchored links that could name a document whose anchor
+///    values an in-place rewrite moved, and that name a moved value;
+/// 6. last, for each key in the types `moves` holds, every link held under
+///    that key that the rules hold to a target type: the constrained links
+///    that could name a document whose `type` an in-place rewrite moved.
 ///
 /// An in-place rewrite names neither a class nor a path
 /// ([`crate::IncrementOutcome::affected_classes`]): one that moves no anchor
-/// value reaches only the first arm, and one that moves some reaches the
-/// first and the fifth.
+/// value and no `type` reaches only the first arm, and one that moves some
+/// reaches the first beside the fifth, the sixth or both.
 ///
 /// **The second arm is where a class's findings are discarded.** Each class
 /// first reads the findings standing under it that the changeset did not
@@ -775,7 +922,9 @@ pub(crate) struct Redecided {
 /// of the class reaches. Such a link holds no key in `paths` either, since
 /// the path discard took every finding keyed by one before the re-decision
 /// began. The discard is known from the rows it takes, a chunk at a time, so
-/// nothing past a chunk is held.
+/// nothing past a chunk is held. A link's two findings, about its health and
+/// its note's type, are held under the same keys but may fall in two chunks,
+/// so each link judged here loses whichever still stands first.
 ///
 /// **Every finding a re-decided link held is gone before it is judged**, so
 /// its new finding never meets the old one: the subject discard took every
@@ -783,9 +932,10 @@ pub(crate) struct Redecided {
 /// is held under, so the path discard took the finding of every link the
 /// third arm reaches; a finding a link the second arm reaches under one
 /// of its keys was keyed under that key's class, which the class's own
-/// findings pass, or an earlier class's, discarded first; and the fifth arm
-/// discards the findings about each chunk of its links before it judges
-/// them, since no name of theirs moved and no discard above reached them.
+/// findings pass, or an earlier class's, discarded first; and the fifth and
+/// sixth arms discard the findings about each chunk of their links before
+/// they judge them, since no name of theirs moved and no discard above
+/// reached them.
 ///
 /// **Each link is judged once.** A link the changeset reaches more than one
 /// way is judged by the first arm that reaches it and skipped by the rest,
@@ -795,16 +945,17 @@ pub(crate) struct Redecided {
 /// class's keyed pass; a link a finding under a class was about and no such
 /// key reaches belongs to the findings pass that discarded that finding, which
 /// is the only pass that ever reads it; a link the third arm reaches under
-/// one key belongs to the least of its affected paths; and a link the fifth
+/// one key belongs to the least of its affected paths; a link the fifth
 /// arm alone reaches belongs to the least key and value it is held under and
-/// named by among those `anchors` names together. So nothing is remembered
+/// named by among those `moves` names together; and a link the sixth arm alone
+/// reaches belongs to the least of its keys there. So nothing is remembered
 /// between chunks but the key summaries, and the arms hold no set of the
 /// links they judged. **The one exception** is a link the findings pass
 /// judged because a finding about it stood under a candidate's naming class,
-/// which nothing in its own facts records: the fifth arm may reach it too,
-/// and its discard takes the finding the findings pass filed before it files
-/// the same finding again, so the store stays exact and only the work is
-/// counted twice.
+/// which nothing in its own facts records: the fifth or the sixth arm may
+/// reach it too, and its discard takes the findings the findings pass filed
+/// before it files the same again, so the store stays exact and only the work
+/// is counted twice.
 ///
 /// Each arm is read a chunk of [`LINK_HEALTH_CHUNK`] links at a time, judged
 /// and filed before the next is read, against one set of key summaries
@@ -835,7 +986,7 @@ pub(crate) fn redecide(
     classes: &BTreeSet<ClassKey>,
     paths: &BTreeSet<PathKey>,
     directories: &BTreeSet<DirectoryPrefix>,
-    anchors: &AnchorMoves,
+    moves: &InPlaceMoves,
 ) -> Result<Redecided, StoreError> {
     redecide_reach(
         transaction,
@@ -845,7 +996,7 @@ pub(crate) fn redecide(
         classes,
         paths,
         directories,
-        anchors,
+        moves,
         None,
     )
 }
@@ -867,7 +1018,7 @@ pub(crate) fn redecide_reach(
     classes: &BTreeSet<ClassKey>,
     paths: &BTreeSet<PathKey>,
     directories: &BTreeSet<DirectoryPrefix>,
-    anchors: &AnchorMoves,
+    moves: &InPlaceMoves,
     documents: Option<&BTreeSet<DocumentPath>>,
 ) -> Result<Redecided, StoreError> {
     let key = SuffixKey::Comparison;
@@ -907,7 +1058,9 @@ pub(crate) fn redecide_reach(
         ).map_err(|error| crate::error::sql("discarding findings beneath a directory", error))? as u64;
     }
     let mut summaries = KeySummaries::default();
+    let anchors = &moves.anchors;
     let mut judged_discarded = 0;
+    let mut named_discarded = 0;
     let mut redecided = Redecided {
         discarded: range_discarded,
         ..Redecided::default()
@@ -1022,6 +1175,8 @@ pub(crate) fn redecide_reach(
                 redecided.discarded += discard(transaction, &findings)?;
                 let mut links = read_links_by_id(&writer, key, &links)?;
                 links.retain(|held| !reached_by_a_class(held, classes));
+                // The link's other finding may stand in the next page still.
+                named_discarded += discard_standing(transaction, &links)?;
                 file(links, &mut summaries)?;
                 if last {
                     break;
@@ -1091,39 +1246,59 @@ pub(crate) fn redecide_reach(
     // chunk takes the findings about its own links before they are judged
     // again; running last, it also takes the finding of a link an earlier arm
     // judged only through a candidate's naming class, which it files again.
-    let mut anchored_discarded = 0;
-    if !anchors.is_empty() {
-        let fingerprint: String =
-            norn_db::meta::get_meta(transaction, crate::ddl::meta::VAULT_SCHEMA_FINGERPRINT)?
-                .unwrap_or_default();
-        for (held_under, values) in anchors {
-            for (kind, value) in values {
+    // A key is asked about first, as the arms above ask: most notes an edit
+    // retitles or retypes are ones no link names.
+    let reached_earlier = |held: &Held| {
+        held.generation == stamp
+            || rewritten.contains(held.holder.as_str())
+            || reached_by_a_class(held, classes)
+            || held.keys.iter().any(|(text, segments, _)| {
+                segments.is_none() && PathKey::new(text).is_ok_and(|path| paths.contains(&path))
+            })
+            || directories.iter().any(|prefix| beneath(held, prefix))
+    };
+    let mut in_place_discarded = 0;
+    let listed: Vec<&str> = anchors.keys().map(String::as_str).collect();
+    for chunk in listed.chunks(LINK_HEALTH_CHUNK) {
+        let occupied = occupied_keys(&writer, key, &[], chunk)?;
+        for held_under in occupied.paths.into_iter().map(|at| chunk[at]) {
+            for (kind, value) in &anchors[held_under] {
                 let mut pages = Pages::anchored(held_under, *kind, value);
                 while let Some(mut links) = pages.next(&writer, key)? {
                     links.retain(|held| {
-                        held.generation != stamp
-                            && !rewritten.contains(held.holder.as_str())
-                            && !reached_by_a_class(held, classes)
-                            && !held.keys.iter().any(|(text, segments, _)| {
-                                segments.is_none()
-                                    && PathKey::new(text).is_ok_and(|path| paths.contains(&path))
-                            })
-                            && !directories.iter().any(|prefix| beneath(held, prefix))
+                        !reached_earlier(held)
                             && first_anchored_seek(held, anchors)
-                                == Some((held_under.as_str(), *kind, value.as_str()))
+                                == Some((held_under, *kind, value.as_str()))
                     });
-                    if links.is_empty() {
-                        continue;
-                    }
-                    anchored_discarded += discard_judged(transaction, &links, &fingerprint)?;
+                    in_place_discarded += discard_standing(transaction, &links)?;
                     file(links, &mut summaries)?;
                 }
             }
         }
     }
-    redecided.discarded += judged_discarded + anchored_discarded;
-    redecided.keys_resolved = summaries.keys_resolved();
-    redecided.candidates_read = summaries.candidates_read();
+    // The type arm, after the anchor arm and for the same reasons: the
+    // constrained links that could name a document whose `type` moved, each
+    // judged at its least moved key, less those the anchor arm judged.
+    let listed: Vec<&str> = moves.types.iter().map(String::as_str).collect();
+    for chunk in listed.chunks(LINK_HEALTH_CHUNK) {
+        let occupied = occupied_keys(&writer, key, &[], chunk)?;
+        for held_under in occupied.paths.into_iter().map(|at| chunk[at]) {
+            let mut pages = Pages::target_typed(held_under);
+            while let Some(mut links) = pages.next(&writer, key)? {
+                links.retain(|held| {
+                    !reached_earlier(held)
+                        && first_anchored_seek(held, anchors).is_none()
+                        && !held.keys.iter().any(|(text, _, _)| {
+                            text.as_str() < held_under && moves.types.contains(text)
+                        })
+                });
+                in_place_discarded += discard_standing(transaction, &links)?;
+                file(links, &mut summaries)?;
+            }
+        }
+    }
+    redecided.discarded += judged_discarded + named_discarded + in_place_discarded;
+    redecided.resolved_by(&summaries);
     Ok(redecided)
 }
 
@@ -1249,9 +1424,21 @@ fn discard(transaction: &Transaction<'_>, findings: &BTreeSet<i64>) -> Result<u6
     Ok(discarded as u64)
 }
 
-/// Discard the link-health findings standing about `links` under
+/// Discard the store's findings standing about `links` under the pinned
+/// fingerprint, as [`discard_judged`] does; nothing is read for no link.
+fn discard_standing(transaction: &Transaction<'_>, links: &[Held]) -> Result<u64, StoreError> {
+    if links.is_empty() {
+        return Ok(0);
+    }
+    let fingerprint: String =
+        norn_db::meta::get_meta(transaction, crate::ddl::meta::VAULT_SCHEMA_FINGERPRINT)?
+            .unwrap_or_default();
+    discard_judged(transaction, links, &fingerprint)
+}
+
+/// Discard the store's findings standing about `links` under
 /// `fingerprint`, and report how many went: what a judgment replaces before
-/// it files a link's finding. Findings of other kinds at those places stand.
+/// it files a link's findings. Findings of other kinds at those places stand.
 fn discard_judged(
     transaction: &Transaction<'_>,
     links: &[Held],
@@ -1338,6 +1525,7 @@ fn judge_links(
         .map(|held| verdict(connection, work, held, summaries, &mut marked_dirs))
         .collect::<Result<Vec<Option<Verdict>>, StoreError>>()?;
     let missing = missing_anchors(connection, work, links, &verdicts)?;
+    let mistyped = wrong_target_types(connection, work, links, &verdicts, summaries)?;
 
     let mut named: BTreeMap<i64, &str> = BTreeMap::new();
     for (at, verdict) in verdicts.iter().enumerate() {
@@ -1345,7 +1533,11 @@ fn judge_links(
             Some(Verdict::Ambiguous { head, .. }) => {
                 named.extend(head.iter().map(|one| (one.id, one.path.as_str())));
             }
-            Some(Verdict::One(one)) if missing.contains_key(&at) || is_vault_scheme(&links[at]) => {
+            Some(Verdict::One(one))
+                if missing.contains_key(&at)
+                    || mistyped.contains_key(&at)
+                    || is_vault_scheme(&links[at]) =>
+            {
                 named.insert(one.id, one.path.as_str());
             }
             _ => {}
@@ -1360,20 +1552,32 @@ fn judge_links(
 
     let mut findings = Vec::new();
     for (at, (held, verdict)) in links.iter().zip(verdicts).enumerate() {
-        let (kind, head, total, message) = match (verdict, missing.get(&at)) {
-            (Some(Verdict::Broken), _) => (FindingKind::Broken, Vec::new(), 0, BROKEN),
+        let typed = match &verdict {
+            Some(Verdict::One(one)) => mistyped
+                .get(&at)
+                .map(|value| wrong_target_type(held, one, value.clone(), names))
+                .transpose()?,
+            _ => None,
+        };
+        let health = match (verdict, missing.get(&at)) {
+            (Some(Verdict::Broken), _) => Some((FindingKind::Broken, Vec::new(), 0, BROKEN)),
             (Some(Verdict::Ambiguous { head, total }), _) => {
-                (FindingKind::Ambiguous, head, total, AMBIGUOUS)
+                Some((FindingKind::Ambiguous, head, total, AMBIGUOUS))
             }
-            (Some(Verdict::One(one)), Some(&(kind, message))) => (kind, vec![one], 1, message),
-            // One finding stands per link, so the missing anchor above takes
+            (Some(Verdict::One(one)), Some(&(kind, message))) => {
+                Some((kind, vec![one], 1, message))
+            }
+            // A link has one health finding, so the missing anchor above takes
             // precedence over the scheme.
             (Some(Verdict::One(one)), None) if is_vault_scheme(held) => {
-                (FindingKind::VaultScheme, vec![one], 1, VAULT_SCHEME)
+                Some((FindingKind::VaultScheme, vec![one], 1, VAULT_SCHEME))
             }
-            (Some(Verdict::One(_)) | None, _) => continue,
+            (Some(Verdict::One(_)) | None, _) => None,
         };
-        findings.push(finding(held, kind, &head, total, message, names)?);
+        if let Some((kind, head, total, message)) = health {
+            findings.push(finding(held, kind, &head, total, message, names)?);
+        }
+        findings.extend(typed);
     }
     Ok(findings)
 }
@@ -1413,6 +1617,7 @@ fn read_links(
             let generation: i64 = row.get(19)?;
             let marks_present: bool = row.get(23)?;
             let exempt: bool = row.get(24)?;
+            let target_types = stored_target_types(row, 25)?;
             let after = match row.get::<_, Option<String>>(20)? {
                 Some(text) => Some(After {
                     text,
@@ -1422,6 +1627,7 @@ fn read_links(
                 None => None,
             };
             Ok(link.and_then(|link| {
+                let target_types = target_types?;
                 let ordinal = u64::try_from(ordinal)
                     .map_err(|_| unreadable("links.ordinal", &ordinal.to_string()))?;
                 let segments = segments
@@ -1439,6 +1645,7 @@ fn read_links(
                     link,
                     key.map(|key| (key, segments, true)),
                     after,
+                    target_types,
                 ))
             }))
         },
@@ -1447,7 +1654,18 @@ fn read_links(
     let mut links: Vec<Held> = Vec::new();
     let mut by_id: HashMap<i64, usize> = HashMap::new();
     let mut driven: BTreeSet<After> = BTreeSet::new();
-    for ((holder, exempt), marks_present, generation, id, ordinal, link, key, after) in rows {
+    for (
+        (holder, exempt),
+        marks_present,
+        generation,
+        id,
+        ordinal,
+        link,
+        key,
+        after,
+        target_types,
+    ) in rows
+    {
         driven.extend(after);
         let at = *by_id.entry(id).or_insert_with(|| {
             links.push(Held {
@@ -1459,6 +1677,7 @@ fn read_links(
                 ordinal,
                 link,
                 keys: Vec::new(),
+                target_types,
             });
             links.len() - 1
         });
@@ -1759,6 +1978,110 @@ fn missing_anchors(
         .collect()
 }
 
+/// The `type` a document holds, as a target type compares it.
+enum HeldType {
+    /// One value, by the text its field row holds.
+    Scalar(String),
+    /// A list or a map, by its canonical JSON, which is no type's name.
+    Composite(String),
+    /// None, or a null one.
+    Missing,
+}
+
+/// Every constrained link naming one document whose `type` its rules do not
+/// allow, by its position in `links`, with the type found as a finding's
+/// value spells it, `None` where the document has none.
+///
+/// Each distinct document is read once, however many of the links name it,
+/// and a link whose document answers no type to judge ([`statement::target_types_sql`])
+/// is passed over. A vault file, whose row id is negative, is no document.
+fn wrong_target_types(
+    connection: &Connection,
+    work: &ReadWork,
+    links: &[Held],
+    verdicts: &[Option<Verdict>],
+    summaries: &mut KeySummaries,
+) -> Result<BTreeMap<usize, Option<String>>, StoreError> {
+    let constrained: Vec<(usize, &TargetTypes, i64)> = links
+        .iter()
+        .zip(verdicts)
+        .enumerate()
+        .filter_map(
+            |(at, (held, verdict))| match (verdict, &held.target_types) {
+                (Some(Verdict::One(one)), Some(held_to)) if one.id > 0 => {
+                    Some((at, held_to, one.id))
+                }
+                _ => None,
+            },
+        )
+        .collect();
+    if constrained.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    summaries.target_types += constrained.len() as u64;
+    let targets: BTreeSet<i64> = constrained.iter().map(|(_, _, target)| *target).collect();
+    let types: HashMap<i64, HeldType> = Request::read_all_on(
+        connection,
+        work,
+        &statement::target_types_sql(),
+        params_from_iter(statement::ids_parameters(
+            &targets.into_iter().collect::<Vec<i64>>(),
+        )?),
+        |row| {
+            let composite: Option<String> = row.get(3)?;
+            let scalar: Option<String> = row.get(2)?;
+            let held = match (composite, scalar) {
+                (Some(json), _) => HeldType::Composite(json),
+                (None, Some(text)) => HeldType::Scalar(text),
+                (None, None) => HeldType::Missing,
+            };
+            Ok(Ok((row.get::<_, i64>(0)?, held)))
+        },
+        "reading the types of the documents constrained links name",
+    )?
+    .into_iter()
+    .collect();
+    Ok(constrained
+        .into_iter()
+        .filter_map(|(at, held_to, target)| {
+            let found = match types.get(&target)? {
+                HeldType::Scalar(text) if held_to.allowed.contains(text) => return None,
+                HeldType::Scalar(text) | HeldType::Composite(text) => Some(text.clone()),
+                HeldType::Missing => None,
+            };
+            Some((at, found))
+        })
+        .collect())
+}
+
+/// What the rules hold a link's note to, as `link_target_types` holds it in
+/// the three columns from `first`, and `None` where they are `NULL`, as a
+/// `LEFT JOIN` answers an unconstrained link.
+pub(crate) fn stored_target_types(
+    row: &norn_db::rusqlite::Row<'_>,
+    first: usize,
+) -> norn_db::rusqlite::Result<Result<Option<TargetTypes>, StoreError>> {
+    let (Some(allowed), Some(rules), Some(severity)) = (
+        row.get::<_, Option<String>>(first)?,
+        row.get::<_, Option<String>>(first + 1)?,
+        row.get::<_, Option<String>>(first + 2)?,
+    ) else {
+        return Ok(Ok(None));
+    };
+    let names = |column: &str, spelled: &str| {
+        serde_json::from_str::<BTreeSet<String>>(spelled).map_err(|_| unreadable(column, spelled))
+    };
+    let read = || {
+        Ok(Some(TargetTypes {
+            allowed: names("link_target_types.allowed", &allowed)?,
+            rules: names("link_target_types.rules", &rules)?,
+            severity: norn_wire::Severity::try_from(severity.as_str())
+                .map_err(|_| unreadable("link_target_types.severity", &severity))?,
+        }))
+    };
+    Ok(read())
+}
+
 /// How each candidate `named` holds is named, by its id: its minimal
 /// disambiguating suffix as a read names it ([`SuffixSpellings`]) — its path
 /// where no suffix names it alone — and the classes that suffix is read from,
@@ -1857,6 +2180,46 @@ fn finding(
         // A link's health is judged against no rule and names no value.
         rules: BTreeSet::new(),
         value: None,
+        target_type: None,
+    })
+}
+
+/// The finding that `held`, a constrained link naming `one`, names a document
+/// of the type `value`, or of none: keyed as the link's health finding is,
+/// so whatever moves one reaches the other.
+fn wrong_target_type(
+    held: &Held,
+    one: &Named,
+    value: Option<String>,
+    names: &HashMap<i64, CandidateName>,
+) -> Result<FindingFacts, StoreError> {
+    let held_to = held
+        .target_types
+        .as_ref()
+        .ok_or_else(|| StoreError::Damaged {
+            what: "a judgment held an unconstrained link to a target type".to_string(),
+        })?;
+    let message = match value {
+        Some(_) => WRONG_TARGET_TYPE,
+        None => MISSING_TARGET_TYPE,
+    };
+    Ok(FindingFacts {
+        severity: held_to.severity,
+        target: held.link.fact.field.clone(),
+        rules: held_to.rules.clone(),
+        value,
+        target_type: Some(WrongTargetType::new(
+            written(&held.link.fact),
+            AllowedTypes::of(held_to.allowed.iter().map(String::as_str)),
+        )),
+        ..finding(
+            held,
+            FindingKind::WrongTargetType,
+            std::slice::from_ref(one),
+            1,
+            message,
+            names,
+        )?
     })
 }
 

@@ -1741,9 +1741,9 @@ impl ProductionEntryOps {
                 read_frontmatter_and_rules,
                 read_tags,
                 |doc| {
-                    let (findings, rule_work) = plan_reload_document(doc, &declared, case)?;
+                    let (judgment, rule_work) = plan_reload_document(doc, &declared, case)?;
                     count_rule_work(rule_work);
-                    Ok(findings)
+                    Ok(judgment)
                 },
                 |checked| healing.report(checked, None),
             )
@@ -6765,6 +6765,7 @@ impl<'s> Pending<'s> {
                 // every other cause cites none and names none.
                 rules,
                 value,
+                target_type: None,
             },
             cause,
             bytes_hash,

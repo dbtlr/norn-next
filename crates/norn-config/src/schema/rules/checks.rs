@@ -66,7 +66,9 @@
 //! the selectorless set alone. Within a group the combined constraint's
 //! conflicts ([`CombinedConstraint::conflicts`]) are refused, except an empty
 //! closed-set intersection on a field none of the group requires, which a
-//! document holding no value meets.
+//! document holding no value meets. Target types with no name in common are
+//! refused whether or not the field is required: the rules allow a link in it
+//! to reach no note at all.
 //!
 //! **A conflict between rules holds on every root.** A refusal at read must
 //! hold whichever root the schema is pinned for, so a rule's allowed paths
@@ -112,7 +114,10 @@ use super::super::{FieldType, Shape, VaultSchema, VaultSchemaError};
 use super::combined::{CombinedConstraint, RulesConflict};
 use super::judge::Element;
 use super::placement::{self, PLACEMENT_CEILING};
-use super::{ElementProblem, ForbiddenFix, NormalSelector, Route, Rule, RuleProblem, equality_key};
+use super::{
+    ElementProblem, ForbiddenFix, NormalSelector, Route, Rule, RuleProblem, equality_key,
+    holds_links,
+};
 
 /// Every judgment schema read makes of its rules once each is read.
 ///
@@ -133,8 +138,8 @@ fn refusal(at: impl Into<String>, problem: RuleProblem) -> VaultSchemaError {
     }
 }
 
-/// One rule against itself: its defaults, its closed sets, its route and its
-/// renames.
+/// One rule against itself: its defaults, its closed sets, the fields its
+/// target types name, its route and its renames.
 fn check_rule(schema: &VaultSchema, rule: &Rule) -> Result<(), VaultSchemaError> {
     let section = format!("rules.{}", rule.name);
     for (field, default) in &rule.required {
@@ -224,6 +229,15 @@ fn check_rule(schema: &VaultSchema, rule: &Rule) -> Result<(), VaultSchemaError>
                     },
                 ));
             }
+        }
+    }
+    for field in rule.target_type.keys() {
+        let declared = schema.declared_type(field);
+        if !holds_links(declared) {
+            return Err(refusal(
+                format!("{section}.target_type.{field}"),
+                RuleProblem::TargetTypeField { declared },
+            ));
         }
     }
     if let Some(allowed) = &rule.allowed_paths
@@ -431,7 +445,8 @@ fn check_unavoidable(schema: &VaultSchema) -> Result<(), VaultSchemaError> {
 }
 
 impl VaultSchema {
-    /// Whether declaring an undeclared key preserves the rule values' type and default shapes.
+    /// Whether declaring an undeclared key preserves the rule values' type and default shapes,
+    /// and leaves a key whose links a rule constrains able to hold one.
     ///
     /// The judgment reads the rules once and reads no documents. It conservatively refuses
     /// selector values that become equal while their current readings differ: merging selector
@@ -461,6 +476,9 @@ impl VaultSchema {
                     .chain(set.synonyms.iter().map(|(_, target)| target))
                     .any(|raw| equality_key(key, kind, raw).is_none())
             {
+                return false;
+            }
+            if rule.target_type.contains_key(key) && !holds_links(kind) {
                 return false;
             }
             if let Some(Some(default)) = rule.required.get(key) {

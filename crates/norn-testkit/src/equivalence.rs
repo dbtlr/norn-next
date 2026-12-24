@@ -194,6 +194,9 @@ pub struct ProjectedFinding {
     /// The head of the offending value — its text, its whole length and its
     /// hash — and `None` for a finding about no value.
     pub value: Option<(String, u64, String)>,
+    /// The link and the allowed types of a wrong target type, as the wire
+    /// spells them, and `None` for every other finding.
+    pub target_type: Option<String>,
     pub vault_schema_fingerprint: String,
 }
 
@@ -855,8 +858,9 @@ impl StoreProjection {
 /// Both are the order a reader reads a path's findings in — by the ordinal of
 /// the link each is about, a finding about the document first, then by kind —
 /// with the paths in byte order. The store holds at most one finding about a
-/// link under one schema fingerprint, so under one fingerprint only findings
-/// about the document can tie on all of that. A reader orders those by row
+/// link's health and one about its note's type under one schema fingerprint,
+/// and their kinds differ, so under one fingerprint only findings about the
+/// document can tie on all of that. A reader orders those by row
 /// key, which is the order they were written in, and the two differ in what
 /// they put in its place.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1241,6 +1245,9 @@ fn project_finding(finding: StoredFinding) -> ProjectedFinding {
                 value.hash().as_str().to_string(),
             )
         }),
+        target_type: finding.target_type.map(|target_type| {
+            serde_json::to_string(&target_type).expect("a link and type names serialize")
+        }),
         vault_schema_fingerprint: finding.vault_schema_fingerprint,
     }
 }
@@ -1365,6 +1372,18 @@ impl StoredColumns for StoredLinkKey {
                 "segments",
                 self.segments
                     .map_or_else(|| NULL.to_string(), |segments| segments.to_string()),
+            ),
+            (
+                "target_types",
+                self.target_types.as_ref().map_or_else(
+                    || NULL.to_string(),
+                    |held_to| {
+                        format!(
+                            "{:?} by {:?} at {}",
+                            held_to.allowed, held_to.rules, held_to.severity
+                        )
+                    },
+                ),
             ),
         ]
     }
@@ -1509,6 +1528,7 @@ impl StoredColumns for ProjectedFinding {
                 "value_hash",
                 optional_text(self.value.as_ref().map(|(_, _, hash)| hash.as_str())),
             ),
+            ("target_type", optional_text(self.target_type.as_deref())),
             (
                 "vault_schema_fingerprint",
                 quoted(&self.vault_schema_fingerprint),

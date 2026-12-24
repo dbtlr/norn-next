@@ -61,14 +61,15 @@ use norn_wire::{FindingKind, LinkAddressKind, ValidateParams, ValidateReport, Va
 /// under.
 const PINNED: (DerivationVersion, &str) = (
     DerivationVersion::new(21),
-    "97f515a20985441f070df2c05e152703d3cb9ccd44703c3c21b5500fe04256a6",
+    "682641fcbd4c41f50b02ee17341fe500fcc9c5fd6db52c0e2627f5cae2665084",
 );
 
 /// The vault schema the main corpus is derived under: a field of every
 /// declared type and of each declared shape, a tag facet that reports what it
 /// does not declare, and schema rules that select the documents under
 /// `rules/` by their `kind` — two selecting each document, so a finding cites
-/// a set of rules, and one pair whose allowed paths share none.
+/// a set of rules, and one pair whose allowed paths share none — and two that
+/// hold the notes one field links to to a type both allow.
 const SCHEMA: &str = "\
 version: 1
 fields:
@@ -155,6 +156,16 @@ rules:
     match:
       frontmatter: { kind: box }
     forbidden: { colour: }
+  assigned:
+    severity: error
+    match:
+      frontmatter: { kind: part }
+    target_type: { part_of: [assembly, machine], checked_by: person }
+  built:
+    match:
+      frontmatter: { kind: part }
+      path: \"rules/**\"
+    target_type: { part_of: [machine, vehicle] }
 ";
 
 /// The schema of the second vault: the other stance a tag facet can take on
@@ -325,6 +336,17 @@ fn corpus() -> Vec<(&'static str, Vec<u8>)> {
             "rules/box.md",
             b"---\nkind: box\ncolour: red\n---\n# A box\n".to_vec(),
         ),
+        // A part whose field links reach a note of the one type both rules
+        // allow, one of a type only one of them does, the last at a heading
+        // it lacks, and a note with no type; and a machine of a listed type.
+        (
+            "rules/part.md",
+            b"---\nkind: part\npart_of:\n  - \"[[rules/engine]]\"\n  - \"[[rules/frame#Gone]]\"\n  - \"[[Notes]]\"\nchecked_by: \"see [[rules/listed]]\"\n---\n# A part\n"
+                .to_vec(),
+        ),
+        ("rules/engine.md", b"---\ntype: machine\n---\n# Engine\n".to_vec()),
+        ("rules/frame.md", b"---\ntype: assembly\n---\n# Frame\n".to_vec()),
+        ("rules/listed.md", b"---\ntype: [person]\n---\n# Listed\n".to_vec()),
         // A list under a single-shaped key, a scalar under a list-shaped one,
         // and a map under a text field.
         (
@@ -1524,6 +1546,7 @@ fn assert_the_corpus_exercises_every_fact(rows: &DerivedRows) {
         FindingKind::Forbidden,
         FindingKind::NotOneOf,
         FindingKind::TooLong,
+        FindingKind::WrongTargetType,
         FindingKind::TypeMismatch,
         FindingKind::ShapeMismatch,
         FindingKind::FieldRulesConflict,
@@ -1608,6 +1631,17 @@ fn assert_the_corpus_exercises_every_fact(rows: &DerivedRows) {
             vec![(Some("red"), vec!["blue", "red"])],
         ),
         "the box's conflicts are not exercised as judged"
+    );
+    // Two rules' types met at the one both allow, a type outside it, none, and
+    // a list, each citing the rules that hold its field.
+    assert_eq!(
+        at("rules/part.md", FindingKind::WrongTargetType),
+        [
+            (Some("assembly"), vec!["assigned", "built"]),
+            (None, vec!["assigned", "built"]),
+            (Some(r#"["person"]"#), vec!["assigned"]),
+        ],
+        "the part's wrong target types are not exercised as judged"
     );
     assert!(
         !projection.indexed_terms().is_empty(),

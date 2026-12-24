@@ -6,7 +6,7 @@ license: MIT
 
 # Norn
 
-Use authorized MCP tools or the CLI. Replace `notes` with your vault from `vault_list` (`{}`) or `norn vault list`. Read narrowly.
+Use authorized MCP tools or the CLI. Confirm the vault with `vault_list` (`{}`) or `norn vault list` and replace `notes`. Read narrowly.
 
 ```sh
 norn get --vault notes projects/plan --col status --format json
@@ -24,7 +24,7 @@ Preview with MCP `_preview` tools (omit `mode`) or CLI `--dry-run --format json`
 
 Review paths and `report.forecast.links` warnings. After approval submit `report.plan` unchanged to `apply`. MCP control files use `expected`. Check `report.targets`, `report.links` and `incomplete_link_holders`. After a lost reply inspect state. Never retry blindly.
 
-MCP `help` `{}` lists its `topic` values.
+MCP `help` `{}` lists `topic` values.
 
 ## Guides
 
@@ -36,16 +36,12 @@ MCP `help` `{}` lists its `topic` values.
 - Edit [text](references/edit.md) or [fields](references/set.md), then [apply](references/change.md)
 - [Create notes](references/create.md), [creation rules](references/templates.md)
 - [Move, delete or retarget](references/files.md)
-- [Validate links and fields](references/validate.md)
+- [Validate links and fields](references/validate.md), [linked types](references/link-types.md)
 - [Repair findings](references/repair.md)
 - [Recover writes](references/recover.md)
 - [Registrations](references/registration.md)
 - [Setup, migration, status, reload, rebuild](references/vault.md)
 - [Host and services](references/operator.md)
 - [MCP connections and tokens](references/connection.md)
-- [Install or update](references/install.md)
-- [Version transitions](references/transition.md)
-- [CLI reports](references/output.md)
-- [Exit codes](references/exits.md)
-- [Aliases](references/aliases.md)
-- [Completions and manual](references/shell.md)
+- [Install or update](references/install.md), [version transitions](references/transition.md)
+- CLI [reports](references/output.md), [exit codes](references/exits.md), [aliases](references/aliases.md), [completions, manual](references/shell.md)

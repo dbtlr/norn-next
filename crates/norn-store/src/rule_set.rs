@@ -22,7 +22,8 @@ use crate::error::StoreError;
 use crate::json::{FrontmatterValue, canonical_json};
 
 /// The canonical spelling of the set holding `rules`: their names in byte
-/// order, each once, as the canonical JSON of a list of them.
+/// order, each once, as the canonical JSON of a list of them. The names a
+/// target type allows are spelled so too (`link_target_types`).
 pub(crate) fn spelling(rules: &BTreeSet<String>) -> Result<String, StoreError> {
     canonical_json(&FrontmatterValue::Sequence(
         rules

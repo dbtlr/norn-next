@@ -350,6 +350,7 @@ fn link_keys_follow_resolution_seeks_and_belong_to_their_document() {
             link,
             key: _folded.to_string(),
             segments,
+            target_types: None,
         };
         assert_eq!(
             stored.link_keys,

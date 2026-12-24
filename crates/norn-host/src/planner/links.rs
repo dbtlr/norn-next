@@ -2137,6 +2137,7 @@ pub(crate) mod testing {
                     detail: Some("Permission denied".to_string()),
                     rules: std::collections::BTreeSet::new(),
                     value: None,
+                    target_type: None,
                 })
                 .expect("a mark");
             EmptyStore {

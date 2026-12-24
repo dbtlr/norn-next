@@ -22,6 +22,7 @@ mod registry;
 mod rules;
 mod schema;
 mod serving;
+mod target_type;
 mod tokens;
 mod tolerance;
 mod transitions;

@@ -93,6 +93,7 @@ pub struct JobEvidence {
     full_text_rows_indexed: AtomicU64,
     link_health_keys_resolved: AtomicU64,
     link_health_candidates_read: AtomicU64,
+    target_types_judged: AtomicU64,
     changeset_read_steps: AtomicU64,
     recoveries_run: AtomicU64,
     rebuilds_run: AtomicU64,
@@ -234,6 +235,9 @@ pub struct EvidenceReading {
     pub link_health_keys_resolved: u64,
     /// Candidates the increments and complete from-zero judgments read.
     pub link_health_candidates_read: u64,
+    /// Links the increments, the reloads and the complete from-zero judgments
+    /// held to a target type.
+    pub target_types_judged: u64,
     /// Virtual-machine steps the increments' multi-row reads took, as the
     /// store's request reads them ([`norn_store::Request::read_steps`]): the
     /// re-decision's reads of the classes and paths a changeset names among
@@ -460,6 +464,9 @@ impl EvidenceReading {
             link_health_candidates_read: self
                 .link_health_candidates_read
                 .saturating_sub(earlier.link_health_candidates_read),
+            target_types_judged: self
+                .target_types_judged
+                .saturating_sub(earlier.target_types_judged),
             changeset_read_steps: self
                 .changeset_read_steps
                 .saturating_sub(earlier.changeset_read_steps),
@@ -648,6 +655,7 @@ impl JobEvidence {
             full_text_rows_indexed: get(&self.full_text_rows_indexed),
             link_health_keys_resolved: get(&self.link_health_keys_resolved),
             link_health_candidates_read: get(&self.link_health_candidates_read),
+            target_types_judged: get(&self.target_types_judged),
             changeset_read_steps: get(&self.changeset_read_steps),
             recoveries_run: get(&self.recoveries_run),
             rebuilds_run: get(&self.rebuilds_run),
@@ -875,6 +883,8 @@ impl JobEvidence {
             .fetch_add(changesets.link_health_keys_resolved, Ordering::Relaxed);
         self.link_health_candidates_read
             .fetch_add(changesets.link_health_candidates_read, Ordering::Relaxed);
+        self.target_types_judged
+            .fetch_add(changesets.target_types_judged, Ordering::Relaxed);
         self.changeset_read_steps
             .fetch_add(changesets.read_steps, Ordering::Relaxed);
         reads
@@ -1001,6 +1011,7 @@ struct ChangesetTally {
     full_text_rows_indexed: u64,
     link_health_keys_resolved: u64,
     link_health_candidates_read: u64,
+    target_types_judged: u64,
     read_steps: u64,
 }
 
@@ -1021,6 +1032,7 @@ thread_local! {
         full_text_rows_indexed: 0,
         link_health_keys_resolved: 0,
         link_health_candidates_read: 0,
+        target_types_judged: 0,
         read_steps: 0,
     }) };
 }
@@ -1067,6 +1079,7 @@ pub(crate) fn count_increment_work(counters: &DerivationCounters, read_steps: u6
         tally.full_text_rows_indexed += counters.full_text_rows_indexed();
         tally.link_health_keys_resolved += counters.link_health_keys_resolved();
         tally.link_health_candidates_read += counters.link_health_candidates_read();
+        tally.target_types_judged += counters.target_types_judged();
         tally.read_steps += read_steps;
         cell.set(tally);
     });

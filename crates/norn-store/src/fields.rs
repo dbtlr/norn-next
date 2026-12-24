@@ -547,9 +547,9 @@ impl ContentModel {
 
     /// The same declaration with the documents at the places `pattern` names
     /// exempt from validation: the validation-exempt path rule, stated over
-    /// `pattern`, which `describe` reports. The store files no link-health
-    /// finding about a link an exempt document holds
-    /// ([`ContentModel::exempts`]); a glob declared again is the declaration
+    /// `pattern`, which `describe` reports. The store files no finding
+    /// about a link an exempt document holds, and none about the type of an
+    /// exempt note a link reaches ([`ContentModel::exempts`]); a glob declared again is the declaration
     /// already held, and the globs are held in the byte order of their text.
     pub fn declare_validation_exempt(mut self, pattern: Pattern) -> Self {
         self.schema_declares(pattern.as_str());

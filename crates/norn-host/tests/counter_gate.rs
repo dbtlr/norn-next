@@ -137,8 +137,8 @@ use attach::read::{FIND_LIMIT, bounded_find, pages, the_pinned_declaration};
 use norn_fs::reads::{ReadTally, ReadWindow};
 use norn_host::Demand;
 use norn_store::{
-    Change, ContentModel, DocumentFacts, DocumentPath, ExplainedStatement, IncrementProvenance,
-    MAX_PAGE, SnapshotCounters, Store, StoredDocument, StoredPathOrder,
+    Change, ContentModel, DocumentFacts, DocumentPath, ExplainedStatement, FrontmatterValue,
+    IncrementProvenance, MAX_PAGE, SnapshotCounters, Store, StoredDocument, StoredPathOrder,
 };
 use norn_testkit::counters::CounterSnapshot;
 use norn_testkit::process::Sandbox;
@@ -1113,6 +1113,122 @@ fn one_hub_write(label: &str, profile: &norn_fixtures::Profile, ignored: usize) 
         &snapshot,
     );
     snapshot
+}
+
+/// The rule the target type bar declares: a planted holder's `part_of` reaches
+/// a machine.
+const HELD_TO_A_TYPE: &str = "version: 1\nrules:\n  part:\n    match: { path: \"hub-gate/in-links/**\" }\n    target_type: { part_of: machine }\n";
+
+/// **The target type bar over a hub's in-links.** Changing the `type` of the
+/// document [`HUB_IN_LINKS`] others link in a constrained field judges exactly
+/// those links, and files a finding on each, at both per-PR scales alike; a
+/// body edit of the same document, and the write of a document no link
+/// reaches, judge none. As many links to it that no rule constrains stand in
+/// the holders' bodies and are never read.
+#[test]
+#[ignore = "counter-lane case: runs in dedicated full-regression counter steps"]
+fn a_hubs_type_change_follows_its_constrained_in_links_at_both_scales() {
+    let small = norn_fixtures::Profile::by_name("ambiguous").expect("the ambiguity profile");
+    let large = norn_fixtures::Profile::by_name("realistic").expect("the gate profile");
+    let at_small = hub_retypes("counter-gate-type-ambiguous", &small);
+    let at_large = hub_retypes("counter-gate-type-realistic", &large);
+    let links = HUB_IN_LINKS as u64;
+    for ((what, small_counters), (_, large_counters)) in at_small.into_iter().zip(at_large) {
+        let reached = if what == "a type change" { links } else { 0 };
+        for (profile, counters) in [(&small, &small_counters), (&large, &large_counters)] {
+            for (name, expected) in [
+                ("links_redecided", reached),
+                ("target_types_judged", reached),
+                ("findings_written", reached),
+                ("link_health_keys_resolved", reached.min(1)),
+            ] {
+                assert_eq!(
+                    counters.get(name),
+                    expected,
+                    "{what} over `{}` read `{name}`: {counters:?}",
+                    profile.name
+                );
+            }
+        }
+        SizeIndependencePair::new(
+            what,
+            ScaleObservation::new(&small, small_counters),
+            ScaleObservation::new(&large, large_counters),
+        )
+        .assert_size_independent();
+    }
+}
+
+/// Attach `profile` with [`HUB_IN_LINKS`] holders of a constrained link to the
+/// hub planted beside it, and hand back what each write of the bar counts.
+fn hub_retypes(
+    label: &str,
+    profile: &norn_fixtures::Profile,
+) -> Vec<(&'static str, CounterSnapshot)> {
+    let sandbox = Sandbox::new(Path::new(env!("CARGO_TARGET_TMPDIR")), label).expect("a sandbox");
+    let vault = attach::Vault::generate(&sandbox.work_dir().join("attached"), profile.name);
+    let plant = |at: String, bytes: String| {
+        let path = vault.path().join(at);
+        std::fs::create_dir_all(path.parent().expect("a planted document's folder"))
+            .expect("creating a planted document's folder");
+        std::fs::write(&path, bytes).expect("writing a planted document");
+    };
+    plant(".norn/schema.yaml".into(), HELD_TO_A_TYPE.into());
+    plant(hub_path(), "---\ntype: machine\n---\nthe hub\n".into());
+    for at in 0..HUB_IN_LINKS {
+        plant(
+            format!("hub-gate/in-links/{at:04}.md"),
+            format!("---\npart_of: \"[[{HUB_STEM}]]\"\n---\nSee [[{HUB_STEM}]].\n"),
+        );
+    }
+    {
+        let host = vault.host();
+        attach::attach_and_wait(&host, vault.name());
+    }
+    let mut store = vault.store();
+    let declared = the_pinned_declaration(&mut store);
+    let mut write = |what: &'static str, at: String, kind: &str, body: &str| {
+        let facts = DocumentFacts::new(
+            DocumentPath::new(&at).expect("a document path"),
+            format!("{what} {kind}"),
+            body,
+            body.len() as u64,
+        )
+        .with_frontmatter(
+            Some(FrontmatterValue::Map(vec![(
+                "type".to_string(),
+                FrontmatterValue::String(kind.to_string()),
+            )])),
+            &declared,
+        );
+        let mut request = store.begin_request();
+        request
+            .apply_increment(
+                IncrementProvenance::Derived,
+                [Change::Upsert(facts)],
+                &[],
+                &declared,
+            )
+            .expect("a write of the bar");
+        let read_steps = request.read_steps();
+        let snapshot: CounterSnapshot = request
+            .finish()
+            .readings()
+            .chain([("read_steps", read_steps)])
+            .collect();
+        record_the_counters(&format!("{what} over `{}`", profile.name), &snapshot);
+        (what, snapshot)
+    };
+    vec![
+        write("a body edit", hub_path(), "machine", "the hub, edited\n"),
+        write("a type change", hub_path(), "chapter", "the hub, edited\n"),
+        write(
+            "an unrelated write",
+            "hub-gate/alone.md".into(),
+            "chapter",
+            "alone\n",
+        ),
+    ]
 }
 
 /// **The resolution change set's bar over a hub's in-links (NORN-297).**
@@ -2283,6 +2399,7 @@ fn one_apply(
             "link_health_candidates_read",
             spent.link_health_candidates_read,
         ),
+        ("target_types_judged", spent.target_types_judged),
         ("changeset_read_steps", spent.changeset_read_steps),
         ("mints", spent.apply_mints),
         ("mint_statements", spent.apply_mint_statements),

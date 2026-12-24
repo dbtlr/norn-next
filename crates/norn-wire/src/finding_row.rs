@@ -42,7 +42,10 @@
 //! and its hash, so a row's bytes do not grow with the value either. The
 //! combined expectation — the closed set, the limit, the paths — never rides
 //! a finding; it is a pure function of the cited rules, which `describe`
-//! reports.
+//! reports. **A wrong target type names what its rules allow**, since the
+//! note to compare it with is another document: it carries the head of the
+//! allowed names ([`AllowedTypes`]), held to [`VALUE_HEAD_BYTES`] together, so
+//! that expectation is bounded where it rides.
 //!
 //! **The row's identity and its subject are two fields.** `id` is the
 //! finding's identity in the findings pillar, minted vault-wide, and it is
@@ -864,6 +867,152 @@ impl<'de> Deserialize<'de> for ValueHead {
     }
 }
 
+/// The bounded head of the `type` names the rules allow a note a field's link
+/// reaches, with how many there are.
+///
+/// On the wire a plain object: `{"types":["initiative","phase"],"total":2}`.
+/// The names are in byte order, each whole, and stop before the one that would
+/// carry them past 256 bytes together, so a name longer than that is counted
+/// and not carried. A total of none says the rules share no type, so no note
+/// is allowed.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct AllowedTypes {
+    /// The names allowed, as far as the head goes.
+    types: Vec<String>,
+    /// How many names are allowed, which is what makes the names a head.
+    total: u64,
+}
+
+impl AllowedTypes {
+    /// The head of `allowed`, in the order given: each name whole, up to the
+    /// one that would pass [`VALUE_HEAD_BYTES`] together with those before it.
+    pub fn of<'n>(allowed: impl IntoIterator<Item = &'n str>) -> Self {
+        let mut head = AllowedTypes {
+            types: Vec::new(),
+            total: 0,
+        };
+        let mut room = Some(VALUE_HEAD_BYTES);
+        for name in allowed {
+            head.total += 1;
+            room = room.and_then(|room| room.checked_sub(name.len()));
+            if room.is_some() {
+                head.types.push(name.to_string());
+            }
+        }
+        head
+    }
+
+    /// The names allowed, as far as the head goes.
+    pub fn types(&self) -> &[String] {
+        &self.types
+    }
+
+    /// How many names are allowed.
+    pub const fn total(&self) -> u64 {
+        self.total
+    }
+
+    /// Whether more names are allowed than this head carries.
+    pub fn is_truncated(&self) -> bool {
+        (self.types.len() as u64) < self.total
+    }
+}
+
+impl JsonSchema for AllowedTypes {
+    fn schema_name() -> Cow<'static, str> {
+        Cow::Borrowed("AllowedTypes")
+    }
+
+    fn schema_id() -> Cow<'static, str> {
+        Cow::Borrowed("norn_wire::AllowedTypes")
+    }
+
+    /// The object a derive would describe, with the byte bound advertised as
+    /// the count of names it admits at most: a name is at least one byte, and
+    /// the bound over all of them together is the read's to refuse.
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "type": "object",
+            "description": "The bounded head of the type names the rules allow a note a field's link reaches, with how many there are. A total of none says the rules share no type, so no note is allowed.",
+            "properties": {
+                "types": {
+                    "type": "array",
+                    "description": "The names allowed, in byte order, each whole, up to 256 bytes together.",
+                    "items": { "type": "string", "minLength": 1, "maxLength": VALUE_HEAD_BYTES },
+                    "maxItems": VALUE_HEAD_BYTES,
+                },
+                "total": {
+                    "type": "integer",
+                    "format": "uint64",
+                    "minimum": 0,
+                    "description": "How many names are allowed, which is what makes the names a head.",
+                },
+            },
+            "required": ["types", "total"],
+        })
+    }
+}
+
+/// The allowed types as they arrive, before their bytes and their total are
+/// checked.
+#[derive(Deserialize)]
+struct AllowedTypesFields {
+    types: Vec<String>,
+    total: u64,
+}
+
+impl<'de> Deserialize<'de> for AllowedTypes {
+    /// The names arrive with their total and are read back through the bound
+    /// the constructor holds: names past [`VALUE_HEAD_BYTES`] together, or a
+    /// total below them, are a head nothing here mints.
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let fields = AllowedTypesFields::deserialize(deserializer)?;
+        let bytes: usize = fields.types.iter().map(String::len).sum();
+        if bytes > VALUE_HEAD_BYTES {
+            return Err(D::Error::custom(format!(
+                "an allowed type head holds at most {VALUE_HEAD_BYTES} bytes, and this one holds {bytes}"
+            )));
+        }
+        TotalBelowHead::check(fields.types.len(), fields.total).map_err(D::Error::custom)?;
+        Ok(AllowedTypes {
+            types: fields.types,
+            total: fields.total,
+        })
+    }
+}
+
+/// The link a wrong target type is about, and the types its rules allow the
+/// note it names.
+///
+/// On the wire a plain object:
+/// `{"link":"plans/roadmap","allowed":{"types":["phase"],"total":1}}`. The
+/// note itself is the finding's one candidate, and its `type` the finding's
+/// value.
+#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct WrongTargetType {
+    /// The link as the document writes it, its protocol and its heading or
+    /// block included and its alias left out, as a link finding's `target`
+    /// spells one.
+    pub link: String,
+    /// The types the rules allow the note the link names.
+    pub allowed: AllowedTypes,
+}
+
+impl WrongTargetType {
+    /// The link `link`, whose note may have a type `allowed` heads.
+    pub fn new(link: impl Into<String>, allowed: AllowedTypes) -> Self {
+        WrongTargetType {
+            link: link.into(),
+            allowed,
+        }
+    }
+}
+
 /// What a client can ask next to see the whole of what a bounded head heads.
 ///
 /// On the wire a hint is an object tagged `hint`:
@@ -909,8 +1058,9 @@ pub struct FindingRow {
     /// Where in the document body it stands, and `null` where it names no
     /// position.
     pub span: Option<Span>,
-    /// The documents the target could have named, and how many there were.
-    /// Empty, out of none, for a finding that is not about resolution.
+    /// The documents the target could have named, and how many there were: for
+    /// a wrong target type, the one note the link names. Empty, out of none,
+    /// for a finding that is not about resolution.
     pub head: CandidateHead,
     /// What to ask next to see the whole of the class, and `null` where there
     /// is no wider answer to ask for.
@@ -934,8 +1084,13 @@ pub struct FindingRow {
     /// conflict between rules over where a document may stand, and a
     /// conflict over a field the document does not hold. A conflict over a
     /// field the document holds carries that whole value, its canonical JSON
-    /// for a list or a map.
+    /// for a list or a map. A wrong target type carries the `type` of the note
+    /// the link names, and `null` says that note has none.
     pub value: Option<ValueHead>,
+    /// The link a wrong target type is about and the types its rules allow,
+    /// and left out of every other finding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_type: Option<WrongTargetType>,
 }
 
 impl FindingRow {
@@ -967,19 +1122,28 @@ impl FindingRow {
             generation,
             rule_set: None,
             value: None,
+            target_type: None,
         }
     }
 
     /// The same row, citing the rule set `rule_set`: a finding rule judgment
-    /// in derivation filed.
+    /// in derivation filed, or a wrong target type the store judged.
     #[must_use]
     pub const fn citing(mut self, rule_set: u64) -> Self {
         self.rule_set = Some(rule_set);
         self
     }
 
+    /// The same row, about the link and the allowed types `target_type`: a
+    /// wrong target type the store judged.
+    #[must_use]
+    pub fn with_target_type(mut self, target_type: WrongTargetType) -> Self {
+        self.target_type = Some(target_type);
+        self
+    }
+
     /// The same row, about the offending value `value`: a finding rule
-    /// judgment in derivation filed.
+    /// judgment in derivation filed, or the type a wrong target type found.
     #[must_use]
     pub fn with_value(mut self, value: ValueHead) -> Self {
         self.value = Some(value);
