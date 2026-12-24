@@ -212,7 +212,7 @@ pub enum Predicate {
     /// A finding `kind` selects stands over the document.
     #[non_exhaustive]
     HasFinding {
-        /// The finding kind, or the shorthand for several.
+        /// A finding kind, the shorthand or a family.
         kind: FindingSelector,
     },
 }

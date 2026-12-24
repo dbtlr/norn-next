@@ -8,15 +8,17 @@
 use std::sync::Arc;
 
 use norn_store::{
-    ContentModel, FindStatement, LexicalQuery, MAX_PAGE, ReadFilter, ReadStatement,
-    RepairSelection, Snapshot, SnapshotReader, Store, Validation,
+    ContentModel, DerivedFinding, FindStatement, FindingFacts, IncrementProvenance, LexicalQuery,
+    MAX_PAGE, ReadFilter, ReadStatement, RepairSelection, Snapshot, SnapshotReader, Store,
+    Validation,
 };
 use norn_wire::{
     ApplyMode, CountParams, Direction, FindParams, FindingKind, FindingSelector, KindTally,
-    Predicate, RepairParams, Severity, SortKey, ValidateParams, VaultAddress, VaultName,
+    Predicate, RepairParams, SchemaRule, Severity, SortKey, ValidateParams, VaultAddress,
+    VaultName,
 };
 
-use crate::common::{Scratch, write_documents};
+use crate::common::{Scratch, violation, write_documents};
 use crate::find::{request, sorted};
 use crate::health::derived;
 
@@ -87,6 +89,8 @@ struct Vault {
     _scratch: Scratch,
     _store: Store,
     reader: Arc<SnapshotReader>,
+    /// The declaration its reads are taken under.
+    declared: ContentModel,
 }
 
 impl Vault {
@@ -108,6 +112,7 @@ impl Vault {
             _scratch: scratch,
             _store: store,
             reader,
+            declared: ContentModel::none(),
         }
     }
 
@@ -141,7 +146,7 @@ impl Vault {
         loop {
             let page = self
                 .snapshot()
-                .validate(&params, &ContentModel::none())
+                .validate(&params, &self.declared)
                 .expect("a validate");
             let Validation::Findings { rows, next, .. } = page.answer else {
                 panic!("a page answered a summary");
@@ -163,7 +168,7 @@ impl Vault {
             .summarized();
         let read = self
             .snapshot()
-            .validate(&params, &ContentModel::none())
+            .validate(&params, &self.declared)
             .expect("a summary");
         match read.answer {
             Validation::Summary { by_kind } => by_kind,
@@ -180,7 +185,7 @@ impl Vault {
         loop {
             let batch = self
                 .snapshot()
-                .repair_batch(&RepairSelection::from(&params), &ContentModel::none())
+                .repair_batch(&RepairSelection::from(&params), &self.declared)
                 .expect("a batch");
             named.extend(batch.rows.into_iter().map(|row| {
                 let target = row.target.expect("a link finding names its link");
@@ -198,9 +203,7 @@ impl Vault {
         let (mut paths, mut steps) = (Vec::new(), 0);
         loop {
             let snapshot = self.snapshot();
-            let page = snapshot
-                .find(&params, &ContentModel::none())
-                .expect("a find");
+            let page = snapshot.find(&params, &self.declared).expect("a find");
             assert_eq!(page.unsatisfied, []);
             assert_eq!(page.work.page_full_scan_steps, 0, "{params:?}");
             steps += snapshot.counters().vm_steps();
@@ -446,4 +449,267 @@ fn a_page_a_part_of_several_kinds_drives_costs_its_page() {
     };
     assert_eq!(filters(HEADING), [ReadFilter::Finding]);
     assert_eq!(filters(SHORTHAND), [ReadFilter::AnyFinding]);
+}
+
+/// The fingerprint [`of_every_family`] pins, and the declaration naming its one
+/// rule.
+const SCHEMA: &str = "families-schema";
+
+fn declared() -> ContentModel {
+    ContentModel::under(SCHEMA).declare_rule(SchemaRule::new("tasks", Severity::Warning))
+}
+
+/// Findings recorded over [`NOTES`] beside the link findings the store judges,
+/// so three more families stand: each a kind, its path and its target. Those
+/// of fields cite the rule `tasks`.
+const RECORDED: [(FindingKind, &str, Option<&str>); 6] = [
+    (FindingKind::UndeclaredTag, "block.md", Some("idea")),
+    (FindingKind::FrontmatterUnclosed, "both.md", None),
+    (FindingKind::RequiredMissing, "block.md", Some("status")),
+    (FindingKind::Forbidden, "heading.md", Some("owner")),
+    (FindingKind::TypeMismatch, "t.md", Some("due")),
+    (FindingKind::UnreadableDirectory, "closed", None),
+];
+
+const FAMILIES: [&str; 4] = ["directory/*", "document/*", "field/*", "link/*"];
+
+fn family(word: &str) -> FindingSelector {
+    FindingSelector::try_from(word).expect("a family")
+}
+
+/// Every kind filed under the family `word`, each named exactly.
+fn exactly(word: &str) -> Vec<FindingSelector> {
+    let prefix = word.strip_suffix('*').expect("a family word");
+    FindingKind::ALL
+        .into_iter()
+        .filter(|kind| kind.as_str().starts_with(prefix))
+        .map(FindingSelector::Kind)
+        .collect()
+}
+
+fn of_every_family(label: &str) -> Vault {
+    let scratch = Scratch::new(label);
+    let mut store = scratch.open();
+    store
+        .begin_request()
+        .pin_vault_schema(SCHEMA.as_bytes(), SCHEMA)
+        .expect("pinning the schema");
+    let notes: Vec<_> = NOTES.map(|(at, body)| derived(at, body)).into();
+    write_documents(&mut store.begin_request(), &notes);
+    let findings: Vec<DerivedFinding<'_>> = RECORDED
+        .into_iter()
+        .map(|(kind, at, target)| DerivedFinding {
+            facts: FindingFacts {
+                kind,
+                severity: kind.default_severity(),
+                target: target.map(str::to_string),
+                detail: None,
+                rules: match kind {
+                    FindingKind::RequiredMissing | FindingKind::Forbidden => {
+                        ["tasks".to_string()].into()
+                    }
+                    _ => Default::default(),
+                },
+                ..violation(at)
+            },
+            replaces: None,
+            bytes_hash: None,
+        })
+        .collect();
+    store
+        .begin_request()
+        .apply_increment(IncrementProvenance::Derived, [], &findings, &declared())
+        .expect("recording findings");
+    let reader = Arc::new(
+        store
+            .open_reader()
+            .reader
+            .expect("a live store mints a reader"),
+    );
+    Vault {
+        _scratch: scratch,
+        _store: store,
+        reader,
+        declared: declared(),
+    }
+}
+
+/// A finding as a row names it, its target absent where its kind has none.
+type Filed = (&'static str, String, Option<String>);
+
+impl Vault {
+    /// Every row `params` reaches, a page of `limit` at a time, and the pages
+    /// it took.
+    fn filed(&self, mut params: ValidateParams, limit: u32) -> (Vec<Filed>, usize, bool) {
+        params = params.with_limit(limit);
+        let (mut filed, mut pages, mut errors) = (Vec::new(), 0, false);
+        loop {
+            let read = self
+                .snapshot()
+                .validate(&params, &self.declared)
+                .expect("a validate");
+            let Validation::Findings { rows, next, .. } = read.answer else {
+                panic!("a page answered a summary");
+            };
+            pages += 1;
+            errors |= read.has_errors;
+            filed.extend(
+                rows.into_iter()
+                    .map(|row| (row.kind.as_str(), row.path.to_string(), row.target)),
+            );
+            match next {
+                Some(next) => params = params.with_after(next),
+                None => return (filed, pages, errors),
+            }
+        }
+    }
+
+    fn batched(&self, kinds: &[FindingSelector], limit: u32) -> Vec<Filed> {
+        let mut params = RepairParams::new(vault(), ApplyMode::Preview)
+            .with_kinds(kinds.to_vec())
+            .with_limit(limit);
+        let mut filed = Vec::new();
+        loop {
+            let batch = self
+                .snapshot()
+                .repair_batch(&RepairSelection::from(&params), &self.declared)
+                .expect("a batch");
+            filed.extend(
+                batch
+                    .rows
+                    .into_iter()
+                    .map(|row| (row.kind.as_str(), row.path.to_string(), row.target)),
+            );
+            match batch.next {
+                Some(next) => params = params.with_after(next),
+                None => return filed,
+            }
+        }
+    }
+}
+
+/// **A family answers what naming each of its kinds does**: the same rows at
+/// any page size, a page ending exactly on the last row included, the same
+/// verdict, tallies and repair batches. An exact kind or the shorthand beside
+/// it adds nothing twice, two families are their union, and a family with no
+/// finding answers none. Severity and rule narrow it as they narrow the names.
+#[test]
+fn a_family_selects_what_naming_each_of_its_kinds_selects() {
+    let vault = of_every_family("selector-families");
+    let with =
+        |kinds: &[FindingSelector]| ValidateParams::new(self::vault()).with_kinds(kinds.to_vec());
+    let mut selections: Vec<(Vec<FindingSelector>, Vec<FindingSelector>)> = FAMILIES
+        .into_iter()
+        .map(|word| (vec![family(word)], exactly(word)))
+        .collect();
+    selections.extend([
+        (
+            vec![family("link/*"), BROKEN, SHORTHAND, family("link/*")],
+            exactly("link/*"),
+        ),
+        (
+            vec![family("field/*"), family("link/*")],
+            [exactly("field/*"), exactly("link/*")].concat(),
+        ),
+    ]);
+    for (kinds, names) in selections {
+        let (expected, _, errors) = vault.filed(with(&names), MAX_PAGE as u32);
+        let count = expected.len() as u32;
+        assert!(count > 0, "{kinds:?}");
+        for limit in [1, 2, 3, count, MAX_PAGE as u32] {
+            let (rows, pages, has_errors) = vault.filed(with(&kinds), limit);
+            assert_eq!(rows, expected, "{kinds:?} by {limit}");
+            assert_eq!(has_errors, errors, "{kinds:?} by {limit}");
+            assert_eq!(pages, expected.len().div_ceil(limit as usize), "{kinds:?}");
+            assert_eq!(
+                vault.batched(&kinds, limit),
+                vault.batched(&names, limit),
+                "a repair of {kinds:?} by {limit}"
+            );
+        }
+        assert_eq!(vault.summarized(&kinds), vault.summarized(&names));
+        for severity in Severity::ALL {
+            assert_eq!(
+                vault.filed(with(&kinds).with_severity(severity), 2),
+                vault.filed(with(&names).with_severity(severity), 2),
+                "{kinds:?} at {severity}"
+            );
+        }
+        let ruled = vault.filed(with(&kinds).with_rule("tasks"), 2);
+        assert_eq!(ruled, vault.filed(with(&names).with_rule("tasks"), 2));
+        let fields = kinds.contains(&family("field/*"));
+        assert_eq!(ruled.0.len(), if fields { 2 } else { 0 }, "{kinds:?}");
+    }
+    let links_alone = Vault::of("selector-empty-family", NOTES);
+    let (rows, pages, has_errors) = links_alone.filed(with(&[family("field/*")]), 2);
+    assert_eq!((rows, pages, has_errors), (Vec::new(), 1, false));
+    assert_eq!(links_alone.summarized(&[family("field/*")]), []);
+    assert_eq!(links_alone.batched(&[family("field/*")], 2), []);
+}
+
+/// **A family costs what naming its kinds does**: the same statements and the
+/// same logical work for a page, a summary and a repair's batch.
+#[test]
+fn a_family_costs_what_naming_each_of_its_kinds_does() {
+    let vault = of_every_family("selector-family-work");
+    let cost = |kinds: &[FindingSelector]| {
+        let validating = ValidateParams::new(self::vault()).with_kinds(kinds.to_vec());
+        let repairing =
+            RepairParams::new(self::vault(), ApplyMode::Preview).with_kinds(kinds.to_vec());
+        let read = |params: &ValidateParams| {
+            let snapshot = vault.snapshot();
+            let work = snapshot
+                .validate(params, &vault.declared)
+                .expect("a validate")
+                .work;
+            let steps = snapshot.counters().vm_steps();
+            let plans: Vec<String> = snapshot
+                .validate_plans(params, &vault.declared)
+                .expect("the plans")
+                .into_iter()
+                .map(|plan| plan.plan.sql)
+                .collect();
+            (work, steps, plans)
+        };
+        let page = read(&validating);
+        let summary = read(&validating.summarized());
+        let snapshot = vault.snapshot();
+        let batch = snapshot
+            .repair_batch(&RepairSelection::from(&repairing), &vault.declared)
+            .expect("a batch");
+        (page, summary, batch.work, snapshot.counters().vm_steps())
+    };
+    for word in FAMILIES {
+        let of_family = cost(&[family(word)]);
+        let ((page, page_steps, _), (summary, summary_steps, _), batch, batch_steps) = &of_family;
+        eprintln!(
+            "{word}: page {page:?} {page_steps} steps; summary {summary:?} {summary_steps} \
+             steps; batch {batch:?} {batch_steps} steps"
+        );
+        assert_eq!(of_family, cost(&exactly(word)), "{word}");
+    }
+}
+
+/// **A document part of a family keeps each document holding a finding of any
+/// of its kinds, once**, by a find either way, as the union of a part per kind.
+#[test]
+fn a_family_part_keeps_the_documents_a_part_of_each_kind_keeps() {
+    let vault = of_every_family("selector-family-parts");
+    for word in FAMILIES {
+        let found = |selector: FindingSelector, way| {
+            let params = sorted(SortKey::path(), way)
+                .with_predicates([Predicate::has_finding(selector)])
+                .with_limit(2);
+            vault.found(params).0
+        };
+        let mut union: Vec<String> = exactly(word)
+            .into_iter()
+            .flat_map(|kind| found(kind, Direction::Ascending))
+            .collect();
+        union.sort();
+        union.dedup();
+        assert_eq!(found(family(word), Direction::Ascending), union, "{word}");
+        union.reverse();
+        assert_eq!(found(family(word), Direction::Descending), union, "{word}");
+    }
 }

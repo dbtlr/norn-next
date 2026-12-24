@@ -6,10 +6,11 @@
 //! kind a report renders and the kind a client filters by are one string with
 //! one spelling. Derivation records kinds; it does not name them, and a kind
 //! nobody can enumerate here is a kind no surface can advertise. What a client
-//! may write beside a kind, a shorthand for several, is a request's word and
-//! no kind ([`crate::FindingSelector`]).
+//! may write beside a kind, a shorthand or a family, is a request's word and no
+//! kind ([`crate::FindingSelector`]).
 //!
-//! The set holds three namespaces. `document/…` is a fact about one document:
+//! The set holds four namespaces. `directory/…` is a fact about a directory the
+//! host could not list. `document/…` is a fact about one document:
 //! a vault holding a document norn cannot fully read stays serviceable, and the
 //! finding is where what is missing from derived state is stated. A kind may
 //! also state that a document derived *whole* and disagrees with what the vault

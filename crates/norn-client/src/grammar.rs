@@ -31,8 +31,8 @@ use std::ffi::OsString;
 
 use loomcli_core::{Error, Inputs, OptionClaim, Plugin};
 use norn_wire::{
-    Column, Cursor, Direction, FindingSelector, GroupKey, OnDay, Predicate, ResolutionTarget,
-    Severity, Sort, SortKey,
+    Column, Cursor, Direction, FindingFamily, FindingSelector, GroupKey, OnDay, Predicate,
+    ResolutionTarget, Severity, Sort, SortKey,
 };
 use serde_json::Value;
 
@@ -131,7 +131,8 @@ pub(crate) struct Filters {
     /// refuses it.
     #[option]
     pub(crate) resolves: Vec<String>,
-    /// Require a finding of KIND, such as link/broken.
+    /// Require a finding of KIND, such as link/broken, or of a family, such as
+    /// 'link/*'.
     #[option(name = "has-finding")]
     pub(crate) has_finding: Vec<String>,
 }
@@ -275,8 +276,10 @@ pub(crate) fn resolution_target(text: &str, option: &str) -> Result<ResolutionTa
 
 pub(crate) fn finding_selector(kind: &str) -> Result<FindingSelector, Error> {
     FindingSelector::try_from(kind).map_err(|_| {
+        let families = FindingFamily::ALL.map(|family| family.as_str()).join(", ");
         usage(format!(
-            "Unknown finding kind {}. Use a kind such as link/broken or document/undeclared-tag.",
+            "Unknown finding kind {}. Use a kind such as link/broken or \
+             document/undeclared-tag, link/missing-anchor, or a whole family: {families}.",
             serde_json::json!(kind)
         ))
     })
@@ -487,6 +490,8 @@ pub(crate) fn group_keys(by: &[String]) -> Result<Vec<GroupKey>, Error> {
 pub(crate) struct Findings {
     /// Select findings of this kind, such as link/broken. Repeat for several
     /// kinds. link/missing-anchor selects missing headings and missing blocks.
+    /// A quoted family such as 'link/*' selects every kind in it, including
+    /// kinds later versions add. Families: directory, document, field, link.
     #[option]
     pub(crate) kind: Vec<String>,
     /// Select findings at this severity or above (error or warning).

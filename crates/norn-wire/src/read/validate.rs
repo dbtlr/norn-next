@@ -275,7 +275,7 @@ pub struct ValidateParams {
     /// The conjunction a finding's document must satisfy. Empty reports every
     /// finding in the vault.
     pub predicates: Vec<Predicate>,
-    /// The kinds to report, each a kind or the shorthand for several. A finding
+    /// The kinds to report, each a kind, the shorthand or a family. A finding
     /// several entries select is reported once. Empty reports every kind.
     pub kinds: Vec<FindingSelector>,
     /// The severity to report at or above. `null` reports every severity.

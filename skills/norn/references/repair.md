@@ -10,7 +10,7 @@ MCP · `repair_preview`
 {"vault":{"by":"name","name":"notes"},"kinds":["link/broken"],"threshold":"declared"}
 ```
 
-`declared` selects schema fixes. Default `derived` includes unique answers. Opt into `suggested` only for guesses you will review. Inspect operations and `report.plan.provenance.skipped`. Skipped findings remain unresolved.
+`declared` selects schema fixes. Default `derived` includes unique answers. Opt into `suggested` only for guesses you will review. Inspect operations and `report.plan.provenance.skipped`. Skipped findings remain unresolved. Family `link/*` grows with upgrades; exact kinds pin it.
 
 A missing heading may get a guess, a missing block or `field/wrong-target-type` never does. Preview both missing kinds with their shorthand:
 

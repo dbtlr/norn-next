@@ -658,6 +658,38 @@ matching error was found. If the host could only honor part of the request,
 the command exits 3 and keeps both the verdict and the unsatisfied parts in
 the report. A successful check with no matching errors exits 0.
 
+### Select a whole family of findings
+
+A finding's kind is a family and a name, such as `link/broken`. To select every
+kind in a family, write the family, a slash and `*`. Quote it so the shell does
+not expand it.
+
+```sh
+norn --vault notes validate --kind 'link/*'
+norn --vault notes validate --kind 'field/*' --summary
+norn --vault notes find --has-finding 'link/*'
+```
+
+The families are `directory/*`, `document/*`, `field/*` and `link/*`. A family
+works wherever you select findings by kind, and counts nothing twice beside
+another family or an exact kind. Findings and summaries always name the kind
+itself. No other pattern is accepted: `*`, `link`, `link/` and `link/b*` are
+refused like any unknown kind.
+
+A family includes the kinds that later versions of norn add to it. To keep a
+selection fixed across upgrades, name each kind with its own `--kind`:
+
+```sh
+norn --vault notes validate --kind link/broken --kind link/ambiguous
+```
+
+If you filtered by `--code` with a pattern in norn 0.48, such as
+`--code 'link-*'`, use `--kind 'link/*'`. Norn 0.48 took comma-separated values
+and any glob. Now repeat `--kind` for each value, and the only patterns are the
+four families.
+
+### Select links to a missing heading or block
+
 A link whose note exists but lacks the heading or the block it names is one of
 two kinds. `[[note#Heading]]` files `link/missing-heading`, and `[[note#^id]]`
 files `link/missing-block`. Wherever you select findings by kind,
@@ -883,6 +915,17 @@ explicit document filters, `--kind`, `--severity` and `--rule` as `validate`. Th
 host refuses an unsupported selection before planning any changes. A repair of
 `--kind link/missing-anchor` covers missing headings and missing blocks. Only a
 missing heading has a suggested fix.
+
+A [family](#select-a-whole-family-of-findings) such as `--kind 'link/*'` repairs
+every kind in it, at the same threshold and with the same skips as naming each
+one. A family includes kinds added in later versions, so after an upgrade the
+same command can start fixing more. This matters most for an automated repair,
+which applies without a preview. To pin what it may fix, repeat `--kind` with
+exact names:
+
+```sh
+norn --vault notes repair --kind link/broken --kind link/missing-heading --dry-run
+```
 
 ```sh
 norn --vault notes repair --rule tasks --threshold declared --limit 20 --dry-run
