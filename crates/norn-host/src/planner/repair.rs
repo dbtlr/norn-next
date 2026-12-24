@@ -138,8 +138,8 @@ use std::sync::Arc;
 use norn_fs::NormalizedPath;
 use norn_store::{LinkChange, PathOverlay, PlanSide, ProbedLink};
 use norn_wire::{
-    CandidateHead, CaseFold, Citation, Confidence, DocumentPath, FindingKind, FindingRow,
-    LinkFamily, LinkKey, Operation, PlanCondition, Resolves, RuleSet, SkipReason,
+    CandidateHead, CaseFold, Citation, Confidence, DocumentPath, FindingFamily, FindingKind,
+    FindingRow, LinkFamily, LinkKey, Operation, PlanCondition, Resolves, RuleSet, SkipReason,
     SkippedCandidates, SkippedFinding, UnresolvedOperation,
 };
 
@@ -715,15 +715,30 @@ fn skipped(row: &FindingRow) -> SkippedFinding {
     skip(row, reason)
 }
 
-/// The skip of the finding `row` for `reason`, carrying the value the
-/// finding judged wherever it names one: the first of the decision data
-/// every skip carries.
+/// The skip of the finding `row` for `reason`, saying what the finding is
+/// about and carrying the value it judged wherever it names one: the first of
+/// the decision data every skip carries.
+///
+/// **Every skip of a plan starts here**, from the row the batch read, so it
+/// names where the finding was observed, whatever move the same plan makes. An
+/// element fix passes a copy of its row under the kind a reshape exposes, and
+/// puts the row's own kind back. `field` and `link` are the texts a request's `fields` and `targets`
+/// select the finding by, and `tag` names an undeclared tag. A finding about
+/// the whole document has none of them.
 fn skip(row: &FindingRow, reason: SkipReason) -> SkippedFinding {
-    let skipped = SkippedFinding::new(row.id, reason);
-    match &row.value {
-        Some(value) => skipped.with_value(value.clone()),
-        None => skipped,
+    let mut skipped = SkippedFinding::new(row.id, reason).at(row.path.clone(), row.kind);
+    if FindingFamily::Field.kinds().contains(&row.kind) {
+        skipped.field = row.target.clone();
+    } else if FindingFamily::Link.kinds().contains(&row.kind) {
+        skipped.link = row.target.clone();
+    } else if row.kind == FindingKind::UndeclaredTag {
+        skipped.tag = row.target.clone();
     }
+    if let Some(about) = &row.target_type {
+        skipped.link = Some(about.link.clone());
+    }
+    skipped.value = row.value.clone();
+    skipped
 }
 
 /// Whether a finding of `kind` states that the document's path, bytes or
@@ -744,6 +759,58 @@ fn leaves_document_unread(kind: FindingKind) -> bool {
     )
 }
 
+/// What the cases that plan whole rows hold each skip to, whatever it is
+/// skipped for. The cases of a bare link and of a respelled value state their
+/// skips' decisions alone.
+#[cfg(test)]
+mod testing {
+    use norn_wire::{FindingKind, FindingRow, SkippedFinding};
+
+    /// Assert that each skip of a plan over `rows` says what its row is about:
+    /// the note and kind, the field of a field finding, the link of a link
+    /// finding or a wrong target type, and the tag of an undeclared tag.
+    pub(super) fn assert_identified(rows: &[FindingRow], skipped: &[SkippedFinding]) {
+        for skip in skipped {
+            let row = rows
+                .iter()
+                .find(|row| row.id == skip.finding)
+                .expect("a skip of the batch's own finding");
+            assert_eq!(skip.path.as_ref(), Some(&row.path), "{skip:?}");
+            assert_eq!(skip.kind, Some(row.kind), "{skip:?}");
+            let (field, link) = match row.kind {
+                FindingKind::WrongTargetType => (
+                    row.target.as_deref(),
+                    row.target_type.as_ref().map(|about| about.link.as_str()),
+                ),
+                kind if kind.as_str().starts_with("field/") => (row.target.as_deref(), None),
+                kind if kind.as_str().starts_with("link/") => (None, row.target.as_deref()),
+                _ => (None, None),
+            };
+            assert_eq!(skip.field.as_deref(), field, "{skip:?}");
+            assert_eq!(skip.link.as_deref(), link, "{skip:?}");
+            let tag = (row.kind == FindingKind::UndeclaredTag).then_some(row.target.as_deref());
+            assert_eq!(skip.tag.as_deref(), tag.flatten(), "{skip:?}");
+        }
+    }
+
+    /// `skipped` without what each is about, which [`assert_identified`] has
+    /// held them to: the decisions, for a case that states those alone.
+    pub(super) fn unidentified(skipped: &[SkippedFinding]) -> Vec<SkippedFinding> {
+        skipped
+            .iter()
+            .cloned()
+            .map(|skip| SkippedFinding {
+                path: None,
+                kind: None,
+                field: None,
+                link: None,
+                tag: None,
+                ..skip
+            })
+            .collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use norn_wire::{
@@ -751,6 +818,7 @@ mod tests {
         ValueHead,
     };
 
+    use super::testing::{assert_identified, unidentified};
     use super::*;
     use crate::planner::compose::content_hash;
 
@@ -821,9 +889,10 @@ mod tests {
             },
         )
         .expect("one unreadable document does not fail repair");
+        assert_identified(&rows, &planned.skipped);
 
         assert_eq!(
-            planned.skipped,
+            unidentified(&planned.skipped),
             vec![SkippedFinding::new(1, SkipReason::Unreadable)]
         );
         assert_eq!(planned.operations.len(), 1);
@@ -948,7 +1017,10 @@ mod tests {
             threshold: Confidence::DEFAULT_THRESHOLD,
         };
         match super::plan(rows, &BTreeMap::new(), &repairing, &Unread) {
-            Ok(planned) => planned,
+            Ok(planned) => {
+                assert_identified(rows, &planned.skipped);
+                planned
+            }
         }
     }
 
@@ -970,7 +1042,7 @@ mod tests {
         assert!(no_fix.operations.is_empty());
         assert!(no_fix.citations.is_empty());
         assert_eq!(
-            no_fix.skipped,
+            unidentified(&no_fix.skipped),
             vec![
                 SkippedFinding::new(7, SkipReason::NoDeclaredFix)
                     .with_value(ValueHead::of("draft", content_hash(b"draft")))
@@ -990,7 +1062,7 @@ mod tests {
         for kind in unreadable {
             let planned = plan(&[row(1, kind, "a.md", None)]);
             assert_eq!(
-                planned.skipped,
+                unidentified(&planned.skipped),
                 vec![SkippedFinding::new(1, SkipReason::Unreadable)],
                 "{kind:?}"
             );
@@ -1015,7 +1087,7 @@ mod tests {
         for kind in readable {
             let planned = plan(&[row(1, kind, "a.md", None)]);
             assert_eq!(
-                planned.skipped,
+                unidentified(&planned.skipped),
                 vec![SkippedFinding::new(1, SkipReason::NoDeclaredFix)],
                 "{kind:?}"
             );
@@ -1027,7 +1099,7 @@ mod tests {
         ]);
         assert!(conflicts.operations.is_empty());
         assert_eq!(
-            conflicts.skipped,
+            unidentified(&conflicts.skipped),
             vec![
                 SkippedFinding::new(3, SkipReason::RulesConflict)
                     .with_value(ValueHead::of("x", content_hash(b"x"))),
@@ -1039,10 +1111,99 @@ mod tests {
         ambiguous_row.head = twins(&["a", "b"]);
         let ambiguous = plan(std::slice::from_ref(&ambiguous_row));
         assert_eq!(
-            ambiguous.skipped,
+            unidentified(&ambiguous.skipped),
             vec![
                 SkippedFinding::new(4, SkipReason::AmbiguousLink)
                     .with_candidates(SkippedCandidates::documents(ambiguous_row.head))
+            ]
+        );
+    }
+
+    /// **Every skip says what its finding is about, whatever its kind.** A
+    /// field finding names the field, a link finding the link as written, a
+    /// wrong target type both, an undeclared tag its tag, and a finding about
+    /// the whole document none of them.
+    #[test]
+    fn a_skip_names_the_note_the_kind_and_what_its_finding_is_about() {
+        let about = |id, kind, at, target: Option<&str>| {
+            let mut row = row(id, kind, at, None);
+            row.target = target.map(str::to_owned);
+            row
+        };
+        let wrong = about(4, FindingKind::WrongTargetType, "a.md", Some("project"))
+            .with_target_type(norn_wire::WrongTargetType::new(
+                "vault://projects/x#Goals",
+                norn_wire::AllowedTypes::of(["project"]),
+            ));
+        let rows = [
+            about(1, FindingKind::TooLong, "a.md", Some("title")),
+            about(2, FindingKind::Broken, "a.md", Some("gone")),
+            about(3, FindingKind::MissingBlock, "a.md", Some("there#^id")),
+            wrong,
+            about(5, FindingKind::UndeclaredTag, "b.md", Some("draft")),
+            about(6, FindingKind::FrontmatterUnclosed, "b.md", None),
+        ];
+
+        let named: Vec<_> = plan(&rows)
+            .skipped
+            .into_iter()
+            .map(|skip| {
+                (
+                    skip.finding,
+                    skip.path.expect("a note").to_string(),
+                    skip.kind.expect("a kind").as_str(),
+                    skip.field,
+                    skip.link,
+                    skip.tag,
+                )
+            })
+            .collect();
+
+        let text = |text: &str| Some(text.to_owned());
+        assert_eq!(
+            named,
+            [
+                (
+                    1,
+                    "a.md".into(),
+                    "field/too-long",
+                    text("title"),
+                    None,
+                    None
+                ),
+                (2, "a.md".into(), "link/broken", None, text("gone"), None),
+                (
+                    3,
+                    "a.md".into(),
+                    "link/missing-block",
+                    None,
+                    text("there#^id"),
+                    None
+                ),
+                (
+                    4,
+                    "a.md".into(),
+                    "field/wrong-target-type",
+                    text("project"),
+                    text("vault://projects/x#Goals"),
+                    None
+                ),
+                (
+                    5,
+                    "b.md".into(),
+                    "document/undeclared-tag",
+                    None,
+                    None,
+                    text("draft")
+                ),
+                (
+                    6,
+                    "b.md".into(),
+                    "document/frontmatter-unclosed",
+                    None,
+                    None,
+                    None
+                ),
             ]
         );
     }
@@ -1158,6 +1319,7 @@ mod tests {
         };
         let planned =
             super::plan(std::slice::from_ref(&row), &links, &repairing, &NoHash).expect("plan");
+        assert_identified(std::slice::from_ref(&row), &planned.skipped);
         assert_eq!(planned.skipped.len(), 1);
         let skipped = &planned.skipped[0];
         assert_eq!(skipped.reason, SkipReason::NoRecordedHash);

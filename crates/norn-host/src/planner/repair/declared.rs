@@ -1873,6 +1873,7 @@ mod tests {
     use norn_config::schema::{LocalTimestamp, NotALocalTimestamp, VaultSchema};
     use norn_wire::{CandidateHead, RuleSet, Severity};
 
+    use super::super::testing::{assert_identified, unidentified};
     use super::super::{Before, Destination, Over, Planned, Reading, Unread, plan};
     use super::*;
     use crate::clock::OneReading;
@@ -1989,6 +1990,7 @@ mod tests {
                 Ok(planned) => planned,
                 Err(Unread::View(never) | Unread::Index(never)) => match never {},
             };
+            assert_identified(rows, &planned.skipped);
             (planned, reading.reads.into_inner())
         }
 
@@ -2181,7 +2183,7 @@ mod tests {
 
         assert!(planned.operations.is_empty());
         assert_eq!(
-            planned.skipped,
+            unidentified(&planned.skipped),
             vec![SkippedFinding::new(7, SkipReason::NoDeclaredFix)]
         );
     }
@@ -2203,7 +2205,7 @@ mod tests {
         );
         assert_eq!(planned.citations, vec![citing(1, &[1])]);
         assert_eq!(
-            planned.skipped,
+            unidentified(&planned.skipped),
             vec![
                 SkippedFinding::new(2, SkipReason::ConflictingDefaults)
                     .with_candidates(values(&[("todo", "a-rule"), ("doing", "b-rule")]))
@@ -2262,7 +2264,7 @@ mod tests {
 
         assert!(planned.operations.is_empty());
         assert_eq!(
-            planned.skipped,
+            unidentified(&planned.skipped),
             vec![
                 SkippedFinding::new(4, SkipReason::JudgeWouldRefuse)
                     .with_candidates(values(&[("special", "kinds")]))
@@ -2290,7 +2292,7 @@ mod tests {
         )
         .expect("a head");
         assert_eq!(
-            planned.skipped,
+            unidentified(&planned.skipped),
             vec![
                 SkippedFinding::new(5, SkipReason::BringsInRequiredFields)
                     .with_required_fields(fields)
@@ -2312,8 +2314,9 @@ mod tests {
         let fields = RequiredFieldHead::new([RequiredField::new("status")], 1).expect("a head");
         let expected =
             SkippedFinding::new(5, SkipReason::BringsInRequiredFields).with_required_fields(fields);
-        let [skipped] = planned.skipped.as_slice() else {
-            panic!("one skip: {:?}", planned.skipped);
+        let skips = unidentified(&planned.skipped);
+        let [skipped] = skips.as_slice() else {
+            panic!("one skip: {skips:?}");
         };
         let note = skipped.note.as_deref().expect("the skip says why");
         assert!(
@@ -2370,7 +2373,7 @@ mod tests {
         );
         assert_eq!(planned.citations, vec![citing(1, &[9]), citing(2, &[7])]);
         assert_eq!(
-            planned.skipped,
+            unidentified(&planned.skipped),
             vec![
                 SkippedFinding::new(8, SkipReason::JudgeWouldRefuse)
                     .with_candidates(values(&[("special", "base")]))
@@ -2440,7 +2443,7 @@ mod tests {
 
         assert!(planned.operations.is_empty());
         assert_eq!(
-            planned.skipped,
+            unidentified(&planned.skipped),
             vec![
                 SkippedFinding::new(7, SkipReason::Unreadable),
                 SkippedFinding::new(8, SkipReason::Unreadable)
@@ -2509,7 +2512,7 @@ mod tests {
 
         assert!(planned.operations.is_empty());
         assert_eq!(
-            planned.skipped,
+            unidentified(&planned.skipped),
             vec![SkippedFinding::new(1, SkipReason::Unreadable)]
         );
         assert_eq!(*reading.reads.borrow(), vec!["gone.md"]);
@@ -2571,7 +2574,7 @@ mod tests {
 
         assert!(planned.operations.is_empty());
         assert_eq!(
-            planned.skipped,
+            unidentified(&planned.skipped),
             vec![SkippedFinding::new(1, SkipReason::Unreadable)]
         );
         assert_eq!(*reading.reads.borrow(), vec!["gone.md"]);
@@ -2842,7 +2845,7 @@ mod tests {
             vec![citing_values(1, &[(1, "complete")])]
         );
         assert_eq!(
-            planned.skipped,
+            unidentified(&planned.skipped),
             vec![
                 SkippedFinding::new(2, SkipReason::NoDeclaredFix)
                     .with_value(norn_store::value_head("bogus"))
@@ -2909,7 +2912,7 @@ mod tests {
         );
         assert_eq!(planned.citations, vec![citing_values(1, &[(2, "a")])]);
         assert_eq!(
-            planned.skipped,
+            unidentified(&planned.skipped),
             vec![
                 SkippedFinding::new(1, SkipReason::JudgeWouldRefuse)
                     .with_value(norn_store::value_head("x"))
@@ -3060,7 +3063,7 @@ mod tests {
 
         assert!(planned.operations.is_empty());
         assert_eq!(
-            planned.skipped,
+            unidentified(&planned.skipped),
             vec![
                 SkippedFinding::new(1, SkipReason::Tie)
                     .with_value(norn_store::value_head("complete"))
@@ -3108,7 +3111,7 @@ mod tests {
             vec![set(1, "a.md", "a_priority", "high")]
         );
         assert_eq!(
-            planned.skipped,
+            unidentified(&planned.skipped),
             vec![
                 SkippedFinding::new(2, SkipReason::JudgeWouldRefuse)
                     .with_value(norn_store::value_head("complete"))
@@ -3140,7 +3143,7 @@ mod tests {
         );
         assert_eq!(planned.citations, vec![citing_values(1, &[(2, "bbb")])]);
         assert_eq!(
-            planned.skipped,
+            unidentified(&planned.skipped),
             vec![
                 SkippedFinding::new(1, SkipReason::JudgeWouldRefuse)
                     .with_value(norn_store::value_head("aaa"))
@@ -3166,7 +3169,7 @@ mod tests {
         )
         .expect("a head");
         assert_eq!(
-            planned.skipped,
+            unidentified(&planned.skipped),
             vec![
                 SkippedFinding::new(1, SkipReason::BringsInRequiredFields)
                     .with_value(norn_store::value_head("todo"))
@@ -3187,7 +3190,7 @@ mod tests {
         let planned = vault.plan(&[offending(1, NOT_ONE_OF, "a.md", "status", "bogus")]);
 
         assert_eq!(
-            planned.skipped,
+            unidentified(&planned.skipped),
             vec![
                 SkippedFinding::new(1, SkipReason::NoDeclaredFix)
                     .with_value(norn_store::value_head("bogus"))
@@ -3291,7 +3294,7 @@ mod tests {
         )]);
 
         assert_eq!(
-            planned.skipped,
+            unidentified(&planned.skipped),
             vec![
                 SkippedFinding::new(1, SkipReason::NoDeclaredFix)
                     .with_value(norn_store::value_head("old"))
@@ -3322,7 +3325,7 @@ mod tests {
 
         assert_eq!(planned.operations, vec![removal(1, "a.md", "gone")]);
         assert_eq!(
-            planned.skipped,
+            unidentified(&planned.skipped),
             vec![
                 SkippedFinding::new(1, SkipReason::Tie)
                     .with_value(norn_store::value_head("x"))
@@ -3360,7 +3363,7 @@ mod tests {
 
         assert!(planned.operations.is_empty());
         assert_eq!(
-            planned.skipped,
+            unidentified(&planned.skipped),
             vec![
                 SkippedFinding::new(1, SkipReason::JudgeWouldRefuse)
                     .with_value(norn_store::value_head("never"))
@@ -3481,7 +3484,7 @@ mod tests {
 
         assert!(planned.operations.is_empty());
         assert_eq!(
-            planned.skipped,
+            unidentified(&planned.skipped),
             vec![
                 SkippedFinding::new(1, SkipReason::Tie)
                     .with_candidates(values(&[("a/x.md", "a-rule"), ("b/x.md", "b-rule")]))
@@ -3708,7 +3711,7 @@ mod tests {
 
         assert!(planned.operations.is_empty());
         assert_eq!(
-            planned.skipped,
+            unidentified(&planned.skipped),
             vec![
                 SkippedFinding::new(1, SkipReason::JudgeWouldRefuse)
                     .with_candidates(values(&[("tasks/a.md", "tasks")]))
@@ -3739,7 +3742,7 @@ mod tests {
         )
         .expect("a head");
         assert_eq!(
-            planned.skipped,
+            unidentified(&planned.skipped),
             vec![
                 SkippedFinding::new(1, SkipReason::BringsInRequiredFields)
                     .with_required_fields(fields)
@@ -3926,7 +3929,7 @@ mod tests {
         let (planned, read) = vault.planned(&[misplaced(1, "loose/a.md")], &Cell::new(0));
 
         assert_eq!(
-            planned.skipped,
+            unidentified(&planned.skipped),
             vec![SkippedFinding::new(1, SkipReason::NoDeclaredFix)]
         );
         assert!(
@@ -4094,7 +4097,7 @@ mod tests {
 
         assert!(planned.operations.is_empty());
         assert_eq!(
-            planned.skipped,
+            unidentified(&planned.skipped),
             vec![
                 SkippedFinding::new(1, SkipReason::NoDeclaredFix)
                     .with_value(head(&AuthoredValue::List(Vec::new()))),
@@ -4124,7 +4127,7 @@ mod tests {
         assert!(planned.operations.is_empty());
         assert!(planned.citations.is_empty());
         assert_eq!(
-            planned.skipped,
+            unidentified(&planned.skipped),
             vec![
                 SkippedFinding::new(1, SkipReason::BelowThreshold)
                     .with_value(head(&AuthoredValue::Integer(3)))
@@ -4233,7 +4236,7 @@ mod tests {
 
         assert!(planned.operations.is_empty());
         assert_eq!(
-            planned.skipped,
+            unidentified(&planned.skipped),
             vec![
                 SkippedFinding::new(1, SkipReason::NoDeclaredFix)
                     .with_value(head(&list(&["bogus"]))),
@@ -4497,7 +4500,7 @@ mod tests {
             vec![citing_derived(1, &[(1, "Done"), (3, "TODO")])]
         );
         assert_eq!(
-            planned.skipped,
+            unidentified(&planned.skipped),
             vec![
                 SkippedFinding::new(2, SkipReason::NoDeclaredFix)
                     .with_value(norn_store::value_head("bogus"))
@@ -4551,7 +4554,7 @@ mod tests {
             .expect("a head"),
         );
         assert_eq!(
-            planned.skipped,
+            unidentified(&planned.skipped),
             vec![
                 SkippedFinding::new(1, SkipReason::Tie)
                     .with_value(norn_store::value_head("todo"))
@@ -4610,7 +4613,7 @@ mod tests {
 
         assert!(planned.operations.is_empty());
         assert_eq!(
-            planned.skipped,
+            unidentified(&planned.skipped),
             vec![
                 SkippedFinding::new(1, SkipReason::BelowThreshold)
                     .with_value(norn_store::value_head("Done"))
@@ -4731,7 +4734,7 @@ mod tests {
         let planned = vault.plan(&[offending(1, NOT_ONE_OF, "a.md", "status", "todo")]);
 
         assert_eq!(
-            planned.skipped,
+            unidentified(&planned.skipped),
             vec![
                 SkippedFinding::new(1, SkipReason::NoDeclaredFix)
                     .with_value(norn_store::value_head("todo"))
@@ -4794,7 +4797,7 @@ mod tests {
         let planned = vault.plan(&[offending(1, NOT_ONE_OF, "a.md", "status", "Done")]);
 
         assert_eq!(
-            planned.skipped,
+            unidentified(&planned.skipped),
             vec![
                 SkippedFinding::new(1, SkipReason::JudgeWouldRefuse)
                     .with_value(norn_store::value_head("Done"))
@@ -4968,7 +4971,7 @@ mod tests {
             .expect("a head"),
         );
         assert_eq!(
-            planned.skipped,
+            unidentified(&planned.skipped),
             vec![
                 SkippedFinding::new(1, SkipReason::JudgeWouldRefuse)
                     .with_value(norn_store::value_head("Done"))

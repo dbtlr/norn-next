@@ -575,14 +575,20 @@ fn registered_as(directory: &Directory, registration: &Registration) -> Error {
     })
 }
 
-fn human(answer: &Answer, _: &ViewContext) -> Result<String, Error> {
+fn human(answer: &Answer, context: &ViewContext) -> Result<String, Error> {
     let mut text = match &answer.body {
         Body::Vault(report) => {
             let name = answer
                 .name
                 .as_ref()
                 .map_or_else(String::new, |name| literal(name.as_str()));
-            vault_text(&name, answer.mode, report, answer.invocation.as_deref())?
+            vault_text(
+                &name,
+                answer.mode,
+                report,
+                answer.invocation.as_deref(),
+                context,
+            )?
         }
         Body::Setup(setup) => match setup.as_ref() {
             Stage::SetupPreview(preview) => preview_text(preview),
@@ -603,6 +609,7 @@ fn human(answer: &Answer, _: &ViewContext) -> Result<String, Error> {
                     ApplyMode::Apply,
                     init,
                     answer.invocation.as_deref(),
+                    context,
                 )?);
                 text
             }
@@ -682,6 +689,7 @@ fn vault_text(
     mode: ApplyMode,
     report: &InitReport,
     invocation: Option<&str>,
+    context: &ViewContext,
 ) -> Result<String, Error> {
     let label = if mode == ApplyMode::Preview {
         "Preview for"
@@ -703,7 +711,7 @@ fn vault_text(
             reload_refused,
             ..
         } => {
-            let mut text = plan::apply_text(report)?;
+            let mut text = plan::apply_text(report, context)?;
             if let Some(refusal) = reload_refused {
                 text.push_str(&format!(
                     "Warning: the starter schema was written, but reload refused. {} ({})\n",

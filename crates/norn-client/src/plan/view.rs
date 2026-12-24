@@ -7,7 +7,8 @@ use norn_wire::{
     AmbiguousEnd, ApplyReport, Backlinks, ChangesetOutcome, ControlFile, DocumentPath, ErrorDetail,
     ErrorEnvelope, Forecast, InterruptionCause, LinkAdvisory, LinkFamily, OperationKind,
     PlanCondition, RefusedCheck, RepairAdvisories, ResolvedPlan, Resolves, SchemaViolation,
-    TargetResult, UnresolvedReason, ValueHead, VaultAddress, Verb,
+    SkippedCandidates, SkippedFinding, TargetResult, UnresolvedReason, ValueHead, VaultAddress,
+    Verb,
 };
 use serde::Serialize;
 
@@ -350,6 +351,15 @@ fn operation(kind: &OperationKind) -> String {
     }
 }
 
+/// An operation on one line, after the note its target names.
+fn targeted(kind: &OperationKind) -> String {
+    let described = literal(&operation(kind));
+    match kind.target().and_then(|target| target.as_path()) {
+        Some(path) => format!("{}  {described}", data(path)),
+        None => described,
+    }
+}
+
 fn list<T: Serialize>(text: &mut String, label: &str, items: &[T]) {
     for item in items {
         text.push_str(&format!("{label} {}\n", data(item)));
@@ -506,10 +516,7 @@ fn preview(plan: &ResolvedPlan, forecast: &Forecast) -> String {
         {
             text.push_str(&format!("{}  ", data(id)));
         }
-        if let Some(path) = op.kind.target().and_then(|target| target.as_path()) {
-            text.push_str(&format!("{}  ", data(path)));
-        }
-        text.push_str(&literal(&operation(&op.kind)));
+        text.push_str(&targeted(&op.kind));
         text.push('\n');
         if let Some(note) = &op.footnote {
             text.push_str(&format!("  Operation note {}\n", data(note)));
@@ -539,7 +546,135 @@ fn preview(plan: &ResolvedPlan, forecast: &Forecast) -> String {
     text
 }
 
-fn repair_notes(text: &mut String, plan: &ResolvedPlan) {
+/// The widest path or subject the skipped rows align to where the output has
+/// no width of its own, such as a pipe.
+const UNSIZED_ALIGNMENT: usize = 80;
+
+/// The findings a repair left alone, one row each: the note, the finding's
+/// kind, the field, link or tag it is about, and why it was skipped, with the
+/// evidence it carries beneath. A column no finding fills is left out.
+///
+/// The rows align up to a quarter of the terminal for a path and for a
+/// subject, which leaves an ordinary row on one line. A longer one prints
+/// whole and pushes out the rest of its own row alone, so the block's size
+/// follows its text and not its rows times its longest link.
+fn skipped_findings(text: &mut String, skipped: &[SkippedFinding], context: &ViewContext) {
+    if skipped.is_empty() {
+        return;
+    }
+    let rows: Vec<[String; 3]> = skipped
+        .iter()
+        .map(|skip| {
+            let field = skip.field.iter().map(|field| ("field", field));
+            let link = skip.link.iter().map(|link| ("link", link));
+            let tag = skip.tag.iter().map(|tag| ("tag", tag));
+            [
+                match &skip.path {
+                    Some(path) => literal(path.as_str()),
+                    // A plan saved before skips named their notes.
+                    None => format!("finding {}", skip.finding),
+                },
+                skip.kind
+                    .map(|kind| literal(kind.as_str()))
+                    .unwrap_or_default(),
+                field
+                    .chain(link)
+                    .chain(tag)
+                    .map(|(label, value)| format!("{label}: {}", literal(value)))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            ]
+        })
+        .collect();
+    let aligned = context
+        .columns
+        .filter(|columns| *columns > 0)
+        .map_or(UNSIZED_ALIGNMENT, |columns| usize::from(columns) / 4);
+    // A kind is one of Norn's own short words, so it always aligns.
+    let columns: Vec<(usize, usize)> = [(0, aligned), (1, usize::MAX), (2, aligned)]
+        .into_iter()
+        .filter(|(column, _)| rows.iter().any(|row| !row[*column].is_empty()))
+        .map(|(column, widest)| {
+            let widths = rows.iter().map(|row| context.width(&row[column]));
+            let width = widths.filter(|width| *width <= widest).max();
+            (column, width.unwrap_or_default())
+        })
+        .collect();
+    text.push_str(&format!("Skipped findings ({})\n", skipped.len()));
+    for (row, skip) in rows.iter().zip(skipped) {
+        for (column, width) in &columns {
+            let cell = &row[*column];
+            let padding = " ".repeat(width.saturating_sub(context.width(cell)));
+            text.push_str(&format!("  {cell}{padding}"));
+        }
+        text.push_str(&format!("  {}\n", literal(&word(&skip.reason))));
+        for line in skip_evidence(skip) {
+            text.push_str(&format!("    {line}\n"));
+        }
+    }
+}
+
+/// What a skip carries beside its row, one line for each part present.
+fn skip_evidence(skip: &SkippedFinding) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(value) = &skip.value {
+        lines.push(format!("Value {}", literal(&value_text(value))));
+    }
+    match &skip.candidates {
+        Some(SkippedCandidates::Documents { head, .. }) => {
+            let paths = head.candidates().iter().map(|one| data(&one.path));
+            lines.push(format!("Candidates {}", bounded(paths, head.total())));
+        }
+        Some(SkippedCandidates::Values { head, .. }) => {
+            let values = head.candidates().iter().map(|one| {
+                let value = literal(&value_text(&one.value));
+                match &one.rule {
+                    Some(rule) => format!("{value} by rule {}", data(rule)),
+                    None => value,
+                }
+            });
+            lines.push(format!("Candidates {}", bounded(values, head.total())));
+        }
+        Some(other) => lines.push(format!("Candidates {}", data(other))),
+        None => {}
+    }
+    if let Some(head) = &skip.required_fields {
+        let fields = head.fields().iter().map(|one| match &one.default {
+            Some(default) => {
+                format!(
+                    "{} default {}",
+                    data(&one.field),
+                    literal(&value_text(default))
+                )
+            }
+            None => data(&one.field),
+        });
+        lines.push(format!("Required fields {}", bounded(fields, head.total())));
+    }
+    if let Some(proposed) = &skip.proposed {
+        lines.push(format!("Proposed {}", targeted(&proposed.kind)));
+    }
+    lines.extend(skip.note.as_deref().map(literal));
+    lines
+}
+
+/// The head of a list, saying how many there are where it holds fewer.
+fn bounded(shown: impl Iterator<Item = String>, total: u64) -> String {
+    let shown: Vec<String> = shown.collect();
+    let text = shown.join(", ");
+    if shown.len() as u64 == total {
+        text
+    } else {
+        format!("{text} ({} of {total})", shown.len())
+    }
+}
+
+/// A closed vocabulary's member as the word it is on the wire, unquoted.
+fn word(member: &impl Serialize) -> String {
+    raw(member).trim_matches('"').to_owned()
+}
+
+fn repair_notes(text: &mut String, plan: &ResolvedPlan, context: &ViewContext) {
     let Some(source) = &plan.provenance else {
         return;
     };
@@ -566,7 +701,7 @@ fn repair_notes(text: &mut String, plan: &ResolvedPlan) {
         }
     }
     list(text, "Planning condition", &plan.conditions);
-    list(text, "Skipped finding", &source.skipped);
+    skipped_findings(text, &source.skipped, context);
     match &source.advisories {
         Some(RepairAdvisories::Omitted(reason)) => {
             text.push_str(&format!("Repair advisories omitted ({}).\n", data(reason)));
@@ -590,8 +725,8 @@ fn repair_notes(text: &mut String, plan: &ResolvedPlan) {
     text.push_str(&continuation(source.cursor.as_deref(), &[]));
 }
 
-pub(super) fn human(answer: &Answer, _: &ViewContext) -> Result<String, Error> {
-    let mut text = apply_text(&answer.report)?;
+pub(super) fn human(answer: &Answer, context: &ViewContext) -> Result<String, Error> {
+    let mut text = apply_text(&answer.report, context)?;
     // A standalone apply has no automatic activation step. The migration
     // command renders its own reload outcome beside the nested report.
     if let ApplyReport::Applied { plan, .. } = &answer.report
@@ -604,7 +739,7 @@ pub(super) fn human(answer: &Answer, _: &ViewContext) -> Result<String, Error> {
 }
 
 /// The native landing or forecast, also used inside a control-file report.
-pub(crate) fn apply_text(report: &ApplyReport) -> Result<String, Error> {
+pub(crate) fn apply_text(report: &ApplyReport, context: &ViewContext) -> Result<String, Error> {
     let (mut text, forced, plan) = match report {
         ApplyReport::Previewed { plan, forecast, .. } => {
             (preview(plan, forecast), &forecast.forced, plan)
@@ -681,7 +816,7 @@ pub(crate) fn apply_text(report: &ApplyReport) -> Result<String, Error> {
     {
         text.push_str(&format!("Registered schema source {}\n", data(source)));
     }
-    repair_notes(&mut text, plan);
+    repair_notes(&mut text, plan, context);
     for violation in forced {
         text.push_str(&format!(
             "Warning: forced schema violation. {}\n",

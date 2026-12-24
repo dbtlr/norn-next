@@ -859,6 +859,8 @@ mod links;
 
 #[path = "plan_cli/repair.rs"]
 mod repair;
+#[path = "plan_cli/skipped.rs"]
+mod skipped;
 
 #[path = "plan_cli/migrate.rs"]
 mod migrate;
