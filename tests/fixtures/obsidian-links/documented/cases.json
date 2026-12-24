@@ -1,0 +1,58 @@
+{
+  "schema_version": 1,
+  "evidence": "Obsidian's documentation, or Norn's extension of it or choice beside it, as each case's basis says. No case here was observed in an Obsidian application.",
+  "source": {
+    "page": "Obsidian Help, Advanced formatting syntax, note \"Vertical bars in tables\"",
+    "url": "https://obsidian.md/help/advanced-syntax",
+    "read_on": "2026-12-24",
+    "statement": "Inside a table, an alias or an image size needs a backslash before its vertical bar."
+  },
+  "files": {
+    "Basic formatting syntax.md": "# Basic formatting syntax\n\n## Emphasis\n\nA paragraph. ^intro\n",
+    "Engelbart.jpg": "not an image\n",
+    "Table.md": "First column | Second column\n-- | --\n[[Basic formatting syntax\\|Markdown syntax]] | ![[Engelbart.jpg\\|200]]\n[[Basic formatting syntax#Emphasis\\|heading]] | [[Basic formatting syntax#^intro\\|block]]\n[[Nowhere\\|broken]] | [[Basic formatting syntax#Nope\\|no heading]]\n",
+    "Prose.md": "Outside a table, [[Basic formatting syntax\\|prose]].\n"
+  },
+  "cases": [
+    {
+      "id": "D01",
+      "basis": "documented",
+      "source": "Table.md",
+      "link": "[[Basic formatting syntax\\|Markdown syntax]]",
+      "title": "Markdown syntax",
+      "opens": "Basic formatting syntax.md"
+    },
+    {
+      "id": "D02",
+      "basis": "documented",
+      "source": "Table.md",
+      "link": "![[Engelbart.jpg\\|200]]",
+      "title": "200",
+      "opens": "Engelbart.jpg"
+    },
+    {
+      "id": "D03",
+      "basis": "extended",
+      "source": "Table.md",
+      "link": "[[Basic formatting syntax#Emphasis\\|heading]]",
+      "title": "heading",
+      "opens": "Basic formatting syntax.md"
+    },
+    {
+      "id": "D04",
+      "basis": "extended",
+      "source": "Table.md",
+      "link": "[[Basic formatting syntax#^intro\\|block]]",
+      "title": "block",
+      "opens": "Basic formatting syntax.md"
+    },
+    {
+      "id": "D05",
+      "basis": "chosen",
+      "source": "Prose.md",
+      "link": "[[Basic formatting syntax\\|prose]]",
+      "title": "prose",
+      "opens": "Basic formatting syntax.md"
+    }
+  ]
+}

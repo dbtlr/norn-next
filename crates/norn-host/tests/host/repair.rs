@@ -2299,6 +2299,51 @@ fn a_broken_wikilink_suggests_its_most_similar_stem_through_preview_then_apply()
     assert_eq!(written(&vault, "zz-holder.md"), "See [[abcdefghij]].\n");
 }
 
+/// **A repair keeps a table's cells.** A link repair and a missing-heading
+/// repair respell what stands before the escaped bar and leave the bar, the
+/// title and every other byte of the row.
+#[test]
+fn a_repair_of_a_link_in_a_table_keeps_the_escaped_bar() {
+    const TABLE: &str = "| a | b |\n|---|---|\n\
+        | [[abcdefghix\\|text]] | [[zz-target#Importnt Heading\\|part]] |\n\
+        | [[abcdefghij\\|whole]] | ![[ abcdefghix \\| 200 ]] |\n";
+    let (_sandbox, vault, host) = a_vault_under(
+        "host-repair-table",
+        "version: 1\n",
+        &[
+            ("abcdefghij.md", b"# Target\n"),
+            ("zz-holder.md", TABLE.as_bytes()),
+            ("zz-target.md", b"# Important Heading\n"),
+        ],
+    );
+    let _lease = attach::attach_and_wait(&host, vault.name());
+    let found: BTreeSet<_> = subjects(&host, &vault)
+        .into_iter()
+        .map(|(_, kind, target)| (kind, target))
+        .collect();
+    assert_eq!(
+        found,
+        BTreeSet::from([
+            ("link/broken".to_string(), "abcdefghix".to_string()),
+            (
+                "link/missing-heading".to_string(),
+                "zz-target#Importnt Heading".to_string()
+            ),
+        ])
+    );
+    let report = planned(
+        host.repair(repairing(&vault, ApplyMode::Apply).with_threshold(Confidence::Suggested)),
+    );
+    assert!(matches!(report, ApplyReport::Applied { .. }), "{report:?}");
+    assert_eq!(
+        written(&vault, "zz-holder.md"),
+        TABLE
+            .replace("abcdefghix", "abcdefghij")
+            .replace("Importnt", "Important")
+    );
+    assert!(standing(&host, &vault, |request| request).is_empty());
+}
+
 /// **A resolved 5C preview and an apply-mode repair write every expected fix identically.**
 #[test]
 fn a_5c_previews_plan_lands_through_apply() {

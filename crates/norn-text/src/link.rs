@@ -9,6 +9,10 @@
 //! [title]( [protocol://] stem [#anchor | #^block-ref] )
 //! ```
 //!
+//! A wikilink's title may also open with `\|`, which is how a Markdown table
+//! cell writes a bar that does not end the cell. The backslash belongs to the
+//! bar and to no other part of the link ([`split_title`]).
+//!
 //! Whether a written protocol decides what the stem addresses is
 //! [`Link::resolution`]'s to say. **Protocol first, form second**: a target
 //! opening with a recognized `protocol://` prefix addresses whatever that
@@ -152,9 +156,10 @@ pub struct Link {
     /// never reaches a Markdown link, whose target is percent-encoded where a
     /// wikilink's is not. See [`Document::rewrite_links`](crate::Document::rewrite_links).
     pub stem_range: Option<Range<usize>>,
-    /// The display title, trimmed — after `|` for a wikilink, the bracket text
-    /// for a Markdown link. A Markdown link always has one, `Some("")`
-    /// included, because its brackets are always written.
+    /// The display title, trimmed — after `|` or `\|` for a wikilink, as
+    /// written, and the bracket text for a Markdown link. A Markdown link
+    /// always has one, `Some("")` included, because its brackets are always
+    /// written.
     pub title: Option<String>,
     /// A heading anchor after `#`. Mutually exclusive with `block_ref`. A
     /// wikilink's is as written; a Markdown link's is percent-decoded once,
@@ -195,11 +200,7 @@ impl Link {
         }
         let end = match self.family {
             LinkFamily::Wikilink => {
-                let addressed = self
-                    .raw
-                    .get(..self.raw.len().checked_sub(2)?)?
-                    .split('|')
-                    .next()?;
+                let (addressed, _) = split_title(self.raw.get(..self.raw.len().checked_sub(2)?)?);
                 addressed.trim_end().len()
             }
             LinkFamily::Markdown => {
@@ -260,11 +261,7 @@ pub(crate) fn parse_tokens(text: &str, ignored: &[Range<usize>]) -> Vec<Link> {
             let embed = captures.get(1).is_some_and(|m| m.as_str() == "!");
             let inner = captures.get(2)?;
             let inner_text = inner.as_str();
-            let (target_part, title) = inner_text
-                .split_once('|')
-                .map_or((inner_text, None), |(target, title)| {
-                    (target, Some(title.trim()))
-                });
+            let (target_part, title) = split_title(inner_text);
             let padding = target_part.len() - target_part.trim_start().len();
             let (addressed, anchor, block_ref) = split_fragment(target_part.trim());
             // Whitespace between the stem and the fragment is padding, not
@@ -299,13 +296,31 @@ pub(crate) fn parse_tokens(text: &str, ignored: &[Range<usize>]) -> Vec<Link> {
                 protocol,
                 stem_range: Some(stem_start..stem_start + target.len()),
                 target,
-                title: title.map(str::to_string),
+                title: title.map(|title| title.trim().to_string()),
                 anchor: anchor.map(str::to_string),
                 block_ref: block_ref.map(str::to_string),
                 span: Some(cursor.span_at(full_match.start())),
             })
         })
         .collect()
+}
+
+/// Split a wikilink's text into its address and its title at the first `|`,
+/// both untrimmed. One backslash directly before that bar is the bar's own
+/// escape and is in neither half.
+///
+/// `\|` is how Obsidian documents an alias or an image size inside a Markdown
+/// table, where a plain bar would end the cell. It reads alike everywhere,
+/// though Obsidian documents it for tables only: this crate reads no tables,
+/// and no document's path holds a backslash, so an address that names only a
+/// path could only be broken with it. A heading can end in a backslash, and a
+/// titled link to it is written with `\\|`, whose first backslash stays in
+/// the address.
+fn split_title(text: &str) -> (&str, Option<&str>) {
+    match text.split_once('|') {
+        Some((address, title)) => (address.strip_suffix('\\').unwrap_or(address), Some(title)),
+        None => (text, None),
+    }
 }
 
 /// Build the fact for one inline Markdown link.
@@ -594,11 +609,15 @@ fn split_at_hash(raw: &str, hash: Option<usize>) -> (&str, Option<&str>, Option<
 /// stem, which is a different fact. A rewrite preserves the protocol the
 /// author wrote, and changing that protocol is not a target rewrite.
 ///
+/// A target ending in `\` is refused because a title's bar after it would take
+/// the backslash as its escape, and no document's path holds one.
+///
 /// Every other byte, a bare `^` included, round-trips.
 pub(crate) fn wikilink_target_is_representable(target: &str) -> bool {
     !target.is_empty()
         && target.trim() == target
         && !target.contains(['|', '#', '[', ']', '\n', '\r'])
+        && !target.ends_with('\\')
         && split_protocol(target).0.is_none()
 }
 
@@ -651,10 +670,11 @@ pub enum RewriteSkip {
 /// carry it — the one stem splice both families' rewrites go through.
 ///
 /// Only the stem's bytes change, so the embed marker, the padding the author
-/// wrote, the protocol prefix, the fragment and the title all survive as
-/// written: `[[ Old | Title ]]` becomes `[[ New | Title ]]`. Minimal diffs are
-/// this crate's identity, and a rename cascade whose hunks read as exactly the
-/// rename is what that identity is for. Callers reach this only through
+/// wrote, the protocol prefix, the fragment, the title and the bar before it,
+/// escaped or not, all survive as written: `[[ Old | Title ]]` becomes
+/// `[[ New | Title ]]`. Minimal diffs are this crate's identity, and a rename
+/// cascade whose hunks read as exactly the rename is what that identity is
+/// for. Callers reach this only through
 /// [`Document::rewrite_links`](crate::Document::rewrite_links), which proves
 /// what it splices by reading the whole document back.
 ///

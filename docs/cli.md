@@ -971,6 +971,8 @@ Moves and redirecting deletes update both Markdown links and wikilinks.
 frontmatter. A missing OLD selects broken wikilinks to that path. Give
 whole document targets without anchors. The destination must resolve to
 one document. Each rewritten link keeps its own anchor, title and embed marker.
+In a table, the backslash in `[[old\|Old plan]]` stays too, so the row keeps its
+cells.
 
 Check link warnings alongside the file results, including after `--yes`.
 For example, if `[[old]]` appears in both the body and a YAML flow list
@@ -1092,7 +1094,9 @@ use `norn --vault notes vault reload` to activate them.
 Save the `report.plan` object from a JSON preview intact, preserving map
 order and number types. Keep plan files private as they can include document
 content. Apply a saved plan with the norn version that made it or a newer one. An
-older version refuses a plan with a key it does not know. `apply` accepts one
+older version refuses a plan with a key it does not know. A newer version can
+refuse a plan too, when the vault holds links it reads differently, such as
+`[[note\|text]]`. Nothing is written. Run the preview again. `apply` accepts one
 native JSON plan from a file or piped stdin. With `-C DIR`, relative plan paths
 start at `DIR`. The plan names its vault even when the file lives elsewhere. An
 optional `--vault` must match.

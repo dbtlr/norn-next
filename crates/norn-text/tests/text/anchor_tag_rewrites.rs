@@ -195,3 +195,40 @@ fn tag_batch_non_chaining_and_refusals() {
         ]
     );
 }
+
+#[test]
+fn anchor_rewrite_keeps_the_escaped_bar_of_a_table_cell() {
+    let table = |heading: &str| {
+        format!(
+            "| a | b |\n| --- | --- |\n\
+             | [[t#{heading}\\|text]] | [[t#{heading} \\| text]] |\n"
+        )
+    };
+    let rewritten = Document::parse(&table("Old Part"))
+        .rewrite_anchors(&[AnchorRewrite::new(
+            LinkFamily::Wikilink,
+            "t",
+            "Old Part",
+            "New Part",
+        )])
+        .expect("a proven edit");
+    assert_eq!(rewritten.rewritten, [Ok(2)]);
+    assert_eq!(rewritten.text, table("New Part"));
+
+    // A bar directly after the heading would take a backslash ending it as
+    // its escape. Padding between the two keeps them apart.
+    let unrepresentable = Err(RewriteSkip::Unrepresentable);
+    for (source, expected, text) in [
+        ("[[t#a\\|text]]", unrepresentable, "[[t#a\\|text]]"),
+        ("[[t#a|text]]", unrepresentable, "[[t#a|text]]"),
+        ("[[t#a |text]]", Ok(1), "[[t#b\\ |text]]"),
+        ("[[t#a \\|text]]", Ok(1), "[[t#b\\ \\|text]]"),
+        ("[[t#a]]", Ok(1), "[[t#b\\]]"),
+    ] {
+        let rewritten = Document::parse(source)
+            .rewrite_anchors(&[AnchorRewrite::new(LinkFamily::Wikilink, "t", "a", "b\\")])
+            .expect("a proven edit");
+        assert_eq!(rewritten.rewritten, [expected], "{source}");
+        assert_eq!(rewritten.text, text, "{source}");
+    }
+}

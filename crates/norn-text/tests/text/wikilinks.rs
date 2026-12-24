@@ -310,3 +310,67 @@ fn token_parser_scope_excludes_markdown_links_and_tags() {
     assert!(scan.headings().is_empty());
     assert_eq!(scan.tags().len(), 2);
 }
+
+/// A table cell writes the bar before an alias or a size as `\|`, so that it
+/// does not end the cell. The backslash belongs to the bar and to no part of
+/// the address or the title.
+#[test]
+fn an_escaped_bar_separates_the_title_and_stays_out_of_the_address() {
+    let body = "| a | b |\n| --- | --- |\n\
+                | [[note\\|text]] | [[note#Heading\\|text]] |\n\
+                | [[note#^block\\|text]] | ![[image.png\\|200]] |\n";
+    let scan = BodyScan::new(body);
+    let read: Vec<_> = scan
+        .wikilinks()
+        .into_iter()
+        .map(|link| {
+            let stem = link.stem_range.clone().expect("a wikilink's stem");
+            assert_eq!(link.raw[stem], link.target);
+            assert_eq!(&body[link.range().expect("placed")], link.raw);
+            (
+                link.target,
+                link.anchor,
+                link.block_ref,
+                link.title.expect("a title"),
+            )
+        })
+        .collect();
+    let some = |text: &str| Some(text.to_string());
+    assert_eq!(
+        read,
+        [
+            ("note".into(), None, None, "text".into()),
+            ("note".into(), some("Heading"), None, "text".into()),
+            ("note".into(), None, some("block"), "text".into()),
+            ("image.png".into(), None, None, "200".into()),
+        ]
+    );
+
+    let heading = only("[[note#Heading \\| text]]");
+    assert_eq!(heading.anchor.as_deref(), Some("Heading"));
+    assert_eq!(
+        &heading.raw[heading.heading_anchor_range().expect("a fragment")],
+        "Heading"
+    );
+
+    for (raw, target, title) in [
+        ("[[ note \\| text ]]", "note", Some("text")),
+        // The first bar separates; a later one is the title's, as written.
+        ("[[note\\|a\\|b]]", "note", Some("a\\|b")),
+        ("[[note|a\\|b]]", "note", Some("a\\|b")),
+        // One backslash escapes the bar, and only one touching it.
+        ("[[note\\\\|text]]", "note\\", Some("text")),
+        ("[[note\\ |text]]", "note\\", Some("text")),
+        // With no bar there is nothing to escape.
+        ("[[note\\]]", "note\\", None),
+        ("[[\\|text]]", "", Some("text")),
+        ("[[vault://note\\|text]]", "note", Some("text")),
+    ] {
+        let link = only(raw);
+        assert_eq!(link.target, target, "{raw}");
+        assert_eq!(link.title.as_deref(), title, "{raw}");
+    }
+
+    // No table is read here, so the form means the same outside one.
+    assert_eq!(only("prose [[note\\|text]] prose").target, "note");
+}
