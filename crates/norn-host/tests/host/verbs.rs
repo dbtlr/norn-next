@@ -655,6 +655,29 @@ fn set_where_direct_apply_fresh_intake_and_multi_page_expansion() {
     }
 }
 
+/// A document whose list holds the one value a membership names twice is one
+/// matched document, so the change lands on it once.
+#[test]
+fn a_set_where_pushes_once_to_a_document_holding_the_matched_value_twice() {
+    let (_sandbox, vault) = a_vault(
+        "host-verbs-set-where-twice",
+        &[("twice.md", "---\nwords: [x, x]\nlog: []\n---\n")],
+    );
+    let host = vault.host();
+    let _lease = attach::attach_and_wait(&host, vault.name());
+    let landed = applied(host.set(SetParams::new(
+        address(&vault),
+        ApplyMode::Apply,
+        WriteTarget::matching([Predicate::in_any("words", ["x".to_string()])]),
+        vec![FieldChange::push("log", AuthoredValue::string("once"))],
+    )));
+    assert_eq!(landed.2, wrote(&["twice.md"]));
+    assert_eq!(
+        read(&vault, "twice.md"),
+        "---\nwords: [x, x]\nlog: [once]\n---\n"
+    );
+}
+
 #[test]
 fn a_set_where_with_a_typed_bound_matches_what_a_find_answers() {
     let (_sandbox, vault) = a_vault(

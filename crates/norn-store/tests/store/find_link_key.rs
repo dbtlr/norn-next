@@ -50,7 +50,8 @@ fn declared() -> ContentModel {
         .declare_field("label", FieldDeclaration::text())
 }
 
-/// Four documents holding a `project` link, and one holding a `related` list.
+/// Four documents holding a `project` link, and two holding a `related` list,
+/// the second naming one link twice.
 struct Vault {
     _scratch: Scratch,
     _store: Store,
@@ -81,13 +82,11 @@ impl Vault {
             document(path, path, "a body\n")
                 .with_frontmatter(Some(map(vec![("project", string(project))])), &declared)
         };
-        let related = document("notes/e.md", "hash-e", "a body\n").with_frontmatter(
-            Some(map(vec![(
-                "related",
-                FrontmatterValue::Sequence(vec![string("[[alpha|A]]"), string("[[beta]]")]),
-            )])),
-            &declared,
-        );
+        let related = |path: &str, links: [&str; 2]| {
+            let links = FrontmatterValue::Sequence(links.map(string).to_vec());
+            document(path, path, "a body\n")
+                .with_frontmatter(Some(map(vec![("related", links)])), &declared)
+        };
         write_documents(
             &mut store.begin_request(),
             &[
@@ -95,7 +94,8 @@ impl Vault {
                 labelled("notes/b.md", "[[alpha|Alpha]]", "[[alpha]]"),
                 held("notes/c.md", "[[alpha#Plan]]"),
                 held("notes/d.md", "[[Alpha]]"),
-                related,
+                related("notes/e.md", ["[[alpha|A]]", "[[beta]]"]),
+                related("notes/f.md", ["[[gamma]]", "[[gamma|G]]"]),
             ],
         );
         let reader = Arc::new(store.open_reader().reader.expect("a reader"));
@@ -173,7 +173,7 @@ fn inequality_and_membership_on_a_link_key_compare_by_key() {
     let vault = Vault::new("find-link-ne-in");
     assert_eq!(
         vault.paths(Predicate::not_equal_to("project", "[[alpha|x]]")),
-        ["notes/c.md", "notes/d.md", "notes/e.md"]
+        ["notes/c.md", "notes/d.md", "notes/e.md", "notes/f.md"]
     );
     assert_eq!(
         vault.paths(Predicate::in_any(
@@ -182,6 +182,21 @@ fn inequality_and_membership_on_a_link_key_compare_by_key() {
         )),
         ["notes/a.md", "notes/b.md", "notes/d.md"]
     );
+}
+
+/// A membership of one value has one seek to read, so nothing is merged; a
+/// document whose list holds the value twice still stands once.
+#[test]
+fn a_membership_of_one_value_returns_a_document_holding_it_twice_once() {
+    let vault = Vault::new("find-link-one-member");
+    for values in [vec!["[[gamma]]"], vec!["gamma"], vec!["gamma", "beta"]] {
+        let found = vault.paths(Predicate::in_any(
+            "related",
+            values.iter().map(ToString::to_string),
+        ));
+        let kept: Vec<_> = found.iter().filter(|path| *path == "notes/f.md").collect();
+        assert_eq!(kept.len(), 1, "{values:?}: {found:?}");
+    }
 }
 
 /// The equality, inequality and membership parts over `key` naming `value`.
