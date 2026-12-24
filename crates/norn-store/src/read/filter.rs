@@ -35,8 +35,8 @@ pub enum ReadFilter {
     /// A shaped reading counts a row only where its key's presence row, one
     /// primary-key seek, names the container the declared shape holds.
     Equal(FieldMatch),
-    /// A readable document has no value row under the key equal to the
-    /// value under the reading, including a document without the key.
+    /// A document whose fields are known has no value row under the key equal
+    /// to the value under the reading, including a document without the key.
     NotEqual(FieldMatch),
     /// A value row under the key equals one of the values under the reading.
     Member(FieldMatch),
@@ -49,8 +49,8 @@ pub enum ReadFilter {
     /// null scalar, so it drives a page only where the key holds few nulls
     /// ([`NULL_SKIP_CEILING`]).
     Present,
-    /// A readable document holds no value for the key other than null: it
-    /// omits the key or holds null at it.
+    /// A document whose fields are known holds no value for the key other than
+    /// null: it omits the key or holds null at it.
     Absent,
     /// A value row under the key sorts before the bound under the order.
     Before(FieldOrder),
@@ -279,6 +279,12 @@ impl ReadFilter {
         }
     }
 
+    /// Whether this filter keeps only documents whose fields are known: an
+    /// inequality and an absence, which unknown fields cannot establish.
+    pub(crate) fn needs_known_fields(self) -> bool {
+        matches!(self, Self::NotEqual(_) | Self::Absent)
+    }
+
     /// Where this filter stands in [`Self::all`]. Exhaustive, so a shape added
     /// to the enum has to take a slot.
     pub fn slot(self) -> usize {
@@ -342,6 +348,12 @@ pub(crate) enum Filter {
         /// The documents the filter keeps, once a page's pass has read them.
         found: Found,
     },
+}
+
+/// `documents` as the JSON array a statement binds a set of them as.
+pub(crate) fn listed(documents: &[i64]) -> String {
+    let listed: Vec<String> = documents.iter().map(i64::to_string).collect();
+    format!("[{}]", listed.join(","))
 }
 
 /// The documents a pass found a filter keeps ([`ReadFilter::is_found_by_a_pass`]),
@@ -433,8 +445,8 @@ impl Filter {
             "{id} {membership} (SELECT {document} FROM {table}
                      WHERE {condition})"
         );
-        if matches!(self.shape(), ReadFilter::NotEqual(_) | ReadFilter::Absent) {
-            format!("({membership} AND {})", readable(id))
+        if self.shape().needs_known_fields() {
+            format!("({membership} AND {})", fields_known(id, binder))
         } else {
             membership
         }
@@ -453,9 +465,8 @@ impl Filter {
         let Filter::Bound { found, .. } = self else {
             unreachable!("a path part is found by no pass");
         };
-        let listed: Vec<String> = documents.iter().map(i64::to_string).collect();
         found
-            .set(format!("[{}]", listed.join(",")))
+            .set(listed(documents))
             .expect("a filter is passed over once");
     }
 
@@ -667,7 +678,8 @@ impl Filter {
                 } = rows_of(*shape, values, Reached::OneDocument, binder);
                 format!(
                     "(NOT EXISTS (SELECT 1 FROM {table}
-                         WHERE {document} = {id} AND {condition}) AND +{doc_alias}.content_hash IS NOT NULL)"
+                         WHERE {document} = {id} AND {condition}) AND {})",
+                    fields_known_on(doc_alias, binder)
                 )
             }
             Filter::Bound { shape, values, .. } => test_bound(*shape, values, &id, binder),
@@ -910,19 +922,53 @@ fn test_bound(shape: ReadFilter, values: &[Value], id: &str, binder: &mut Binder
         "{existence} (SELECT 1 FROM {table}
                      WHERE {document} = {id} AND {condition})"
     );
-    if matches!(shape, ReadFilter::NotEqual(_) | ReadFilter::Absent) {
-        format!("({test} AND {})", readable(id))
+    if shape.needs_known_fields() {
+        format!("({test} AND {})", fields_known(id, binder))
     } else {
         test
     }
 }
 
-/// Unknown fields cannot establish absence or inequality. The row's hash
-/// answers that distinction through one primary-key seek.
-fn readable(id: &str) -> String {
+/// That the fields of the document `id` names are known: its file was read, and
+/// so was its frontmatter block where it has one. Unknown fields cannot
+/// establish absence or inequality, so a test of either asks this, in one
+/// primary-key seek, or of the documents `binder` holds where the request has
+/// learned whose are unknown ([`Binder::knowing`]).
+///
+/// A document with no block and one whose block did not read both hold no
+/// projection, and a diagnostic sets the second apart. The projection's hash
+/// stands exactly where the projection does, and is tested in its place because
+/// it is no payload. It is tested first: the count of a block that read can
+/// stand past the body's overflow pages.
+pub(crate) fn fields_known(id: &str, binder: &mut Binder) -> String {
+    match binder.unknown_fields.clone() {
+        None => {}
+        // Most vaults hold no such document, and testing against none would
+        // still cost every document a probe.
+        Some(unknown) if unknown == listed(&[]) => return "1".to_string(),
+        Some(unknown) => {
+            let unknown = binder.bind(Value::Text(unknown));
+            return format!("{id} NOT IN (SELECT value FROM json_each({unknown}))");
+        }
+    }
     format!(
-        "EXISTS (SELECT 1 FROM documents AS readable WHERE readable.id = {id} AND readable.content_hash IS NOT NULL)"
+        "EXISTS (SELECT 1 FROM documents AS readable
+                         WHERE readable.id = {id} AND readable.content_hash IS NOT NULL
+                           AND (readable.frontmatter_projection_hash IS NOT NULL
+                                OR readable.frontmatter_diagnostic_count = 0))"
     )
+}
+
+/// [`fields_known`] of the document whose row `alias` is in scope. A projection
+/// answers alone, off `documents_change_feed` where a statement walks every
+/// document, so only a document with none has its row sought. The documents the
+/// binder holds answer for every one, a projection or none.
+pub(crate) fn fields_known_on(alias: &str, binder: &mut Binder) -> String {
+    let known = fields_known(&format!("{alias}.id"), binder);
+    if binder.unknown_fields.is_some() {
+        return known;
+    }
+    format!("({alias}.frontmatter_projection_hash IS NOT NULL OR {known})")
 }
 
 /// What a filter's rows are read for: the set of every document they stand
@@ -1537,9 +1583,22 @@ fn glob_test(pattern: &str, path: &str, order: &str) -> String {
 #[derive(Default)]
 pub(crate) struct Binder {
     values: Vec<Value>,
+    /// The documents whose fields are unknown, as a JSON array of their ids,
+    /// where the request has learned them.
+    unknown_fields: Option<String>,
 }
 
 impl Binder {
+    /// A binder for one statement of a request that has learned which documents
+    /// have unknown fields, or has not. Learned in the statement's own
+    /// snapshot, they answer [`fields_known`] with no seek.
+    pub(crate) fn knowing(unknown_fields: Option<&str>) -> Self {
+        Binder {
+            values: Vec::new(),
+            unknown_fields: unknown_fields.map(str::to_string),
+        }
+    }
+
     /// The number the next placeholder takes.
     pub(crate) fn next_number(&self) -> usize {
         self.values.len() + 1

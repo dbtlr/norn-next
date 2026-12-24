@@ -189,9 +189,12 @@ declares it, a schema rule names it or a note carries it. For example,
 before any note has one. `--missing` also matches a note holding the field as
 null, such as a blank `status:` line, and `--has` excludes it, as a required
 field rule does. Empty text, an empty list or map, `false`, `0` and the text
-`"null"` are values. An unknown field returns an unsatisfied answer
-(exit 3). A missing value exits 2 before any request. Attach values
-that start with a hyphen, as in `--status=-draft`.
+`"null"` are values. When a note's frontmatter block cannot be read, because
+Norn cannot parse its YAML (an integer past 64 bits included), it never closes
+or it is too large, Norn cannot tell what its fields hold: neither `--missing`
+nor `--not-eq` finds the note, and `validate` reports it. An unknown field
+returns an unsatisfied answer (exit 3). A missing value exits 2 before any
+request. Attach values that start with a hyphen, as in `--status=-draft`.
 
 Command and global options take precedence. Use `--eq tag:work` for a field
 named `tag`, `--eq on:VALUE` for a field named `on`, `--eq contains:x` for a
@@ -544,15 +547,17 @@ documents with no value to group by:
 
 - `(missing)` counts the documents without the field or with it null, the same
   ones `--missing FIELD` finds. Under `--by tag` it counts documents with no tag.
+  Neither counts a document whose frontmatter block cannot be read.
 - `(no usable value)` counts the documents holding only something else, such as
   an empty list, a map, a list of nulls or a value that cannot be read as the
   number, boolean or date the schema declares. They are the ones `--has FIELD`
   finds that stand in no value's group.
 
 Empty text is an ordinary value, shown as `""`, and so is the text `"null"` or
-`"(missing)"`. An unreadable document is in no group. A document with several
-values can appear in several groups, so adding the counts can overstate the
-number of documents.
+`"(missing)"`. An unreadable document is in no group, and one whose frontmatter
+block cannot be read is in no field's group. A document with several values can
+appear in several groups, so adding the counts can overstate the number of
+documents.
 
 Use `--limit` to bound a page and `--cursor` to continue it. A cursor belongs
 to the `--by` keys that produced it, in the same order. With other keys the

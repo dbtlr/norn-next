@@ -13,7 +13,7 @@ use norn_db::rusqlite::types::{Value, ValueRef};
 use norn_db::rusqlite::{self, Row};
 use norn_wire::GroupEntry;
 
-use crate::read::{Binder, Driver, FieldOrder, Filter, shows_held};
+use crate::read::{Binder, Driver, FieldOrder, Filter, fields_known, fields_known_on, shows_held};
 
 /// Every statement shape the count builder runs, named.
 ///
@@ -35,10 +35,10 @@ pub enum CountStatement {
     /// through its narrowest index, and with one it reaches the documents the
     /// filter's seek hands it by row id.
     Total,
-    /// The tallies whose leading member is no value: the readable documents
-    /// carrying nothing to group by under the leading key, split into the ones
-    /// missing it and the ones with no usable value, and grouped by the rest
-    /// of the tuple. One walk of the documents answers both — the matched ones
+    /// The tallies whose leading member is no value: the documents whose fields
+    /// are known and carry nothing to group by under the leading key, split into
+    /// the ones missing it and the ones with no usable value, and grouped by the
+    /// rest of the tuple. One walk of the documents answers both — the matched ones
     /// whenever a part keeps what it seeks, every one otherwise. It probes
     /// each for a value under the leading key, so no read of the leading key's
     /// rows passes a document that does not hold it, and probes one without a
@@ -70,10 +70,15 @@ pub enum CountStatement {
     /// The labels of the groups a summary shows, by their sort keys, where a
     /// member's label is not its sort key.
     RankedLabels(GroupMember),
+    /// The documents whose fields are unknown, walked for once before a summary
+    /// whose statements would each ask it of every document: where a part needs
+    /// known fields and none keeps what it seeks. It reads the row of each
+    /// document that holds no projection.
+    UnknownFields,
 }
 
 /// How many statement shapes [`CountStatement::all`] holds.
-pub const COUNT_STATEMENTS: usize = 7;
+pub const COUNT_STATEMENTS: usize = 8;
 
 impl CountStatement {
     /// Every statement shape, in slot order.
@@ -89,6 +94,7 @@ impl CountStatement {
             Self::Standings,
             Self::RankedGroups(GroupMember::Field(FieldOrder::Raw)),
             Self::RankedLabels(GroupMember::Field(FieldOrder::Typed)),
+            Self::UnknownFields,
         ]
     }
 
@@ -103,6 +109,7 @@ impl CountStatement {
             Self::Standings => 4,
             Self::RankedGroups(_) => 5,
             Self::RankedLabels(_) => 6,
+            Self::UnknownFields => 7,
         };
         assert!(
             slot < COUNT_STATEMENTS,
@@ -319,7 +326,8 @@ impl Member<'_> {
     /// Where the document `d` stands under this member, as one integer: its
     /// special group's place, or [`VALUED_PLACE`], one more where `dated` asks
     /// whether the document also holds something other than null that its order
-    /// does not read. NULL for unknown content, which stands nowhere.
+    /// does not read. NULL for a document holding no value whose fields are
+    /// unknown, which stands nowhere.
     fn standing(self, dated: bool, binder: &mut Binder) -> String {
         let table = self.shape.table();
         let values = self.values_of("m", "d.id", binder);
@@ -342,9 +350,9 @@ impl Member<'_> {
             GroupMember::Tag => MISSING_PLACE.to_string(),
         };
         format!(
-            "CASE WHEN d.content_hash IS NULL THEN NULL
-                      WHEN EXISTS (SELECT 1 FROM {table} AS m WHERE {values}) THEN {VALUED_PLACE}{beside}
-                      ELSE {special} END"
+            "CASE WHEN EXISTS (SELECT 1 FROM {table} AS m WHERE {values}) THEN {VALUED_PLACE}{beside}
+                      WHEN {known} THEN {special} END",
+            known = fields_known_on("d", binder)
         )
     }
 
@@ -483,6 +491,9 @@ pub(crate) struct Tallies<'a> {
     /// reader drops the passed ones.
     pub(crate) after: Option<&'a [GroupEntry]>,
     pub(crate) filters: &'a [Filter],
+    /// The documents whose fields are unknown, as a JSON array of their ids,
+    /// where a summary has learned them ([`CountStatement::UnknownFields`]).
+    pub(crate) unknown_fields: Option<&'a str>,
     pub(crate) driver: Driver,
     /// Whether a valued section no part drives walks the documents rather than
     /// its leading index, so it tests each part once a document and not once a
@@ -532,7 +543,7 @@ pub(crate) struct Tallies<'a> {
 /// one value at an offset on the same seek, narrowed by no part and grouped
 /// by nothing.
 pub(crate) fn compose_tallies(tallies: &Tallies<'_>) -> (String, Vec<Value>) {
-    let mut binder = Binder::default();
+    let mut binder = Binder::knowing(tallies.unknown_fields);
     let driving = match tallies.driver {
         Driver::Matched(at) => Some(at),
         Driver::Walked => None,
@@ -572,14 +583,13 @@ pub(crate) fn compose_tallies(tallies: &Tallies<'_>) -> (String, Vec<Value>) {
             Some("d.path"),
         ),
         (CountStatement::UnvaluedLead(_), Some(lead)) => {
-            // Unknown content is not absence. Keep readability a test of the
-            // documents the existing drive reaches, rather than a new range.
-            conditions.push("+d.content_hash IS NOT NULL".to_string());
             let probe = lead.values_of("m", "d.id", &mut binder);
             conditions.push(format!(
                 "NOT EXISTS (SELECT 1 FROM {table} AS m WHERE {probe})",
                 table = lead.shape.table()
             ));
+            // Unknown fields are not missing ones.
+            conditions.push(fields_known_on("d", &mut binder));
             (
                 "FROM documents AS d".to_string(),
                 "d.id".to_string(),
@@ -646,9 +656,10 @@ pub(crate) fn compose_tallies(tallies: &Tallies<'_>) -> (String, Vec<Value>) {
         (
             CountStatement::Standings
             | CountStatement::RankedGroups(_)
-            | CountStatement::RankedLabels(_),
+            | CountStatement::RankedLabels(_)
+            | CountStatement::UnknownFields,
             _,
-        ) => unreachable!("a summary's own statements are composed apart"),
+        ) => unreachable!("a statement reading no tally is composed apart"),
     };
     if let Some(lead) = lead
         && matches!(
@@ -673,6 +684,21 @@ pub(crate) fn compose_tallies(tallies: &Tallies<'_>) -> (String, Vec<Value>) {
                 binder.into_values(),
             );
         }
+    }
+    // A tag a body writes is known where the fields beside it are not, and only
+    // then does a valued lead hold a document with none. It holds no row under
+    // any field, so the first one grouped by answers for them all.
+    if matches!(tallies.statement, CountStatement::ValuedLead(_))
+        && lead.is_some_and(|lead| lead.shape == GroupMember::Tag)
+        && let Some(field) = grouped
+            .iter()
+            .find(|grouped| grouped.member.shape != GroupMember::Tag)
+    {
+        conditions.push(format!(
+            "({}.document IS NOT NULL OR {})",
+            field.alias,
+            fields_known(&id, &mut binder)
+        ));
     }
     // One key's two special groups are two counts over the walk itself.
     let counted_apart = match lead {
@@ -781,9 +807,10 @@ pub(crate) const STANDING_COLUMNS: usize = 3;
 pub(crate) fn compose_standings(
     members: &[(Member<'_>, bool)],
     filters: &[Filter],
+    unknown_fields: Option<&str>,
     driver: Driver,
 ) -> (String, Vec<Value>) {
-    let mut binder = Binder::default();
+    let mut binder = Binder::knowing(unknown_fields);
     let driving = match driver {
         Driver::Matched(at) => Some(at),
         Driver::Walked => None,
@@ -868,6 +895,17 @@ pub(crate) fn compose_ranked(
             table = member.shape.table(),
             narrowed = where_clause(&conditions)
         ),
+        binder.into_values(),
+    )
+}
+
+/// The documents whose fields are unknown: every one [`fields_known_on`] is
+/// false of, off `documents_change_feed`.
+pub(crate) fn compose_unknown_fields() -> (String, Vec<Value>) {
+    let mut binder = Binder::default();
+    let known = fields_known_on("d", &mut binder);
+    (
+        format!("SELECT d.id FROM documents AS d WHERE NOT {known}"),
         binder.into_values(),
     )
 }

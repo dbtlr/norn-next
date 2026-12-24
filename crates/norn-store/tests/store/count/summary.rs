@@ -596,8 +596,9 @@ fn a_summary_walks_the_documents_once_and_reads_each_keys_groups_off_its_index()
 
     let judge = |plans: &[CountPlan]| {
         let standings = plan_of(plans, CountStatement::Standings);
-        // The documents are scanned once, inside a co-routine, and every key's
-        // probe of one seeks its rows by the document.
+        // The documents are scanned once, inside a co-routine and off an
+        // index, and every key's probe of one seeks its rows by the document,
+        // or its own row where it holds no projection.
         let (scans, probes): (Vec<&str>, Vec<&str>) = standings
             .rows()
             .iter()
@@ -606,9 +607,12 @@ fn a_summary_walks_the_documents_once_and_reads_each_keys_groups_off_its_index()
             .partition(|detail| detail.starts_with("SCAN "));
         let documents = scans.iter().filter(|scan| scan.starts_with("SCAN d "));
         assert_eq!((documents.count(), scans.len()), (1, 2), "{scans:?}");
+        let covered = scans.iter().any(|scan| scan.contains("COVERING INDEX"));
+        assert!(covered, "{scans:?}");
+        let own_row = "SEARCH readable USING INTEGER PRIMARY KEY (rowid=?)";
         assert!(probes.len() >= keys().len(), "{probes:?}");
         for probe in probes {
-            assert!(probe.contains("(document=?"), "{probe}");
+            assert!(probe.contains("(document=?") || probe == own_row, "{probe}");
         }
         for bar in LEAD_BARS {
             let ranked = plan_of(plans, CountStatement::RankedGroups(bar.member));
@@ -698,6 +702,76 @@ fn excluding_parts_are_tested_once_a_document_whatever_its_list_holds() {
         CountStatement::ValuedLead(GroupMember::Field(FieldOrder::Raw)),
     );
     rows_of(&read, "g1").assert_searches_through("document_fields", Access::PrimaryKey);
+}
+
+/// **Which notes have unknown fields is learned once a request, not once a
+/// key.** A note with no block holds no projection, as one whose block did not
+/// read holds none, and only its own row tells the two apart. Beside a part
+/// that only excludes, every statement of the request walks every note: one
+/// walk seeks each such row, and the others seek none, whatever keys are asked.
+///
+/// A note with an empty block stands in the same groups and holds a projection,
+/// so what the first costs beyond the second is what telling costs: the same
+/// under three keys as under one, and the same for each note at either size.
+#[test]
+fn notes_without_frontmatter_have_their_rows_sought_once_a_request() {
+    let sizes = [100_u64, 400];
+    let build = |label: &str, frontmatter: Option<FrontmatterValue>| {
+        sizes.map(|size| {
+            let documents = (0..size)
+                .map(|at| {
+                    let (path, hash) = (format!("plain/{at:04}.md"), format!("hash-{at}"));
+                    let facts = document(&path, &hash, "b\n")
+                        .with_frontmatter(frontmatter.clone(), &declared());
+                    tagged(facts, &["plain"])
+                })
+                .collect();
+            Counting::with_documents(&format!("{label}-{size}"), documents)
+        })
+    };
+    let bare = build("summary-no-block", None);
+    let empty = build("summary-empty-block", Some(map(Vec::new())));
+    let one = || vec![field("status")];
+    let three = || vec![field("status"), field("n"), GroupKey::tag()];
+    let telling = |by: Vec<GroupKey>, parts: &[Predicate]| {
+        let asked = counting(by).with_predicates(parts.to_vec()).summarized();
+        let [small, large] = [0, 1].map(|at| {
+            let (bare, empty) = (bare[at].count(&asked), empty[at].count(&asked));
+            assert_eq!(bare.summary, empty.summary, "{asked:?}");
+            bare.work.vm_steps - empty.work.vm_steps
+        });
+        assert_eq!(large * sizes[0], small * sizes[1], "{asked:?}");
+        small
+    };
+    let sought = telling(one(), &[]);
+    assert!(sought > 0, "a note with no block has its row sought");
+    for part in [
+        Predicate::missing("status"),
+        Predicate::not_equal_to("status", "open"),
+    ] {
+        let part = [part];
+        for by in [one(), three()] {
+            let plans = bare[0].plans(&counting(by).with_predicates(part.clone()).summarized());
+            let seeks: usize = plans
+                .iter()
+                .map(|emitted| {
+                    let plan = plan(emitted);
+                    let rows = plan.rows().iter();
+                    rows.filter(|row| row.detail.starts_with("SEARCH readable "))
+                        .count()
+                })
+                .sum();
+            assert_eq!(seeks, 1, "{part:?}: seeks of a note's own row");
+            let learning = plan_of(&plans, CountStatement::UnknownFields);
+            let scans = learning.unbounded_steps();
+            assert!(
+                scans.len() == 1 && scans[0].index() == Some("documents_change_feed"),
+                "one walk, off the index holding each projection's hash: {scans:?}"
+            );
+            rows_of(&learning, "readable").assert_searches_through("documents", Access::RowId);
+        }
+        assert_eq!(telling(three(), &part), telling(one(), &part), "{part:?}");
+    }
 }
 
 /// **More keys than one walk reads are walked for in turn, and each still

@@ -56,5 +56,6 @@ mod search;
 mod stems;
 mod tag_tree;
 mod target_type;
+mod unread_frontmatter;
 mod validate;
 mod verification;

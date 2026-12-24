@@ -2322,6 +2322,9 @@ fn statement_barred_by(statement: CountStatement) -> &'static str {
         | CountStatement::RankedLabels(_) => {
             "a_summary_walks_the_documents_once_and_reads_each_keys_groups_off_its_index"
         }
+        CountStatement::UnknownFields => {
+            "notes_without_frontmatter_have_their_rows_sought_once_a_request"
+        }
     }
 }
 
@@ -2331,7 +2334,7 @@ fn statement_barred_by(statement: CountStatement) -> &'static str {
 /// member a leading key is read from.
 #[test]
 fn the_count_bars_cover_every_statement_once_and_ungrouped_plans_use_indexes() {
-    let per_bar: [Vec<CountStatement>; 5] = [
+    let per_bar: [Vec<CountStatement>; 6] = [
         vec![CountStatement::Total],
         LEAD_BARS
             .iter()
@@ -2351,6 +2354,7 @@ fn the_count_bars_cover_every_statement_once_and_ungrouped_plans_use_indexes() {
             CountStatement::RankedLabels(GroupMember::Field(FieldOrder::Typed)),
         ]
         .to_vec(),
+        vec![CountStatement::UnknownFields],
     ];
     let mut slots: Vec<usize> = Vec::new();
     for statements in &per_bar {
@@ -2382,6 +2386,7 @@ fn the_count_bars_cover_every_statement_once_and_ungrouped_plans_use_indexes() {
             "an_ungrouped_count_counts_the_documents_or_reaches_them_by_its_filters_seek",
             "a_walked_valued_section_seeks_its_position_and_tests_each_document",
             "a_summary_walks_the_documents_once_and_reads_each_keys_groups_off_its_index",
+            "notes_without_frontmatter_have_their_rows_sought_once_a_request",
         ]
         .into_iter()
         .collect()
