@@ -9,18 +9,19 @@
 //! (`remove`, `rename_to: <field>`) and the rule proposing it. No candidate is
 //! [`SkipReason::NoDeclaredFix`], with the field's value.
 //!
-//! **A removal is a `remove_frontmatter`; a rename is a `set_frontmatter` of
-//! the new field to the old field's whole value, then a `remove_frontmatter`
-//! of the old field requiring that set**, both cited for the finding. A rename
-//! onto a field the composed document already holds is
-//! [`SkipReason::RenameOntoOccupiedField`]; the pair is judged as one change,
-//! so a rename that brings the new field under a closed set it breaches, or
+//! **A removal is a `remove_frontmatter`; a rename is a `rename_frontmatter`**,
+//! which changes the field's name and leaves its value's text, its comments
+//! and its place as they are. A rename onto a field the composed document
+//! already holds is [`SkipReason::RenameOntoOccupiedField`]. A rename that
+//! brings the new field under a closed set it breaches, or
 //! under a rule requiring fields, skips through the judge as any fix does.
 
 use std::collections::BTreeSet;
 
 use norn_config::schema::ForbiddenFix;
-use norn_wire::{Confidence, FindingRow, SkipReason, SkippedFinding, ValueHead};
+use norn_wire::{
+    Confidence, FindingRow, OperationKind, SkipReason, SkippedFinding, ValueHead, WriteTarget,
+};
 
 use super::{Document, Fix, Fixing, State, cited, field_of, skip, spelled_candidates};
 use crate::applier::Held;
@@ -89,12 +90,9 @@ pub(super) fn fix(
                 .with_note(format!("the document's `{field}` cannot be read")),
         )
     };
-    let edits = match remedy {
-        Remedy::Remove => vec![document.remove(&state.at, field)],
+    let edit = match remedy {
+        Remedy::Remove => document.remove(&state.at, field),
         Remedy::RenameTo(to) => {
-            let Some(Some(value)) = field_of(&state.bytes, field) else {
-                return Err(cannot_read());
-            };
             let Some(held) = field_of(&state.bytes, to) else {
                 return Err(cannot_read());
             };
@@ -104,15 +102,12 @@ pub(super) fn fix(
                         .with_note(format!("the document already holds `{to}`")),
                 ));
             }
-            vec![
-                document.set(&state.at, to, value),
-                document.remove(&state.at, field),
-            ]
+            OperationKind::rename_frontmatter(WriteTarget::path(state.at.clone()), field, to)
         }
     };
     let composed = document.admit(
         state,
-        &edits,
+        std::slice::from_ref(&edit),
         Fixing {
             row,
             finding,
@@ -122,7 +117,7 @@ pub(super) fn fix(
     Ok(Fix {
         removed_field: matches!(remedy, Remedy::Remove)
             .then(|| (row.path.clone(), field.to_string())),
-        operations: edits,
+        operations: vec![edit],
         cited: vec![cited(row, Confidence::Declared, Vec::new())],
         state: composed,
     })

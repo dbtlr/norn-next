@@ -30,8 +30,8 @@
 //! addresses recorded and the hash carried as an author condition. Without a
 //! tombstone, its single best other stem at Jaccard cutoff 0.5 proposes a suggested rewrite
 //! through the same composition, guarded by both addresses and no target hash. All are
-//! filled and judged by [`declared`], one operation per fix (a rename is
-//! two), numbered `repair-1`, `repair-2` and on in plan order, each cited at
+//! filled and judged by [`declared`], one operation per fix, a rename
+//! included, numbered `repair-1`, `repair-2` and on in plan order, each cited at
 //! the [`Confidence`] of its fix with the findings it fixes. A fix below the
 //! request's threshold is skipped as [`SkipReason::BelowThreshold`], carrying
 //! the operation lowering the threshold writes for it. A fix that cannot be

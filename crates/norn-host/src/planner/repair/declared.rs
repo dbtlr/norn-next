@@ -1385,21 +1385,35 @@ impl Document<'_> {
         edits: &[OperationKind],
         fixing: Fixing<'_>,
     ) -> Result<State, Box<SkippedFinding>> {
-        let mut composed = Arc::clone(&from.bytes);
+        self.admit_over(from, &from.bytes, edits, fixing)
+    }
+
+    /// [`Self::admit`], composing `edits` over `bytes`, an earlier state of
+    /// the document, where they write again everything `from` holds past it.
+    fn admit_over(
+        &self,
+        from: &State,
+        bytes: &Arc<[u8]>,
+        edits: &[OperationKind],
+        fixing: Fixing<'_>,
+    ) -> Result<State, Box<SkippedFinding>> {
+        let mut composed = Arc::clone(bytes);
         for edit in edits {
             let changed = match edit {
-                OperationKind::RewriteTag { .. } => {
-                    crate::planner::edit::rewritten_names(&[edit], &composed)
+                OperationKind::RewriteTag { .. } => crate::planner::edit::rewritten_names(
+                    &[edit],
+                    &composed,
+                    crate::planner::edit::ListWrites::Items,
+                )
+                .map_err(|reason| reason.detail(edit))
+                .and_then(|(bytes, outcomes)| {
+                    outcomes
+                        .into_iter()
+                        .next()
+                        .expect("one name edit")
+                        .map(|()| bytes)
                         .map_err(|reason| reason.detail(edit))
-                        .and_then(|(bytes, outcomes)| {
-                            outcomes
-                                .into_iter()
-                                .next()
-                                .expect("one name edit")
-                                .map(|()| bytes)
-                                .map_err(|reason| reason.detail(edit))
-                        })
-                }
+                }),
                 _ => edited(edit, &composed),
             };
             composed = changed.map_err(|detail| {
@@ -3232,11 +3246,10 @@ mod tests {
         assert!(planned.skipped.is_empty());
     }
 
-    /// **A forbidden field a rule renames is set under the new name with its
-    /// whole value and removed under the old, the removal requiring the
-    /// set, both cited for the finding.**
+    /// **A forbidden field a rule renames is one rename, cited for the
+    /// finding.**
     #[test]
-    fn a_forbidden_field_a_rule_renames_is_set_under_the_new_name_and_removed() {
+    fn a_forbidden_field_a_rule_renames_is_renamed() {
         let vault = Vault::of(
             BANNED,
             &[("a.md", "---\ntype: task\ndue_date: [soon, later]\n---\n")],
@@ -3254,12 +3267,15 @@ mod tests {
         assert_eq!(
             planned.operations,
             vec![
-                set_to(1, "a.md", "due", list(&["soon", "later"])),
-                removal(2, "a.md", "due_date")
-                    .with_requires(vec![OperationId::new("repair-1").expect("an id")]),
+                Operation::new(OperationKind::rename_frontmatter(
+                    WriteTarget::path(DocumentPath::new("a.md").expect("a document path")),
+                    "due_date",
+                    "due"
+                ))
+                .with_id(OperationId::new("repair-1").expect("an id")),
             ]
         );
-        assert_eq!(planned.citations.len(), 2);
+        assert_eq!(planned.citations.len(), 1);
         for citation in &planned.citations {
             assert_eq!(citation.findings.len(), 1);
             assert_eq!(citation.findings[0].finding, 1);

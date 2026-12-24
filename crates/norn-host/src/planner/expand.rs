@@ -404,6 +404,7 @@ fn at_target(operation: &Operation, target: WriteTarget) -> Operation {
     match &mut expanded.kind {
         OperationKind::SetFrontmatter { target: at, .. }
         | OperationKind::RemoveFrontmatter { target: at, .. }
+        | OperationKind::RenameFrontmatter { target: at, .. }
         | OperationKind::PushFrontmatter { target: at, .. }
         | OperationKind::PopFrontmatter { target: at, .. } => *at = target,
         _ => unreachable!("only a frontmatter kind carries a `where` target"),

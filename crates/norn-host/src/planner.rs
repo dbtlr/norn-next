@@ -78,8 +78,11 @@
 //! pure function of the before-bytes of the files the plan touches and the
 //! operations, taken in the order a resolved plan carries them, which is the
 //! one [`order::dependencies`] settled. The planner hashes that result into
-//! each transition; the applier recomposes with [`compose::compose`] and
-//! refuses unless the result hashes to the after-state the plan carries.
+//! each transition; the applier recomposes with
+//! [`compose::compose_writing`] and refuses unless the result hashes to the
+//! after-state the plan carries. Where writing lists item by item does not give
+//! the plan's transitions, it composes a plan that writes a list once more with
+//! whole lists.
 //!
 //! **A control file is planned, never as a document.** A
 //! `write_control_file` names the vault schema or the vault config by role,
@@ -172,7 +175,7 @@
 //! provenance to the plan they resolve to (`crate::apply`).
 //!
 //! **Who plans here.** The applier ([`crate::applier`]) recomposes every
-//! target through [`compose::compose`] and re-resolves a refused plan's
+//! target through [`compose::compose_writing`] and re-resolves a refused plan's
 //! operations through [`resolve::resolve`] for refuse-and-refresh — a
 //! resolved plan's operations carry only path targets, so nothing is matched
 //! again; the apply job plans an authored plan through

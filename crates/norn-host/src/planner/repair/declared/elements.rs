@@ -8,7 +8,11 @@
 //! earlier ones left. A scalar field is the one element it is. An element
 //! whose fix is skipped stands where it is, and never blocks its neighbours'.
 //! The one operation cites every finding it fixes, each at the level of its
-//! own fix.
+//! own fix. The set changes the bytes of the replaced elements alone
+//! ([`norn_text::Document::set_field`]), but rewrites a list with no comments
+//! whole where its items cannot be edited one by one or the edit would pass
+//! the size limit. One that could not keep a comment is refused, which skips
+//! the element.
 //!
 //! What each element is replaced by is a kind's own ([`closed_set`]
 //! and [`derived`]): they answer a [`Proposed`], and this
@@ -32,7 +36,6 @@ use norn_wire::{
 use super::{Document, Fix, Fixing, State, cited, closed_set, derived, field_of, skip};
 use crate::applier::Held;
 use crate::derivation::stored_spelling;
-use crate::planner::edit::edited;
 
 /// What the elements of one field come to: the one fix that replaces the
 /// elements whose replacement is admitted, and the skip of each element whose
@@ -113,6 +116,10 @@ pub(super) fn fix_field(
         }
         return Mapped { fix: None, skipped };
     };
+    // Each element's set writes every element fixed so far over `state`, as
+    // the plan's one set does, so the last admitted state is what that set
+    // writes. A set that would lose a comment refuses, which skips the element
+    // that brought it in and leaves the ones before it standing.
     let mut current = state.clone();
     let mut cites = Vec::new();
     for &Element { at, row, finding } in elements {
@@ -156,8 +163,9 @@ pub(super) fn fix_field(
             document.repairing.work.set(work);
         }
         let admitted = document
-            .admit(
+            .admit_over(
                 &current,
+                &state.bytes,
                 std::slice::from_ref(&set),
                 Fixing {
                     row,
@@ -196,15 +204,6 @@ pub(super) fn fix_field(
         return Mapped { fix: None, skipped };
     }
     let set = document.set(&state.at, field, working);
-    // The elements were composed one by one, and the plan carries one set
-    // of the field: the two write the same bytes, since a flat list set over
-    // a flat list is rewritten where it stands in its author's spelling and
-    // any other set replaces the field's whole entry, so the state the
-    // elements composed to is the one set's.
-    debug_assert!(
-        cites.len() == 1 || edited(&set, &state.bytes).ok().as_deref() == Some(&*current.bytes),
-        "one set of `{field}` writes what its elements composed to"
-    );
     Mapped {
         fix: Some(Fix {
             removed_field: None,

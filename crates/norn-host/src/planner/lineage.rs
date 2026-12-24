@@ -231,6 +231,7 @@ impl Lineage {
                 OperationKind::StrReplace { .. }
                 | OperationKind::SetFrontmatter { .. }
                 | OperationKind::RemoveFrontmatter { .. }
+                | OperationKind::RenameFrontmatter { .. }
                 | OperationKind::PushFrontmatter { .. }
                 | OperationKind::PopFrontmatter { .. }
                 | OperationKind::ReplaceBody { .. }

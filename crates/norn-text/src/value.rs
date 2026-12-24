@@ -281,6 +281,14 @@ impl Mapping {
             .map(|(_, (key, _))| key.as_str())
     }
 
+    /// Give the entry at `from` the key `to`, in its place. The caller holds
+    /// that no entry is at `to`.
+    pub(crate) fn rename(&mut self, from: &str, to: &str) {
+        if let Some((name, _)) = self.entries.iter_mut().find(|(name, _)| name == from) {
+            *name = to.to_string();
+        }
+    }
+
     pub fn remove(&mut self, key: &str) -> Option<Value> {
         let index = self.entries.iter().position(|(name, _)| name == key)?;
         Some(self.entries.remove(index).1)

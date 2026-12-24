@@ -216,14 +216,15 @@ fn view(value: &Value) -> View<'_> {
     }
 }
 
-/// The bytes that replace a field's `value_range` with `scalar`, keeping the
-/// author's quoting where the new value permits it and upgrading where it
-/// does not.
+/// The bytes that replace a scalar's own bytes, in `context`, with `scalar`,
+/// keeping the author's quoting where the new value permits it and upgrading
+/// where it does not.
 pub(crate) fn render_scalar_in_span(
     scalar: Scalar<'_>,
     original: ScalarStyle,
+    context: ScalarContext,
 ) -> Result<String, RenderError> {
-    render_scalar(scalar, original.rank(), ScalarContext::Block)
+    render_scalar(scalar, original.rank(), context)
 }
 
 /// A sequence written inline: `[one, two]`. Each item is verified as a flow
@@ -232,14 +233,18 @@ pub(crate) fn render_scalar_in_span(
 /// Only a flat sequence is written inline: a sequence holding a collection is
 /// written in block style ([`render_entry`]) whatever style it replaces.
 pub(crate) fn render_flow_sequence(items: &[Scalar<'_>]) -> Result<String, RenderError> {
-    let mut out = String::from("[");
+    Ok(format!("[{}]", render_flow_items(items)?))
+}
+
+/// The items of a sequence written inline, `one, two`, without its brackets.
+pub(crate) fn render_flow_items(items: &[Scalar<'_>]) -> Result<String, RenderError> {
+    let mut out = String::new();
     for (index, item) in items.iter().enumerate() {
         if index > 0 {
             out.push_str(", ");
         }
         out.push_str(&render_scalar(*item, RANK_PLAIN, ScalarContext::Flow)?);
     }
-    out.push(']');
     Ok(out)
 }
 
@@ -425,6 +430,19 @@ fn prove(reads_back: bool, rendered: &str, context: ScalarContext) -> Result<(),
 /// because they would stop being strings.
 pub(crate) fn render_key(field: &str) -> Result<String, RenderError> {
     render_scalar(Scalar::String(field), RANK_PLAIN, ScalarContext::Key)
+}
+
+/// `field` as a key replacing the one in `written`, the bytes before the
+/// colon, whose quoting is a floor. Before white space a name ending in `:`
+/// needs a quote, or it would end at its own colon.
+pub(crate) fn render_key_over(field: &str, written: &str) -> Result<String, RenderError> {
+    let floor = match written.as_bytes().first() {
+        Some(b'\'') => RANK_SINGLE,
+        Some(b'"') => RANK_DOUBLE,
+        _ if field.ends_with(':') && written.ends_with([' ', '\t']) => RANK_SINGLE,
+        _ => RANK_PLAIN,
+    };
+    render_scalar(Scalar::String(field), floor, ScalarContext::Key)
 }
 
 /// Whether the YAML 1.2 core schema resolves the plain scalar `text` to an

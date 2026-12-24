@@ -39,19 +39,22 @@
 //! replaces the value's bytes, so a comment sharing that line survives. A push
 //! or a pop on a block list whose items each re-read alone splices or deletes
 //! only the lines of the items it adds or removes, so a comment on any other
-//! line survives. Every other set, push or pop replaces the field's whole
-//! entry, and a comment written *inside* that entry, **including one trailing
-//! it on the same line**, sits in the bytes the replacement writes over; so
-//! the edit refuses rather than drop it. One rewrite is the exception: a flat
-//! list set over a flat list rewrites the list where it stands, and a comment
-//! inside its entry is replaced with it. Every `#` in the entry is judged,
-//! whatever precedes it: it is a comment exactly when truncating its text, up
-//! to the next line break the reader recognises, leaves the block reading as
-//! the same value. So no comment the reader sees escapes the check, and a `#`
+//! line survives. A list set over a list edits the items it changes the same
+//! way, in a block or a flow list, and a comment beside an item it replaces by
+//! a scalar survives too. A rename replaces the key's bytes alone. Every other
+//! set replaces the field's whole entry, and a comment written *inside* that
+//! entry, **including one trailing it on the same line**, sits in the bytes the
+//! replacement writes over; so the edit refuses rather than drop it. One
+//! caller can ask otherwise: a document writing its lists whole
+//! ([`Document::writing_lists_whole`]) gives the bytes an earlier plan
+//! recorded, comments replaced with the list. Every `#` in the bytes given up
+//! is judged, whatever precedes it: it is a comment exactly when truncating
+//! its text, up to the next line break the reader recognises, leaves the block
+//! reading as the same value. So no comment the reader sees escapes the check, and a `#`
 //! inside a quoted scalar, on a block scalar's content line or in a URL's
 //! fragment is content and refuses nothing; a bare `#` is judged by writing
-//! past it instead, so `C#` is content too. An entry holding more `#`s than
-//! are worth re-reading the block for is taken to carry a comment. A comment
+//! past it instead, so `C#` is content too. Bytes holding more `#`s than are
+//! worth re-reading the block for are taken to carry a comment. A comment
 //! on its own line between two entries belongs to neither and always survives.
 //!
 //! **What cannot be proven is refused.** Every emitted scalar is re-parsed in

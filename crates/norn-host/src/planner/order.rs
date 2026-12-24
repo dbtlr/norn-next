@@ -269,6 +269,7 @@ fn arrives_at(kind: &OperationKind) -> Option<&DocumentPath> {
         | OperationKind::RewriteTag { .. }
         | OperationKind::SetFrontmatter { .. }
         | OperationKind::RemoveFrontmatter { .. }
+        | OperationKind::RenameFrontmatter { .. }
         | OperationKind::PushFrontmatter { .. }
         | OperationKind::PopFrontmatter { .. }
         | OperationKind::ReplaceBody { .. }
@@ -302,6 +303,7 @@ fn vacates(kind: &OperationKind) -> Option<&DocumentPath> {
         | OperationKind::RewriteTag { .. }
         | OperationKind::SetFrontmatter { .. }
         | OperationKind::RemoveFrontmatter { .. }
+        | OperationKind::RenameFrontmatter { .. }
         | OperationKind::PushFrontmatter { .. }
         | OperationKind::PopFrontmatter { .. }
         | OperationKind::ReplaceBody { .. }
