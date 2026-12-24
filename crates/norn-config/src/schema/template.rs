@@ -526,12 +526,16 @@ fn strip_date_prefix(text: &str) -> &str {
 /// Unicode's, so `Straße` keeps its `ß`, `日本語` its characters, `हिन्दी` its
 /// vowel sign and virama, and the dot `İ` lowercases to stays on its `i`. A
 /// mark continues the word it follows, and one that follows no word is part
-/// of the run between words. Text holding no letter and no digit slugs to
-/// nothing.
+/// of the run between words. The zero-width joiner and non-joiner shape the
+/// letters around them and separate nothing, so they are dropped before the
+/// text is composed. Text holding no letter and no digit slugs to nothing.
 fn slug(text: &str) -> String {
     let mut slug = String::with_capacity(text.len());
     let mut separated = false;
-    for character in text.nfc().flat_map(char::to_lowercase) {
+    let joined = text
+        .chars()
+        .filter(|&character| !matches!(character, '\u{200c}' | '\u{200d}'));
+    for character in joined.nfc().flat_map(char::to_lowercase) {
         let in_word = character.is_alphabetic()
             || character.is_numeric()
             || (is_combining_mark(character) && !separated && !slug.is_empty());
