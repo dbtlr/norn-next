@@ -419,12 +419,7 @@ impl<'d> Draft<'d> {
             (Some(routes::Routed::Passed(_)), None, None) | (None, _, _) => (origin, None),
         };
         if let (Some(at), Some(decision)) = (misplaced, decision) {
-            match decision {
-                Routing::Skipped(skip) => composed.decided[at] = Some(*skip),
-                Routing::Unresolved => {
-                    composed.unresolved.insert(at);
-                }
-            }
+            composed.route_left(at, decision);
         }
         Decided {
             decided: Deciding::Composed(Box::new((reckoned, composed))),
@@ -582,6 +577,7 @@ impl Decided<'_> {
 
 /// What became of a document's route, beside its fixes composed where it
 /// stands.
+#[derive(Clone)]
 enum Routing {
     /// It is skipped, for the reason and with the data it names.
     Skipped(Box<SkippedFinding>),
@@ -618,6 +614,25 @@ struct Composed {
     /// The state the composition started from and the additions made
     /// before it: what it is composed again from at a lowered threshold.
     began: (State, Vec<Made>),
+    /// The misplaced finding's position and what became of its route, where
+    /// the route left the document in place ([`Composed::route_left`]).
+    left: Option<(usize, Routing)>,
+}
+
+impl Composed {
+    /// Decide the misplaced finding at `at` as `routing`, the fate of a route
+    /// that left the document in place, says. A composition begun again from
+    /// this one is decided the same way: no fix of the document answers the
+    /// finding, so composing decides nothing about it.
+    fn route_left(&mut self, at: usize, routing: Routing) {
+        match &routing {
+            Routing::Skipped(skip) => self.decided[at] = Some((**skip).clone()),
+            Routing::Unresolved => {
+                self.unresolved.insert(at);
+            }
+        }
+        self.left = Some((at, routing));
+    }
 }
 
 /// One addition a composition makes.
@@ -828,6 +843,7 @@ impl<'d> Reckoned<'d> {
                     state,
                     began: began.clone(),
                     link_shapes,
+                    left: None,
                 };
                 tags::fixes(self, composing, &mut batch, &rows);
                 made = batch.made;
@@ -910,6 +926,7 @@ impl<'d> Reckoned<'d> {
             link_shapes,
             state,
             began,
+            left: None,
         }
     }
 
@@ -964,6 +981,9 @@ impl<'d> Reckoned<'d> {
             let lowered_document = self.document.lowered(level);
             let (from, made) = composed.began.clone();
             let mut lowered = self.compose(&lowered_document, from, made);
+            if let Some((at, routing)) = composed.left.clone() {
+                lowered.route_left(at, routing);
+            }
             self.link_fixes(&lowered_document, &mut lowered, namings, respellable);
             self.broken_link_fixes(
                 &lowered_document,
