@@ -123,6 +123,24 @@ fn settings_and_registry_refuse_fifos_without_waiting() {
     );
 }
 
+/// Take the channel lock its holder has just dropped. A neighboring test that
+/// spawns a process can hold a copy of the dropped descriptor from its fork to
+/// its exec, and the lock with it, so the release may show a moment late. A
+/// lock still held at the deadline was never released.
+fn take_released(dirs: &ConfigDirs) -> norn_config::ChannelLock {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        if let Some(lock) = norn_config::ChannelLock::try_take(dirs).unwrap() {
+            return lock;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the dropped channel lock is still held"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
 #[test]
 #[allow(clippy::disallowed_methods)] // Isolated filesystem fixtures.
 fn channel_lock_excludes_second_open_detects_replacement_and_refuses_non_regular_files() {
@@ -131,7 +149,7 @@ fn channel_lock_excludes_second_open_detects_replacement_and_refuses_non_regular
     assert!(norn_config::ChannelLock::try_take(&dirs).unwrap().is_none());
     assert!(lock.matches_name().unwrap());
     drop(lock);
-    assert!(norn_config::ChannelLock::try_take(&dirs).unwrap().is_some());
+    drop(take_released(&dirs));
     assert!(
         std::fs::read(dirs.config_dir().join("serve.lock"))
             .unwrap()
