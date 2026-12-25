@@ -89,7 +89,9 @@ impl EntryOps for PreHeld {
         fn discard(&self, name: &VaultName);
         fn record(&self, registration: &Registration) -> Result<(), RecordRefusal>;
         fn retire(&self, registration: &Registration, keep_state: bool, standing: &[Registration]) -> Result<(), RetireRefusal>;
-        fn amend(&self, current: &Registration, amended: &Registration, standing: &[Registration]) -> Result<(), RetireRefusal>;
+        fn amend(&self, current: &Registration, amended: &Registration, standing: &[Registration]) -> Result<Option<norn_wire::UnsavedMark>, RetireRefusal>;
+        fn set_audit(&self, name: &VaultName, change: &dyn Fn(&mut norn_wire::AuditSettings)) -> Result<(norn_wire::AuditSettings, Option<norn_wire::UnsavedMark>), RetireRefusal>;
+        fn audit_settings(&self, name: &VaultName) -> Option<norn_wire::AuditSettings>;
     }
 }
 

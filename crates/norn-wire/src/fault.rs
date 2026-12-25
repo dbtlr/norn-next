@@ -8,7 +8,7 @@
 //! disagree about whether a failure is worth asking again.
 //!
 //! **The class follows from the code and the detail together.** Most codes
-//! carry one class whatever their detail. Six do not: an untrusted entry is
+//! carry one class whatever their detail. Seven do not: an untrusted entry is
 //! worth asking about again when its watcher or store is being rebuilt, and is
 //! not when the environment refused it or its schema does not read; a failed
 //! read is retryable when shared count storage was busy and is a defect when
@@ -16,7 +16,8 @@
 //! version change is a conflict while only an approval is missing and an
 //! operator matter when the build is blocked; a refused rebuild is a conflict
 //! while an approval is missing or stale and an operator matter when it is
-//! blocked or cannot regenerate; a document whose source was refused
+//! blocked or cannot regenerate; an audit history that could not save is worth
+//! asking about again when it was only busy; a document whose source was refused
 //! is worth asking for again when it changed under the read, is missing when
 //! nothing the vault holds stands at its path, is too large past the limit and is
 //! an operator matter when the file itself is what refuses; and an apply that did not run takes
@@ -35,6 +36,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::audit::AuditFault;
 use crate::error::{ErrorDetail, ErrorEnvelope, ReadFailure};
 use crate::read::cat::SourceRefusal;
 use crate::transition::TransitionWithheld;
@@ -159,6 +161,7 @@ impl ErrorDetail {
             | ErrorDetail::RootUnavailable { .. }
             | ErrorDetail::TransitionLedgerRefused { .. }
             | ErrorDetail::HostUnprepared { .. } => FaultClass::Operator,
+            ErrorDetail::AuditUnavailable { cause, .. } => audit_fault_class(*cause),
             ErrorDetail::TransitionWithheld { withheld, .. } => transition_withheld_class(withheld),
             ErrorDetail::RebuildRefused { refused, .. } => rebuild_refused_class(refused),
             ErrorDetail::SourceRefused { reason, .. } => source_refused_class(reason),
@@ -183,6 +186,18 @@ fn untrusted_class(reason: &UntrustedReason) -> FaultClass {
         | UntrustedReason::SchemaUnreadable { .. }
         | UntrustedReason::ControlFileRefused { .. } => FaultClass::Operator,
         UntrustedReason::LegUnwound { .. } => FaultClass::Defect,
+    }
+}
+
+fn audit_fault_class(cause: AuditFault) -> FaultClass {
+    match cause {
+        AuditFault::Busy => FaultClass::Unavailable,
+        AuditFault::NoSpace
+        | AuditFault::NotPermitted
+        | AuditFault::Io
+        | AuditFault::Damaged
+        | AuditFault::Lost
+        | AuditFault::NewerFormat => FaultClass::Operator,
     }
 }
 
@@ -254,7 +269,7 @@ mod tests {
     /// `fault_class`, for the
     /// codes whose class does not depend on their detail. The match carries
     /// no wildcard, so a code minted without a row here does not compile; the
-    /// six whose class depends on the detail answer `None` and are walked
+    /// seven whose class depends on the detail answer `None` and are walked
     /// variant by variant below.
     fn stated(code: &ReasonCode) -> Option<FaultClass> {
         use FaultClass::*;
@@ -316,7 +331,8 @@ mod tests {
             | ReasonCode::HostApplyNotRun
             | ReasonCode::VaultTransitionWithheld
             | ReasonCode::VaultRebuildRefused
-            | ReasonCode::VaultSourceRefused => return None,
+            | ReasonCode::VaultSourceRefused
+            | ReasonCode::HostAuditUnavailable => return None,
         })
     }
 
@@ -398,6 +414,14 @@ mod tests {
                 class,
                 "{reason:?}"
             );
+        }
+        for cause in AuditFault::ALL {
+            let refused = ErrorDetail::audit_unavailable(a_name(), cause, "refused");
+            let class = match cause {
+                AuditFault::Busy => FaultClass::Unavailable,
+                _ => FaultClass::Operator,
+            };
+            assert_eq!(envelope(refused).fault_class(), class, "{cause:?}");
         }
         for (failure, class) in read_failures() {
             assert_eq!(

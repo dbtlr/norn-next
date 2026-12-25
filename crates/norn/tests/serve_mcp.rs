@@ -217,17 +217,18 @@ fn wait_for_ready(client: &mut Client) {
     });
 }
 
-/// The token commands and `transition_prepare`: served on the native route,
+/// The token commands, `transition_prepare` and `vault_set_audit`: served on the native route,
 /// and never MCP tools.
-const NATIVE_ONLY: [&str; 4] = [
+const NATIVE_ONLY: [&str; 5] = [
     "token_add",
     "token_list",
     "token_revoke",
     "transition_prepare",
+    "vault_set_audit",
 ];
 
 /// The tool names the round-trip test walks: every served verb but the
-/// four native-only verbs, each mode verb followed by its preview, then MCP help.
+/// native-only verbs, each mode verb followed by its preview, then MCP help.
 fn expected_tools() -> Vec<String> {
     let mut names = Vec::new();
     for verb in Verb::ALL {
@@ -691,11 +692,11 @@ fn every_served_mcp_tool_is_enrolled() {
     assert_eq!(served.terminate().0.code(), Some(0));
 }
 
-/// **The token commands and `transition_prepare` are not MCP tools, at the
+/// **The native-only verbs are not MCP tools, at the
 /// service.** Both revisions' `tools/list` omit `token_add`, `token_list`,
-/// `token_revoke` and `transition_prepare`, and a `tools/call` naming each is
-/// refused as an unknown tool (`-32602`) with no token change and no ledger
-/// written; the same host serves them on the native route.
+/// `token_revoke`, `transition_prepare` and `vault_set_audit`, and a
+/// `tools/call` naming each is refused as an unknown tool (`-32602`) with no
+/// token change, no ledger and no audit setting written; the same host serves them on the native route.
 #[test]
 fn the_token_commands_are_neither_listed_nor_callable_over_mcp() {
     let (fixture, served, port, bearer) = host("serve-mcp-token-exception");
@@ -708,6 +709,11 @@ fn the_token_commands_are_neither_listed_nor_callable_over_mcp() {
     };
     let mut legacy = Client::legacy(port, &bearer);
     let mut modern = Client::modern(port, &bearer);
+    let root = a_vault(&fixture, "notes");
+    legacy.call(
+        "vault_register",
+        json!({"registration": {"name": "notes", "root": root}}),
+    );
     for client in [&mut legacy, &mut modern] {
         let names: Vec<String> = client
             .tools()
@@ -727,6 +733,7 @@ fn the_token_commands_are_neither_listed_nor_callable_over_mcp() {
                 "transition_prepare",
                 json!({"target": "0.0.1+a", "registrations": []}),
             ),
+            ("vault_set_audit", full_detail()),
         ] {
             let (reply, value) = client.exchange(
                 "tools/call",
@@ -747,9 +754,32 @@ fn the_token_commands_are_neither_listed_nor_callable_over_mcp() {
             .exists(),
         "a refused call wrote the transition ledger"
     );
+    // The very same request is served on the native route.
+    let mut status = || modern.call("vault_status", json!({"vault": notes()}));
+    let detail = |status: Value| status["structuredContent"]["status"]["audit"]["detail"].clone();
+    assert_eq!(detail(status()), "metadata", "a refused call changed it");
+    let body = full_detail().to_string();
+    let native = support::exchange(
+        port,
+        "POST",
+        "/v1/wire/vault_set_audit",
+        Some(&bearer),
+        body.as_bytes(),
+    );
+    assert_eq!(native.status, 200, "{}", native.body_text());
+    assert_eq!(detail(status()), "full");
     let native = support::exchange(port, "POST", "/v1/wire/token_list", Some(&bearer), b"{}");
     assert_eq!(native.status, 200, "{}", native.body_text());
     assert_eq!(served.terminate().0.code(), Some(0));
+}
+
+/// A request to store whole notes in the audit history.
+fn full_detail() -> Value {
+    json!({
+        "name": "notes",
+        "detail": {"change": "set", "value": "full"},
+        "max_age_days": {"change": "keep"},
+    })
 }
 
 /// Every key named `forecast` anywhere in `value`.

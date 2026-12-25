@@ -103,6 +103,8 @@
 //!   cursors between units, and [`Request::death_floor`] the highest
 //!   generation any unit has removed, which [`StoreReading::death_floor`] and
 //!   [`FeedRead::death_floor`] carry to lane 2.
+//! - [`audit`] — one vault's audit history, in a database of its own that is
+//!   never rebuilt and shares nothing with the rest of this crate.
 //! - [`ddl`] — the store schema, designed whole, and its fingerprint.
 //! - [`DocumentPath`] — the segment-aware path representation the suffix
 //!   resolution ladder is indexed by.
@@ -131,6 +133,7 @@
 //!   the findings the increment discarded by class.
 //! - **Anything that reads a document.** One parser, and it is not this crate.
 
+pub mod audit;
 pub mod ddl;
 pub mod similarity;
 

@@ -55,7 +55,7 @@ use crate::plan::ColumnRead;
 /// Serialization is the caller's job, so contention here means two processes
 /// have one database open. The timeout is the backstop that turns a race into
 /// a wait rather than an error.
-const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The flags every connection is opened with.
 ///
@@ -88,7 +88,7 @@ const NOT_A_FILE: &[&str] = &[":memory:", ""];
 /// a changeset that writes a row per table takes more than the driver's default
 /// of sixteen — rather than left where the next statement to join one would
 /// take that client over.
-const PREPARED_STATEMENT_CACHE: usize = 128;
+pub(crate) const PREPARED_STATEMENT_CACHE: usize = 128;
 
 /// What connecting to a path produced.
 pub enum Attempt {

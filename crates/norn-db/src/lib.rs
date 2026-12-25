@@ -41,6 +41,10 @@
 //! - [`inspect_at_rest`] — what [`open`] would do with a database, judged
 //!   over a connection that only reads and can neither create nor delete a
 //!   file, for a check that must change nothing.
+//! - [`open_durable`] and [`create_durable`] — the open for a database
+//!   nothing can rebuild: it creates, keeps, migrates or refuses, and never
+//!   removes one. [`inspect_durable_at_rest`] is its judgment over files it
+//!   does not change.
 //! - [`meta`] — the pinned scalars an open reads before it trusts anything
 //!   else, the mechanics keys among them, and the read and write of one.
 //! - [`digest`] and [`schema_digest`] — which statement list produced this
@@ -71,6 +75,7 @@ pub use rusqlite;
 mod at_rest_vfs;
 mod ceremony;
 mod database;
+mod durable;
 mod error;
 #[cfg(feature = "induced-failure")]
 pub mod faults;
@@ -90,6 +95,11 @@ pub use database::{
     Attempt, Database, ReadOnlyOpen, connect, connect_read_only, mint_an_epoch, open_read_only,
     open_read_only_to_copy, open_read_only_to_verify, open_read_only_until, prepare_parent,
     remove_database, statements_begun_on_this_thread, wal_bytes,
+};
+pub use durable::{
+    Absence, DurableDatabase, DurableRefusal, DurableSchema, DurableStanding, DurableStep,
+    EnvironmentCause, LastingCause, create_durable, forget_refusal, inspect_durable_at_rest,
+    mint_an_identity, open_durable, remember_refusal,
 };
 pub use error::{DbError, damage_or_fail, is_damaged, sql, sql_at_statement};
 pub use plan::{ColumnRead, EmittedPlan, PlanStep};

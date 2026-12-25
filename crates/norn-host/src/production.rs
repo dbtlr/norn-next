@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use norn_config::registry::{Entry as Registration, PollBackend};
+use norn_config::registry::{AuditSettings, Entry as Registration, PollBackend};
 use norn_config::schema::VaultSchema;
 use norn_config::{ConfigDirs, IN_VAULT_SCHEMA_PATH};
 #[cfg(test)]
@@ -23,6 +23,7 @@ use norn_fs::{
     RescanScope, ShadowHome, Subscription, WatchError, canonical_spelling, discard_homes,
     try_acquire, watch, watch_polling,
 };
+use norn_store::audit::Mark;
 use norn_store::{
     Change, ContentModel, DerivedFinding, DirectoryPrefix, DocumentPath, FeedRead, FindingFacts,
     IncrementProvenance, Provenance, RebuildReason, SchemaPin, SchemaReloadError, SchemaReloadPin,
@@ -30,7 +31,8 @@ use norn_store::{
     SubjectScope,
 };
 use norn_wire::{
-    FindingKind, FindingScope, MaintainerIdentity, PlanDocument, UntrustedReason, VaultName,
+    FindingKind, FindingScope, MaintainerIdentity, PlanDocument, UnsavedMark, UntrustedReason,
+    VaultName,
 };
 
 use crate::applier::Applier;
@@ -361,6 +363,8 @@ pub struct ProductionEntryOps {
     /// The transition ledger as this host reads and writes it: every attach,
     /// activation, preparation, rebuild and status reading goes through it.
     ledger: crate::transition::HostLedger,
+    /// The audit history of every vault this host serves.
+    audit: crate::audit::AuditHistories,
     /// What a rebuild's judgments have read, summed over every rebuild and
     /// dry run: the installation check's own counts.
     rebuild_cost: Mutex<norn_wire::CheckCost>,
@@ -994,6 +998,7 @@ impl ProductionEntryOps {
             loading_probe: None,
             readers: norn_store::ReadBudget::new(policy.read_budget),
             ledger: crate::transition::HostLedger::new(dirs.clone(), Arc::clone(&evidence)),
+            audit: crate::audit::AuditHistories::new(dirs.clone()),
             dirs,
             policy,
             evidence,
@@ -1921,12 +1926,16 @@ impl ProductionEntryOps {
     /// are spared. The registry file's own lock is held across the discard,
     /// so another writer of the file waits for it too. The lock refusals and
     /// the registry file's are told without the paths they name.
+    ///
+    /// `first` runs once the file has been read and before anything is
+    /// discarded, and its refusal leaves both as they stood.
     #[allow(clippy::disallowed_methods)] // The registry surface is this crate's.
     fn retire_state(
         &self,
         registration: &Registration,
         discard: bool,
         standing: &[Registration],
+        first: impl FnOnce(&norn_config::registry::Registry) -> Result<(), RetireRefusal>,
         write: impl FnOnce(&mut norn_config::registry::Registry),
     ) -> Result<(), RetireRefusal> {
         let name = &registration.name;
@@ -1947,6 +1956,9 @@ impl ProductionEntryOps {
         // back before the sidecar it would read from is discarded.
         self.discard(name);
         settled(norn_config::registry::mutate(&self.dirs, |registry| {
+            if let Err(refused) = first(registry) {
+                return Ok(Err(refused));
+            }
             // A root the file records is somebody's vault whether or not
             // this host serves it, so the file's registrations are spared
             // beside the served ones.
@@ -1956,7 +1968,7 @@ impl ProductionEntryOps {
                 .map(|registration| registration.root.as_path())
                 .collect::<Vec<_>>();
             if discard && let Err(refused) = self.discard_state(registration, &spared) {
-                return Ok(Err(refused));
+                return Ok(Err(RetireRefusal::Undiscarded(refused)));
             }
             #[cfg(test)]
             tests::run_inside_retirement();
@@ -2570,11 +2582,11 @@ impl ProductionEntryOps {
 /// host's serving set follows it rather than standing as though the file had
 /// refused. A refusal is told without the paths it names.
 fn settled(
-    changed: Result<Result<(), String>, norn_config::ConfigError>,
+    changed: Result<Result<(), RetireRefusal>, norn_config::ConfigError>,
 ) -> Result<(), RetireRefusal> {
     match changed {
         Ok(Ok(())) | Err(norn_config::ConfigError::MutationUnconfirmed { .. }) => Ok(()),
-        Ok(Err(refused)) => Err(RetireRefusal::Undiscarded(refused)),
+        Ok(Err(refused)) => Err(refused),
         Err(refused) => Err(RetireRefusal::Unrecorded(RegistryUnwritable::new(
             crate::refusal::config_refusal_told(&refused),
         ))),
@@ -3574,9 +3586,28 @@ impl EntryOps for ProductionEntryOps {
         keep_state: bool,
         standing: &[Registration],
     ) -> Result<(), RetireRefusal> {
-        self.retire_state(registration, !keep_state, standing, |registry| {
-            registry.remove(&registration.name);
-        })?;
+        let mut archived = None;
+        self.retire_state(
+            registration,
+            !keep_state,
+            standing,
+            |registry| {
+                // What an archive needs saved in it before its registration
+                // goes belongs here, ahead of the discard: the outcomes this
+                // host still knows, its pending records settled, and the age
+                // limit in force. Until then it is archived as it stands.
+                archived = registry
+                    .audit(&registration.name)
+                    .and_then(|settings| settings.history);
+                Ok(())
+            },
+            |registry| {
+                registry.remove(&registration.name);
+            },
+        )?;
+        if let Some(history) = archived {
+            self.audit.release(&history);
+        }
         // The registry change is made, so the name's record goes with it.
         crate::transition::forget(&self.ledger, &registration.name, keep_state);
         Ok(())
@@ -3599,7 +3630,8 @@ impl EntryOps for ProductionEntryOps {
         current: &Registration,
         amended: &Registration,
         standing: &[Registration],
-    ) -> Result<(), RetireRefusal> {
+    ) -> Result<Option<UnsavedMark>, RetireRefusal> {
+        let mut unsaved = None;
         let amend = |registry: &mut norn_config::registry::Registry| {
             registry.amend(amended.clone());
         };
@@ -3618,12 +3650,64 @@ impl EntryOps for ProductionEntryOps {
                 .chain([amended])
                 .cloned()
                 .collect::<Vec<_>>();
-            self.retire_state(current, true, &standing, amend)?;
+            let mark = Mark::Root {
+                from: current.root.clone(),
+                to: amended.root.clone(),
+            };
+            let mark_first = |registry: &norn_config::registry::Registry| {
+                unsaved = self
+                    .audit
+                    .mark_change(registry, &current.name, &mark)
+                    .map_err(RetireRefusal::AuditUnavailable)?;
+                Ok(())
+            };
+            self.retire_state(current, true, &standing, mark_first, amend)?;
         }
         // The registry change is made: the record follows it, and the consent
         // it carried was given for the registration as it stood.
         crate::transition::amended(&self.ledger, amended);
-        Ok(())
+        Ok(unsaved)
+    }
+
+    /// The change is made inside the registry file's locked change, so the
+    /// settings the mark says were in force are the ones the file held. A
+    /// change that leaves them as they are saves no mark.
+    #[allow(clippy::disallowed_methods)] // The registry surface is this crate's.
+    fn set_audit(
+        &self,
+        name: &VaultName,
+        change: &dyn Fn(&mut AuditSettings),
+    ) -> Result<(AuditSettings, Option<UnsavedMark>), RetireRefusal> {
+        let mut now = AuditSettings::default();
+        let mut unsaved = None;
+        settled(norn_config::registry::mutate(&self.dirs, |registry| {
+            let Some(from) = registry.audit(name) else {
+                return Ok(Err(RetireRefusal::Unrecorded(RegistryUnwritable::new(
+                    format!("the registry file no longer records `{name}`"),
+                ))));
+            };
+            now = from.clone();
+            change(&mut now);
+            if now == from {
+                return Ok(Ok(()));
+            }
+            let mark = Mark::Settings {
+                from,
+                to: now.clone(),
+            };
+            match self.audit.mark_change(registry, name, &mark) {
+                Ok(left) => unsaved = left,
+                Err(refusal) => return Ok(Err(RetireRefusal::AuditUnavailable(refusal))),
+            }
+            registry.set_audit(name, now.clone());
+            Ok(Ok(()))
+        }))?;
+        Ok((now, unsaved))
+    }
+
+    #[allow(clippy::disallowed_methods)] // The registry surface is this crate's.
+    fn audit_settings(&self, name: &VaultName) -> Option<AuditSettings> {
+        norn_config::registry::read(&self.dirs).ok()?.audit(name)
     }
 
     /// The engine goes back for a leg whose attachment went with an unwinding
@@ -7961,6 +8045,7 @@ mod tests {
         use super::*;
         include!("production/transition_tests.rs");
         include!("production/rebuild_tests.rs");
+        include!("production/audit_tests.rs");
     }
 
     /// The death prune as a unit of a maintenance leg: its clock and due
@@ -9652,7 +9737,7 @@ mod tests {
             fn detach(&self, name: &VaultName, attachment: Self::Attachment);
             fn record(&self, registration: &Registration) -> Result<(), RecordRefusal>;
             fn retire(&self, registration: &Registration, keep_state: bool, standing: &[Registration]) -> Result<(), RetireRefusal>;
-            fn amend(&self, current: &Registration, amended: &Registration, standing: &[Registration]) -> Result<(), RetireRefusal>;
+            fn amend(&self, current: &Registration, amended: &Registration, standing: &[Registration]) -> Result<Option<UnsavedMark>, RetireRefusal>;
             fn discard(&self, name: &VaultName);
         }
     }

@@ -363,6 +363,20 @@ fn every_served_verb_is_answered_over_loopback_behind_the_bearer() {
         reply.body_text()
     );
     let reply = answered(
+        Verb::VaultSetAudit,
+        call::<norn_wire::VaultSetAuditParams>(
+            port,
+            &bearer,
+            Verb::VaultSetAudit,
+            &json!({
+                "name": "notes",
+                "detail": { "change": "keep" },
+                "max_age_days": { "change": "set", "value": 90 },
+            }),
+        ),
+    );
+    assert_eq!(reply.status, 200, "{}", reply.body_text());
+    let reply = answered(
         Verb::VaultUnregister,
         call::<UnregisterParams>(
             port,
@@ -962,6 +976,9 @@ mod counted {
 
 #[path = "serve_wire/cli.rs"]
 mod cli;
+
+#[path = "serve_wire/audit_cli.rs"]
+mod audit_cli;
 
 #[path = "serve_wire/vault_cli.rs"]
 mod vault_cli;

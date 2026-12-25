@@ -9,11 +9,13 @@ use norn_fs::{
     Identity, Refusal, canonical_spelling, canonical_spelling_through_links, path_identity,
     readable_directory,
 };
+use norn_store::audit::DurableRefusal;
 use norn_wire::{
     DoctorRegistryParams, DoctorRegistryReport, EngineHealth, ErrorEnvelope, ListParams,
     ListReport, MaintainerIdentity, NameSet, RegisterParams, RegisterReport, RegistryProblem,
     RegistrySanity, ResolveParams, ResolveReport, RollUp, TooFewNames, UnregisterParams,
-    UnregisterReport, VaultName, VaultSetParams, VaultSetReport,
+    UnregisterReport, VaultName, VaultSetAuditParams, VaultSetAuditReport, VaultSetParams,
+    VaultSetReport,
 };
 
 use crate::lifecycle::{EntryOps, Host, StandingPark};
@@ -355,6 +357,12 @@ impl<O: EntryOps> Host<O> {
     /// registration that stood before still stands, served by the entry that
     /// stood.
     ///
+    /// **A root move is marked in the vault's audit history first**, where the
+    /// vault has one. A history that cannot take the mark for a cause that can
+    /// pass refuses the move as `host/audit-unavailable`, before anything is
+    /// discarded. A damaged, lost or newer one does not hold the move back,
+    /// and the report says the mark was not saved.
+    ///
     /// Nothing is attached here. The edited registration is served by an
     /// entry that joins unattached, and the demand that follows attaches it
     /// under the registration as edited — its root, its schema source and
@@ -363,10 +371,30 @@ impl<O: EntryOps> Host<O> {
     /// undelivered and its advisories empty until that attach publishes them.
     pub fn vault_set(&self, params: &VaultSetParams) -> Result<VaultSetReport, ErrorEnvelope> {
         let name = params.name.registered_name();
-        let (registration, published) = self
+        let (registration, published, unsaved) = self
             .amend_registration(params)
             .map_err(|refusal| refusal.answer(name))?;
-        Ok(VaultSetReport::new(registration, published.published(name)))
+        Ok(VaultSetReport::new(registration, published.published(name)).with_unsaved_mark(unsaved))
+    }
+
+    /// Answer a `vault set` of audit settings: the registration, which stands
+    /// as it did, and the settings now in force.
+    ///
+    /// The settings are the registry entry's and no part of the registration,
+    /// so the entry is neither withdrawn nor detached, and a plan previewed
+    /// before the change still applies after it. A new detail level affects
+    /// later records only.
+    ///
+    /// Where the vault has an audit history the change is marked there first,
+    /// on the terms a root move is ([`Host::vault_set`]). A vault with none
+    /// gets neither a mark nor a history. A request that changes nothing
+    /// writes nothing.
+    pub fn vault_set_audit(
+        &self,
+        params: &VaultSetAuditParams,
+    ) -> Result<VaultSetAuditReport, ErrorEnvelope> {
+        self.change_audit_settings(params)
+            .map_err(|refusal| refusal.answer(params.name.registered_name()))
     }
 }
 
@@ -610,6 +638,10 @@ pub enum RetireRefusal {
     /// The registry file could not be read, and nothing was discarded; or it
     /// could not be written after the discard.
     Unrecorded(RegistryUnwritable),
+    /// The vault's audit history could not take the mark that is saved first,
+    /// for a cause that can pass. Nothing was discarded and the registry file
+    /// was not written.
+    AuditUnavailable(DurableRefusal),
 }
 
 impl From<RetireRefusal> for RegistrationRefusal {
@@ -623,6 +655,9 @@ impl From<RetireRefusal> for RegistrationRefusal {
             }
             RetireRefusal::Unrecorded(unwritable) => {
                 RegistrationRefusal::RegistryUnwritable(unwritable)
+            }
+            RetireRefusal::AuditUnavailable(refusal) => {
+                RegistrationRefusal::AuditUnavailable(refusal)
             }
         }
     }
@@ -685,6 +720,9 @@ pub(crate) enum RegistrationRefusal {
     StateRefused(String),
     /// The registry file was not read or not written.
     RegistryUnwritable(RegistryUnwritable),
+    /// The vault's audit history could not take a mark for a cause that can
+    /// pass.
+    AuditUnavailable(DurableRefusal),
 }
 
 /// `registration` as admitted: its root at its [`canonical_root`], with the

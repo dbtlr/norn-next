@@ -177,6 +177,18 @@ pub mod induced_failure {
             .map_err(|error| error::sql("running SQL out of band", error))
     }
 
+    /// Run SQL against an audit history's own connection: a later format's
+    /// version, or a dropped table, which no history operation writes.
+    pub fn execute_in_audit_history(
+        history: &mut crate::audit::History,
+        sql: &str,
+    ) -> Result<(), StoreError> {
+        history
+            .connection_out_of_band()
+            .execute_batch(sql)
+            .map_err(|error| error::sql("running SQL out of band", error))
+    }
+
     /// Read WAL autocheckpoint, cache size and synchronous on the writer connection.
     /// Independent read-only connections do not share these connection settings.
     pub fn construction_pragmas(store: &Store) -> Result<[i64; 3], StoreError> {

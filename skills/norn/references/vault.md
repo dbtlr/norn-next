@@ -10,7 +10,7 @@ MCP · `init_preview`
 {"vault":{"by":"name","name":"notes"}}
 ```
 
-Init creates a starter at `.norn/schema.yaml` and preserves existing schemas. Its commented field hints declare nothing. On an unregistered directory `norn -C notes init --dry-run` previews registration only. After explicit approval `--yes --name notes` registers and creates the starter. Check both after failure.
+Init creates a starter at `.norn/schema.yaml` and preserves existing schemas. On an unregistered directory `norn -C notes init --dry-run` previews registration only. After explicit approval `--yes --name notes` registers and creates the starter. Check both after failure.
 
 ```sh
 norn vault migrate --vault notes --dry-run --format json
@@ -58,4 +58,4 @@ MCP · `vault_rebuild`
 {"vault":{"by":"name","name":"notes"},"dry_run":true}
 ```
 
-Without dry run these act immediately. Reload activates control files after a first read attaches the vault. Schema `paths.exclude` globs take paths out of the vault: Norn neither indexes nor writes them and refuses plans that would. `paths.validation_exempt` globs keep documents indexed without schema or link findings; parse errors still show and moves out are judged. Rebuild recreates the index even for `vault/transition-withheld`. Fix malformed control files first. Discard embeddings only with user consent and fresh `regeneration.approval` in `approve_regeneration` or `--approve-regeneration`. Follow with status.
+Without dry run these act immediately. Reload activates control files after a first read attaches the vault. Schema `paths.exclude` globs take paths out of the vault: Norn neither indexes nor writes them. `paths.validation_exempt` globs keep documents indexed without schema or link findings. Rebuild recreates the index even for `vault/transition-withheld`. Fix malformed control files first. Discard embeddings only with user consent and fresh `regeneration.approval` in `approve_regeneration` or `--approve-regeneration`. Follow with status.

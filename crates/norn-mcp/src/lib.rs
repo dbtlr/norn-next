@@ -59,25 +59,27 @@ pub struct Tool {
 }
 
 /// The verbs served on the native wire route and never as MCP tools: the
-/// token commands and `transition_prepare`, the named exceptions to the rule
-/// that every served verb is a tool.
+/// token commands, `transition_prepare` and `vault_set_audit`, the named
+/// exceptions to the rule that every served verb is a tool.
 ///
-/// Credential management is not offered to every MCP client as a tool, and
+/// Credential management is not offered to every MCP client as a tool,
 /// preparing a version change is the operator's step through
-/// `norn serve --prepare`, so these four stay on the authenticated native
-/// route the CLI uses. That is no access rule: any holder of a stored bearer
+/// `norn serve --prepare`, and an audit setting can end access to the record
+/// of what an agent did, or start storing private text. So these five stay on
+/// the authenticated native route the CLI uses. That is no access rule: any holder of a stored bearer
 /// can send them on that route.
 /// [`ToolList::derive`]
 /// leaves them out whatever it is handed, so they are absent from
 /// `tools/list`, and a `tools/call` naming one resolves no tool and is
-/// refused as an unknown tool. The exception is these four names, not a
+/// refused as an unknown tool. The exception is these five names, not a
 /// rule about administrative verbs: every other served verb, the registry
 /// verbs included, keeps its tool.
-pub const NATIVE_ONLY: [Verb; 4] = [
+pub const NATIVE_ONLY: [Verb; 5] = [
     Verb::TokenAdd,
     Verb::TokenList,
     Verb::TokenRevoke,
     Verb::TransitionPrepare,
+    Verb::VaultSetAudit,
 ];
 
 /// Tool definitions derived from the served wire vocabulary at startup.

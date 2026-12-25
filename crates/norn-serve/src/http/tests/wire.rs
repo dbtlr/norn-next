@@ -1,11 +1,12 @@
 use std::time::Duration;
 
 use norn_wire::{
-    AnswerShape, Candidate, CandidateHead, ControlFile, CursorOrderChanged, DocumentPath, Forecast,
-    Hint, InterruptionCause, MaintainerIdentity, MigrationRefusal, NameSet, NotReady, Operation,
-    OperationKind, PagedRows, PlanFault, ReadFailure, ReasonCode, RefusedCheck, ReloadFailure,
-    RequestBound, RequestPart, ResolutionTarget, ResolvedPlan, RootIdentity, Rung, SourceRefusal,
-    Unsatisfied, UntrustedReason, VaultAddress, VaultName, WarmingPhase, WatcherLossCause,
+    AnswerShape, AuditFault, Candidate, CandidateHead, ControlFile, CursorOrderChanged,
+    DocumentPath, Forecast, Hint, InterruptionCause, MaintainerIdentity, MigrationRefusal, NameSet,
+    NotReady, Operation, OperationKind, PagedRows, PlanFault, ReadFailure, ReasonCode,
+    RefusedCheck, ReloadFailure, RequestBound, RequestPart, ResolutionTarget, ResolvedPlan,
+    RootIdentity, Rung, SourceRefusal, Unsatisfied, UntrustedReason, VaultAddress, VaultName,
+    WarmingPhase, WatcherLossCause,
 };
 use std::io::{Read, Write};
 
@@ -115,6 +116,14 @@ pub(super) fn representatives() -> Vec<(ErrorDetail, StatusCode)> {
         ),
         (
             ErrorDetail::registry_unwritable("read-only"),
+            S::INTERNAL_SERVER_ERROR,
+        ),
+        (
+            ErrorDetail::audit_unavailable(name(), AuditFault::Busy, "busy"),
+            S::SERVICE_UNAVAILABLE,
+        ),
+        (
+            ErrorDetail::audit_unavailable(name(), AuditFault::Damaged, "torn"),
             S::INTERNAL_SERVER_ERROR,
         ),
         (

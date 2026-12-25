@@ -20,13 +20,13 @@ MCP · `vault_resolve`
 {"directory":"/vaults/notes"}
 ```
 
-Substitute the absolute directory on MCP. Without `--vault` the CLI resolves the working directory or `-C DIR`. An unregistered directory gets a suggested name. An inaccessible registered root needs attention (25). On ambiguity or registration change (22) resolve again before writing.
+MCP takes the absolute directory. The CLI resolves the working directory or `-C DIR`. On ambiguity or registration change (22) resolve again before writing.
 
-Names follow current registrations. On MCP, pass the returned `registration` object as `name` to set or unregister only that one.
+On MCP, pass the returned `registration` object as `name` to set or unregister only that one.
 
 # Immediate changes with `vault register`, `vault set` and `vault unregister`
 
-Choose only an authorized action. The root must exist. Use `--schema FILE` for an external schema.
+Choose only an authorized action. `--schema FILE` names an external schema.
 
 ```sh
 norn vault register ./notes --name notes --format json
@@ -46,6 +46,12 @@ MCP · `vault_set`
 
 ```json
 {"name":"notes","root":{"change":"keep"},"schema_source":{"change":"keep"},"poll_backend":{"change":"set","value":"poll"}}
+```
+
+Audit settings are CLI only. Change them alone and only when the user asks: `--audit-detail full` stores whole notes, an age limit drops records.
+
+```sh
+norn vault set --vault notes --audit-max-age 365 --format json
 ```
 
 Unregistering preserves documents but discards derived state unless kept explicitly.

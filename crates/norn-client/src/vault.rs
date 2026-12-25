@@ -28,12 +28,13 @@ use norn_console::{
     table,
 };
 use norn_wire::{
-    Directory, ErrorDetail, ErrorEnvelope, ListParams, ListReport, PlannedWork, PollBackend,
-    Published, RebuildParams, RebuildReason, RebuildReport, RegisterParams, RegisterReport,
-    Registration, ReloadOutcome, ReloadParams, ReloadReport, ResolveParams, ResolveReport,
-    SchemaSource, StatusParams, StatusReport, TrustState, UnregisterParams, UnregisterReport,
-    VaultAddress, VaultChange, VaultName, VaultReplace, VaultRoot, VaultSetParams, VaultSetReport,
-    VectorImpact, Verb,
+    AuditDetail, AuditMaxAge, AuditSettings, Directory, ErrorDetail, ErrorEnvelope, ListParams,
+    ListReport, PlannedWork, PollBackend, Published, RebuildParams, RebuildReason, RebuildReport,
+    RegisterParams, RegisterReport, Registration, ReloadOutcome, ReloadParams, ReloadReport,
+    ResolveParams, ResolveReport, SchemaSource, StatusParams, StatusReport, TrustState,
+    UnregisterParams, UnregisterReport, UnsavedMark, VaultAddress, VaultChange, VaultName,
+    VaultReplace, VaultRoot, VaultSetAuditParams, VaultSetAuditReport, VaultSetParams,
+    VaultSetReport, VectorImpact, Verb,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -366,27 +367,110 @@ struct Set {
     /// The watch backend: native or poll.
     #[option(validate = one_of(["native", "poll"]))]
     watch: Option<String>,
+    /// How much later audit records store: metadata, or full to add whole notes.
+    #[option(name = "audit-detail", validate = one_of(["metadata", "full"]))]
+    audit_detail: Option<String>,
+    /// Days to keep audit records, from 1 to 36500, or off to keep them forever.
+    #[option(name = "audit-max-age")]
+    audit_max_age: Option<String>,
 }
 
-fn set(client: Client) -> Command<Set, ValueResult<VaultSetReport>> {
+/// What `vault set` answered: the registration edit or the audit settings,
+/// which are two requests. Machine output is the report alone.
+#[derive(Clone, Serialize)]
+#[serde(untagged)]
+enum Edited {
+    Registration(VaultSetReport),
+    Audit(VaultSetAuditReport),
+}
+
+/// What to do with the detail level, and with the age limit.
+type AuditChange = (VaultReplace<AuditDetail>, VaultChange<AuditMaxAge>);
+
+impl Set {
+    /// The audit settings the flags ask for, or `None` where they ask for
+    /// none.
+    ///
+    /// They are a request of their own, which no MCP tool sends, so a command
+    /// that also edits the registration would be two changes, and one could
+    /// be made without the other. It is refused before anything is sent.
+    fn audit(&self) -> Result<Option<AuditChange>, Error> {
+        if self.audit_detail.is_none() && self.audit_max_age.is_none() {
+            return Ok(None);
+        }
+        if self.root.is_some()
+            || self.schema.is_some()
+            || self.default_schema
+            || self.watch.is_some()
+        {
+            return Err(usage(
+                "--audit-detail and --audit-max-age change audit settings and cannot be combined \
+                 with --root, --schema, --default-schema or --watch: run two commands. Nothing \
+                 was changed.",
+            ));
+        }
+        let detail = self
+            .audit_detail
+            .as_deref()
+            .and_then(AuditDetail::parse)
+            .map_or_else(VaultReplace::keep, VaultReplace::set);
+        let max_age = match self.audit_max_age.as_deref() {
+            None => VaultChange::keep(),
+            Some("off") => VaultChange::clear(),
+            Some(days) => VaultChange::set(
+                days.parse()
+                    .ok()
+                    .and_then(|days| AuditMaxAge::new(days).ok())
+                    .ok_or_else(|| {
+                        usage(
+                            "--audit-max-age takes a whole number of days from 1 to 36500, or off",
+                        )
+                    })?,
+            ),
+        };
+        Ok(Some((detail, max_age)))
+    }
+}
+
+fn set(client: Client) -> Command<Set, ValueResult<Edited>> {
     Command::new("set")
         .description("Change a field of one registration.")
         .extend([HELP_COMMAND.value(help(
             "A field not mentioned is kept. Moving the root discards the derived state the \
              old root left. Documents are never touched. The host detaches an attached vault \
-             first, and refuses while a request or its own work on the vault is in flight.",
+             first, and refuses while a request or its own work on the vault is in flight. The \
+             audit settings are this machine's alone, detach nothing and go in a command of \
+             their own.",
             &[
                 "vault set --vault notes --watch poll",
                 "vault set --root /srv/notes --default-schema",
+                "vault set --vault notes --audit-detail metadata --audit-max-age 365",
             ],
         ))])
         .inputs::<Set>()
-        .result(report_views(edited, VaultSetReport::clone))
-        .action(move |ctx: Context<Set, ValueResult<VaultSetReport>>| {
+        .result(report_views(edited, Edited::clone))
+        .action(move |ctx: Context<Set, ValueResult<Edited>>| {
             let client = client.clone();
             async move {
                 let globals = ctx.globals::<Globals>()?;
                 let inputs = &ctx.inputs;
+                if let Some((detail, max_age)) = inputs.audit()? {
+                    let selection = Selection::of(&ctx, &ctx.inputs.vault, &globals)?;
+                    let mut link = client.connect(&ctx, &globals).await?;
+                    let params = VaultSetAuditParams::selected(selection.resolve(&mut link).await?)
+                        .with_detail(detail)
+                        .with_max_age_days(max_age);
+                    let report: VaultSetAuditReport = link
+                        .call(
+                            Verb::VaultSetAudit,
+                            &params,
+                            None,
+                            Effect::of(Verb::VaultSetAudit),
+                        )
+                        .await?;
+                    ctx.out.results(Edited::Audit(report)).await?;
+                    return client.finish(&ctx, 0).await;
+                }
                 let root = match &inputs.root {
                     Some(path) => VaultReplace::set(root(path_from(&ctx, &globals, path))?),
                     None => VaultReplace::keep(),
@@ -415,20 +499,58 @@ fn set(client: Client) -> Command<Set, ValueResult<VaultSetReport>> {
                         held_guidance,
                     )
                     .await?;
-                ctx.out.results(report).await?;
+                ctx.out.results(Edited::Registration(report)).await?;
                 client.finish(&ctx, 0).await?;
                 Ok(())
             }
         })
 }
 
-fn edited(report: &VaultSetReport, _: &ViewContext) -> Result<String, Error> {
-    Ok(format!(
-        "Registration of \"{}\" now stands as:\n{}{}",
-        literal(report.registration.name.as_str()),
-        registration_lines(&report.registration),
-        state_line(&report.published)
-    ))
+fn edited(edited: &Edited, _: &ViewContext) -> Result<String, Error> {
+    Ok(match edited {
+        Edited::Registration(report) => format!(
+            "Registration of \"{}\" now stands as:\n{}{}{}",
+            literal(report.registration.name.as_str()),
+            registration_lines(&report.registration),
+            state_line(&report.published),
+            unsaved_mark_line(report.unsaved_mark.as_ref()),
+        ),
+        Edited::Audit(report) => format!(
+            "Audit settings of \"{}\" on this machine:\n{}{}",
+            literal(report.registration.name.as_str()),
+            audit_lines(&report.audit),
+            unsaved_mark_line(report.unsaved_mark.as_ref()),
+        ),
+    })
+}
+
+/// A vault's audit settings, as `vault set` and `vault status` show them.
+fn audit_lines(audit: &AuditSettings) -> String {
+    let detail = match audit.detail {
+        AuditDetail::Metadata => "metadata (no field values or note text)",
+        AuditDetail::Full => "full (stores the whole text of each changed note)",
+    };
+    let kept = match audit.max_age_days {
+        None => "forever".to_owned(),
+        Some(limit) if limit.days() == 1 => "for 1 day".to_owned(),
+        Some(limit) => format!("for {} days", limit.days()),
+    };
+    let history = audit
+        .history
+        .as_ref()
+        .map_or("none yet", |history| history.as_str());
+    format!("Audit detail: {detail}\nAudit records kept: {kept}\nAudit history: {history}\n")
+}
+
+/// That the change was made and the vault's audit history does not say so.
+fn unsaved_mark_line(unsaved: Option<&UnsavedMark>) -> String {
+    unsaved.map_or_else(String::new, |mark| {
+        format!(
+            "Warning: the change was made, and the audit history has no mark of it ({}): {}\n",
+            mark.cause,
+            literal(&mark.detail)
+        )
+    })
 }
 
 // ---- resolve -----------------------------------------------------------
@@ -586,6 +708,9 @@ fn standing(answer: &Standing, _: &ViewContext) -> Result<String, Error> {
             }
             if let Some(transition) = &status.transition {
                 text.push_str(&standing::transition_lines(transition));
+            }
+            if let Some(audit) = &status.audit {
+                text.push_str(&audit_lines(audit));
             }
             for advisory in &status.advisories {
                 text.push_str(&format!(

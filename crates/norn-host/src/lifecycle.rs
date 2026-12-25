@@ -16,9 +16,10 @@ use norn_config::registry::Entry as Registration;
 use norn_fs::{Batch, Identity, RescanScope, WatchError};
 use norn_store::{ContentModel, StoreReading};
 use norn_wire::{
-    AnswerReading, BuildStep, ErrorDetail, ErrorEnvelope, MaintainerIdentity, NotReady,
-    PlanDocument, RegistrationTarget, TrustState, UntrustedReason, VaultAddress, VaultAnswer,
-    VaultName, VaultSetParams, WarmingPhase, WatcherLossCause,
+    AnswerReading, AuditSettings, BuildStep, ErrorDetail, ErrorEnvelope, MaintainerIdentity,
+    NotReady, PlanDocument, RegistrationTarget, TrustState, UnsavedMark, UntrustedReason,
+    VaultAddress, VaultAnswer, VaultName, VaultSetAuditParams, VaultSetAuditReport, VaultSetParams,
+    WarmingPhase, WatcherLossCause,
 };
 
 use crate::apply::PlanGround;
@@ -922,6 +923,11 @@ pub trait EntryOps: Send + Sync + 'static {
     /// roots [`EntryOps::retire`] spares and `amended`'s own; then the write.
     /// Where the root stands, the file is written and nothing else.
     ///
+    /// **A root move's audit mark is saved before all of that but the lock and
+    /// the file's read**, where the vault has a history. The answer is the mark
+    /// one that cannot take it left unsaved, and a history refusing for a
+    /// cause that can pass refuses the amendment.
+    ///
     /// The caller keeps every door of its own off the vault before this runs,
     /// as it does for a retirement.
     ///
@@ -931,11 +937,34 @@ pub trait EntryOps: Send + Sync + 'static {
         current: &Registration,
         amended: &Registration,
         standing: &[Registration],
-    ) -> Result<(), RetireRefusal> {
+    ) -> Result<Option<UnsavedMark>, RetireRefusal> {
         let _ = (current, amended, standing);
         Err(RetireRefusal::Unrecorded(RegistryUnwritable::new(
             "this host keeps no registry file to write",
         )))
+    }
+    /// Change the audit settings the registry file holds for `name` to what
+    /// `change` makes of them, and answer the settings now in force beside the
+    /// mark the vault's audit history could not take, if there is one.
+    ///
+    /// The mark is saved first, as [`EntryOps::amend`] saves a root move's.
+    ///
+    /// The default keeps no registry file, and refuses every change.
+    fn set_audit(
+        &self,
+        name: &VaultName,
+        change: &dyn Fn(&mut AuditSettings),
+    ) -> Result<(AuditSettings, Option<UnsavedMark>), RetireRefusal> {
+        let _ = (name, change);
+        Err(RetireRefusal::Unrecorded(RegistryUnwritable::new(
+            "this host keeps no registry file to write",
+        )))
+    }
+    /// The audit settings the registry file holds for `name`, for a status.
+    /// The default keeps no registry file, and knows none.
+    fn audit_settings(&self, name: &VaultName) -> Option<AuditSettings> {
+        let _ = name;
+        None
     }
 }
 
@@ -6497,7 +6526,7 @@ impl<O: EntryOps> Host<O> {
     pub(crate) fn amend_registration(
         &self,
         edit: &VaultSetParams,
-    ) -> Result<(Registration, Demand), RegistrationRefusal> {
+    ) -> Result<(Registration, Demand, Option<UnsavedMark>), RegistrationRefusal> {
         let shared = &self.shared;
         let _changing = registration_gate(shared);
         let name = edit.name.registered_name();
@@ -6553,16 +6582,41 @@ impl<O: EntryOps> Host<O> {
                 &entry,
                 Withdrawal::idle_and_unparked,
             )?;
-            return Ok((amended, state.published_demand()));
+            return Ok((amended, state.published_demand(), None));
         }
         let withdrawal = Withdrawal::begin_unparked(shared, &entry)?;
         let standing = shared.entries.registrations();
-        shared.ops.amend(current, &amended, &standing)?;
+        let unsaved = shared.ops.amend(current, &amended, &standing)?;
         withdrawal.commit();
         let moved = amended.root != current.root;
         drop(entry);
         let published = serve_in_place(shared, amended.clone(), moved);
-        Ok((amended, published))
+        Ok((amended, published, unsaved))
+    }
+
+    /// Change the audit settings of the registration `params` selects, under
+    /// the registration lock, and leave its entry in service.
+    pub(crate) fn change_audit_settings(
+        &self,
+        params: &VaultSetAuditParams,
+    ) -> Result<VaultSetAuditReport, RegistrationRefusal> {
+        let shared = &self.shared;
+        let _changing = registration_gate(shared);
+        let entry = self.registration_to_change(&params.name)?;
+        let (settings, unsaved) =
+            shared
+                .ops
+                .set_audit(&entry.registration.name, &|settings: &mut AuditSettings| {
+                    if let Some(detail) = params.detail.value() {
+                        settings.detail = *detail;
+                    }
+                    settings.max_age_days = params.max_age_days.applied_to(settings.max_age_days);
+                })?;
+        Ok(VaultSetAuditReport::new(
+            entry.registration.clone(),
+            settings,
+            unsaved,
+        ))
     }
 
     /// The registration the vault `address` names, as the set serves it:
@@ -13306,7 +13360,7 @@ mod tests {
             current: &Registration,
             amended: &Registration,
             _: &[Registration],
-        ) -> Result<(), RetireRefusal> {
+        ) -> Result<Option<UnsavedMark>, RetireRefusal> {
             let moves = current.root != amended.root;
             if moves
                 && let Some(incumbent) = self
@@ -13343,7 +13397,7 @@ mod tests {
                 .lock()
                 .expect("amendments poisoned")
                 .push((current.clone(), amended.clone()));
-            Ok(())
+            Ok(None)
         }
     }
 
