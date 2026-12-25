@@ -40,7 +40,7 @@ pub(super) struct Approval {
 #[derive(Inputs)]
 #[inputs(option_set)]
 pub(super) struct Guards {
-    /// Require an author condition as JSON (content_hash or expected_value).
+    /// Require an author condition as JSON (content_hash, expected_value or match_set).
     #[option]
     condition: Vec<String>,
     /// Allow new schema violations and report them. Still requires approval.

@@ -94,6 +94,8 @@
 //!   content hash. Their `*_plans` methods explain what ran.
 //!   [`Snapshot::followed_tombstones`] is the one routine that turns a stored
 //!   link into those reads, which repair and the death prune both run.
+//! - [`Snapshot::documents_named`] — every document of one filename stem, which
+//!   a plan's match set by stem is judged on.
 //! - [`Request::death_prune_unit`] — one unit of the death prune.
 //!   It keeps a death only while lane 2 has not read it, up to one
 //!   unread death per live document, or while the move-following reads return
@@ -158,6 +160,7 @@ mod increment;
 mod json;
 mod link;
 mod moved;
+mod named;
 mod path;
 mod read;
 mod read_budget;
@@ -236,7 +239,9 @@ pub use link::{
     named_paths, query_leaf, relative_spelling, relative_wikilink_spelling, rooted_spelling,
     spelled_path, spelled_place, suffix_spelling,
 };
+
 pub use moved::{MOVED_STATEMENTS, MovedPlan, MovedStatement, MovedTombstone};
+pub use named::{NamedDocument, NamedPlan};
 pub use read::{
     DEFAULT_PAGE, FieldMatch, FieldOrder, FindingLink, IN_VALUES_CEILING, MATCHED_DRIVE_FACTOR,
     MERGED_SOURCE_VALUES, MatchedColumn, NULL_SKIP_CEILING, PageRefusal, PartialText, READ_FILTERS,

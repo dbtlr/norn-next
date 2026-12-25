@@ -304,6 +304,8 @@ pub enum ReadStatement {
     /// A statement [`crate::HeldFrontmatterStatement`] names: the frontmatter
     /// one document holds, read without its body.
     HeldFrontmatter(crate::HeldFrontmatterStatement),
+    /// The documents one filename stem names, sought by their suffix key.
+    DocumentsNamed,
 }
 
 impl From<SearchStatement> for ReadStatement {

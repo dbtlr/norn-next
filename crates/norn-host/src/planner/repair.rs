@@ -662,7 +662,9 @@ pub(crate) fn plan<R: Reading>(
         PlanCondition::AddressResolution { link, .. } => {
             recorded.insert(crate::planner::links::entry_key(link))
         }
-        PlanCondition::ContentHash { .. } | PlanCondition::LinkResolution { .. } => true,
+        PlanCondition::ContentHash { .. }
+        | PlanCondition::LinkResolution { .. }
+        | PlanCondition::MatchSet { .. } => true,
     });
     planned.work = repairing.work.get();
     Ok(planned)

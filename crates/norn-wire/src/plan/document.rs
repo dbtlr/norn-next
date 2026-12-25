@@ -10,9 +10,9 @@
 //!
 //! **Three kinds of fact, three places.** An author's condition sits on an
 //! operation; the conditions a resolved plan carries are [`PlanCondition`]s —
-//! a file's content, one entry of the plan's resolution change set, or a
-//! link's address resolving as recorded at the after-state — checked when it
-//! is applied; and [`Provenance`] records what a plan was
+//! a file's content, one entry of the plan's resolution change set, a
+//! link's address resolving as recorded at the after-state, or which documents
+//! a match set holds — checked when it is applied; and [`Provenance`] records what a plan was
 //! planned from and is never checked. Keeping them three types means a
 //! condition cannot be mistaken for provenance, and an author's condition
 //! that became a before-state is not carried twice.
@@ -97,7 +97,10 @@ use crate::finding_row::{
 };
 use crate::plan::advisory::RepairAdvisories;
 use crate::plan::hash::ContentHash;
-use crate::plan::operation::{Operation, OperationId, OperationKind, written};
+use crate::plan::match_set::{AuthorMatch, PlanMatch};
+use crate::plan::operation::{
+    AuthorCondition, IdentifiedOperations, Operation, OperationId, OperationKind, written,
+};
 use crate::plan::outcome::PlanFault;
 use crate::plan::root::RootIdentity;
 use crate::plan::write_target::WriteTarget;
@@ -318,13 +321,16 @@ impl Resolves {
 /// A fact a resolved plan depends on, which must still hold when it is
 /// applied.
 ///
-/// **Three kinds of fact.** A content hash is a fact about a file the plan does
-/// not write. A link resolution is one entry of the plan's resolution change
+/// **Four kinds of fact.** A content hash is a fact about a file the plan does
+/// not write. A match set is a fact about the vault: exactly which documents
+/// some field values or a filename stem match, judged as the vault stood
+/// before the plan, so what the plan's own landed targets changed is no
+/// difference and any other claimant is. A link resolution is one entry of the plan's resolution change
 /// set: how one link resolves with every target of the plan at its
 /// before-state, and with every target at its after-state, so a plan's own
 /// progress never changes it. Its link may sit in a file the plan writes — a
 /// link a cascade rewrites has an entry — so it is not a fact about a file
-/// the plan leaves alone. An address resolution is the third kind: a fact a
+/// the plan leaves alone. An address resolution is the last kind: a fact a
 /// repair's planner records about a link a fix writes, or an address a later
 /// layer's fix replaces, checked at the after-state and outside the change
 /// set.
@@ -356,7 +362,8 @@ impl Resolves {
 /// On the wire a condition is an object tagged `condition`:
 /// `{"condition":"content_hash","path":"notes/c.md","hash":"sha256:…"}`,
 /// `{"condition":"link_resolution","link":{…},"before":{"resolves":"one","path":"a.md"},"after":{"resolves":"none"}}`,
-/// `{"condition":"address_resolution","link":{…},"after":{"resolves":"one","path":"a.md"}}`.
+/// `{"condition":"address_resolution","link":{…},"after":{"resolves":"one","path":"a.md"}}`,
+/// `{"condition":"match_set","match":{"by":"stem","stem":"T-41"},"expected":["tasks/T-41.md"]}`.
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(tag = "condition", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PlanCondition {
@@ -390,6 +397,15 @@ pub enum PlanCondition {
         /// the plan at its after-state.
         after: Resolves,
     },
+    /// Exactly these documents match, as the vault stood before the plan
+    /// wrote.
+    MatchSet {
+        /// What the documents are selected by.
+        #[serde(rename = "match")]
+        matching: PlanMatch,
+        /// Every document that matches, by path. Empty means none does.
+        expected: Vec<DocumentPath>,
+    },
 }
 
 impl PlanCondition {
@@ -412,6 +428,34 @@ impl PlanCondition {
     pub const fn address_resolution(link: LinkKey, after: Resolves) -> Self {
         PlanCondition::AddressResolution { link, after }
     }
+
+    /// The documents `matching` selects are exactly `expected`.
+    pub const fn match_set(matching: PlanMatch, expected: Vec<DocumentPath>) -> Self {
+        PlanCondition::MatchSet { matching, expected }
+    }
+}
+
+/// The fault of the first of `operations` whose match set takes the stem of
+/// an operation that creates no document: one the plan does not carry, or one
+/// of another kind.
+fn uncreated_stem(operations: &[Operation]) -> Option<PlanFault> {
+    let identified = IdentifiedOperations::of(operations);
+    operations
+        .iter()
+        .enumerate()
+        .find_map(|(position, carrying)| {
+            carrying.conditions.iter().find_map(|condition| {
+                let AuthorCondition::MatchSet {
+                    matching: AuthorMatch::CreatedStem { operation },
+                    ..
+                } = condition
+                else {
+                    return None;
+                };
+                let creates = carrying.creating(operation.as_ref(), &identified).is_some();
+                (!creates).then(|| PlanFault::uncreated_stem(position, operation.clone()))
+            })
+        })
 }
 
 /// How sure a repair is of the value it writes. The levels run strongest
@@ -1072,6 +1116,15 @@ impl AuthoredPlan {
     }
 }
 
+impl AuthoredPlan {
+    /// The fault of a plan one of whose match sets takes the stem of an
+    /// operation that creates no document, naming the operation carrying it
+    /// by position; `None` where each names a creation of the plan.
+    pub fn uncreated_stem(&self) -> Option<PlanFault> {
+        uncreated_stem(&self.operations)
+    }
+}
+
 /// The fault of `operations` writing a vault control file beside an operation
 /// on documents, naming each control-file write by its position: the one rule
 /// both plans are judged by.
@@ -1107,8 +1160,8 @@ pub struct ResolvedPlan {
     /// One per file the operations touch. Folders are not transitions.
     pub transitions: Vec<Transition>,
     /// What must still hold: the content of a file the plan does not write,
-    /// an entry of the plan's resolution change set, and how an address
-    /// resolves at the plan's after-state.
+    /// an entry of the plan's resolution change set, how an address
+    /// resolves at the plan's after-state, and which documents match.
     pub conditions: Vec<PlanCondition>,
     /// What a repair plan was planned from. Absent from every other plan.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1214,6 +1267,13 @@ impl ResolvedPlan {
     /// ([`AuthoredPlan::control_files_beside_documents`]).
     pub fn control_files_beside_documents(&self) -> Option<PlanFault> {
         control_files_beside_documents(&self.operations)
+    }
+
+    /// The fault of a resolved plan one of whose match sets takes the stem of
+    /// an operation that creates no document, as an authored plan's is judged
+    /// ([`AuthoredPlan::uncreated_stem`]).
+    pub fn uncreated_stem(&self) -> Option<PlanFault> {
+        uncreated_stem(&self.operations)
     }
 
     /// The plan carrying `footnote`.

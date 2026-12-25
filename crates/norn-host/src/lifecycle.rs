@@ -732,6 +732,21 @@ pub trait EntryOps: Send + Sync + 'static {
         name: &VaultName,
         attachment: &mut Self::Attachment,
     ) -> Result<Option<Batch>, JobFailure>;
+    /// Nonblocking read of every fact the watcher has observed, the ones it
+    /// has not yet settled into a batch among them: what an apply requiring a
+    /// match set takes in, since a file saved a moment ago can be the
+    /// document that came to match. A settled batch still waiting is left to
+    /// [`EntryOps::poll`].
+    ///
+    /// The default answers a settled batch alone, for ops whose watcher holds
+    /// no other.
+    fn poll_observed(
+        &self,
+        name: &VaultName,
+        attachment: &mut Self::Attachment,
+    ) -> Result<Option<Batch>, JobFailure> {
+        self.poll(name, attachment)
+    }
     /// When `attachment`'s claim-bound background clocks next come due — a
     /// clock already past is due now — or `None` where it keeps none.
     ///
@@ -10237,6 +10252,17 @@ enum IntakeOverflow {
     HandOn,
 }
 
+/// Which of the watcher's facts a leg's intake takes in.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum IntakeReach {
+    /// The batches the watcher has settled.
+    Settled,
+    /// Every fact it has observed, settled or not: an apply requiring a match
+    /// set judges documents its plan does not name, so no hash of a file it
+    /// reads would show a save the watcher is still holding.
+    Observed,
+}
+
 /// Where a leg's intake left the entry, the gate held.
 enum IntakeEnd<'entry, A: SnapshotSource> {
     /// The intake derived every fact it took, or found none: the claim still
@@ -10273,7 +10299,8 @@ enum IntakeEnd<'entry, A: SnapshotSource> {
 /// facts with the watcher, which the leg's end drains. `overflow` says what a
 /// watcher overflow among the facts does. Damage a read met while the intake
 /// held the claim is published with the rebuild it owes, in the hold that
-/// ends the intake.
+/// ends the intake. `reach` says whether facts the watcher has observed and
+/// not settled are taken in beside the settled ones.
 fn take_in_delivered_facts<'entry, O: EntryOps>(
     shared: &Arc<Shared<O>>,
     entry: &'entry Arc<Entry<O::Attachment>>,
@@ -10281,9 +10308,17 @@ fn take_in_delivered_facts<'entry, O: EntryOps>(
     epoch: u64,
     mut attachment: O::Attachment,
     mut work: Batch,
-    overflow: IntakeOverflow,
+    (overflow, reach): (IntakeOverflow, IntakeReach),
 ) -> IntakeEnd<'entry, O::Attachment> {
-    let drained = drain_observed(&shared.ops, name, &mut attachment);
+    let unsettled = match reach {
+        IntakeReach::Settled => Ok(None),
+        IntakeReach::Observed => shared.ops.poll_observed(name, &mut attachment),
+    };
+    let drained = unsettled.and_then(|unsettled| {
+        let (mut observed, saturated) = drain_observed(&shared.ops, name, &mut attachment)?;
+        observed.merge(unsettled.unwrap_or_default());
+        Ok((observed, saturated))
+    });
     let mut state = entry.gate.lock().expect("entry gate poisoned");
     if moved_on_before_planning(&state, epoch) {
         return IntakeEnd::MovedOn(state, attachment);
@@ -10409,6 +10444,11 @@ fn run_apply_job<O: EntryOps>(
         ..
     } = apply;
     let reporter = reporter(entry, epoch);
+    let reach = if crate::planner::match_set::required_by(&plan) {
+        IntakeReach::Observed
+    } else {
+        IntakeReach::Settled
+    };
 
     // The intake.
     let mut attachment = match take_in_delivered_facts(
@@ -10418,7 +10458,7 @@ fn run_apply_job<O: EntryOps>(
         epoch,
         attachment,
         work,
-        IntakeOverflow::Derive,
+        (IntakeOverflow::Derive, reach),
     ) {
         IntakeEnd::Derived(mut state, attachment) => {
             if !state.owes_a_rung() {
@@ -10740,7 +10780,7 @@ fn fold_for_reload<O: EntryOps>(
         epoch,
         attachment,
         Batch::default(),
-        IntakeOverflow::HandOn,
+        (IntakeOverflow::HandOn, IntakeReach::Settled),
     ) {
         IntakeEnd::Derived(state, attachment) => {
             drop(state);

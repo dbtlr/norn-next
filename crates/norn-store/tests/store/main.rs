@@ -42,6 +42,7 @@ mod judgment;
 mod lifecycle;
 mod links;
 mod moved;
+mod named;
 mod on_day;
 mod partial_match;
 mod paths;

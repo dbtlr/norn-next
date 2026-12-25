@@ -127,6 +127,7 @@
 //! holding null is never mistaken for a field that is absent.
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::fmt;
 
 use schemars::transform::transform_subschemas;
@@ -137,6 +138,7 @@ use crate::document::{DocumentPath, LinkFamily, written_protocol};
 use crate::plan::backlinks::Backlinks;
 use crate::plan::forecast::FolderPath;
 use crate::plan::hash::ContentHash;
+use crate::plan::match_set::AuthorMatch;
 use crate::plan::value::{AuthoredInput, AuthoredValue, ValueMap, Variables};
 use crate::plan::write_target::{WriteTarget, settle_flattened_target};
 use crate::predicate::Predicate;
@@ -150,6 +152,25 @@ use crate::target::{ResolutionTarget, whole_document_schema};
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(transparent)]
 pub struct OperationId(String);
+
+/// The operations of one plan by their identifiers, built once for a walk over
+/// the plan so that no operation is searched for among the others. Where two
+/// hold one identifier, which no plan may, the first stands.
+#[derive(Debug)]
+pub struct IdentifiedOperations<'o>(BTreeMap<&'o OperationId, &'o Operation>);
+
+impl<'o> IdentifiedOperations<'o> {
+    /// `operations` by their identifiers.
+    pub fn of(operations: &'o [Operation]) -> Self {
+        let mut identified = BTreeMap::new();
+        for operation in operations {
+            if let Some(id) = &operation.id {
+                identified.entry(id).or_insert(operation);
+            }
+        }
+        IdentifiedOperations(identified)
+    }
+}
 
 impl OperationId {
     /// The identifier `text` spells, or the reason it spells none.
@@ -1022,7 +1043,8 @@ impl<'de> Deserialize<'de> for LinkRewrite {
 /// hold.
 ///
 /// On the wire a condition is an object tagged `condition`:
-/// `{"condition":"content_hash","path":"notes/a.md","hash":"sha256:…"}`.
+/// `{"condition":"content_hash","path":"notes/a.md","hash":"sha256:…"}`,
+/// `{"condition":"match_set","match":{"by":"stem","stem":"T-41"},"expected":[]}`.
 #[derive(Clone, Debug, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(tag = "condition", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AuthorCondition {
@@ -1045,6 +1067,17 @@ pub enum AuthorCondition {
         field: String,
         /// What the field held: absent, or present with its value.
         expect: ExpectedField,
+    },
+    /// Exactly these documents match, as the vault stands before the plan
+    /// writes. Any other set refuses the whole plan, in a preview and again
+    /// before an apply writes. It becomes a condition of the resolved plan.
+    MatchSet {
+        /// What the documents are selected by.
+        #[serde(rename = "match")]
+        matching: AuthorMatch,
+        /// Every document that matches, by path, in any order. Empty means
+        /// none does yet.
+        expected: Vec<DocumentPath>,
     },
 }
 
@@ -1073,6 +1106,11 @@ impl AuthoredInput for AuthorCondition {
                 field: String,
                 expect: ExpectedField,
             },
+            MatchSet {
+                #[serde(rename = "match")]
+                matching: AuthorMatch,
+                expected: Vec<DocumentPath>,
+            },
         }
         Typed::deserialize(deserializer)
     }
@@ -1095,6 +1133,11 @@ impl AuthorCondition {
             field: field.into(),
             expect,
         }
+    }
+
+    /// The documents `matching` selects are exactly `expected`.
+    pub const fn match_set(matching: AuthorMatch, expected: Vec<DocumentPath>) -> Self {
+        AuthorCondition::MatchSet { matching, expected }
     }
 }
 
@@ -1224,6 +1267,26 @@ impl Operation {
     pub fn with_conditions(mut self, conditions: Vec<AuthorCondition>) -> Self {
         self.conditions = conditions;
         self
+    }
+
+    /// The operation of the plan `identified` indexes whose created document's
+    /// stem a match set this operation carries takes: the creation `named`
+    /// identifies, or this operation where it names none. `None` where that one
+    /// creates no document.
+    pub fn creating<'o>(
+        &'o self,
+        named: Option<&OperationId>,
+        identified: &IdentifiedOperations<'o>,
+    ) -> Option<&'o Operation> {
+        let creation = match named {
+            None => self,
+            Some(id) => identified.0.get(id).copied()?,
+        };
+        matches!(
+            creation.kind,
+            OperationKind::CreateDocument { .. } | OperationKind::CreateByRule { .. }
+        )
+        .then_some(creation)
     }
 
     /// The operation carrying the link rewrites `cascade` as its cascade.

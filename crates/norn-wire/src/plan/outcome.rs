@@ -34,15 +34,16 @@
 //! beside them, each set once. The combined constraint that tells two
 //! violations apart is the gate's to compare, and stays off the wire.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::document::DocumentPath;
 use crate::finding::FindingKind;
-use crate::finding_row::{CandidateHead, ValueHead};
+use crate::finding_row::{CANDIDATE_HEAD, CandidateHead, DocumentPathHead, ValueHead};
 use crate::plan::document::{FileState, PlanCondition};
+use crate::plan::match_set::PlanMatch;
 use crate::plan::operation::{Operation, OperationId};
 use crate::plan::value::AuthoredValue;
 
@@ -94,9 +95,71 @@ pub enum RefusedCheck {
         /// The path the create names.
         path: DocumentPath,
     },
+    /// Other documents match than the plan expects. Read `unexpected` and
+    /// `missing`, then plan again with the set you now expect.
+    #[non_exhaustive]
+    MatchSetDiffers {
+        /// What the documents are selected by.
+        #[serde(rename = "match")]
+        matching: PlanMatch,
+        /// The documents the plan expects.
+        expected: DocumentPathHead,
+        /// The documents that match, leaving out what the plan's own landed
+        /// targets changed.
+        found: DocumentPathHead,
+        /// Expected, and not found.
+        missing: DocumentPathHead,
+        /// Found, and not expected.
+        unexpected: DocumentPathHead,
+    },
+    /// Which documents match is not known, so the plan is refused rather
+    /// than trusted: the vault knows no such field, the value does not read
+    /// as its type, some document's fields are unknown, a matching file
+    /// changed since it was indexed, or files in the vault changed while the
+    /// plan was being checked.
+    #[non_exhaustive]
+    MatchSetUnknown {
+        /// What the documents are selected by.
+        #[serde(rename = "match")]
+        matching: PlanMatch,
+        /// The documents the plan expects.
+        expected: DocumentPathHead,
+        /// Why it is not known, and what to do, in words.
+        detail: String,
+    },
 }
 
 impl RefusedCheck {
+    /// `matching` selects `found` where the plan expects `expected`, each in
+    /// path order.
+    pub fn match_set_differs(
+        matching: PlanMatch,
+        expected: &BTreeSet<DocumentPath>,
+        found: &BTreeSet<DocumentPath>,
+    ) -> Self {
+        RefusedCheck::MatchSetDiffers {
+            matching,
+            expected: head(expected),
+            found: head(found),
+            missing: head(expected.difference(found)),
+            unexpected: head(found.difference(expected)),
+        }
+    }
+
+    /// Which documents `matching` selects, where the plan expects `expected`,
+    /// is not known for `detail`.
+    pub fn match_set_unknown(
+        matching: PlanMatch,
+        expected: &BTreeSet<DocumentPath>,
+        detail: impl Into<String>,
+    ) -> Self {
+        RefusedCheck::MatchSetUnknown {
+            matching,
+            expected: head(expected),
+            detail: detail.into(),
+        }
+    }
+
     /// The target at `path` drifted, holding `holds`.
     pub const fn drifted(path: DocumentPath, holds: FileState) -> Self {
         RefusedCheck::Drifted { path, holds }
@@ -122,6 +185,19 @@ impl RefusedCheck {
     pub const fn name_taken(path: DocumentPath) -> Self {
         RefusedCheck::NameTaken { path }
     }
+}
+
+/// The head of `paths`, the whole of a set in path order.
+fn head<'p>(paths: impl IntoIterator<Item = &'p DocumentPath>) -> DocumentPathHead {
+    let mut total = 0;
+    let mut first = Vec::new();
+    for path in paths {
+        if first.len() < CANDIDATE_HEAD {
+            first.push(path.clone());
+        }
+        total += 1;
+    }
+    DocumentPathHead::new(first, total).expect("a total counts at least the paths beside it")
 }
 
 /// A schema violation a target's result carries: one a check refuses, or
@@ -586,6 +662,18 @@ pub enum PlanFault {
         /// The positions of the operations writing a control file.
         positions: Vec<usize>,
     },
+    /// A match set takes the stem of an operation that creates no document:
+    /// the plan carries no operation of that `id`, or it is of another kind.
+    /// Name a create operation of the same plan.
+    #[non_exhaustive]
+    UncreatedStem {
+        /// The position of the operation carrying the condition.
+        position: usize,
+        /// The identifier the condition names. Absent where it names none,
+        /// so its own operation, which creates nothing.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        operation: Option<OperationId>,
+    },
 }
 
 impl PlanFault {
@@ -617,6 +705,15 @@ impl PlanFault {
     /// documents, which a plan changing a control file may not carry.
     pub const fn control_file_beside_documents(positions: Vec<usize>) -> Self {
         PlanFault::ControlFileBesideDocuments { positions }
+    }
+
+    /// The operation at `position` carries a match set taking the stem of
+    /// `operation`, or its own, and that creates no document.
+    pub const fn uncreated_stem(position: usize, operation: Option<OperationId>) -> Self {
+        PlanFault::UncreatedStem {
+            position,
+            operation,
+        }
     }
 
     /// The operations at `positions` all carry `id`.

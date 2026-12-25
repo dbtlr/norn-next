@@ -29,6 +29,7 @@ mod delete;
 mod differential;
 mod folder;
 mod gate;
+mod match_set;
 mod rewrite;
 
 pub(super) fn path(text: &str) -> DocumentPath {
@@ -223,6 +224,7 @@ impl Fixture {
             shadows: &self.shadows,
             own_writes: &self.recorded,
             publishing: &|| true,
+            overtaken: &|| false,
             links: &links.index(),
         };
         applier.apply(plan, &std::cell::RefCell::new(&mut self.store))
@@ -955,6 +957,7 @@ fn a_changeset_that_cannot_commit_answers_healing_for_applied_and_refused_progre
         shadows: &fixture.shadows,
         own_writes: &fixture.recorded,
         publishing: &publishing,
+        overtaken: &|| false,
         links: &links.index(),
     };
     let outcome = applier.apply(plan, &RefCell::new(&mut fixture.store));
@@ -1006,6 +1009,7 @@ fn an_interruption_finds_completed_suffix_and_excludes_drifted_or_unlanded_sourc
         shadows: &fixture.shadows,
         own_writes: &fixture.recorded,
         publishing: &publishing,
+        overtaken: &|| false,
         links: &links.index(),
     };
     let envelope = applier
@@ -1058,6 +1062,7 @@ fn an_interruption_finds_completed_suffix_and_excludes_drifted_or_unlanded_sourc
             shadows: &fixture.shadows,
             own_writes: &fixture.recorded,
             publishing: &publishing,
+            overtaken: &|| false,
             links: &links.index(),
         };
         let envelope = applier
@@ -1100,6 +1105,7 @@ fn an_interruption_finds_completed_suffix_and_excludes_drifted_or_unlanded_sourc
         shadows: &fixture.shadows,
         own_writes: &fixture.recorded,
         publishing: &publishing,
+        overtaken: &|| false,
         links: &links.index(),
     };
     let envelope = applier
@@ -1136,6 +1142,7 @@ fn an_interruption_finds_completed_suffix_and_excludes_drifted_or_unlanded_sourc
         shadows: &fixture.shadows,
         own_writes: &fixture.recorded,
         publishing: &publishing,
+        overtaken: &|| false,
         links: &links.index(),
     };
     let envelope = applier
@@ -1705,6 +1712,7 @@ impl Fixture {
             shadows: &self.shadows,
             own_writes: &meddling,
             publishing: &|| true,
+            overtaken: &|| false,
             links: &links.index(),
         };
         applier.apply(plan, &std::cell::RefCell::new(&mut self.store))
@@ -2108,6 +2116,7 @@ fn an_apply_stood_down_before_publication_removes_its_shadows_and_publishes_noth
         shadows: &fixture.shadows,
         own_writes: &fixture.recorded,
         publishing: &|| false,
+        overtaken: &|| false,
         links: &links.index(),
     };
     let outcome = applier.apply(plan, &std::cell::RefCell::new(&mut fixture.store));
@@ -2589,6 +2598,7 @@ fn no_op_edits_and_absent_no_op_targets_honor_landed_and_occupation_guards() {
         shadows: &fixture.shadows,
         own_writes: &fixture.recorded,
         publishing: &publishing,
+        overtaken: &|| false,
         links: &links.index(),
     };
     assert!(matches!(
@@ -2619,6 +2629,7 @@ fn no_op_edits_and_absent_no_op_targets_honor_landed_and_occupation_guards() {
         shadows: &fixture.shadows,
         own_writes: &fixture.recorded,
         publishing: &publishing,
+        overtaken: &|| false,
         links: &links.index(),
     };
     let error = applier
@@ -2747,6 +2758,7 @@ fn refresh_read_failures_preserve_observed_and_confirmed_progress() {
         shadows: &fixture.shadows,
         own_writes: &fixture.recorded,
         publishing: &publishing,
+        overtaken: &|| false,
         links: &index,
     };
     let outcome = applier.apply(plan, &RefCell::new(&mut fixture.store));

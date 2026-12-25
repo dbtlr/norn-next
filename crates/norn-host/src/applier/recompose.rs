@@ -30,7 +30,8 @@ use std::sync::Arc;
 
 use norn_fs::{NormalizedPath, PathNormalizer};
 use norn_wire::{
-    AuthorCondition, DocumentPath, ExpectedField, FileState, PlanCondition, PlanFault, ResolvedPlan,
+    AuthorCondition, DocumentPath, ExpectedField, FileState, IdentifiedOperations, PlanCondition,
+    PlanFault, ResolvedPlan,
 };
 
 use super::observe::TargetState;
@@ -38,6 +39,7 @@ use crate::derivation::decodes;
 use crate::planner::compose::{Composition, compose_writing, edits_in_place, touched};
 use crate::planner::edit::{self, ListWrites};
 use crate::planner::lineage::{Carried, Lineage};
+use crate::planner::match_set;
 use crate::planner::order::dependencies;
 use crate::planner::resolve::PlanningFailure;
 use crate::planner::view::identity_of;
@@ -304,7 +306,9 @@ fn conditions_differ<V: VaultView>(
             // A link entry, and an address resolution, say how a link
             // resolves, not what a file holds, so no author condition is
             // carried by either.
-            PlanCondition::LinkResolution { .. } | PlanCondition::AddressResolution { .. } => None,
+            PlanCondition::LinkResolution { .. }
+            | PlanCondition::AddressResolution { .. }
+            | PlanCondition::MatchSet { .. } => None,
         })
         .collect();
     let carries = |file: &NormalizedPath, hash: Option<&norn_wire::ContentHash>| {
@@ -312,6 +316,13 @@ fn conditions_differ<V: VaultView>(
             condition == file && hash.is_none_or(|hash| *carried == hash)
         })
     };
+    let sets: BTreeSet<String> = plan
+        .conditions
+        .iter()
+        .filter(|condition| match_set::is_match_set(condition))
+        .map(match_set::key)
+        .collect();
+    let identified = IdentifiedOperations::of(&plan.operations);
     let mut differing = Vec::new();
     for operation in &plan.operations {
         for condition in &operation.conditions {
@@ -331,9 +342,18 @@ fn conditions_differ<V: VaultView>(
                     let file = identity_of(normalizer, path);
                     expectation_held(&file, path, field, expect, composition, before, &carries)?
                 }
+                AuthorCondition::MatchSet { .. } => {
+                    match_set::recorded(condition, operation, &identified)
+                        .is_some_and(|recorded| sets.contains(&match_set::key(&recorded)))
+                }
             };
             if !held {
-                differing.push(condition_path(condition).clone());
+                match condition_path(condition) {
+                    Some(path) => differing.push(path.clone()),
+                    // A match set is about no one file, so the files of the
+                    // operation carrying it are named.
+                    None => differing.extend(touched(operation).cloned()),
+                }
             }
         }
     }
@@ -373,12 +393,14 @@ fn expectation_held<V: VaultView>(
     })
 }
 
-/// The file an author condition names.
-fn condition_path(condition: &AuthorCondition) -> &DocumentPath {
+/// The file an author condition names, or `None` for a match set, which
+/// names what documents are selected by.
+fn condition_path(condition: &AuthorCondition) -> Option<&DocumentPath> {
     match condition {
         AuthorCondition::ContentHash { path, .. } | AuthorCondition::ExpectedValue { path, .. } => {
-            path
+            Some(path)
         }
+        AuthorCondition::MatchSet { .. } => None,
     }
 }
 

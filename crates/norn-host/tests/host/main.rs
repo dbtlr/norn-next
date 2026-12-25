@@ -31,6 +31,8 @@ mod init;
 mod link_fields;
 #[cfg(feature = "induced-failure")]
 mod locales;
+#[cfg(feature = "induced-failure")]
+mod match_set;
 mod migrate;
 mod obsidian_parity;
 #[cfg(feature = "induced-failure")]

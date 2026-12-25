@@ -489,9 +489,9 @@ bounded_head!(
 bounded_head!(
     DocumentPathHead of DocumentPath, paths,
     what: "document path",
-    head_doc: "The bounded head of the documents a repair advisory concerns, with how many there were. The paths stop at the ceiling this schema advertises, and the total beside them is never below the paths carried: a smaller total heads nothing, and the read refuses it.",
-    list_doc: "The documents the advisory concerns, in path order.",
-    total_doc: "How many documents the advisory concerns, which is what makes the paths a head.",
+    head_doc: "The bounded head of a set of documents, with how many it holds. The paths stop at the ceiling this schema advertises, and the total beside them is never below the paths carried: a smaller total heads nothing, and the read refuses it.",
+    list_doc: "The documents, in path order.",
+    total_doc: "How many documents the set holds, which is what makes the paths a head.",
 );
 
 // The plan-side read of the answer types a repair plan's provenance embeds.

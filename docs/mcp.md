@@ -321,6 +321,32 @@ the text beside it.
 [Guard a write with the content hash](cli.md#guard-a-write-with-the-content-hash)
 states what the token covers.
 
+### Guard a write with the notes that match
+
+A content hash guards one known file. To refuse a write when a second note
+claims the same id, require the exact set of matching notes instead. Add it
+to `conditions`, or to an operation’s `conditions` in an `apply` plan:
+
+```json
+{"condition":"match_set","match":{"by":"fields","eq":[{"key":"id","value":"T-41"}]},"expected":["tasks/T-41.md"]}
+```
+
+A mismatch refuses the whole plan as `vault/plan-refused` before anything is
+written. `structuredContent.error.detail.checks` says which paths are missing
+or unexpected:
+
+```json
+{"check":"match_set_differs","match":{"by":"fields","eq":[{"key":"id","value":"T-41"}]},
+ "expected":{"paths":["tasks/T-41.md"],"total":1},
+ "found":{"paths":["archive/T-41.md","tasks/T-41.md"],"total":2},
+ "missing":{"paths":[],"total":0},
+ "unexpected":{"paths":["archive/T-41.md"],"total":1}}
+```
+
+[Guard a write with the notes that match](cli.md#guard-a-write-with-the-notes-that-match)
+gives the other forms of `match`, retries and the limits on files saved just
+before the apply or after the last check.
+
 ### Read several documents
 
 `get` takes `targets`, a list of 1 to 100, in place of `target`. Give exactly

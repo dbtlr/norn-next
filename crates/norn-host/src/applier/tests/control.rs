@@ -270,6 +270,7 @@ fn outside_schema_source_replacement_removal_and_fallback_stop_cleanly() {
         shadows: &fixture.shadows,
         own_writes: &fixture.recorded,
         publishing: &swap,
+        overtaken: &|| false,
         links: &links.index(),
     };
     match applier.apply(plan, &RefCell::new(&mut fixture.store)) {

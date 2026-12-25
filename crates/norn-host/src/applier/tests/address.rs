@@ -51,7 +51,7 @@ fn failed(condition: PlanCondition) -> RefusedCheck {
 
 impl Fixture {
     /// Another writer removes the file at `at`, and the store takes it in.
-    fn foreign_removal(&mut self, at: &str) {
+    pub(super) fn foreign_removal(&mut self, at: &str) {
         std::fs::remove_file(self.vault.join(at)).expect("another writer removes it");
         crate::production::heal_from_zero(&mut self.store, &self.vault, &self.exclusions)
             .expect("a heal");
@@ -325,6 +325,7 @@ impl Fixture {
             shadows: &self.shadows,
             own_writes: &self.recorded,
             publishing: &|| true,
+            overtaken: &|| false,
             links: &index,
         };
         applied(applier.apply(plan.clone(), &std::cell::RefCell::new(&mut self.store)));

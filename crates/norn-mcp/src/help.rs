@@ -139,7 +139,9 @@ fn filter() -> (String, Value) {
          area/work. Use tag_exact for the complete name only. Check isError and structuredContent.unsatisfied. Correct unknown \
          fields even if report.page.rows is empty. Repeat the same find with report.page.next \
          unchanged as after until null. Check report.page.moved before combining pages. \
-         Restart without after if the cursor is refused."
+         Restart without after if the cursor is refused. To write only while the same notes \
+         match, add a match_set condition: match by stem, fields or created_stem, and expected \
+         as every matching path, or [] for none yet."
             .into(),
         json!([{"name":"find","arguments":{
             "vault":{"by":"name","name":"notes"},

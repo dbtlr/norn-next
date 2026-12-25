@@ -867,6 +867,24 @@ impl Subscription {
         Ok(batch)
     }
 
+    /// Take every fact the watcher has observed, without waiting for the
+    /// quiet that settles a batch: the accumulation still open and any batch
+    /// closed and not placed in the delivery slot, own writes suppressed as in
+    /// any batch. A batch the slot already holds is older and stays there, for
+    /// [`Subscription::try_recv`]; the caller drains both to hold everything.
+    ///
+    /// **This reaches what the watcher had received from the operating system**,
+    /// never what it has yet to. A save still in progress can be taken mid-way; the reports
+    /// of the rest of it open the next batch.
+    ///
+    /// It is a heal window opened and closed at once, so it fails as
+    /// [`Subscription::finish_heal`] does. The watcher cannot be used after a
+    /// failure.
+    pub fn take_observed(&self) -> Result<Batch, WatchError> {
+        self.begin_heal();
+        self.finish_heal()
+    }
+
     /// Observe the current control state without consuming it.
     pub fn state(&self) -> SubscriptionState {
         self.control

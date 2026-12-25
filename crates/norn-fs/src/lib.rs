@@ -120,7 +120,7 @@ mod stored;
 pub use exclusion::{DeclaredExclusion, Excluded, ExclusionError, ExclusionSpec, Exclusions};
 pub use gitignore::fallback_ignored;
 pub use hash::ContentHash;
-pub use identity::{Identity, PostState, path_identity, readable_directory};
+pub use identity::{Identity, PostState, file_stands, path_identity, readable_directory};
 pub use lock::{Acquisition, Incumbent, Maintainership, try_acquire};
 pub use path::{
     CaseSensitivity, NormalizedPath, NormalizerError, PathError, PathNormalizer,

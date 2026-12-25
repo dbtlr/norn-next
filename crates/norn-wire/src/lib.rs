@@ -126,14 +126,17 @@
 //! [`PlanDocument`]. A plan
 //! document is an [`AuthoredPlan`] of [`Operation`]s, each an
 //! [`OperationKind`] with the [`OperationId`] it is required by and the
-//! [`AuthorCondition`]s its author observed — a content hash, or the
-//! [`ExpectedField`] a frontmatter field held — or a [`ResolvedPlan`]: the
+//! [`AuthorCondition`]s its author observed — a content hash, the
+//! [`ExpectedField`] a frontmatter field held, or the documents an
+//! [`AuthorMatch`] of [`FieldEquals`] or a stem matched — or a
+//! [`ResolvedPlan`]: the
 //! [`RootIdentity`] it was resolved against, one [`Transition`] per file
 //! between two [`FileState`]s, each absent or a [`ContentHash`] with a flag
 //! saying whether its bytes decode as a document, the
 //! [`PlanCondition`]s its planning read — a file's content, what one link,
-//! named by its [`LinkKey`], [`Resolves`] to before the plan and after it, or
-//! what a link's address resolves to at the after-state alone — and the
+//! named by its [`LinkKey`], [`Resolves`] to before the plan and after it,
+//! what a link's address resolves to at the after-state alone, or the
+//! documents a [`PlanMatch`] matches — and the
 //! [`Provenance`] a repair plan cites: the [`Citation`]s of the findings each
 //! operation fixes, each a [`CitedFinding`] at a [`Confidence`], and the
 //! [`SkippedFinding`]s it left alone, each for a [`SkipReason`] with the
@@ -439,7 +442,8 @@
 //! [`SkippedCandidates`] variant. The
 //! plan types the applier destructures, below, can be written as literals and
 //! keep their constructors all the same: [`Operation::new`], the constructor
-//! on each [`OperationKind`], [`AuthorCondition`], [`ExpectedField`],
+//! on each [`OperationKind`], [`AuthorCondition`], [`AuthorMatch`],
+//! [`PlanMatch`], [`FieldEquals`], [`ExpectedField`],
 //! [`PlanCondition`], [`Resolves`], [`FileState`], [`WriteTarget`] and
 //! [`PlanDocument`] variant, [`AuthoredValue::string`],
 //! [`AuthoredValue::float`], [`AuthoredValue::list`], [`AuthoredValue::map`],
@@ -456,8 +460,9 @@
 //! reader can carry on without deciding. [`EngineSection`],
 //! [`FindingScope`], [`RungSelection`], [`ApplyMode`], [`PlanDocument`],
 //! [`OperationKind`], [`WriteTarget`], [`Backlinks`], [`AuthoredValue`],
-//! [`FileState`], [`AuthorCondition`], [`ExpectedField`], [`PlanCondition`]
-//! and [`Resolves`] are the fourteen members of that class: a section composes with an engine's
+//! [`FileState`], [`AuthorCondition`], [`AuthorMatch`], [`PlanMatch`],
+//! [`ExpectedField`], [`PlanCondition`]
+//! and [`Resolves`] are the sixteen members of that class: a section composes with an engine's
 //! own refusal to say what a client should do, a scope decides whether a
 //! finding is withheld from a document row, a selection is resolved to the
 //! ladder a search runs, and the one applier must decide what every mode,
@@ -478,8 +483,9 @@
 //!
 //! **What the one applier interprets is exhaustively destructurable.** The
 //! payload variants of [`OperationKind`], [`WriteTarget`], [`Backlinks`],
-//! [`AuthoredValue`], [`FileState`], [`AuthorCondition`], [`ExpectedField`], [`PlanCondition`]
-//! and [`Resolves`], and the structs [`Operation`], [`LinkRewrite`],
+//! [`AuthoredValue`], [`FileState`], [`AuthorCondition`], [`AuthorMatch`],
+//! [`PlanMatch`], [`ExpectedField`], [`PlanCondition`]
+//! and [`Resolves`], and the structs [`Operation`], [`FieldEquals`], [`LinkRewrite`],
 //! [`LinkKey`], [`Transition`], [`ResolvedPlan`], [`AuthoredPlan`],
 //! [`Provenance`], [`Citation`], [`CitedFinding`] and [`SkippedFinding`],
 //! carry no `#[non_exhaustive]` and hold only public fields; a plan's `plan`
@@ -729,9 +735,10 @@ pub use plan::document::{
 };
 pub use plan::forecast::{FilePath, FolderPath, Forecast, LinkAdvisory};
 pub use plan::hash::{ContentHash, IllegalContentHash};
+pub use plan::match_set::{AuthorMatch, FieldEquals, PlanMatch};
 pub use plan::operation::{
-    AuthorCondition, ExpectedField, IllegalOperationId, LinkRewrite, Operation, OperationId,
-    OperationKind,
+    AuthorCondition, ExpectedField, IdentifiedOperations, IllegalOperationId, LinkRewrite,
+    Operation, OperationId, OperationKind,
 };
 pub use plan::outcome::{
     AmbiguousEnd, ConflictingDefault, DefaultCandidate, InterruptionCause, PlanFault, RefusedCheck,

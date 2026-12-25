@@ -14,6 +14,7 @@ use norn_wire::{
     ResolvedPlan, SchemaViolation, Transition,
 };
 
+use super::match_set;
 use super::observe::{
     TargetState, Unit, failed_conditions, is_create, is_removal, misread, observe,
     recorded_lineage, transition_index, units,
@@ -257,7 +258,8 @@ pub(super) enum Written {
 /// the vault gives it, at a place the vault reads documents at; the plan
 /// records whether each hash's bytes decode as a document one way, and as
 /// the bytes a target holds of its change decode ([`misread`]); no target
-/// drifted and every content condition holds; the
+/// drifted, every content condition holds and exactly the documents each
+/// match set expects match ([`match_set::failed`]); the
 /// operations, run again from the before-states, are exactly the plan's
 /// transitions ([`recompose`]); the plan's resolution change set, computed
 /// again from those results through `links` ([`link_checks`]), is exactly the
@@ -324,6 +326,7 @@ where
         .or_else(|| plan.unexpanded_rules())
         .or_else(|| plan.misplaced_cascades())
         .or_else(|| plan.control_files_beside_documents())
+        .or_else(|| plan.uncreated_stem())
     {
         return Err(Unfit::Invalid(fault));
     }
@@ -359,6 +362,11 @@ where
             .into_iter()
             .map(RefusedCheck::condition_failed),
     );
+    checks.extend({
+        #[cfg(feature = "induced-failure")]
+        let _timing = norn_store::profiling::span("write.apply.match_sets");
+        match_set::failed(plan, &states, view, links)?
+    });
     if !checks.is_empty() {
         return Err(Unfit::Refused(checks));
     }
@@ -733,7 +741,9 @@ fn link_checks(recorded: &[PlanCondition], recomputed: &[PlanCondition]) -> Vec<
                 // never computed again from the operations, so the
                 // comparison ignores it, and `failed_address_resolutions`
                 // judges it at the after-state.
-                PlanCondition::ContentHash { .. } | PlanCondition::AddressResolution { .. } => None,
+                PlanCondition::ContentHash { .. }
+                | PlanCondition::AddressResolution { .. }
+                | PlanCondition::MatchSet { .. } => None,
             })
             .collect()
     };
@@ -745,7 +755,9 @@ fn link_checks(recorded: &[PlanCondition], recomputed: &[PlanCondition]) -> Vec<
             PlanCondition::LinkResolution { link, .. } => {
                 computed.get(&entry_key(link)) != Some(*condition)
             }
-            PlanCondition::ContentHash { .. } | PlanCondition::AddressResolution { .. } => false,
+            PlanCondition::ContentHash { .. }
+            | PlanCondition::AddressResolution { .. }
+            | PlanCondition::MatchSet { .. } => false,
         })
         .cloned()
         .map(RefusedCheck::condition_failed)

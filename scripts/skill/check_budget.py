@@ -18,6 +18,7 @@ WORKFLOWS = {
     "find then edit": ["read.md", "edit.md", "change.md", "validate.md"],
     "read a whole file then edit": ["source.md", "edit.md", "change.md", "validate.md"],
     "bulk edit": ["filters.md", "set.md", "change.md", "validate.md"],
+    "guard a field edit by its matches": ["guard.md", "change.md"],
     "find then move": ["read.md", "files.md"],
     "search then read": ["discover.md", "read.md"],
     "inspect schema then create": ["discover.md", "create.md", "validate.md"],

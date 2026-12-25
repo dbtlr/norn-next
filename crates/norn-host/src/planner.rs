@@ -56,15 +56,17 @@
 //!   holder is a file its operation touches, so the two stand or fall
 //!   together.
 //! - [`resolve`] — the resolved plan: an operation that does not resolve, or
-//!   whose author's condition the vault no longer meets or names a file the
-//!   store's path grammar refuses, is left out, with
-//!   every operation that touches one of its files or requires it, and what
-//!   remains is one transition per file, the author conditions on files the
-//!   plan does not write, the root's identity and the plan's force. An
-//!   author's condition — a content hash or an expected frontmatter value —
-//!   is judged against the before-state of a file the plan writes, which it
-//!   then says nothing beyond, and against any other file as it stands, which
-//!   travels as a condition on that file's content.
+//!   whose author's condition on one file the vault no longer meets or names a
+//!   file the store's path grammar refuses, is left out, with every operation
+//!   that touches one of its files or requires it, and what remains is one
+//!   transition per file, the author conditions on files the plan does not
+//!   write, the root's identity and the plan's force. An author's condition on
+//!   one file — a content hash or an expected frontmatter value — is judged
+//!   against the before-state of a file the plan writes, which it then says
+//!   nothing beyond, and against any other file as it stands, which travels as
+//!   a condition on that file's content. A match set is not judged here: it is
+//!   recorded as a condition of the whole plan, and a mismatch refuses the
+//!   plan.
 //! - [`lineage`] — the content cycle the order cannot see: where the resolved
 //!   operations' targets draw on each other's before-states through a name
 //!   nothing stood at, such as two documents exchanging places through a
@@ -194,6 +196,7 @@ pub(crate) mod forecast;
 pub(crate) mod lineage;
 pub(crate) mod link_spelling;
 pub(crate) mod links;
+pub(crate) mod match_set;
 pub(crate) mod order;
 pub(crate) mod repair;
 pub(crate) mod resolve;
