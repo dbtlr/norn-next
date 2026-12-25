@@ -253,6 +253,24 @@ mod verbs {
             },
             Spelling {
                 vault_at: VaultAt::Params,
+                verb: Verb::Audit,
+                params_type: "AuditParams",
+                report_type: "AuditReport",
+                report_rows: None,
+                params: serde_json::to_value(Verb::Audit.params_schema()).unwrap(),
+                report: schema_of::<norn_wire::AuditReport>(),
+            },
+            Spelling {
+                vault_at: VaultAt::Params,
+                verb: Verb::AuditExport,
+                params_type: "AuditExportParams",
+                report_type: "AuditExportReport",
+                report_rows: None,
+                params: serde_json::to_value(Verb::AuditExport.params_schema()).unwrap(),
+                report: schema_of::<norn_wire::AuditExportReport>(),
+            },
+            Spelling {
+                vault_at: VaultAt::Params,
                 verb: Verb::AuditArchives,
                 params_type: "AuditArchivesParams",
                 report_type: "AuditArchivesReport",
@@ -964,6 +982,13 @@ mod schema {
             schema_of::<norn_wire::AuditRecoveryRefusal>(),
             schema_of::<norn_wire::ReplacedHistory>(),
             schema_of::<norn_wire::PreservedFile>(),
+            schema_of::<norn_wire::AuditParams>(),
+            schema_of::<norn_wire::AuditReport>(),
+            schema_of::<norn_wire::AuditExportParams>(),
+            schema_of::<norn_wire::AuditExportReport>(),
+            schema_of::<norn_wire::AuditExportHeader>(),
+            schema_of::<norn_wire::AuditExportEnd>(),
+            schema_of::<norn_wire::AuditReadRefusal>(),
             schema_of::<norn_wire::AuditArchivesParams>(),
             schema_of::<norn_wire::AuditArchivesReport>(),
             schema_of::<norn_wire::AuditArchive>(),
@@ -1352,6 +1377,7 @@ mod schema {
                     "host/audit-unavailable",
                     "vault/audit-recovery-refused",
                     "host/audit-purge-refused",
+                    "host/audit-read-refused",
                 ])
             );
         }
@@ -1430,6 +1456,7 @@ mod schema {
                     "host/audit-unavailable",
                     "vault/audit-recovery-refused",
                     "host/audit-purge-refused",
+                    "host/audit-read-refused",
                 ])
             );
         }
@@ -3313,6 +3340,7 @@ mod round_trip {
             ReasonCode::VaultRebuildRefused,
             ReasonCode::VaultAuditRecoveryRefused,
             ReasonCode::HostAuditPurgeRefused,
+            ReasonCode::HostAuditReadRefused,
             ReasonCode::VaultSourceRefused,
         ]
     }
@@ -3500,6 +3528,11 @@ mod round_trip {
             let history = norn_wire::HistoryId::from_bytes([1; 16]);
             ErrorDetail::audit_purge_refused(history, refused)
         }));
+        details.extend(
+            read_refusals()
+                .into_iter()
+                .map(ErrorDetail::audit_read_refused),
+        );
         details.extend([
             ErrorDetail::bad_request(),
             ErrorDetail::unauthorized(),
@@ -3594,7 +3627,19 @@ mod round_trip {
         )
     }
 
-    /// Every reason a recovery of an audit history is refused for.
+    /// Every reason a read of an audit history is refused for.
+    fn read_refusals() -> Vec<norn_wire::AuditReadRefusal> {
+        use norn_wire::{AuditFault, AuditReadRefusal};
+        let history = || norn_wire::HistoryId::from_bytes([1; 16]);
+        vec![
+            AuditReadRefusal::unknown(history()),
+            AuditReadRefusal::live(history(), vec![name("notes")]),
+            AuditReadRefusal::unreadable(Some(name("notes")), None, AuditFault::Io, "refused"),
+            AuditReadRefusal::unreadable(None, Some(history()), AuditFault::Damaged, "torn"),
+            AuditReadRefusal::expired(history()),
+        ]
+    }
+
     /// Every reason a purge is refused for.
     fn purge_refusals() -> Vec<norn_wire::AuditPurgeRefusal> {
         use norn_wire::{ArchiveFile, ArchiveToPurge, AuditArchive, AuditPurgeRefusal};
@@ -3615,6 +3660,7 @@ mod round_trip {
         ]
     }
 
+    /// Every reason a recovery of an audit history is refused for.
     fn recovery_refusals() -> Vec<norn_wire::AuditRecoveryRefusal> {
         use norn_wire::{AuditFault, AuditLook, AuditRecoveryRefusal, AuditTrouble};
         let trouble = AuditTrouble::new(AuditFault::Lost, "gone", "restore it");
@@ -3893,6 +3939,7 @@ mod round_trip {
             CursorKey::document_finding("notes/a.md", None, FindingKind::UndeclaredTag, 7),
             CursorKey::document_finding("notes/a.md", Some(3), FindingKind::Broken, 7),
             CursorKey::repair_document("notes/a.md"),
+            CursorKey::audit_entry("0123456789abcdef", 7),
         ];
         keys.extend(
             [

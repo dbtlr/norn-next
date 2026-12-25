@@ -106,7 +106,7 @@ pub use durable::{
     DurableStep, EnvironmentCause, LastingCause, check_durable, create_durable, forget_refusal,
     inspect_durable_at_rest, inspect_past_the_refusal, log_is_missing, log_lacks_entries,
     mint_an_identity, open_durable, open_durable_beside, open_past_the_refusal,
-    read_durable_at_rest, read_each_file, read_past_the_refusal, remember_refusal,
+    read_durable_at_rest, read_durable_unused, read_each_file, remember_refusal,
     remembered_refusal, stamp_of_the_files,
 };
 pub use error::{DbError, damage_or_fail, is_damaged, sql, sql_at_statement};

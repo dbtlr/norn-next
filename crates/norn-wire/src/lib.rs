@@ -366,7 +366,7 @@
 //! [`ErrorDetail::already_served`], [`ErrorDetail::entry_held`],
 //! [`ErrorDetail::entry_not_ready`], [`ErrorDetail::reader_unavailable`],
 //! [`ErrorDetail::registry_unwritable`], [`ErrorDetail::audit_unavailable`], [`ErrorDetail::audit_recovery_refused`],
-//! [`ErrorDetail::audit_purge_refused`],
+//! [`ErrorDetail::audit_purge_refused`], [`ErrorDetail::audit_read_refused`],
 //! [`ErrorDetail::ambiguous_root`], [`ErrorDetail::ambiguous_target`],
 //! [`ErrorDetail::unknown_target`], [`ErrorDetail::reload_busy`],
 //! [`ErrorDetail::reload_failed`], [`ErrorDetail::cursor_order_changed`],
@@ -657,6 +657,7 @@ mod finding_selector;
 mod glob;
 mod hello;
 pub mod hex;
+mod history;
 mod name;
 mod object;
 mod plan;
@@ -734,6 +735,12 @@ pub use hello::{
     HELLO_BODY_BYTES, HelloAnswer, HelloChannel, HelloExpectation, HelloFacts, HelloFailure,
     HelloLaunch, HelloMismatch, HelloReply, HelloRequest, HelloState, Nonce, is_dialable,
     normalize_socket_address,
+};
+pub use history::{
+    AuditEntry, AuditExportEnd, AuditExportHeader, AuditExportLine, AuditExportParams,
+    AuditExportPlace, AuditExportReport, AuditExported, AuditMark, AuditMoment, AuditOutcome,
+    AuditParams, AuditReadRefusal, AuditRecord, AuditReport, AuditSelection, AuditTarget,
+    AuditText, AuditTextEncoding, IllegalMoment, MomentRead, UtcTime,
 };
 pub use name::{IllegalVaultName, VaultName};
 pub use plan::advisory::{

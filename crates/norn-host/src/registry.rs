@@ -11,12 +11,13 @@ use norn_fs::{
 };
 use norn_store::audit::DurableRefusal;
 use norn_wire::{
-    AuditArchivesParams, AuditArchivesReport, AuditPurgeParams, AuditPurgeReport,
-    DoctorRegistryParams, DoctorRegistryReport, EngineHealth, ErrorEnvelope, ListParams,
-    ListReport, MaintainerIdentity, NameSet, RegisterParams, RegisterReport, RegistryProblem,
-    RegistrySanity, ResolveParams, ResolveReport, RollUp, TooFewNames, UnregisterParams,
-    UnregisterReport, VaultName, VaultRecoverAuditParams, VaultRecoverAuditReport,
-    VaultSetAuditParams, VaultSetAuditReport, VaultSetParams, VaultSetReport,
+    AuditArchivesParams, AuditArchivesReport, AuditExportParams, AuditExportReport, AuditParams,
+    AuditPurgeParams, AuditPurgeReport, AuditReport, DoctorRegistryParams, DoctorRegistryReport,
+    EngineHealth, ErrorEnvelope, ListParams, ListReport, MaintainerIdentity, NameSet,
+    RegisterParams, RegisterReport, RegistryProblem, RegistrySanity, ResolveParams, ResolveReport,
+    RollUp, TooFewNames, UnregisterParams, UnregisterReport, VaultName, VaultRecoverAuditParams,
+    VaultRecoverAuditReport, VaultSetAuditParams, VaultSetAuditReport, VaultSetParams,
+    VaultSetReport,
 };
 
 use crate::lifecycle::{EntryOps, Host, StandingPark};
@@ -418,6 +419,24 @@ impl<O: EntryOps> Host<O> {
         params: &VaultRecoverAuditParams,
     ) -> Result<VaultRecoverAuditReport, ErrorEnvelope> {
         self.recover_audit_history(params)
+    }
+
+    /// Answer an `audit`: one page of the records and marks of a vault's audit
+    /// history or of an archive, newest first. It reads the history alone, so
+    /// it answers whatever state the vault's index is in, and no write waits
+    /// for it.
+    pub fn audit(&self, params: &AuditParams) -> Result<AuditReport, ErrorEnvelope> {
+        self.read_audit(params)
+    }
+
+    /// Answer an `audit_export`: one part of the same selection as JSON Lines,
+    /// oldest first, and where the next one begins. The host keeps nothing of
+    /// an export between two parts.
+    pub fn audit_export(
+        &self,
+        params: &AuditExportParams,
+    ) -> Result<AuditExportReport, ErrorEnvelope> {
+        self.export_audit(params)
     }
 
     /// Answer an `audit_archives`: the audit histories no registration names,

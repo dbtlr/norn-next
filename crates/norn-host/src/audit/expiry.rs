@@ -332,7 +332,11 @@ impl AuditHistories {
             return Err(Stopped::Moved);
         }
         let slot = self.slot(&expiring.history);
-        let mut held = lock(&slot);
+        // Whoever has it may read for a while, and the registry's lock is what
+        // every other vault's first write needs.
+        let Some(mut held) = super::try_lock(&slot) else {
+            return Err(Stopped::Busy);
+        };
         if let Some(refusal) = &held.refused {
             return Err(Stopped::by(refusal));
         }

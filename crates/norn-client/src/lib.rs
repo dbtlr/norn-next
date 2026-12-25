@@ -269,13 +269,15 @@ fn siblings_taking_vault(context: &FailureHookContext) -> String {
     let Some(group_node) = context.graph.command(&[group.as_str()]) else {
         return String::new();
     };
-    let taking: Vec<String> = group_node
+    let children = group_node
         .children
         .iter()
         .filter(|child| child.options.iter().any(|o| o.name() == "vault"))
         .filter_map(|child| child.name.as_deref())
-        .map(|name| format!("{group} {name}"))
-        .collect();
+        .map(|name| format!("{group} {name}"));
+    // A group that runs something of its own is one of them.
+    let own = group_node.has_action.then(|| group.clone());
+    let taking: Vec<String> = own.into_iter().chain(children).collect();
     if taking.is_empty() {
         String::new()
     } else {

@@ -2,18 +2,23 @@
 //! rules the tables cannot state, read over the whole of one history.
 //!
 //! **A word outside a vocabulary this format closes is damage**, as it is to a
-//! reader. A command, a kind of mark, and what is only shown can gain a member
-//! in a later build without a change of format, so only their shape is held
-//! to: calling a sound history damaged is what offers to stop it.
+//! reader. A command, an outcome, a kind of mark, and what is only shown can
+//! gain a member in a later build without a change of format, so only their
+//! shape is held to: calling a sound history damaged is what offers to stop it.
+//!
+//! **What a reader refuses, this refuses**: a value is parsed as the type
+//! [`super::read`] shows it by. A recovery that passed over one would lift a
+//! refusal that the next query puts back.
+
+use std::collections::BTreeMap;
 
 use norn_db::DurableRefusal;
 use norn_db::rusqlite::{self, Connection};
-use norn_wire::{AuditDetail, RootIdentity, VaultName, VaultRoot};
-use serde_json::Value;
+use norn_wire::{AuditDetail, AuthoredValue, RootIdentity, ValueMap, VaultName, VaultRoot};
 
 use super::{
-    CREATED, ChangeKind, Observed, Outcome, PENDING, TargetResult, VAULT_NAME, VAULT_ROOT,
-    from_json, from_word, read_target, unreadable,
+    CREATED, ChangeKind, Observed, TargetResult, VAULT_NAME, VAULT_ROOT, from_json, from_word,
+    read::shown, read_target, unreadable,
 };
 
 const CHECKING: &str = "checking the entries";
@@ -54,13 +59,6 @@ fn rules() -> [(&'static str, String); 15] {
     let seen = words(Observed::ALL.iter().map(|word| word.as_str()).collect());
     let changes = words(ChangeKind::ALL.iter().map(|word| word.as_str()).collect());
     let details = words(AuditDetail::ALL.map(AuditDetail::as_str).to_vec());
-    let outcomes = words(
-        Outcome::ALL
-            .iter()
-            .map(|word| word.as_str())
-            .chain([PENDING])
-            .collect(),
-    );
     let of_record = "FROM targets JOIN records USING (position)";
     [
         (
@@ -79,7 +77,8 @@ fn rules() -> [(&'static str, String); 15] {
             "a record has a value no build writes",
             format!(
                 "SELECT 1 FROM records WHERE length(id) <> 16 OR forced NOT IN (0, 1)
-                   OR outcome NOT IN {outcomes} OR detail NOT IN {details}
+                   OR detail NOT IN {details}
+                   OR outcome = '' OR outcome GLOB '*[^a-z_]*'
                    OR command = '' OR command GLOB '*[^a-z_]*'"
             ),
         ),
@@ -175,27 +174,26 @@ fn readable_marks(connection: &Connection) -> rusqlite::Result<()> {
             "root" | "settings" => &["from", "to"],
             _ => &[],
         };
-        let facts: Value = from_json(1, &row.get::<_, String>(1)?)?;
-        let holds = facts.is_object() && needed.iter().all(|key| facts.get(key).is_some());
-        shaped(1, holds)
+        let facts: ValueMap = from_json(1, &row.get::<_, String>(1)?)?;
+        let holds = |key: &&str| facts.entries().iter().any(|(held, _)| held == key);
+        shaped(1, needed.iter().all(holds))
     })
 }
 
 fn readable_records(connection: &Connection) -> rusqlite::Result<()> {
-    let sql = "SELECT root, cause, skipped, folders_made, folders_removed FROM records";
-    let shapes: [fn(&Value) -> bool; 4] = [
-        |cause| cause.get("kind").is_some_and(Value::is_string),
-        Value::is_object,
-        Value::is_array,
-        Value::is_array,
-    ];
+    let sql = "SELECT root, cause, skipped, folders_made, folders_removed, build FROM records";
     each_row(connection, sql, |row| {
         from_word::<RootIdentity>(0, &row.get::<_, String>(0)?)?;
-        for (column, shape) in (1..).zip(shapes) {
-            if let Some(text) = row.get::<_, Option<String>>(column)? {
-                shaped(column, shape(&from_json(column, &text)?))?;
-            }
+        row.get::<_, String>(5)?;
+        if let Some(cause) = shown::<ValueMap>(row, 1)? {
+            let named = |(key, value): &(String, AuthoredValue)| {
+                key == "kind" && matches!(value, AuthoredValue::String(_))
+            };
+            shaped(1, cause.entries().iter().any(named))?;
         }
+        shown::<BTreeMap<String, u64>>(row, 2)?;
+        shown::<Vec<String>>(row, 3)?;
+        shown::<Vec<String>>(row, 4)?;
         Ok(())
     })
 }

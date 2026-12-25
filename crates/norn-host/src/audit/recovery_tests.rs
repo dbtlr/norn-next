@@ -106,6 +106,8 @@ fn damage_an_open_does_not_see_is_found_and_refuses_from_then_on() {
     }
     assert_eq!(cause_of(recover(&host, &notes)), AuditFault::Damaged);
     assert!(files(path.parent().unwrap()) == torn, "a recovery wrote");
+    let told = History::check(&path, &machine.named(&notes), false).unwrap_err();
+    assert!(!told.to_string().contains('\n'), "{told}");
 
     for file in torn.keys().filter(|file| **file != path) {
         std::fs::remove_file(file).unwrap();
@@ -117,6 +119,38 @@ fn damage_an_open_does_not_see_is_found_and_refuses_from_then_on() {
     };
     assert_eq!((cause, settled), (Some(AuditFault::Damaged), 200));
     record(&host, &notes).unwrap();
+    record(&machine.host(), &notes).unwrap();
+}
+
+/// **A recovery that answers a failure has lifted no refusal**, and one that
+/// lifted it answers so, though the disk confirms its last step to nobody.
+#[test]
+fn a_recovery_says_whether_the_refusal_stands() {
+    let machine = Machine::new("recover-last-step");
+    let notes = machine.register("notes");
+    for _ in 0..200 {
+        record(&machine.host(), &notes).unwrap();
+    }
+    let path = machine.file(&notes);
+    let directory = path.parent().unwrap();
+    let good = std::fs::read(&path).unwrap();
+    tear(&path);
+    record(&machine.host(), &notes).expect_err("a catch-up reads the torn page");
+    for file in files(directory).keys().filter(|file| **file != path) {
+        std::fs::remove_file(file).unwrap();
+    }
+    std::fs::write(&path, good).unwrap();
+
+    // The names in it can change, and nobody can synchronize them.
+    let host = machine.host();
+    chmod(&machine.dirs.audit_dir(), 0o300);
+    let recovered = recover(&host, &notes);
+    let stands = directory.with_extension("damaged").exists();
+    let next = record(&host, &notes);
+    chmod(&machine.dirs.audit_dir(), 0o700);
+    assert!(matches!(recovered, Ok(Report::Recovered { .. })));
+    assert!(!stands);
+    next.unwrap();
     record(&machine.host(), &notes).unwrap();
 }
 

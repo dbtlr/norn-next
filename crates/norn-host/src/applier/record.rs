@@ -321,10 +321,10 @@ pub(super) fn unpublished(outcome: &ApplyOutcome) -> Option<(Unwritten, Cause)> 
 /// | It stopped | It had written | Outcome |
 /// |---|---|---|
 /// | no | a target | `complete` |
-/// | no | nothing | `unchanged` |
+/// | no | no target | `unchanged` |
 /// | yes | a target | `interrupted` |
-/// | at another writer's change or a new root | nothing | `refused` |
-/// | on the machine | nothing | `failed` |
+/// | at another writer's change or a new root | no target | `refused` |
+/// | on the machine | no target | `failed` |
 pub(super) fn published(
     change: &PlannedChange,
     progress: &Progress,

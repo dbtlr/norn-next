@@ -17,7 +17,7 @@ impl Drop for Running {
     }
 }
 
-pub(super) fn terminal(
+pub(in super::super) fn terminal(
     fixture: &Fixture,
     port: u16,
     args: &[&str],

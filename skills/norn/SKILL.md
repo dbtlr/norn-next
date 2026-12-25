@@ -34,7 +34,7 @@ MCP `help` `{}` lists `topic` values.
 - [Validate](references/validate.md), [linked types](references/link-types.md)
 - [Repair](references/repair.md), [one field or link](references/subject.md)
 - [Recover](references/recover.md)
-- [Registrations](references/registration.md), [archives](references/archives.md)
+- [Registrations](references/registration.md), [history](references/history.md)
 - [Vault upkeep](references/vault.md)
 - [Host](references/operator.md), [MCP, tokens](references/connection.md)
 - [Install](references/install.md), [transitions](references/transition.md)

@@ -399,7 +399,7 @@ fn a_lasting_cause_lets_a_change_through_and_says_so() {
             settings_of(&case),
             AuditSettings::new(AuditDetail::Full, None, Some(history))
         );
-        assert!(case.dirs.history_ids().unwrap().len() <= 1);
+        assert!(norn_store::audit::History::ids_under(&case.dirs.audit_dir()).unwrap().len() <= 1);
     }
 }
 
@@ -419,7 +419,7 @@ fn unregistering_archives_the_history_and_the_name_starts_over() {
         }
         host.vault_unregister(&params).unwrap();
         assert_eq!(case.derived().join(STORE_FILE).exists(), keep_state);
-        assert_eq!(case.dirs.history_ids().unwrap(), std::slice::from_ref(&archived));
+        assert_eq!(norn_store::audit::History::ids_under(&case.dirs.audit_dir()).unwrap(), std::slice::from_ref(&archived));
         // The host let go of it: its log is folded in, and nothing is open.
         let left = history_bytes(&case);
         assert_eq!(left.len(), 1, "{:?}", left.keys());
@@ -430,7 +430,7 @@ fn unregistering_archives_the_history_and_the_name_starts_over() {
         assert_eq!(settings_of(&case), AuditSettings::default());
         let fresh = recorded(&host, &case);
         assert_ne!(fresh, archived);
-        assert_eq!(case.dirs.history_ids().unwrap().len(), 2);
+        assert_eq!(norn_store::audit::History::ids_under(&case.dirs.audit_dir()).unwrap().len(), 2);
         let still = history_bytes(&case);
         for (path, bytes) in left {
             assert!(still[&path] == bytes, "the archive changed");

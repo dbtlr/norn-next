@@ -295,8 +295,9 @@ fn a_change_of_settings_takes_back_a_saved_limit() {
 fn a_summary_counts_what_the_limit_keeps() {
     let fixture = Fixture::new("age-summary");
     let mut history = fixture.create();
-    let summary =
-        |now| History::summarize_at_rest(&fixture.path(), &fixture.id, now, false).unwrap();
+    let summary = |now| {
+        History::read_at_rest(&fixture.path(), &fixture.id, |reader| reader.summary(now)).unwrap()
+    };
     let empty = summary(moment(0));
     assert_eq!(
         (empty.records, empty.started_ms, empty.max_age),

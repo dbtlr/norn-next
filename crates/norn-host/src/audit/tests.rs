@@ -66,7 +66,7 @@ impl Machine {
     }
 
     pub(super) fn on_disk(&self) -> usize {
-        self.dirs.history_ids().unwrap().len()
+        History::ids_under(&self.dirs.audit_dir()).unwrap().len()
     }
 }
 
@@ -321,7 +321,8 @@ fn marks_and_anchors_are_not_histories() {
         .collect();
     beside.sort();
     assert_eq!(beside, [format!("{id}.anchor"), format!("{id}.lost")]);
-    assert_eq!(machine.on_disk(), 0);
+    // The lost one is known by them, once.
+    assert_eq!(machine.on_disk(), 1);
 }
 
 /// **Two registrations that name one history both refuse to write, and no
@@ -574,4 +575,28 @@ fn a_resting_vault_waits_for_no_other_history() {
     });
     assert!(lock(&host.slot(&machine.named(&quiet))).open.is_none());
     assert!(lock(&writing).open.is_some());
+}
+
+/// **A setting changed on a vault that is not in use leaves no file open**, so
+/// a host can serve any number of them. One changed beside a write leaves the
+/// write its handle.
+#[test]
+fn a_mark_leaves_no_handle_open() {
+    let machine = Machine::new("mark-handles");
+    let notes = machine.register("notes");
+    record(&machine.host(), &notes).unwrap();
+    let registry = norn_config::registry::read(&machine.dirs).unwrap();
+    let host = machine.host();
+    let slot = host.slot(&machine.named(&notes));
+    let mark = |host: &AuditHistories| {
+        let marked = host.mark_change(&registry, &notes.name, &MARK);
+        assert_eq!(marked, Ok(None));
+    };
+    mark(&host);
+    assert!(lock(&slot).open.is_none(), "a mark left the history open");
+    record(&host, &notes).unwrap();
+    mark(&host);
+    assert!(lock(&slot).open.is_some());
+    host.rest(&notes.name);
+    assert!(lock(&slot).open.is_none());
 }

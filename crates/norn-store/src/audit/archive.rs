@@ -9,8 +9,8 @@ use norn_wire::{AuditMaxAge, HistoryId, VaultName, VaultRoot};
 
 use super::age::saved_limit;
 use super::{
-    AgeCutoff, AuditError, CREATED, History, MAX_AGE, PAST_THE_LIMIT, VAULT_NAME, VAULT_ROOT, put,
-    run, schema, unreadable,
+    AgeCutoff, AuditError, CREATED, History, MAX_AGE, PAST_THE_LIMIT, Reader, VAULT_NAME,
+    VAULT_ROOT, put, run, unreadable,
 };
 
 /// What a history says of itself, without a record of it being read.
@@ -54,26 +54,6 @@ impl History {
             })
     }
 
-    /// What the history at `path` says of itself at `now`. It changes no
-    /// file, and reads no record beyond those past the limit. `found_whole`
-    /// says that a check has read all of it, so nothing remembered against it
-    /// counts.
-    pub fn summarize_at_rest(
-        path: &Path,
-        id: &HistoryId,
-        now: std::time::SystemTime,
-        found_whole: bool,
-    ) -> Result<ArchiveSummary, DurableRefusal> {
-        let read = |connection: &Connection| {
-            summary(connection, now)
-                .map_err(|error| DurableRefusal::of("reading what the history says", &error))
-        };
-        match found_whole {
-            true => norn_db::read_past_the_refusal(path, &schema(), id.as_str(), read),
-            false => norn_db::read_durable_at_rest(path, &schema(), id.as_str(), read),
-        }
-    }
-
     /// What is left of the history at `path` on the disk
     /// ([`norn_db::files_left`]).
     pub fn files_left(path: &Path) -> Result<Vec<LeftFile>, DurableRefusal> {
@@ -115,6 +95,15 @@ impl History {
             .into_iter()
             .filter_map(|name| HistoryId::new(name).ok())
             .collect())
+    }
+}
+
+impl Reader<'_> {
+    /// What the history says of itself at `now`. It reads no record beyond
+    /// those past the limit.
+    pub fn summary(&self, now: std::time::SystemTime) -> Result<ArchiveSummary, DurableRefusal> {
+        summary(self.connection(), now)
+            .map_err(|error| DurableRefusal::of("reading what the history says", &error))
     }
 }
 

@@ -499,7 +499,8 @@ fn expiry_release_probe() {
     report("a write with no limit set", &mut alone);
 
     let began = Instant::now();
-    let shown = History::summarize_at_rest(&file, &history, SystemTime::now(), false).unwrap();
+    let shown =
+        History::read_at_rest(&file, &history, |reader| reader.summary(SystemTime::now())).unwrap();
     eprintln!(
         "a summary of {} records: {:.2} ms",
         shown.records,

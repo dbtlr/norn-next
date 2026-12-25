@@ -327,16 +327,6 @@ impl ConfigDirs {
         self.audit_dir().join(history.as_str())
     }
 
-    /// Every history that has a directory, ascending. A name that is not a
-    /// history's is not Norn's, and is passed over.
-    pub fn history_ids(&self) -> Result<Vec<norn_wire::HistoryId>, ConfigError> {
-        let names = file::directory_names(&self.audit_dir())?;
-        Ok(names
-            .into_iter()
-            .filter_map(|name| norn_wire::HistoryId::new(name).ok())
-            .collect())
-    }
-
     /// The three names one derived store is keyed by, taken from this value,
     /// with the data directory digested at the spelling `resolve` gives it.
     ///

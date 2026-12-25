@@ -132,21 +132,13 @@ impl AuditHistories {
         Ok(AuditArchivesReport::new(archives, next))
     }
 
-    /// What `history` says of itself, read under its lock, so no batch and no
-    /// close of this host's takes a file from under the look.
+    /// What `history` says of itself.
     pub(super) fn summary(
         &self,
         history: &HistoryId,
         now: SystemTime,
     ) -> Result<ArchiveSummary, DurableRefusal> {
-        let slot = self.slot(history);
-        let _held = lock(&slot);
-        let file = history_file(&self.dirs, history);
-        let remembered = History::remembered_refusal(&file)?.is_some();
-        if remembered {
-            self.judge_remembered(history)?;
-        }
-        History::summarize_at_rest(&file, history, now, remembered)
+        self.look_at_archive(history, |reader| reader.summary(now))
     }
 
     /// Whether the archive `history` is whole, though it was found damaged or
@@ -154,7 +146,7 @@ impl AuditHistories {
     /// told by reading all of it, as the installation check does
     /// ([`super::judge_archive`]). The answer stands for as long as the files
     /// do, so this can take seconds once. The caller holds the history's lock.
-    fn judge_remembered(&self, history: &HistoryId) -> Result<(), DurableRefusal> {
+    pub(super) fn judge_remembered(&self, history: &HistoryId) -> Result<(), DurableRefusal> {
         let stamp = History::stamp_of_the_files(&history_file(&self.dirs, history))?;
         if let Some((of, found)) = lock(&self.judged).get(history)
             && *of == stamp

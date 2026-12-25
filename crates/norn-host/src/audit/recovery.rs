@@ -7,8 +7,8 @@
 //!
 //! | A recovery that stops | leaves |
 //! |---|---|
-//! | before the first outcome is saved | everything as it was |
-//! | before the mark is saved | the outcomes saved so far, and the refusal |
+//! | before the first outcome or settled record is saved | everything as it was |
+//! | before the mark is saved | the outcomes and settled records saved so far, and the refusal |
 //! | before the refusal is cleared | the mark too, and the refusal |
 //!
 //! | A new history that stops | leaves |
@@ -88,13 +88,17 @@ struct Recovering<'h> {
 
 impl<'h> Recovering<'h> {
     fn begin(histories: &'h AuditHistories, history: &'h HistoryId) -> Self {
-        lock(&histories.slot(history)).recovering = true;
+        let slot = histories.slot(history);
+        let mut held = lock(&slot);
+        held.recovering = true;
+        held.recoveries += 1;
+        drop(held);
         Recovering { histories, history }
     }
 
     /// The refusal is cleared, so the history closes as any does.
     fn done(self) {
-        lock(&self.histories.slot(self.history)).open = None;
+        lock(&self.histories.slot(self.history)).close();
     }
 }
 
@@ -346,13 +350,13 @@ impl AuditHistories {
                 None | Some(Ok(true)) => {}
                 // Its log is not at its name, so no look at the files finds
                 // what it holds: closing folds that in, as the next use would.
-                Some(Ok(false)) => held.open = None,
+                Some(Ok(false)) => held.close(),
                 // The files stand and are refused, so they stay as they are.
                 Some(Err(_)) => held.open.take().into_iter().for_each(History::abandon),
             }
             held.open.is_some()
         };
-        // Without the lock, which a detach of any vault takes. The recovery's
+        // Without the lock, which a query of this vault takes. The recovery's
         // turn keeps this vault's changes and expiry away. An unregistration
         // takes none: the server runs one change of a vault at a time, and
         // what follows an unregistration follows that.

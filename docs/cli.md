@@ -65,7 +65,8 @@ soon after you set the limit and then about once an hour, whether or not the
 vault is in use. Raise or remove the limit to keep the records that are not
 deleted yet. A record of a change that is still open is never deleted. The
 history's file does not get smaller: Norn overwrites deleted records and uses
-the space again.
+the space again. Rarely, a copy of part of a deleted entry, such as a path,
+stays in unused space of the file until that space is used again.
 
 Once the vault has a history, a change of these settings or of the root is
 marked there first. If the history cannot take the mark for a cause that can
@@ -997,7 +998,7 @@ the outcome, `record.unsaved` gives the `cause`:
   only when nothing was written.
 
 With `host/apply-outcome-unknown`, the record named may not have its outcome
-yet.
+yet. To see what came of it, read it with [`norn audit --record`](#read-one-record).
 
 The record names the command you ran, also when you approve its change at the
 prompt. A plan you saved and send with `norn apply`, or over MCP with `apply`,
@@ -1458,11 +1459,11 @@ Each registration gets one class:
 An audit history that is newer than this build, damaged, lost or open to other
 users blocks, because this build would refuse every write to the vault. One the
 check cannot read blocks too, because the check cannot judge it, though it may
-still open: Norn can read a `-wal` file left without its `-shm` file only when
-it next records a change or [recovers the history](#recover-an-audit-history).
-Delete none of the history's files. An older one is a
-`warning` finding and leaves the class as it is: the first write migrates it
-without loss, and the build you are replacing could then no longer write to the
+still open. For example, the check cannot read a vault's history whose filled
+`-wal` file has lost its `-shm` file, but the next change, query, export or
+[recovery](#recover-an-audit-history) can. Delete none of the history's files.
+An older one is a `warning` finding and leaves the class as it is: the first
+write, query, export or recovery migrates it without loss, and the build you are replacing could then no longer write to the
 vault. An archived history, which no registration names, blocks nothing. One
 this build cannot read is a `warning` finding beside the machine files. The
 check reads what an open reads, so damage deeper in a history is found only
@@ -1800,6 +1801,131 @@ A refusal is `vault/audit-recovery-refused`, with the reason in
 `host/maintainer-contended` (exit 24) means that another host maintains the
 vault. Recover it through that host.
 
+## Read the audit history
+
+`norn audit` lists what Norn did to a vault, newest first. Each **record** is
+one change that Norn made or refused. A **mark** is an event such as a gap in
+the history. [Audit history](audit.md) says what is recorded and what is not:
+an edit made outside Norn never is.
+
+```sh
+norn audit --vault notes
+norn audit --vault notes --path projects/plan.md --since 2026-12-01
+norn audit --vault notes --outcome failed --outcome interrupted --format json
+```
+
+It reads the history alone. So it answers while the vault is still being indexed
+and while its writes are refused, and no write waits for it. A vault Norn has not
+changed yet has no history, and the command says so.
+
+A record shows when it started, its outcome, the command, its ID and its files
+with the names of the changed fields. `unknown` means that the host stopped
+before it saved the outcome: read the files to learn what they hold now.
+
+### Select records
+
+| Option | Selects |
+|---|---|
+| `--since`, `--until` | What started from and up to a day or a time. |
+| `--path` | Changes to this vault path or to anything in this folder. It is no pattern. A moved file matches by either name. A schema outside the vault matches by its own path. |
+| `--record` | One record by its ID, which each answer to a write names. |
+| `--outcome` | `complete`, `unchanged`, `refused`, `failed`, `interrupted`, `unknown` or `pending`. Repeat it for any of several. |
+| `--history` | The [archive](#archived-audit-histories) with this ID, in place of a registered vault. |
+
+Different options must all match. A gap mark and a recovery mark are shown
+whenever the time range includes them, whatever the other options are, so a hole
+in the history is never hidden.
+
+**A day or a time without an offset is in the host's time zone.** `--since` a day
+starts at its first moment, and `--until` a day includes all of it, however long
+daylight saving makes it. Write a time as `2026-12-21T10:30`. With an offset, as
+in `2026-12-21T10:30Z` or `2026-12-21T10:30+01:00`, it is taken as written. A
+time that the clock shows twice, or skips, is read so that the range is the wider
+one. Every time in an answer is in UTC, and you can pass it back as it stands.
+
+A page holds 100 entries unless `--limit` says otherwise, up to 1024. Continue
+with the `--cursor` the page prints and the same options. A cursor belongs to its
+query and its history, and is refused with any other. Records added later do not
+move the page. A page shows each record as it stands when that page is read.
+
+### Read one record
+
+```sh
+norn audit --vault notes --record 00112233445566778899aabbccddeeff
+```
+
+A list never shows stored text. It says when a record holds some, which is so
+only for changes made under
+[`--audit-detail full`](#set-what-the-audit-history-stores). Naming the record
+shows that text. A text longer than 64 KiB is cut, and so is what goes past 8 MiB
+in all. `byte_length` is always the full size. Text that is not UTF-8 is given as
+base64, with `encoding` saying so.
+
+A list shows up to 20 targets of a record, those that `--path` names first, and a
+named record up to 1,000. `target_count` says how many there are. It also shows at
+most 20 of the folders a record made and 20 of those it removed, and a named
+record shows all of them. An export writes every target and every folder.
+
+### JSON output
+
+In JSON, `entries` holds objects whose `type` is `record` or `mark`, and `next` is
+the cursor. `history` is null for a vault that has none yet. `position` is the
+entry's place in the history's order. JSON Lines gives one `row` line for each
+entry and a `meta` line.
+
+A record holds `id`, `position`, `started`, `ended`, `command`, `forced`,
+`outcome`, `cause`, `settled`, `root`, `build`, `detail`, `skipped`,
+`folders_made`, `folders_removed`, `holds_text`, `target_count` and `targets`. A
+target holds `path`, `outside_path`, `earlier_path`, `change`, `fields`,
+`before_hash`, `after_hash`, `result` and `observed`, and `before` and `after`
+where text was asked for. What does not apply is left out. A mark holds
+`position`, `at`, `mark` and its `facts`. A `command`, `outcome`, `mark` or reason
+this build does not know was written by a later one and is shown as it is stored.
+
+A refusal is `host/audit-read-refused`, with the reason in `detail.refused.kind`:
+
+| `kind` | Exit | Meaning |
+|---|---|---|
+| `unknown` | 21 | No archive has this ID. One that was purged is among these. |
+| `live` | 22 | The history belongs to the registered `vaults`. Read it with `--vault`. |
+| `unreadable` | 24 for `busy`, otherwise 25 | The history could not be read, for `cause`. The message says what to do. |
+| `expired` | 22 | An [export](#export-the-audit-history) had selected a record that is gone since: the age limit deleted it, or a backup without it was put back. |
+
+## Export the audit history
+
+`norn audit export` writes the same selection as JSON Lines, oldest first, with
+every target and the whole text a record holds.
+
+```sh
+norn audit export --vault notes --output notes-audit.jsonl
+norn audit export --vault notes --since 2026-12-01 --outcome failed
+norn audit export --history 00112233445566778899aabbccddeeff --output archive.jsonl
+```
+
+| Line | `type` | Holds |
+|---|---|---|
+| First | `export` | `version` (1), `history`, `vault`, `root`, `archived`, `exported`, `max_age_days` and the `selection` with its times in UTC. |
+| Each after it | `record` or `mark` | One entry, as a list gives it in JSON. |
+| Last | `end` | `entries`, the number of records and marks. |
+
+**An export without its last line is incomplete.** With `--output` the file
+appears under its name only when it is complete. Until then it stands beside it,
+under a name that ends in `.partial`. A command that is killed leaves that file,
+which you can delete. Only the file's owner can open an export. One that exists
+is never replaced unless you add `--replace`. `--output` cannot name a file in a
+registered vault or among Norn's own files, with or without `--replace`: the
+command exits 2 and writes nothing. Without `--output` the export goes to
+standard output. There, check for the last line or for exit 0.
+
+The selection is fixed when the export starts. Entries added later are not in it.
+A record that was pending then is written as it stands when the export reaches
+it. If a selected record is gone first, because the age limit deleted it or a
+backup without it was put back, the export fails and says so, and you can start
+it again. An export changes no record, and no write waits for it. The host keeps
+nothing of an export that is stopped.
+
+MCP has no export. Its `audit` tool pages through the same selection.
+
 ## Archived audit histories
 
 `norn vault unregister` keeps the vault's [audit history](audit.md) as an
@@ -1829,6 +1955,10 @@ them. A record past the age limit is not counted, also while it is not deleted
 yet. `Records: none` marks an archive that holds no change, such as a history
 that was made and never used. An archive that cannot be read is listed with the
 cause. The list changes no file.
+
+To read what an archive holds, pass its ID to
+[`norn audit --history`](#read-the-audit-history) or to
+[`norn audit export --history`](#export-the-audit-history).
 
 Archives are listed by ID, 100 to a page unless `--limit` says otherwise. When
 there are more, continue with the `--cursor` the page prints. In JSON it is
@@ -1867,9 +1997,13 @@ of each file.
 A purge first marks the archive, which hides it from every list and from `norn
 serve --check`. Then it deletes the archive's directory and the files beside it
 that have the same ID. If it stops part-way, run the same command again, without
-a token, or start the host: either finishes it. A purge waits for no reader. A
-command that is still reading the archive fails and says so. A purge follows no
-link, and it refuses an archive whose directory holds a folder.
+a token, or start the host: either finishes it. A purge follows no link, and it
+refuses an archive whose directory holds a folder.
+
+A purge waits while a page, a part of an export or the archive list reads the
+archive, and not for the rest of a query or an export. If new reads keep
+starting, it keeps waiting. An export that has more parts to read then fails and
+says so.
 
 A refusal is `host/audit-purge-refused`, with the reason in
 `detail.refused.kind`:

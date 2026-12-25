@@ -828,13 +828,17 @@ fn a_check_holds_a_history_to_what_its_readers_rely_on() {
         "UPDATE records SET root = 'elsewhere' WHERE position = 1",
         "UPDATE records SET command = 'a value' WHERE position = 1",
         "UPDATE records SET detail = 'some' WHERE position = 1",
-        "UPDATE records SET outcome = 'fine' WHERE position = 2",
+        "UPDATE records SET outcome = 'a value' WHERE position = 2",
         "UPDATE records SET outcome = 'pending' WHERE position = 2",
         "UPDATE records SET ended_ms = NULL WHERE position = 2",
         "UPDATE records SET cause = '{' WHERE position = 2",
         "UPDATE records SET folders_made = '{}' WHERE position = 2",
+        // Shapes that hold, with what no reader can show inside them.
+        "UPDATE records SET folders_removed = '[1]' WHERE position = 2",
+        "UPDATE records SET skipped = '{\"boredom\": \"much\"}' WHERE position = 3",
         "UPDATE records SET observed_ms = 1 WHERE position = 3",
         "UPDATE records SET skipped = '7' WHERE position = 3",
+        "UPDATE records SET build = CAST(x'ff' AS TEXT) WHERE position = 3",
         "DELETE FROM targets WHERE position = 1 AND ordinal = 0",
         "UPDATE targets SET path = '/etc/passwd' WHERE position = 1",
         "UPDATE targets SET before_hash = x'00' WHERE position = 1",
@@ -861,6 +865,7 @@ fn a_check_holds_a_history_to_what_its_readers_rely_on() {
     connection
         .execute_batch(
             "UPDATE records SET command = 'tidy_up', skipped = '{\"boredom\": 1}';
+             UPDATE records SET outcome = 'postponed' WHERE position = 2;
              UPDATE entries SET mark = 'renamed', facts = '{\"by\": 1}' WHERE mark IS NOT NULL",
         )
         .unwrap();

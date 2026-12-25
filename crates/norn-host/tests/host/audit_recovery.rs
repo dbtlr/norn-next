@@ -498,9 +498,11 @@ fn a_new_history_killed_at_any_step_is_one_or_the_other() {
                 let named = step == "named";
                 assert_eq!(site.registry() != registry, named, "{step}");
                 assert_eq!(site.history() != earlier, named);
-                let on_disk = vault.dirs().history_ids().unwrap().len();
+                let on_disk = norn_store::audit::History::ids_under(&vault.dirs().audit_dir())
+                    .unwrap()
+                    .len();
                 let made = usize::from(step != "approved");
-                assert_eq!(on_disk, 1 + usize::from(!lost) + made, "{step}");
+                assert_eq!(on_disk, 2 + made, "{step}");
 
                 let host = vault.host();
                 let _lease = attach::attach_and_wait(&host, vault.name());

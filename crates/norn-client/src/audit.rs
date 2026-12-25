@@ -1,5 +1,6 @@
-//! `norn audit …`: the audit histories no registration names, and the one way
-//! to delete one.
+//! `norn audit …`: the records of a vault's audit history ([`query`]), the
+//! same as JSON Lines ([`export`]), the histories no registration names, and
+//! the one way to delete one.
 //!
 //! **A purge is a person's own decision.** Without `--approve` it deletes
 //! nothing. The host then answers what would go and the token to give back, as
@@ -7,7 +8,7 @@
 //! other flag approves, and no MCP tool does this. The archive is named by its
 //! whole ID: neither a vault's name nor a path reaches one.
 
-use loomcli_core::{Command, Context, Error, GroupCommand, Inputs, ValueResult, ViewContext};
+use loomcli_core::{Command, Context, Error, Inputs, ValueResult, ViewContext};
 use norn_console::{CommandExample, HELP_COMMAND, HelpCommandFacts, literal, report_views};
 use norn_wire::{
     ArchiveContents, ArchiveToPurge, AuditArchive, AuditArchivesParams, AuditArchivesReport,
@@ -18,6 +19,9 @@ use norn_wire::{
 use super::dispatch::{Client, Effect};
 use super::{Globals, usage};
 
+mod export;
+mod query;
+
 const GLOBALS: &str = "See norn --help for global options.";
 
 /// Why these commands declare no `--vault`: the hint under Loom's refusal of
@@ -25,15 +29,30 @@ const GLOBALS: &str = "See norn --help for global options.";
 pub(super) const NO_VAULT: &str =
     "No registered vault has an archive: an archive is named by its history ID.";
 
-pub(super) fn command(client: Client) -> GroupCommand {
-    Command::new("audit")
-        .description("Inspect and delete archived audit histories.")
-        .extend([HELP_COMMAND.value(HelpCommandFacts::new().details(
-            "Unregistering a vault archives its audit history under the history's ID. Every \
-             audit command asks the running host. See norn --help for global options.",
-        ))])
+pub(super) fn command(client: Client) -> Command<query::List, query::Listing> {
+    let command = Command::new("audit")
+        .description("Read the history of the changes Norn made to a vault.")
+        .extend([HELP_COMMAND.value(help(
+            "Lists records and marks newest first. A record is one change Norn made or refused: \
+             its command, files, changed fields and outcome. A mark is an event such as a gap. \
+             Edits made outside Norn are not in it. Select a vault with --vault NAME, or run \
+             inside one. Different filters must all match, and gap and recovery marks are shown \
+             whatever they are. Times are shown in UTC. A day or a time given without an offset \
+             is in the host's time zone. A list never shows stored text: name one record with \
+             --record to read it.",
+            &[
+                "audit --vault notes",
+                "audit --vault notes --path projects/plan.md --since 2026-12-01",
+                "audit --vault notes --outcome failed --outcome interrupted",
+                "audit --vault notes --record 00112233445566778899aabbccddeeff",
+                "audit --history 00112233445566778899aabbccddeeff",
+            ],
+        ))]);
+    query::listing(command)
+        .command(export::command(client.clone()))
         .command(archives(client.clone()))
-        .command(purge(client))
+        .command(purge(client.clone()))
+        .action(move |ctx| query::list(client.clone(), ctx))
 }
 
 fn help(details: &str, examples: &[&str]) -> HelpCommandFacts {

@@ -39,6 +39,14 @@ const BATCH_BYTES: u64 = 1024 * 1024;
 pub struct AgeCutoff(i64);
 
 impl AgeCutoff {
+    /// The cutoff of a history without a limit.
+    pub const NOTHING_PASSES: AgeCutoff = AgeCutoff(i64::MIN);
+
+    /// The cutoff [`AgeCutoff::bound`] answered as `bound`.
+    pub const fn at(bound: i64) -> Self {
+        AgeCutoff(bound)
+    }
+
     /// The cutoff of `limit` at `now`. No limit has one that nothing passes.
     pub fn of(limit: Option<AuditMaxAge>, now: SystemTime) -> Self {
         AgeCutoff(limit.map_or(i64::MIN, |limit| {

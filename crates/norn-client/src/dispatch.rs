@@ -1100,6 +1100,8 @@ mod tests {
         }
         for verb in [
             Verb::VaultList,
+            Verb::Audit,
+            Verb::AuditExport,
             Verb::AuditArchives,
             Verb::VaultResolve,
             Verb::VaultStatus,

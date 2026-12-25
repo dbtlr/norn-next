@@ -16,10 +16,11 @@ use norn_config::registry::Entry as Registration;
 use norn_fs::{Batch, Identity, RescanScope, WatchError};
 use norn_store::{ContentModel, StoreReading};
 use norn_wire::{
-    AnswerReading, ArchivedHistory, AuditArchivesParams, AuditArchivesReport, AuditPurgeParams,
-    AuditPurgeReport, AuditRecovery, AuditSettings, AuditTrouble, BuildStep, ErrorDetail,
-    ErrorEnvelope, MaintainerIdentity, NotReady, PlanDocument, RegistrationTarget, TrustState,
-    UnsavedMark, UntrustedReason, VaultAddress, VaultAnswer, VaultName, VaultRecoverAuditParams,
+    AnswerReading, ArchivedHistory, AuditArchivesParams, AuditArchivesReport, AuditExportParams,
+    AuditExportReport, AuditParams, AuditPurgeParams, AuditPurgeReport, AuditRecovery, AuditReport,
+    AuditSelection, AuditSettings, AuditTrouble, BuildStep, ErrorDetail, ErrorEnvelope,
+    MaintainerIdentity, NotReady, PlanDocument, RegistrationTarget, TrustState, UnsavedMark,
+    UntrustedReason, VaultAddress, VaultAnswer, VaultName, VaultRecoverAuditParams,
     VaultRecoverAuditReport, VaultSetAuditParams, VaultSetAuditReport, VaultSetParams, Verb,
     WarmingPhase, WatcherLossCause,
 };
@@ -996,6 +997,33 @@ pub trait EntryOps: Send + Sync + 'static {
             ErrorDetail::unknown_verb(),
         ))
     }
+    /// One page of the records and marks `params` selects. `registration` is
+    /// the vault it names, or `None` where it names an archive. It takes no
+    /// lock of the entry's. The default keeps no history, and refuses as a
+    /// host that does not serve the verb.
+    fn audit(
+        &self,
+        registration: Option<&Registration>,
+        params: &AuditParams,
+    ) -> Result<AuditReport, ErrorEnvelope> {
+        let _ = (registration, params);
+        Err(ErrorEnvelope::new(
+            "this host keeps no audit history to read",
+            ErrorDetail::unknown_verb(),
+        ))
+    }
+    /// One part of an export, on the terms of [`EntryOps::audit`].
+    fn audit_export(
+        &self,
+        registration: Option<&Registration>,
+        params: &AuditExportParams,
+    ) -> Result<AuditExportReport, ErrorEnvelope> {
+        let _ = (registration, params);
+        Err(ErrorEnvelope::new(
+            "this host keeps no audit history to export",
+            ErrorDetail::unknown_verb(),
+        ))
+    }
     /// One page of the audit histories no registration names. The default
     /// keeps none, and refuses as a host that does not serve the verb.
     fn audit_archives(
@@ -1009,10 +1037,18 @@ pub trait EntryOps: Send + Sync + 'static {
         ))
     }
     /// Delete one archived audit history for good, where `params` approves
-    /// exactly that. The caller holds the registration lock. The default is
-    /// [`EntryOps::audit_archives`]'s.
-    fn purge_audit(&self, params: &AuditPurgeParams) -> Result<AuditPurgeReport, ErrorEnvelope> {
-        let _ = params;
+    /// exactly that.
+    ///
+    /// The caller holds no lock: reading an archive can take seconds. `alone`
+    /// takes the registration lock with `true`, until this answers or gives it
+    /// back with `false`. It is taken before anything is deleted. The default
+    /// is [`EntryOps::audit_archives`]'s.
+    fn purge_audit(
+        &self,
+        params: &AuditPurgeParams,
+        alone: &mut dyn FnMut(bool),
+    ) -> Result<AuditPurgeReport, ErrorEnvelope> {
+        let _ = (params, alone);
         Err(ErrorEnvelope::new(
             "this host keeps no audit history to purge",
             ErrorDetail::unknown_verb(),
@@ -6751,6 +6787,32 @@ impl<O: EntryOps> Host<O> {
             .recover_audit(&registration, &params.recovery, &mut settle)
     }
 
+    /// One page of a vault's audit history or of an archive. It waits for no
+    /// lock, and the vault's entry need not be attached.
+    pub(crate) fn read_audit(&self, params: &AuditParams) -> Result<AuditReport, ErrorEnvelope> {
+        let vault = self.audited(&params.selection)?;
+        self.shared.ops.audit(vault.as_ref(), params)
+    }
+
+    /// One part of an export, on the same terms.
+    pub(crate) fn export_audit(
+        &self,
+        params: &AuditExportParams,
+    ) -> Result<AuditExportReport, ErrorEnvelope> {
+        let vault = match params {
+            AuditExportParams::Begin(selection) => self.audited(selection)?,
+            _ => None,
+        };
+        self.shared.ops.audit_export(vault.as_ref(), params)
+    }
+
+    fn audited(&self, selection: &AuditSelection) -> Result<Option<Registration>, ErrorEnvelope> {
+        let address = selection.vault.as_ref();
+        address
+            .map(|address| self.selected_registration(address))
+            .transpose()
+    }
+
     /// One page of the archived audit histories. It waits for no lock.
     pub(crate) fn list_audit_archives(
         &self,
@@ -6759,17 +6821,20 @@ impl<O: EntryOps> Host<O> {
         self.shared.ops.audit_archives(params)
     }
 
-    /// Purge one archived audit history under the registration lock, so no
-    /// change of a registration, no other purge and nothing a recovery writes
-    /// runs beside it. A recovery reads without that lock, and the server
-    /// keeps the unregistration that comes before a purge away from it.
+    /// Purge one archived audit history. What it approves and deletes is done
+    /// under the registration lock, so no change of a registration, no other
+    /// purge and nothing a recovery writes runs beside that part. It reads the
+    /// archive without the lock, so no other vault waits for that. A recovery
+    /// reads without it too, and the server keeps the unregistration that comes
+    /// before a purge away from it.
     pub(crate) fn purge_audit_archive(
         &self,
         params: &AuditPurgeParams,
     ) -> Result<AuditPurgeReport, ErrorEnvelope> {
         let shared = &self.shared;
-        let _changing = registration_gate(shared);
-        shared.ops.purge_audit(params)
+        let mut changing = None;
+        let mut alone = |take: bool| changing = take.then(|| registration_gate(shared));
+        shared.ops.purge_audit(params, &mut alone)
     }
 
     /// The registration the vault `address` names, as the set serves it:
