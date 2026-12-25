@@ -255,7 +255,7 @@ fn revoked(report: &TokenRevokeReport, _: &ViewContext) -> Result<String, Error>
 /// `seconds` since the Unix epoch as a UTC date and time,
 /// `YYYY-MM-DD HH:MM:SS UTC`: the token file's `created`, as a person reads
 /// it. The machine views keep the number.
-fn utc(seconds: u64) -> String {
+pub(super) fn utc(seconds: u64) -> String {
     let days = seconds / 86_400;
     let rest = seconds % 86_400;
     let (year, month, day) = civil_from_days(days);

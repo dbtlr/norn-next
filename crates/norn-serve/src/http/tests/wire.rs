@@ -1,10 +1,10 @@
 use std::time::Duration;
 
 use norn_wire::{
-    AnswerShape, AuditFault, AuditRecoveryRefusal, Candidate, CandidateHead, ControlFile,
-    CursorOrderChanged, DocumentPath, Forecast, Hint, InterruptionCause, MaintainerIdentity,
-    MigrationRefusal, NameSet, NotReady, Operation, OperationKind, PagedRows, PlanFault,
-    ReadFailure, ReasonCode, RefusedCheck, ReloadFailure, RequestBound, RequestPart,
+    AnswerShape, AuditFault, AuditPurgeRefusal, AuditRecoveryRefusal, Candidate, CandidateHead,
+    ControlFile, CursorOrderChanged, DocumentPath, Forecast, Hint, InterruptionCause,
+    MaintainerIdentity, MigrationRefusal, NameSet, NotReady, Operation, OperationKind, PagedRows,
+    PlanFault, ReadFailure, ReasonCode, RefusedCheck, ReloadFailure, RequestBound, RequestPart,
     ResolutionTarget, ResolvedPlan, RootIdentity, Rung, SourceRefusal, Unsatisfied,
     UntrustedReason, VaultAddress, VaultName, WarmingPhase, WatcherLossCause,
 };
@@ -421,7 +421,46 @@ pub(super) fn representatives() -> Vec<(ErrorDetail, StatusCode)> {
             S::CONFLICT,
         ),
         (unrecovered(AuditRecoveryRefusal::no_history()), S::CONFLICT),
+        (unpurged(AuditPurgeRefusal::unknown()), S::NOT_FOUND),
+        (
+            unpurged(AuditPurgeRefusal::live(vec![
+                VaultName::new("notes").unwrap(),
+            ])),
+            S::CONFLICT,
+        ),
+        (
+            unpurged(AuditPurgeRefusal::unapproved(would_delete(), "purge-01")),
+            S::CONFLICT,
+        ),
+        (
+            unpurged(AuditPurgeRefusal::approval_stale(
+                would_delete(),
+                "purge-01",
+            )),
+            S::CONFLICT,
+        ),
+        (
+            unpurged(AuditPurgeRefusal::failed(AuditFault::Busy, "held", true)),
+            S::SERVICE_UNAVAILABLE,
+        ),
+        (
+            unpurged(AuditPurgeRefusal::failed(AuditFault::Io, "refused", false)),
+            S::INTERNAL_SERVER_ERROR,
+        ),
     ]
+}
+
+fn unpurged(refused: AuditPurgeRefusal) -> ErrorDetail {
+    ErrorDetail::audit_purge_refused(norn_wire::HistoryId::from_bytes([1; 16]), refused)
+}
+
+fn would_delete() -> norn_wire::ArchiveToPurge {
+    let history = norn_wire::HistoryId::from_bytes([1; 16]);
+    norn_wire::ArchiveToPurge::new(
+        norn_wire::AuditArchive::unreadable(history, AuditFault::Damaged, "torn"),
+        "/data/audit/x",
+        Vec::new(),
+    )
 }
 
 fn unrecovered(refused: AuditRecoveryRefusal) -> ErrorDetail {

@@ -21,7 +21,8 @@ the name the host suggests for it. `vault set` changes a registration's root,
 schema file or watch backend, `vault reload` activates edited control files
 (`--dry-run` only validates them), `vault rebuild` builds a vault's index
 again from its documents, and `vault unregister` removes a registration
-without touching its documents. `vault status` without
+without touching its documents. The vault's audit history stays as an
+[archive](#archived-audit-histories). `vault status` without
 `--vault` summarizes every registration.
 
 `vault set`, `vault unregister` and `vault rebuild` work on a vault that a
@@ -58,6 +59,13 @@ holds or syncs can change them. A change detaches nothing and makes no saved
 plan stale. The two flags go in a command of their own: with `--root`,
 `--schema`, `--default-schema` or `--watch` the command exits 2 and changes
 nothing.
+
+An age limit deletes. The host removes the records past it in the background,
+soon after you set the limit and then about once an hour, whether or not the
+vault is in use. Raise or remove the limit to keep the records that are not
+deleted yet. A record of a change that is still open is never deleted. The
+history's file does not get smaller: Norn overwrites deleted records and uses
+the space again.
 
 Once the vault has a history, a change of these settings or of the root is
 marked there first. If the history cannot take the mark for a cause that can
@@ -1429,7 +1437,8 @@ as the last to open it, as `activated` in the JSON report. For every registratio
 root, the schema source, including an external one, the vault's
 `.norn/config.toml` and the engine settings, and it judges the derived store
 and semantic sidecar by their metadata. It judges every
-[audit history](audit.md) the same way, live and archived. It reads no notes, computes no
+[audit history](audit.md) the same way, live and archived, but none whose
+[purge](#purge-an-archive) has begun. It reads no notes, computes no
 embeddings, starts no host, binds no port, writes no token and changes no
 file or database.
 
@@ -1764,7 +1773,8 @@ while nothing it covers has changed.
 If Norn stops before the new history is in use, the vault still has its earlier
 one and still refuses writes. Run the command again without `--approve` to see
 the token. Each attempt that stops part-way can leave one unused directory under
-`audit/`, which no vault uses.
+`audit/`, which no vault uses. The earlier history becomes an
+[archive](#archived-audit-histories).
 
 ### Read a recovery as JSON
 
@@ -1789,6 +1799,88 @@ A refusal is `vault/audit-recovery-refused`, with the reason in
 
 `host/maintainer-contended` (exit 24) means that another host maintains the
 vault. Recover it through that host.
+
+## Archived audit histories
+
+`norn vault unregister` keeps the vault's [audit history](audit.md) as an
+archive, with or without `--keep-state`. The answer names the archive's history
+ID. That ID is the only way to reach it: a vault registered under the same name
+later starts a history of its own.
+
+Norn first saves in the history what an archive must still say: each outcome the
+host knows, what it sees of a change that was left open, the vault's name and
+root, and the age limit. If the history cannot take that for a cause that can
+pass, such as a full disk, the vault stays registered and the command stops with
+`host/audit-unavailable` (exit 25, or 24 while something holds the history).
+Correct the cause and unregister again. A damaged, lost or newer history does
+not hold the vault. The answer then warns what the archive lacks, and no age
+limit applies to it.
+
+### List the archives
+
+```sh
+norn audit archives
+norn audit archives --limit 20 --format json
+```
+
+Each archive is shown with its history ID, its vault's last name and root, the
+number of records, when the oldest and the newest started, and how long it keeps
+them. A record past the age limit is not counted, also while it is not deleted
+yet. `Records: none` marks an archive that holds no change, such as a history
+that was made and never used. An archive that cannot be read is listed with the
+cause. The list changes no file.
+
+Archives are listed by ID, 100 to a page unless `--limit` says otherwise. When
+there are more, continue with the `--cursor` the page prints. In JSON it is
+`next`. `contents.state` is `readable` or `unreadable`, and the times are
+milliseconds since 1970 in UTC.
+
+An archive goes by the age limit it had when the vault was unregistered. That
+limit cannot be changed, and an archive with none is kept until you purge it.
+
+### Purge an archive
+
+A purge deletes one archive for good. No other command deletes a whole history,
+and nothing can build it again. First see what it would delete:
+
+```sh
+norn audit purge 00112233445566778899aabbccddeeff
+```
+
+This deletes nothing and exits 22. It shows the archive, its directory, every
+file that would go and a token. To delete exactly that, give the token back:
+
+```sh
+norn audit purge 00112233445566778899aabbccddeeff --approve purge-0123456789abcdef
+```
+
+`--force` and `--yes` are no options of this command, and it never prompts. MCP
+does not offer it.
+
+The token covers that archive alone: its ID, the vault's last name and root, its
+age limit and the last entry it was given. A record that expires meanwhile leaves
+the token good. The token no longer matches when the archive gets another entry,
+when it can no longer be read, or when another file is put in its directory. For
+an archive that cannot be read, the token covers the cause and the name and size
+of each file.
+
+A purge first marks the archive, which hides it from every list and from `norn
+serve --check`. Then it deletes the archive's directory and the files beside it
+that have the same ID. If it stops part-way, run the same command again, without
+a token, or start the host: either finishes it. A purge waits for no reader. A
+command that is still reading the archive fails and says so. A purge follows no
+link, and it refuses an archive whose directory holds a folder.
+
+A refusal is `host/audit-purge-refused`, with the reason in
+`detail.refused.kind`:
+
+| `kind` | Exit | Meaning |
+|---|---|---|
+| `unapproved` | 22 | `would_delete` is what would go, and `approval` is the token. |
+| `approval_stale` | 22 | The token given does not match. `would_delete` and `approval` are what stands now. |
+| `live` | 22 | The history belongs to the registered `vaults`. Unregister first. |
+| `unknown` | 21 | No archive has this ID. One that was purged is among these. |
+| `failed` | 24 for `busy`, otherwise 25 | The files refused, for `cause`. With `begun` true the archive is hidden for good: correct the cause and run the command again. With `begun` false nothing was deleted. |
 
 ## Command aliases
 

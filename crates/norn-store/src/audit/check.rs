@@ -48,7 +48,7 @@ const TARGETS_SQL: &str =
 
 /// Each rule as what is wrong where it is broken, and a query that finds a row
 /// breaking it.
-fn rules() -> [(&'static str, String); 13] {
+fn rules() -> [(&'static str, String); 15] {
     let words = |known: Vec<&str>| format!("('{}')", known.join("', '"));
     let results = words(TargetResult::ALL.iter().map(|word| word.as_str()).collect());
     let seen = words(Observed::ALL.iter().map(|word| word.as_str()).collect());
@@ -139,6 +139,18 @@ fn rules() -> [(&'static str, String); 13] {
                        AND texts.ordinal = targets.ordinal)"
             ),
         ),
+        (
+            "a text belongs to no target",
+            "SELECT 1 FROM texts WHERE NOT EXISTS
+               (SELECT 1 FROM targets WHERE targets.position = texts.position
+                   AND targets.ordinal = texts.ordinal)
+               AND position NOT IN (SELECT position FROM texts_left)"
+                .to_owned(),
+        ),
+        (
+            "a record whose text is being deleted still stands",
+            "SELECT 1 FROM texts_left JOIN entries USING (position)".to_owned(),
+        ),
     ]
 }
 
@@ -149,6 +161,7 @@ fn known_scalars(connection: &Connection) -> rusqlite::Result<()> {
     VaultName::new(text(VAULT_NAME)?).map_err(|error| unreadable(0, error))?;
     VaultRoot::new(text(VAULT_ROOT)?).map_err(|error| unreadable(0, error))?;
     connection.query_row(sql, [CREATED], |row| row.get::<_, i64>(0))?;
+    super::age::saved_limit(connection)?;
     Ok(())
 }
 

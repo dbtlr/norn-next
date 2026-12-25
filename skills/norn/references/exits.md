@@ -18,7 +18,7 @@
 | 22 | Conflict. Review the cause, changed plan or requested consent. |
 | 23 | Request or result too large. Narrow the selection or page size. |
 | 24 | Unavailable, including read or preview timeout. Check host and vault status. |
-| 25 | Operator action needed. Report the affected path, setting or permission. On `host/audit-unavailable` nothing was written: report the message's remedy. Only the user recovers or replaces a history. Never delete its files. |
+| 25 | Operator action needed. Report the affected path, setting or permission. On `host/audit-unavailable` nothing was written: report the message's remedy. Only the user recovers, replaces or purges history. Never delete its files. |
 | 26 | Host defect. Report it. |
 
 For exits 6 and 7, follow [write recovery](recover.md). For token or registration changes check the corresponding list and repeat only if you establish the change did not land.

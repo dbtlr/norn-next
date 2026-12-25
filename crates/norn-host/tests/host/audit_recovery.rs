@@ -26,18 +26,18 @@ const CHILD: &str = "NORN_RECOVERY_CRASH_CHILD";
 const ROOT: &str = "NORN_RECOVERY_CRASH_ROOT";
 const ASK: &str = "NORN_RECOVERY_CRASH_ASK";
 
-type Files = BTreeMap<PathBuf, Vec<u8>>;
+pub(crate) type Files = BTreeMap<PathBuf, Vec<u8>>;
 
 /// The vault `notes`, and beside it on the same machine the vault `work`,
 /// each with a history that holds one change.
-struct Site {
-    sandbox: Sandbox,
-    vault: attach::Vault,
-    work: PathBuf,
+pub(crate) struct Site {
+    pub(crate) sandbox: Sandbox,
+    pub(crate) vault: attach::Vault,
+    pub(crate) work: PathBuf,
 }
 
 impl Site {
-    fn new(label: &str) -> Self {
+    pub(crate) fn new(label: &str) -> Self {
         let (sandbox, vault) = a_vault(label, &[("a.md", "a\n"), ("b.md", "b\n")]);
         let work = sandbox.work_dir().join("work");
         std::fs::create_dir(&work).unwrap();
@@ -70,7 +70,7 @@ impl Site {
         }
     }
 
-    fn history(&self) -> HistoryId {
+    pub(crate) fn history(&self) -> HistoryId {
         settings(&self.vault).history.expect("a history")
     }
 
@@ -92,7 +92,7 @@ impl Site {
             .collect()
     }
 
-    fn history_of(&self, name: &VaultName) -> HistoryId {
+    pub(crate) fn history_of(&self, name: &VaultName) -> HistoryId {
         norn_config::registry::read(&self.vault.dirs())
             .unwrap()
             .audit(name)
@@ -102,14 +102,14 @@ impl Site {
     }
 
     /// The files of the history `id`, and what stands beside its directory.
-    fn of_history(&self, id: &HistoryId) -> Files {
+    pub(crate) fn of_history(&self, id: &HistoryId) -> Files {
         files(&self.vault.dirs().audit_dir())
             .into_iter()
             .filter(|(path, _)| path.to_string_lossy().contains(id.as_str()))
             .collect()
     }
 
-    fn registry(&self) -> Vec<u8> {
+    pub(crate) fn registry(&self) -> Vec<u8> {
         std::fs::read(self.vault.dirs().config_dir().join("registry.toml")).unwrap()
     }
 
@@ -121,7 +121,7 @@ impl Site {
     }
 }
 
-fn other() -> VaultName {
+pub(crate) fn other() -> VaultName {
     VaultName::new("work").unwrap()
 }
 
@@ -146,7 +146,7 @@ fn overwrite(directory: &Path) {
 static WRITES: AtomicUsize = AtomicUsize::new(0);
 
 /// Change `at` to a value of its own.
-fn write(
+pub(crate) fn write(
     host: &attach::ServingHost,
     vault: &attach::Vault,
     at: &str,
@@ -170,7 +170,10 @@ fn target(vault: &attach::Vault) -> RegistrationTarget {
     RegistrationTarget::Name(vault.name().clone())
 }
 
-fn recover(host: &attach::ServingHost, vault: &attach::Vault) -> Result<Report, ErrorEnvelope> {
+pub(crate) fn recover(
+    host: &attach::ServingHost,
+    vault: &attach::Vault,
+) -> Result<Report, ErrorEnvelope> {
     host.vault_recover_audit(&VaultRecoverAuditParams::recover(target(vault)))
 }
 

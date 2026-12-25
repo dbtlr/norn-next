@@ -34,7 +34,7 @@ mod messages {
         static PREPARED: std::sync::OnceLock<PreparedToolLists> = std::sync::OnceLock::new();
         PREPARED.get_or_init(|| {
             let list = ToolList::derive(Verb::ALL).unwrap();
-            assert_eq!(list.tools.len(), 37);
+            assert_eq!(list.tools.len(), 38);
             list.prepare("0.0.0+test")
         })
     }
@@ -455,7 +455,7 @@ mod messages {
     /// **The native-only verbs are never tools.** The
     /// named exception to the served-verb rule is exactly `token_add`,
     /// `token_list`, `token_revoke`, `transition_prepare`,
-    /// `vault_set_audit` and `vault_recover_audit`: derived from
+    /// `vault_set_audit`, `vault_recover_audit` and `audit_purge`: derived from
     /// every verb, the list holds every other
     /// verb's tool and none of theirs, and a call naming one is refused as an
     /// unknown tool in both revisions, with no wire code in the answer.
@@ -468,6 +468,7 @@ mod messages {
             "transition_prepare",
             "vault_set_audit",
             "vault_recover_audit",
+            "audit_purge",
         ];
         assert_eq!(norn_mcp::NATIVE_ONLY.map(|verb| verb.as_str()), token_verbs);
         let named: std::collections::BTreeSet<&str> = prepared()
@@ -654,7 +655,7 @@ mod messages {
             LEGACY,
             "ListToolsResult",
         );
-        assert_eq!(result["tools"].as_array().unwrap().len(), 37);
+        assert_eq!(result["tools"].as_array().unwrap().len(), 38);
         assert!(result.get("nextCursor").is_none());
         // `params` may be absent on a 2025-era request.
         let bare = br#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
@@ -667,7 +668,7 @@ mod messages {
             MODERN,
             "ListToolsResult",
         );
-        assert_eq!(result["tools"].as_array().unwrap().len(), 37);
+        assert_eq!(result["tools"].as_array().unwrap().len(), 38);
         assert_eq!(result["ttlMs"], 300_000);
         assert_eq!(result["cacheScope"], "public");
     }
@@ -1095,7 +1096,7 @@ mod tools {
     #[test]
     fn both_prepared_results_validate_and_every_input_schema_compiles() {
         let list = ToolList::derive(Verb::ALL).unwrap();
-        assert_eq!(list.tools.len(), 37);
+        assert_eq!(list.tools.len(), 38);
         let prepared = list.prepare("0.0.0+test");
         for (revision, bytes) in [
             ("2025-11-25", prepared.legacy_body),
@@ -1821,14 +1822,14 @@ mod tools {
                     .as_array()
                     .unwrap()
                     .len(),
-                37
+                38
             );
             assert_eq!(
                 serde_json::from_slice::<Value>(&prepared.modern_body).unwrap()["tools"]
                     .as_array()
                     .unwrap()
                     .len(),
-                37
+                38
             );
         }
     }
@@ -1908,6 +1909,9 @@ mod tools {
                 .unwrap();
             }
             Verb::VaultList => return serde_json::to_value(ListParams::new()).unwrap(),
+            Verb::AuditArchives => {
+                return serde_json::to_value(norn_wire::AuditArchivesParams::new()).unwrap();
+            }
             Verb::VaultSet => {
                 return serde_json::to_value(VaultSetParams::new(VaultName::new("notes").unwrap()))
                     .unwrap();
@@ -1969,7 +1973,7 @@ mod tools {
             }
             Verb::VaultSet | Verb::VaultUnregister => params = json!({"name":"notes"}),
             Verb::VaultResolve => params = json!({"directory":"/example/notes"}),
-            Verb::VaultList | Verb::DoctorRegistry => params = json!({}),
+            Verb::VaultList | Verb::AuditArchives | Verb::DoctorRegistry => params = json!({}),
             _ => {}
         }
         if verb.takes_mode() {
@@ -2048,6 +2052,10 @@ mod tools {
             Verb::VaultList => {
                 serde_json::to_value(serde_json::from_value::<ListParams>(params).unwrap()).unwrap()
             }
+            Verb::AuditArchives => serde_json::to_value(
+                serde_json::from_value::<norn_wire::AuditArchivesParams>(params).unwrap(),
+            )
+            .unwrap(),
             Verb::VaultSet => {
                 serde_json::to_value(serde_json::from_value::<VaultSetParams>(params).unwrap())
                     .unwrap()
@@ -2144,6 +2152,7 @@ mod tools {
                 Verb::VaultRegister => parse_equal::<RegisterParams>(&body, native),
                 Verb::VaultUnregister => parse_equal::<UnregisterParams>(&body, native),
                 Verb::VaultList => parse_equal::<ListParams>(&body, native),
+                Verb::AuditArchives => parse_equal::<norn_wire::AuditArchivesParams>(&body, native),
                 Verb::VaultSet => parse_equal::<VaultSetParams>(&body, native),
                 Verb::VaultResolve => parse_equal::<ResolveParams>(&body, native),
                 Verb::VaultStatus => parse_equal::<StatusParams>(&body, native),
@@ -2261,7 +2270,7 @@ mod tools {
             prepared.legacy_body.len(),
             prepared.modern_body.len()
         );
-        assert_eq!(list.tools.len(), 37);
+        assert_eq!(list.tools.len(), 38);
     }
 
     #[test]
@@ -2274,7 +2283,7 @@ mod tools {
                 match tool.name.as_str() {
                     "help" | "find" | "search" | "get" | "cat" | "count" | "validate"
                     | "describe" | "vault_list" | "vault_resolve" | "vault_status"
-                    | "doctor_registry" => ("read", None),
+                    | "audit_archives" | "doctor_registry" => ("read", None),
                     "new" => ("write", Some(false)),
                     "set" | "edit" | "move" | "delete" | "rewrite_wikilink" | "repair"
                     | "apply" => ("write", Some(true)),

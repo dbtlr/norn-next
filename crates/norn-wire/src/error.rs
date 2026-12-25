@@ -83,7 +83,8 @@ use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 
 use crate::address::VaultRoot;
-use crate::audit::{AuditFault, ChangeRecord};
+use crate::archive::AuditPurgeRefusal;
+use crate::audit::{AuditFault, ChangeRecord, HistoryId};
 use crate::cursor::{CursorOrderChanged, PagedRows};
 use crate::document::DocumentPath;
 use crate::finding_row::{CandidateHead, Hint};
@@ -815,6 +816,11 @@ pub enum ReasonCode {
     /// detail is the vault and why.
     #[serde(rename = "vault/audit-recovery-refused")]
     VaultAuditRecoveryRefused,
+    /// `host/audit-purge-refused` — an archived audit history was not deleted:
+    /// no archive has the ID, a registered vault uses the history, the purge
+    /// was not approved, or the files refused. The detail is the ID and why.
+    #[serde(rename = "host/audit-purge-refused")]
+    HostAuditPurgeRefused,
 }
 
 impl ReasonCode {
@@ -824,7 +830,7 @@ impl ReasonCode {
     /// table, an exit-code table — walks this list in its tests, so a code
     /// minted without a row there fails a test rather than falling through a
     /// wildcard. The error suite holds it equal to the enum itself.
-    pub const ALL: [ReasonCode; 61] = [
+    pub const ALL: [ReasonCode; 62] = [
         ReasonCode::HostDuplicateRoot,
         ReasonCode::HostSharedSchema,
         ReasonCode::HostEntryUntrusted,
@@ -886,6 +892,7 @@ impl ReasonCode {
         ReasonCode::VaultSourceRefused,
         ReasonCode::HostAuditUnavailable,
         ReasonCode::VaultAuditRecoveryRefused,
+        ReasonCode::HostAuditPurgeRefused,
     ];
 }
 
@@ -1487,6 +1494,16 @@ pub enum ErrorDetail {
         /// Why the recovery was refused.
         refused: AuditRecoveryRefusal,
     },
+    /// The detail of `host/audit-purge-refused`: the history asked for, and
+    /// why it was not deleted.
+    #[serde(rename = "host/audit-purge-refused")]
+    #[non_exhaustive]
+    AuditPurgeRefused {
+        /// The history, echoed back.
+        history: HistoryId,
+        /// Why the purge was refused.
+        refused: AuditPurgeRefusal,
+    },
     /// The detail of `vault/transition-withheld`: the registration and why
     /// the attach withheld it.
     #[serde(rename = "vault/transition-withheld")]
@@ -1936,6 +1953,12 @@ impl ErrorDetail {
         ErrorDetail::AuditRecoveryRefused { name, refused }
     }
 
+    /// The detail of `host/audit-purge-refused`, for the history `history`
+    /// that was not deleted for `refused`.
+    pub const fn audit_purge_refused(history: HistoryId, refused: AuditPurgeRefusal) -> Self {
+        ErrorDetail::AuditPurgeRefused { history, refused }
+    }
+
     /// The detail of `vault/transition-withheld`, for the registration `name`
     /// withheld for `withheld`.
     pub const fn transition_withheld(name: VaultName, withheld: TransitionWithheld) -> Self {
@@ -2032,6 +2055,7 @@ impl ErrorDetail {
             ErrorDetail::TransitionLedgerRefused { .. } => ReasonCode::HostTransitionLedgerRefused,
             ErrorDetail::AuditUnavailable { .. } => ReasonCode::HostAuditUnavailable,
             ErrorDetail::AuditRecoveryRefused { .. } => ReasonCode::VaultAuditRecoveryRefused,
+            ErrorDetail::AuditPurgeRefused { .. } => ReasonCode::HostAuditPurgeRefused,
             ErrorDetail::TransitionWithheld { .. } => ReasonCode::VaultTransitionWithheld,
             ErrorDetail::TransitionUnapproved { .. } => ReasonCode::HostTransitionUnapproved,
             ErrorDetail::ReportStale { .. } => ReasonCode::ServeReportStale,
@@ -2266,6 +2290,7 @@ pub(crate) mod tests {
             ReasonCode::HostTransitionLedgerRefused => "host/transition-ledger-refused",
             ReasonCode::HostAuditUnavailable => "host/audit-unavailable",
             ReasonCode::VaultAuditRecoveryRefused => "vault/audit-recovery-refused",
+            ReasonCode::HostAuditPurgeRefused => "host/audit-purge-refused",
             ReasonCode::VaultTransitionWithheld => "vault/transition-withheld",
             ReasonCode::HostTransitionUnapproved => "host/transition-unapproved",
             ReasonCode::ServeReportStale => "serve/report-stale",
@@ -2425,6 +2450,10 @@ pub(crate) mod tests {
             ReasonCode::VaultAuditRecoveryRefused => {
                 ErrorDetail::audit_recovery_refused(a_name(), AuditRecoveryRefusal::no_history())
             }
+            ReasonCode::HostAuditPurgeRefused => ErrorDetail::audit_purge_refused(
+                HistoryId::from_bytes([1; 16]),
+                AuditPurgeRefusal::unknown(),
+            ),
             ReasonCode::HostTransitionLedgerRefused => ErrorDetail::transition_ledger_refused(
                 "/config/transitions.toml",
                 "remove the file or restore a readable one, then ask again",

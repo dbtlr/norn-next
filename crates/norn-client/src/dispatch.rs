@@ -1090,6 +1090,7 @@ mod tests {
             Verb::VaultSet,
             Verb::VaultSetAudit,
             Verb::VaultRecoverAudit,
+            Verb::AuditPurge,
             Verb::VaultReload,
             Verb::VaultRebuild,
             Verb::TokenAdd,
@@ -1099,6 +1100,7 @@ mod tests {
         }
         for verb in [
             Verb::VaultList,
+            Verb::AuditArchives,
             Verb::VaultResolve,
             Verb::VaultStatus,
             Verb::Count,

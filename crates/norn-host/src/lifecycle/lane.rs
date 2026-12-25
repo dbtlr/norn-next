@@ -19,7 +19,11 @@
 //! every other owed store takes one, and at most one turn runs for a store at
 //! a time.
 //!
-//! The set is keyed by vault name. Within one host a name names exactly one
+//! **The host has a turn of its own** ([`Work::Host`]) beside the stores', for
+//! work that belongs to no attachment: the audit histories' age limits, which
+//! hold whether or not a vault is attached. No stance holds it back.
+//!
+//! A store is keyed by vault name. Within one host a name names exactly one
 //! derived store — its derived directory is the name's — so the key is the
 //! derived store's, as the read budget's is; two registrations over one root
 //! are two names and two stores.
@@ -66,6 +70,21 @@ pub enum BackgroundUnit {
     StoreDamaged { epoch: String, detail: String },
 }
 
+/// What a background turn is for.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) enum Work {
+    /// The host's own work.
+    Host,
+    /// The derived store of the vault of this name.
+    Store(VaultName),
+}
+
+impl From<VaultName> for Work {
+    fn from(name: VaultName) -> Self {
+        Work::Store(name)
+    }
+}
+
 /// How long a store the lane left owed waits before the scheduler asks for it
 /// again where no wake comes first: after a unit its environment refused, and
 /// after a turn that unwound. Long enough that a refusal or an unwind that
@@ -92,14 +111,14 @@ pub struct LaneReading {
 #[derive(Default)]
 struct LaneSet {
     /// Owed stores in the order their turns run.
-    queue: VecDeque<VaultName>,
+    queue: VecDeque<Work>,
     /// The stores in `queue`, so an owed store is queued once.
-    queued: BTreeSet<VaultName>,
+    queued: BTreeSet<Work>,
     /// Stores a turn is running now: at most one turn per store.
-    running: BTreeSet<VaultName>,
+    running: BTreeSet<Work>,
     /// Running stores found owed again while their turn ran, queued when it
     /// ends whatever it reports.
-    again: BTreeSet<VaultName>,
+    again: BTreeSet<Work>,
     stopping: bool,
 }
 
@@ -140,17 +159,18 @@ impl Lane {
     /// Say that `name`'s store owes lane work: queue it at the back of the
     /// set, once, and wake a thread. A store whose turn is running is queued
     /// again when that turn ends.
-    pub(super) fn enqueue(&self, name: &VaultName) {
+    pub(super) fn enqueue(&self, name: impl Into<Work>) {
+        let name = name.into();
         let mut set = tolerant(&self.set);
         if set.stopping {
             return;
         }
-        if set.running.contains(name) {
-            set.again.insert(name.clone());
+        if set.running.contains(&name) {
+            set.again.insert(name);
             return;
         }
         if set.queued.insert(name.clone()) {
-            set.queue.push_back(name.clone());
+            set.queue.push_back(name);
             drop(set);
             self.ready.notify_one();
         }
@@ -158,7 +178,7 @@ impl Lane {
 
     /// Take the next owed store and mark its turn running, waiting for one,
     /// or `None` where the lane is stopping.
-    fn next(&self) -> Option<VaultName> {
+    fn next(&self) -> Option<Work> {
         let mut set = tolerant(&self.set);
         loop {
             if set.stopping {
@@ -175,13 +195,13 @@ impl Lane {
 
     /// End `name`'s turn, queueing the store at the back where it is still
     /// `owed` or was found owed while the turn ran.
-    fn finish(&self, name: &VaultName, owed: bool) {
+    fn finish(&self, name: &Work, owed: bool) {
         let mut set = tolerant(&self.set);
         set.running.remove(name);
         let again = set.again.remove(name);
         drop(set);
         if owed || again {
-            self.enqueue(name);
+            self.enqueue(name.clone());
         }
     }
 
@@ -269,7 +289,7 @@ pub(super) fn spawn<O: EntryOps>(
 /// budget is spent, checked between units, at least one, while the entry's
 /// stance feeds and the lane is not stopping. Answers whether the store still
 /// owes work.
-fn turn<O: EntryOps>(shared: &Arc<Shared<O>>, name: &VaultName) -> bool {
+fn turn<O: EntryOps>(shared: &Arc<Shared<O>>, work: &Work) -> bool {
     let began = Instant::now();
     let mut owed = true;
     let mut units = 0;
@@ -292,7 +312,7 @@ fn turn<O: EntryOps>(shared: &Arc<Shared<O>>, name: &VaultName) -> bool {
             if !owed || shared.lane.stopping() {
                 return Ok(false);
             }
-            if !feeds(shared, name) {
+            if !feeds(shared, work) {
                 owed = false;
                 return Ok(false);
             }
@@ -300,7 +320,11 @@ fn turn<O: EntryOps>(shared: &Arc<Shared<O>>, name: &VaultName) -> bool {
             {
                 last_began = decided.get();
             }
-            match shared.ops.background_unit(name) {
+            let unit = match work {
+                Work::Host => shared.ops.host_unit(),
+                Work::Store(name) => shared.ops.background_unit(name),
+            };
+            match unit {
                 BackgroundUnit::NothingOwed => {
                     owed = false;
                     Ok(false)
@@ -318,7 +342,9 @@ fn turn<O: EntryOps>(shared: &Arc<Shared<O>>, name: &VaultName) -> bool {
                 }
                 BackgroundUnit::StoreDamaged { epoch, detail } => {
                     owed = false;
-                    super::judge_damage_a_background_read_met(shared, name, &epoch, detail);
+                    if let Work::Store(name) = work {
+                        super::judge_damage_a_background_read_met(shared, name, &epoch, detail);
+                    }
                     Ok(true)
                 }
             }
@@ -334,7 +360,11 @@ fn turn<O: EntryOps>(shared: &Arc<Shared<O>>, name: &VaultName) -> bool {
     // A unit on a clock moves the clock on, and the scheduler's last ask read
     // it as owed rather than as a deadline: the clock's next reading is handed
     // back here, so the store comes due again with no wake.
-    if let Some(at) = shared.ops.background_deadline(name) {
+    let deadline = match work {
+        Work::Host => shared.ops.host_deadline(),
+        Work::Store(name) => shared.ops.background_deadline(name),
+    };
+    if let Some(at) = deadline {
         shared.scheduler.retry_at(at);
     }
     owed && !shared.lane.stopping()
@@ -343,7 +373,12 @@ fn turn<O: EntryOps>(shared: &Arc<Shared<O>>, name: &VaultName) -> bool {
 /// Whether `name`'s entry is attached and its read stance is serve or
 /// settle, read under its gate and let go before any unit runs. An entry the
 /// host no longer serves, or whose gate a panic poisoned, feeds nothing.
-fn feeds<O: EntryOps>(shared: &Arc<Shared<O>>, name: &VaultName) -> bool {
+///
+/// The host's own work reads no entry, and always feeds.
+fn feeds<O: EntryOps>(shared: &Arc<Shared<O>>, work: &Work) -> bool {
+    let Work::Store(name) = work else {
+        return true;
+    };
     let Some(entry) = shared.entries.get(name) else {
         return false;
     };

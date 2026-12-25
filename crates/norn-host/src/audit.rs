@@ -63,10 +63,14 @@ use norn_wire::{
 use crate::Registration;
 use crate::applier::{ChangeEnding, TextOf};
 
+mod archive;
+mod expiry;
+mod purge;
 mod recorder;
 mod recovery;
 mod turns;
 
+use expiry::Expiry;
 pub(crate) use recorder::JobRecorder;
 use recovery::CaughtUp;
 use turns::Turns;
@@ -91,8 +95,14 @@ pub(crate) struct AuditHistories {
     /// The last refusal each vault's history met, until it takes something
     /// again: what a status shows.
     refusing: Mutex<BTreeMap<VaultName, DurableRefusal>>,
-    /// Keeps a recovery and the changes of one vault apart.
+    /// Keeps a recovery, an expiry and the changes of one vault apart.
     turns: Turns,
+    /// Where the deletion of old records stands.
+    expiry: Expiry,
+    /// What a whole reading found of each archive that something is remembered
+    /// against, for the files it read ([`AuditHistories::judge_remembered`]).
+    #[allow(clippy::type_complexity)] // One verdict beside what it is for.
+    judged: Mutex<BTreeMap<HistoryId, (norn_store::audit::Stamp, Result<(), DurableRefusal>)>>,
 }
 
 /// One history as this host holds it. Its lock is what orders the writes to
@@ -100,6 +110,10 @@ pub(crate) struct AuditHistories {
 #[derive(Default)]
 struct Held {
     open: Option<History>,
+    /// Whether an expiry holds the history on a connection of its own. No file
+    /// of a history that this process holds may be opened but through SQLite
+    /// ([`History::log_lacks_entries`]).
+    expiring: bool,
     /// The lasting refusal a use has met and could not write down. One written
     /// down is read from the disk at each open.
     refused: Option<DurableRefusal>,
@@ -167,6 +181,8 @@ impl AuditHistories {
             unnamed: Mutex::default(),
             refusing: Mutex::default(),
             turns: Turns::default(),
+            expiry: Expiry::default(),
+            judged: Mutex::default(),
         }
     }
 
@@ -425,9 +441,9 @@ impl AuditHistories {
             .or(standing.filter(certain))
             .or_else(|| found.clone().filter(certain));
         let log_missing = match stands {
-            None => matches!(History::log_lacks_entries(&file), Ok(true)),
+            None if !held.expiring => matches!(History::log_lacks_entries(&file), Ok(true)),
             // Its next open or recovery reads what the log holds.
-            Some(Ok(true)) => matches!(History::log_is_missing(&file), Ok(true)),
+            None | Some(Ok(true)) => matches!(History::log_is_missing(&file), Ok(true)),
             // A log taken from under an open handle is saved when that closes.
             Some(_) => false,
         };
@@ -513,6 +529,9 @@ impl AuditHistories {
     /// Close the handle on `history`, which its registration no longer names.
     /// Its files stay as they are.
     pub(crate) fn release(&self, history: &HistoryId) {
+        self.stop_expiring(history);
+        // A pass may have read the limit the vault had before its last change.
+        self.expiry.archived(history);
         lock(&self.held).remove(history);
     }
 
@@ -554,6 +573,14 @@ impl AuditHistories {
                 Ok(settings) => settings,
                 Err(refusal) => return Ok(Err(refusal)),
             };
+            // Until its name is written it is an archive, and one a person
+            // purged meanwhile must not be named.
+            let file = history_file(&self.dirs, &history);
+            if settings.history.is_none()
+                && let Err(refusal) = demand_unpurged(&file)
+            {
+                return Ok(Err(refusal));
+            }
             // One another call named meanwhile is the registration's.
             let named = settings.history.get_or_insert(history.clone()).clone();
             registry.set_audit(&registration.name, settings);
@@ -598,19 +625,25 @@ impl AuditHistories {
         let slot = self.slot(history);
         let mut held = lock(&slot);
         let answer = self.reach(history, &mut held).and_then(act);
-        if let Err(AuditError::Refused(refusal)) = &answer
-            && let Some(cause) = refusal.lasting()
-            && held.refused.is_none()
-        {
-            let file = history_file(&self.dirs, history);
-            if History::remember_refusal(&file, cause, &refusal.to_string()).is_err() {
-                held.refused = Some(refusal.clone());
-            }
-            if let Some(open) = held.open.take() {
-                open.abandon();
-            }
+        if let Err(AuditError::Refused(refusal)) = &answer {
+            self.remember_if_lasting(history, &mut held, refusal);
         }
         answer
+    }
+
+    /// Refuse every later use of `history` where `refusal` is no passing
+    /// cause, and close it with its files as they stand.
+    fn remember_if_lasting(&self, history: &HistoryId, held: &mut Held, refusal: &DurableRefusal) {
+        let Some(cause) = refusal.lasting().filter(|_| held.refused.is_none()) else {
+            return;
+        };
+        let file = history_file(&self.dirs, history);
+        if History::remember_refusal(&file, cause, &refusal.to_string()).is_err() {
+            held.refused = Some(refusal.clone());
+        }
+        if let Some(open) = held.open.take() {
+            open.abandon();
+        }
     }
 
     /// The open history `history`, checked against its files as they stand.
@@ -639,7 +672,9 @@ impl AuditHistories {
             closed => {
                 let file = history_file(&self.dirs, history);
                 let open = match held.recovering {
+                    // It has the history to itself.
                     true => History::open_past_the_refusal(&file, history),
+                    false if held.expiring => History::open_beside(&file, history),
                     false => History::open(&file, history),
                 };
                 Ok(closed.insert(open?))
@@ -859,12 +894,37 @@ fn another_history_named(name: &VaultName) -> DurableRefusal {
     }
 }
 
+/// Refuse to name the new history at `file` where a person has purged it
+/// meanwhile.
+fn demand_unpurged(file: &std::path::Path) -> Result<(), DurableRefusal> {
+    if !History::is_purged(file)? && !History::files_left(file)?.is_empty() {
+        return Ok(());
+    }
+    Err(DurableRefusal::Environment {
+        cause: EnvironmentCause::Io,
+        detail: "the vault's new history was purged before its first use, and the next change \
+                 makes another"
+            .to_owned(),
+    })
+}
+
 fn not_recorded(name: &VaultName) -> DurableRefusal {
     DurableRefusal::Environment {
         cause: EnvironmentCause::Io,
         detail: format!("the registry file no longer records `{name}`"),
     }
 }
+
+/// End the process at `step` where a suite armed it, as a kill there would.
+#[cfg(feature = "induced-failure")]
+pub(crate) fn stop_at(step: &str) {
+    if std::env::var("NORN_AUDIT_STOP_AT").as_deref() == Ok(step) {
+        std::process::abort();
+    }
+}
+
+#[cfg(not(feature = "induced-failure"))]
+pub(crate) fn stop_at(_: &str) {}
 
 /// A panic inside a write rolled its transaction back, so what the lock
 /// guards is whole.

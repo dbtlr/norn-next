@@ -11,6 +11,7 @@ use norn_fs::{
 };
 use norn_store::audit::DurableRefusal;
 use norn_wire::{
+    AuditArchivesParams, AuditArchivesReport, AuditPurgeParams, AuditPurgeReport,
     DoctorRegistryParams, DoctorRegistryReport, EngineHealth, ErrorEnvelope, ListParams,
     ListReport, MaintainerIdentity, NameSet, RegisterParams, RegisterReport, RegistryProblem,
     RegistrySanity, ResolveParams, ResolveReport, RollUp, TooFewNames, UnregisterParams,
@@ -237,7 +238,14 @@ impl<O: EntryOps> Host<O> {
     /// discard is refused `host/entry-untrusted` under the
     /// environmental-refusal reason, and a registry file that cannot be read
     /// or written is refused `host/registry-unwritable` — one that cannot be
-    /// read before anything is discarded. After any refusal the registration
+    /// read before anything is discarded.
+    ///
+    /// **The vault's audit history stays as an archive**, which the report
+    /// names. What it must still say is saved in it before anything is
+    /// discarded. A history that cannot take that for a cause that can pass
+    /// refuses the change as `host/audit-unavailable`; a damaged, lost or
+    /// newer one does not, and the report says what was not saved.
+    /// After any refusal the registration
     /// that stood before still stands, served by the entry that stood.
     /// Derived state is rebuildable, so what a refused change did discard is
     /// derived again by the next attach.
@@ -246,9 +254,10 @@ impl<O: EntryOps> Host<O> {
         params: &UnregisterParams,
     ) -> Result<UnregisterReport, ErrorEnvelope> {
         let name = params.name.registered_name();
-        self.unregister(&params.name, params.keep_state)
+        let archived = self
+            .unregister(&params.name, params.keep_state)
             .map_err(|refusal| refusal.answer(name))?;
-        Ok(UnregisterReport::new(name.clone(), !params.keep_state))
+        Ok(UnregisterReport::new(name.clone(), !params.keep_state).with_archived(archived))
     }
 
     /// Answer `doctor`'s registry half: the roll-up `vault status` computes,
@@ -409,6 +418,27 @@ impl<O: EntryOps> Host<O> {
         params: &VaultRecoverAuditParams,
     ) -> Result<VaultRecoverAuditReport, ErrorEnvelope> {
         self.recover_audit_history(params)
+    }
+
+    /// Answer an `audit_archives`: the audit histories no registration names,
+    /// ascending by ID, a page at a time. One that cannot be read is listed
+    /// with its cause, and one being purged is not listed. No file changes.
+    pub fn audit_archives(
+        &self,
+        params: &AuditArchivesParams,
+    ) -> Result<AuditArchivesReport, ErrorEnvelope> {
+        self.list_audit_archives(params)
+    }
+
+    /// Answer an `audit_purge`: delete one archived audit history for good,
+    /// where the request approves exactly that one as it stands. Every other
+    /// refusal but a failure part-way deletes nothing, and the same request
+    /// finishes a purge that stopped part-way.
+    pub fn audit_purge(
+        &self,
+        params: &AuditPurgeParams,
+    ) -> Result<AuditPurgeReport, ErrorEnvelope> {
+        self.purge_audit_archive(params)
     }
 }
 

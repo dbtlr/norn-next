@@ -23,6 +23,7 @@ use norn_console::{CommandExample, HELP_COMMAND, HelpCommandFacts};
 
 mod alias;
 mod apply;
+mod audit;
 mod cat;
 mod check;
 mod completions;
@@ -213,12 +214,14 @@ const SERVE_HELP: &str = "Use --config and --port before or after serve. Attach 
 
 /// Why each command that selects no registered vault declares no `--vault`:
 /// the hint under Loom's unknown-option refusal, by command path.
-const NO_VAULT: [(&str, &str); 18] = [
+const NO_VAULT: [(&str, &str); 20] = [
     ("serve", "The host serves every registration."),
     ("mcp", mcp::NO_VAULT),
     ("vault register", vault::REGISTER_NO_VAULT),
     ("vault list", vault::LIST_NO_VAULT),
     ("vault resolve", vault::RESOLVE_NO_VAULT),
+    ("audit archives", audit::NO_VAULT),
+    ("audit purge", audit::NO_VAULT),
     ("token add", token::NO_VAULT),
     ("token list", token::NO_VAULT),
     ("token revoke", token::NO_VAULT),
@@ -552,6 +555,7 @@ pub fn run(
         .command(init::command(client()))
         .command(doctor::command(client()))
         .command(vault::command(client()))
+        .command(audit::command(client()))
         .command(serve_command(check, prepare, status.clone()))
         .command(service::command(client()))
         .command(mcp::command(client()))

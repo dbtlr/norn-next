@@ -86,17 +86,20 @@ pub(crate) fn lacks_entries(log: &Path, index: &Path) -> std::io::Result<bool> {
     Ok(held.lacks_entries(written))
 }
 
-/// Whether content stands in the log at `log` under a header that is no
-/// log's. SQLite holds such a log empty.
-pub(crate) fn is_unreadable(log: &Path) -> std::io::Result<bool> {
+/// Whether the log at `log` has content and no frame in it: the header of a
+/// log whose first commit was cut off, or a header that is no log's. SQLite
+/// holds such a log empty, and a look that writes nothing waits in vain for a
+/// writer to finish it.
+pub(crate) fn holds_no_frame(log: &Path) -> std::io::Result<bool> {
     let Some(mut file) = open(log)? else {
         return Ok(false);
     };
+    let length = file.metadata()?.len();
     let mut header = [0; HEADER];
-    let mut beyond = [0];
-    Ok(read_whole(&mut file, &mut header)?
-        && read_whole(&mut file, &mut beyond)?
-        && Run::of(&header).is_none())
+    if !read_whole(&mut file, &mut header)? {
+        return Ok(length > 0);
+    }
+    Ok(Run::of(&header).is_none_or(|run| length < (HEADER + FRAME_HEADER + run.page) as u64))
 }
 
 /// One run of a log: what its header says of every frame that follows.

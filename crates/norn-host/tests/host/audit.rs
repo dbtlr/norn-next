@@ -276,6 +276,7 @@ fn change_through(
         | Verb::VaultSet
         | Verb::VaultSetAudit
         | Verb::VaultRecoverAudit
+        | Verb::AuditPurge
         | Verb::VaultReload
         | Verb::VaultRebuild
         | Verb::TokenAdd

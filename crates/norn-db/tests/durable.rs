@@ -8,9 +8,11 @@ use std::path::{Path, PathBuf};
 use norn_db::rusqlite::Connection;
 use norn_db::{
     Absence, DurableCheck, DurableDatabase, DurableRefusal, DurableSchema, DurableStanding,
-    DurableStep, EnvironmentCause, LastingCause, check_durable, create_durable, forget_refusal,
-    inspect_durable_at_rest, inspect_past_the_refusal, log_is_missing, log_lacks_entries,
-    mint_an_identity, open_durable, open_past_the_refusal, remember_refusal, remembered_refusal,
+    DurableStep, EnvironmentCause, LastingCause, check_durable, create_durable, files_left,
+    finish_purge, forget_refusal, inspect_durable_at_rest, inspect_past_the_refusal, is_purged,
+    log_is_missing, log_lacks_entries, mark_purged, mint_an_identity, open_durable,
+    open_past_the_refusal, purges_left, read_durable_at_rest, remember_refusal, remembered_refusal,
+    stamp_of_the_files,
 };
 use norn_testkit::scratch::Scratch;
 
@@ -1009,6 +1011,224 @@ fn a_recovery_opens_past_the_refusal_and_leaves_it() {
     ));
 }
 
+/// Every note, read at rest.
+fn read_notes(path: &Path) -> Result<i64, DurableRefusal> {
+    read_durable_at_rest(path, &first(), IDENTITY, |connection| {
+        connection
+            .query_row("SELECT count(*) FROM entries", [], |row| row.get(0))
+            .map_err(|error| DurableRefusal::of("counting", &error))
+    })
+}
+
+const PURGED: DurableRefusal = DurableRefusal::Absent(Absence::Purged);
+
+/// **From the mark on, nothing opens or reads the database**, whatever is
+/// left of it, and nothing remembers that as a loss.
+#[test]
+fn a_purged_database_is_refused_from_its_mark_on() {
+    let scratch = Scratch::new("norn-db-durable-purge");
+    let path = database(&scratch);
+    let mut held = create(&path);
+    insert(&mut held, "kept").unwrap();
+    assert_eq!(read_notes(&path).unwrap(), 1);
+    remember_refusal(&path, LastingCause::Damaged, "met").unwrap();
+    let before = content(&path);
+    mark_purged(&path).unwrap();
+    mark_purged(&path).unwrap();
+    assert!(is_purged(&path).unwrap());
+    assert!(content(&path) == before, "the mark deletes nothing");
+    let refusals = [
+        open_durable(&path, &first(), IDENTITY).map(|_| ()),
+        open_past_the_refusal(&path, &first(), IDENTITY).map(|_| ()),
+        inspect_durable_at_rest(&path, &first(), IDENTITY).map(|_| ()),
+        inspect_past_the_refusal(&path, &first(), IDENTITY).map(|_| ()),
+        check_durable(&path, &first(), IDENTITY, false, |_| Ok(())).map(|_| ()),
+        read_notes(&path).map(|_| ()),
+    ];
+    for refusal in refusals {
+        assert_eq!(refusal, Err(PURGED));
+    }
+    assert_eq!(held.stands(), Err(PURGED));
+    assert_eq!(
+        purges_left(&scratch.join("audit")).unwrap(),
+        [IDENTITY.to_owned()]
+    );
+    assert_eq!(PURGED.lasting(), None);
+}
+
+/// **A purge stopped at any step is finished by the next call**, which takes
+/// every file of the database and no other, and follows no link.
+#[test]
+fn a_purge_is_finished_from_wherever_it_stopped() {
+    for stop in ["nothing", "part", "directory", "beside", "mark"] {
+        let scratch = Scratch::new("norn-db-durable-purge-steps");
+        let path = database(&scratch);
+        drop(create(&path));
+        remember_refusal(&path, LastingCause::Lost, "met").unwrap();
+        let directory = path.parent().unwrap().to_path_buf();
+        let outside = scratch.join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("kept"), "kept").unwrap();
+        std::os::unix::fs::symlink(&outside, directory.join("link")).unwrap();
+        // Another history, and one whose name only begins the same.
+        let other = scratch
+            .join("audit")
+            .join("f".repeat(32))
+            .join("trial.sqlite3");
+        drop(create(&other));
+        std::fs::write(beside_directory(&path, "0.anchor"), "").unwrap();
+        let kept: Vec<_> = everything(&other)
+            .into_iter()
+            .filter(|(file, _)| !file.to_string_lossy().contains(&format!("{IDENTITY}.")))
+            .collect();
+
+        let names: Vec<_> = files_left(&path)
+            .unwrap()
+            .into_iter()
+            .map(|file| file.name)
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "link".to_owned(),
+                "trial.sqlite3".to_owned(),
+                format!("{IDENTITY}.anchor"),
+                format!("{IDENTITY}.lost"),
+            ]
+        );
+        // Not marked, so nothing is deleted.
+        finish_purge(&path, |_| ()).unwrap();
+        assert_eq!(files_left(&path).unwrap().len(), 4);
+
+        mark_purged(&path).unwrap();
+        if stop == "part" {
+            std::fs::remove_file(&path).unwrap();
+        }
+        let stopped = std::panic::catch_unwind(|| {
+            finish_purge(&path, |step| assert_ne!(step, stop)).unwrap();
+        });
+        assert_eq!(stopped.is_err(), !["nothing", "part"].contains(&stop));
+        assert_eq!(
+            is_purged(&path).unwrap(),
+            ["directory", "beside"].contains(&stop)
+        );
+        finish_purge(&path, |_| ()).unwrap();
+        assert!(!is_purged(&path).unwrap());
+        assert!(files_left(&path).unwrap().is_empty());
+        assert_eq!(std::fs::read(outside.join("kept")).unwrap(), b"kept");
+        for (file, bytes) in kept {
+            assert!(std::fs::read(&file).unwrap() == bytes, "{file:?}");
+        }
+    }
+}
+
+/// A directory inside the database's own is refused at every step, and keeps
+/// what it holds.
+#[test]
+fn a_purge_deletes_no_directory_it_did_not_make() {
+    let scratch = Scratch::new("norn-db-durable-purge-nested");
+    let path = database(&scratch);
+    drop(create(&path));
+    mark_purged(&path).unwrap();
+    let nested = path.parent().unwrap().join("nested");
+    std::fs::create_dir(&nested).unwrap();
+    std::fs::write(nested.join("note.md"), "kept").unwrap();
+    assert!(files_left(&path).is_err());
+    assert!(finish_purge(&path, |_| ()).is_err());
+    assert!(is_purged(&path).unwrap());
+    assert_eq!(std::fs::read(nested.join("note.md")).unwrap(), b"kept");
+    std::fs::remove_dir_all(&nested).unwrap();
+    finish_purge(&path, |_| ()).unwrap();
+    assert!(!path.parent().unwrap().exists());
+}
+
+/// A directory that is a link is refused before anything is marked.
+#[test]
+fn a_purge_does_not_follow_a_linked_directory() {
+    let scratch = Scratch::new("norn-db-durable-purge-link");
+    let path = database(&scratch);
+    drop(create(&path));
+    let directory = path.parent().unwrap();
+    let aside = scratch.join("aside");
+    std::fs::rename(directory, &aside).unwrap();
+    std::os::unix::fs::symlink(&aside, directory).unwrap();
+    for refusal in [mark_purged(&path), files_left(&path).map(|_| ())] {
+        let refusal = refusal.unwrap_err();
+        assert!(caused_by(EnvironmentCause::Io)(&refusal), "{refusal:?}");
+    }
+    assert!(!is_purged(&path).unwrap());
+    assert!(aside.join("trial.sqlite3").exists());
+}
+
+/// **A read that a purge overtakes answers nothing**, though its open files
+/// outlive their names.
+#[test]
+fn a_read_beside_a_purge_fails() {
+    for finished in [false, true] {
+        let scratch = Scratch::new("norn-db-durable-purge-read");
+        let path = database(&scratch);
+        drop(create(&path));
+        let answer = read_durable_at_rest(&path, &first(), IDENTITY, |connection| {
+            mark_purged(&path)?;
+            if finished {
+                finish_purge(&path, |_| ())?;
+            }
+            connection
+                .query_row("SELECT count(*) FROM entries", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .map_err(|error| DurableRefusal::of("counting", &error))
+        });
+        assert!(
+            matches!(answer, Err(DurableRefusal::Absent(_))),
+            "{answer:?}"
+        );
+    }
+}
+
+/// An older format is migrated by an open, never by a read.
+#[test]
+fn a_read_at_rest_leaves_an_older_format_alone() {
+    let scratch = Scratch::new("norn-db-durable-read-older");
+    let path = database(&scratch);
+    drop(create(&path));
+    let before = content(&path);
+    let refusal =
+        read_durable_at_rest(&path, &second(), IDENTITY, |_| Ok(())).expect_err("an older format");
+    assert!(caused_by(EnvironmentCause::Io)(&refusal), "{refusal:?}");
+    assert!(content(&path) == before);
+}
+
+/// **A fold empties the log where nobody reads**, waits for nobody where
+/// somebody does, and the handle goes on.
+#[test]
+fn a_fold_waits_for_no_reader() {
+    let scratch = Scratch::new("norn-db-durable-fold");
+    let path = database(&scratch);
+    let mut database = create(&path);
+    insert(&mut database, "first").unwrap();
+    let reader = Connection::open(&path).unwrap();
+    reader.execute_batch("BEGIN").unwrap();
+    let count = |connection: &Connection| -> i64 {
+        connection
+            .query_row("SELECT count(*) FROM entries", [], |row| row.get(0))
+            .unwrap()
+    };
+    assert_eq!(count(&reader), 1);
+    insert(&mut database, "second").unwrap();
+    let began = std::time::Instant::now();
+    assert!(!database.empty_log().unwrap());
+    database.fold_log().unwrap();
+    assert!(began.elapsed() < std::time::Duration::from_secs(2));
+    assert_eq!(count(&reader), 1);
+    reader.execute_batch("COMMIT").unwrap();
+    assert!(database.empty_log().unwrap());
+    assert_eq!(std::fs::metadata(beside(&path, "-wal")).unwrap().len(), 0);
+    assert!(database.stands().unwrap());
+    insert(&mut database, "third").unwrap();
+    assert_eq!(count(&reader), 3);
+}
+
 /// The length of a log's header, and of one frame of a database whose page is
 /// 4096 bytes.
 const LOG_HEADER: usize = 32;
@@ -1125,4 +1345,111 @@ fn a_folded_log_is_not_taken_for_a_lost_one() {
     let index = std::fs::read(beside(&cut, "-shm")).unwrap();
     std::fs::write(beside(&begun_again, "-shm"), index).unwrap();
     assert_eq!(log_lacks_entries(&begun_again), Ok(false));
+}
+
+/// **A purge taken up again takes its mark to the disk before it deletes**: a
+/// process that stopped as it made the mark may not have.
+#[test]
+fn a_purge_taken_up_again_deletes_nothing_before_its_mark_is_on_the_disk() {
+    let scratch = Scratch::new("norn-db-durable-purge-mark");
+    let path = database(&scratch);
+    drop(create(&path));
+    mark_purged(&path).unwrap();
+    let above = path.parent().unwrap().parent().unwrap();
+    // It can be entered and written, and not opened to be synchronized.
+    chmod(above, 0o300);
+    let refused = finish_purge(&path, |_| ());
+    chmod(above, 0o700);
+    assert!(caused_by(EnvironmentCause::NotPermitted)(
+        &refused.unwrap_err()
+    ));
+    assert!(path.exists(), "deleted before the mark was on the disk");
+    finish_purge(&path, |_| ()).unwrap();
+    assert!(!path.exists());
+}
+
+/// **A log without a frame is read as the empty log it is, and at once**: one
+/// that ends with its header, with part of a frame, or with a header that is
+/// none. A log with one committed frame is read.
+#[test]
+fn a_log_without_a_frame_is_empty() {
+    let scratch = Scratch::new("norn-db-durable-log-header");
+    let path = database(&scratch);
+    drop(a_database_of(20, &path));
+    let mut writer = open_durable(&path, &first(), IDENTITY).unwrap();
+    insert(&mut writer, "logged").unwrap();
+    let log = std::fs::read(beside(&path, "-wal")).unwrap();
+    for (index, (length, count)) in [
+        (LOG_HEADER, 20),
+        (LOG_HEADER + 24, 20),
+        (LOG_HEADER + FRAME - 1, 20),
+        (log.len(), 21),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for indexed in [true, false] {
+            let copy = scratch
+                .join(format!("{index}-{indexed}"))
+                .join(IDENTITY)
+                .join("trial.sqlite3");
+            copy_as_a_power_cut_leaves(&path, &copy);
+            std::fs::write(beside(&copy, "-wal"), &log[..length]).unwrap();
+            if indexed {
+                std::fs::copy(beside(&path, "-shm"), beside(&copy, "-shm")).unwrap();
+            } else if length == log.len() {
+                // Only a connection that writes reads that one.
+                continue;
+            }
+            let began = std::time::Instant::now();
+            assert_eq!(read_notes(&copy), Ok(count), "{length}, {indexed}");
+            assert!(began.elapsed() < std::time::Duration::from_secs(2));
+        }
+    }
+}
+
+/// What is read from the main file alone is not answered once a writer has
+/// begun the log.
+#[test]
+fn a_look_past_an_empty_log_notices_a_writer() {
+    let scratch = Scratch::new("norn-db-durable-log-begun");
+    let path = database(&scratch);
+    let mut writer = a_database_of(20, &path);
+    let copy = scratch.join("copy").join(IDENTITY).join("trial.sqlite3");
+    writer
+        .connection()
+        .execute_batch("PRAGMA wal_checkpoint(PASSIVE)")
+        .unwrap();
+    copy_as_a_power_cut_leaves(&path, &copy);
+    std::fs::copy(beside(&path, "-shm"), beside(&copy, "-shm")).unwrap();
+    insert(&mut writer, "since").unwrap();
+    let log = std::fs::read(beside(&copy, "-wal")).unwrap();
+    std::fs::write(beside(&copy, "-wal"), &log[..LOG_HEADER]).unwrap();
+    let read = |begun: bool| {
+        read_durable_at_rest(&copy, &first(), IDENTITY, |_| {
+            if begun {
+                std::fs::write(beside(&copy, "-wal"), &log).unwrap();
+            }
+            Ok(())
+        })
+    };
+    assert_eq!(read(false), Ok(()));
+    assert!(caused_by(EnvironmentCause::Busy)(&read(true).unwrap_err()));
+}
+
+/// **A file written again at once has another stamp**, though its length is
+/// the same and the clock has not ticked since.
+#[test]
+fn a_stamp_tells_two_writes_inside_one_tick_apart() {
+    let scratch = Scratch::new("norn-db-durable-stamp");
+    let path = database(&scratch);
+    drop(create(&path));
+    for round in 0_u8..20 {
+        std::fs::write(&path, [round; 4096]).unwrap();
+        let one = stamp_of_the_files(&path).unwrap();
+        std::fs::write(&path, [!round; 4096]).unwrap();
+        assert_ne!(stamp_of_the_files(&path).unwrap(), one);
+    }
+    let settled = stamp_of_the_files(&path).unwrap();
+    assert_eq!(stamp_of_the_files(&path).unwrap(), settled);
 }
