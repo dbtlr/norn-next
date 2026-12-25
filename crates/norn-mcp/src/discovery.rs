@@ -17,6 +17,9 @@ pub(super) fn compact(verb: Verb, schema: &mut Value) -> Result<(), SchemaError>
         _ => return Err(SchemaError(verb)),
     };
     let mut pending = Vec::new();
+    // Join branches before counting references: a definition only repeated
+    // branches shared then has one use left, and is moved to it.
+    shorten_choices(root);
     references(root, &mut pending);
     let mut kept = Map::new();
     let mut single = BTreeMap::<String, Schema>::new();
@@ -36,6 +39,7 @@ pub(super) fn compact(verb: Verb, schema: &mut Value) -> Result<(), SchemaError>
         } else {
             trim_descriptions(&name, &mut definition);
         }
+        shorten_choices(&mut definition);
         references(&mut definition, &mut pending);
         if bare {
             single.insert(name, definition);
@@ -62,6 +66,123 @@ pub(super) fn compact(verb: Verb, schema: &mut Value) -> Result<(), SchemaError>
     })
     .transform(root);
     Ok(())
+}
+
+/// Say each choice once. Branches that differ only in the string that tells
+/// them apart become one branch listing those strings, and a choice left with
+/// a single branch becomes that branch.
+fn shorten_choices(schema: &mut Schema) {
+    RecursiveTransform(|node: &mut Schema| {
+        let Some(branches) = node.get_mut("oneOf").and_then(Value::as_array_mut) else {
+            return;
+        };
+        branches.retain(|branch| !is_pinned_address(branch));
+        let mut joined = Vec::<Value>::new();
+        for branch in branches.drain(..) {
+            if !joined.iter_mut().any(|held| join(held, &branch)) {
+                joined.push(branch);
+            }
+        }
+        *branches = joined;
+        // A constraint beside the choice could read differently once the
+        // branch's own keywords stand next to it. A description cannot, and
+        // is kept wherever the branch brings another.
+        if let [Value::Object(only)] = branches.as_slice() {
+            let only = only.clone();
+            let alone = node.as_object().is_some_and(|map| {
+                map.keys()
+                    .all(|key| key == "oneOf" || (key == "description" && !only.contains_key(key)))
+            });
+            if alone {
+                node.remove("oneOf");
+                for (key, value) in only {
+                    node.insert(key, value);
+                }
+            }
+        }
+    })
+    .transform(schema);
+}
+
+/// The address form that pins a whole registration. The host takes it, and
+/// `docs/mcp.md` says so. Describing it would repeat a registration's fields
+/// in nearly every tool, for a caller that selects its vault by name.
+fn is_pinned_address(branch: &Value) -> bool {
+    let fields = &branch["properties"];
+    fields["by"]["const"] == "resolved" && fields.get("registration").is_some()
+}
+
+/// Join `next` into `held` where one branch admits exactly what the two did.
+///
+/// `oneOf` refuses a value that matches two branches, so the two must never
+/// match together: they have to be told apart by a string that both require,
+/// in an object. A branch with its own description keeps it, and stays apart.
+fn join(held: &mut Value, next: &Value) -> bool {
+    if let Some(either) = either_string(held, next) {
+        *held = either;
+        return true;
+    }
+    let (Some(ours), Some(theirs)) = (held.as_object(), next.as_object()) else {
+        return false;
+    };
+    let same_but = |ours: &Map<String, Value>, theirs: &Map<String, Value>, except: &str| {
+        ours.len() == theirs.len()
+            && ours
+                .iter()
+                .all(|(key, value)| key == except || theirs.get(key) == Some(value))
+    };
+    if ours.contains_key("description")
+        || ours.get("type").and_then(Value::as_str) != Some("object")
+        || !same_but(ours, theirs, "properties")
+    {
+        return false;
+    }
+    let (Some(Value::Object(fields)), Some(Value::Object(others))) =
+        (ours.get("properties"), theirs.get("properties"))
+    else {
+        return false;
+    };
+    let tag = ours
+        .get("required")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .find_map(|key| {
+            let either = either_string(fields.get(key)?, others.get(key)?)?;
+            same_but(fields, others, key).then(|| (key.to_owned(), either))
+        });
+    let Some((key, either)) = tag else {
+        return false;
+    };
+    held["properties"][key] = either;
+    true
+}
+
+/// One list of the strings two schemas admit, when they admit nothing else
+/// and share none.
+fn either_string(ours: &Value, theirs: &Value) -> Option<Value> {
+    let (mut listed, more) = (strings(ours)?, strings(theirs)?);
+    if more.iter().any(|text| listed.contains(text)) {
+        return None;
+    }
+    listed.extend(more);
+    Some(json!({"enum": listed}))
+}
+
+/// The strings `schema` lists, when that list is all it says.
+fn strings(schema: &Value) -> Option<Vec<&str>> {
+    let map = schema.as_object()?;
+    let bare = map.iter().all(|(key, value)| match key.as_str() {
+        "const" | "enum" => true,
+        "type" => value == "string",
+        _ => false,
+    });
+    match (bare, map.get("const"), map.get("enum")) {
+        (true, Some(text), None) => Some(vec![text.as_str()?]),
+        (true, None, Some(listed)) => listed.as_array()?.iter().map(Value::as_str).collect(),
+        _ => None,
+    }
 }
 
 fn local_ref(schema: &Schema) -> Option<&str> {
@@ -165,7 +286,7 @@ fn write_description(verb: Verb, preview: bool) -> String {
     let mut text = if preview {
         let approval = if control {
             format!(
-                "If a plan is returned and approved, call `{verb}` with the plan's `vault` and unchanged `structuredContent.report.plan` as `expected`."
+                "If a plan is returned and approved, call `{verb}` with the same `vault` and unchanged `structuredContent.report.plan` as `expected`."
             )
         } else {
             "Review targets and forecast warnings. After approval, pass `structuredContent.report.plan` unchanged as `plan` to `apply`.".to_owned()

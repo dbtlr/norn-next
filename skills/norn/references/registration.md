@@ -22,7 +22,7 @@ MCP · `vault_resolve`
 
 Substitute the absolute directory on MCP. Without `--vault` the CLI resolves the working directory or `-C DIR`. An unregistered directory gets a suggested name. An inaccessible registered root needs attention (25). On ambiguity or registration change (22) resolve again before writing.
 
-Names follow current registrations. To pin one on MCP, use `by` = `resolved` with the returned `registration` in `vault`, or pass that object as `name` to set or unregister.
+Names follow current registrations. On MCP, pass the returned `registration` object as `name` to set or unregister only that one.
 
 # Immediate changes with `vault register`, `vault set` and `vault unregister`
 

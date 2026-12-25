@@ -514,6 +514,125 @@ fn paired_examples_match_their_commands_and_advertised_input_schemas() {
     }
 }
 
+/// The native schema with only what a tool leaves to its name or description
+/// taken out: the mode, and the root's rules for which arguments go together.
+fn native_input_schema(verb: Verb) -> Value {
+    let mut schema = verb.params_schema().to_value();
+    let root = schema.as_object_mut().unwrap();
+    for key in ["oneOf", "anyOf", "allOf", "not"] {
+        root.remove(key);
+    }
+    root.insert("type".into(), json!("object"));
+    if verb.takes_mode() {
+        root["properties"].as_object_mut().unwrap().remove("mode");
+        root["required"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|key| key != "mode");
+    }
+    schema
+}
+
+/// Every string a schema compares against, by `const` or by `enum`.
+fn constants(schema: &Value, found: &mut BTreeSet<String>) {
+    match schema {
+        Value::Object(map) => {
+            let listed = map.get("enum").and_then(Value::as_array);
+            let literals = map
+                .get("const")
+                .into_iter()
+                .chain(listed.into_iter().flatten());
+            found.extend(literals.filter_map(Value::as_str).map(str::to_owned));
+            map.values().for_each(|value| constants(value, found));
+        }
+        Value::Array(items) => items.iter().for_each(|value| constants(value, found)),
+        _ => {}
+    }
+}
+
+/// `value` with one place changed at a time: each member or item dropped, a
+/// member added, each value given other types, and each string the schema
+/// compares against exchanged for every other one.
+fn altered(value: &Value, constants: &BTreeSet<String>) -> Vec<Value> {
+    let mut copies = vec![
+        Value::Null,
+        json!(true),
+        json!(7),
+        json!(""),
+        json!("other"),
+        json!([]),
+        json!({}),
+    ];
+    match value {
+        Value::Object(map) => {
+            let mut wider = map.clone();
+            wider.insert("extra".into(), json!("other"));
+            copies.push(Value::Object(wider));
+            for (key, child) in map {
+                let mut without = map.clone();
+                without.remove(key);
+                copies.push(Value::Object(without));
+                for child in altered(child, constants) {
+                    let mut changed = map.clone();
+                    changed[key] = child;
+                    copies.push(Value::Object(changed));
+                }
+            }
+        }
+        Value::Array(items) => {
+            for (index, child) in items.iter().enumerate() {
+                let mut without = items.clone();
+                without.remove(index);
+                copies.push(Value::Array(without));
+                for child in altered(child, constants) {
+                    let mut changed = items.clone();
+                    changed[index] = child;
+                    copies.push(Value::Array(changed));
+                }
+            }
+        }
+        Value::String(text) if constants.contains(text) => {
+            copies.extend(constants.iter().map(|other| json!(other)));
+        }
+        _ => {}
+    }
+    copies
+}
+
+/// **Shortening a schema changes no verdict.** The advertised schema and the
+/// native one it is derived from agree on every paired example and on altered
+/// copies of each. The pinned vault address, which the native schema takes and
+/// discovery leaves out, is the one difference, and no copy spells it whole.
+#[test]
+fn advertised_and_native_schemas_agree_on_paired_examples_and_altered_copies() {
+    let fixture = Fixture::new("skill-verdicts");
+    let tools = norn_mcp::ToolList::derive(Verb::ALL).unwrap().tools;
+    let mut verdicts = [0usize; 2];
+    for (file, text) in cli_graph::installed_skill(&fixture) {
+        for (_, name, args) in cli_graph::paired_examples(&text) {
+            let tool = tools.iter().find(|tool| tool.name == name).unwrap();
+            let norn_mcp::Target::Wire { verb, .. } = tool.target else {
+                panic!("{file}: {name} has no native schema")
+            };
+            let native = native_input_schema(verb);
+            let mut compared = BTreeSet::new();
+            constants(&native, &mut compared);
+            let native = jsonschema::validator_for(&native).unwrap();
+            let advertised = jsonschema::validator_for(&tool.input_schema).unwrap();
+            assert!(native.is_valid(&args), "{file}: {name}");
+            for call in std::iter::once(args.clone()).chain(altered(&args, &compared)) {
+                let expected = native.is_valid(&call);
+                assert_eq!(advertised.is_valid(&call), expected, "{name}: {call}");
+                verdicts[usize::from(expected)] += 1;
+            }
+        }
+    }
+    let [refused, accepted] = verdicts;
+    eprintln!("schema verdicts: {accepted} accepted, {refused} refused");
+    // Both answers have to be common for their agreement to say anything.
+    assert!(accepted > 500 && refused > 1_000, "{accepted} {refused}");
+}
+
 /// Select a command as printed in a single installed guide, including
 /// whether the caller has reached the explicit approval step.
 fn recipe(root: &Path, guide: &str, command: &str) -> Vec<String> {

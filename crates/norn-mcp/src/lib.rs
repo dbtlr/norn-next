@@ -11,6 +11,7 @@ mod discovery;
 mod help;
 pub mod message;
 
+pub use help::INSTRUCTIONS;
 pub use message::{
     Answer, Call, Headers, LEGACY_VERSION, MODERN_VERSION, Message, ModeGiven, ModeSplice, Reply,
     Revision, ToolRoute, handle, wire_body,
