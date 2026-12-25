@@ -19,6 +19,7 @@ none of these questions.
 | Machine settings, registrations and credentials | The Markdown tree cannot tell us which vaults to serve, which external schema to read or who has access. Keep these decisions separate from rebuildable data. |
 | Current names, headings, fields, links, findings and full-text index | A fresh build over the same readable files and rules is the reference for incremental updates. A parser change can make old rows wrong even when the files are unchanged. |
 | Version-change records | Which build last opened each vault, and what a prepared version change approved or left owing. No database can say whether the build that wrote it has judged it since, so keep these beside the registrations, outside every rebuildable database, where a rebuild cannot erase an obligation. |
+| Audit history | Nothing can reconstruct what Norn changed and when. Keep each vault's history in its own durable database, outside the directory of rebuildable state, and never discard, replace or repair it without an explicit approval. No finding, plan or link depends on it. A write waits for its record. See [audit history](audit.md). |
 | Semantic embeddings | Keep costly vectors in an independent database. After rebuilding the main index, reuse a compatible vector when its path, body, model and model version still match. Editing only frontmatter leaves the body unchanged. |
 | Evidence of past changes | Today’s files cannot always tell us where a deleted file went. Retained evidence can help repair follow a move. A rebuild can lose that suggestion. A repair must still justify its proposed change against the present vault. |
 | Retained counts | A caller can page through one fixed result while the vault changes. If it expires, the caller starts again. Silently continuing from newer data could skip or duplicate answers. |
@@ -31,12 +32,14 @@ Its database reads create and delete no file, even when a host stops
 beside the check.
 Rebuilding the main index loses no authored work. Discarding an enabled
 engine’s existing embeddings calls for a decision. If the risk cannot be
-assessed because a database is unreadable, the check blocks the switch.
+assessed because a database is unreadable, the check blocks the switch. An
+archived audit history is the exception: it is reported, since no vault uses it.
 See [compatibility before a version change](cli.md#check-compatibility-before-a-version-change).
 
 The check is a snapshot, and the files can change before the new build
 starts. So the first build to open a vault after a version change judges
-it again, with its own readers, before it opens either database. A lossless
+it again, with its own readers, before it opens the index or the semantic
+database. The audit history never withholds a vault, only its writes. A lossless
 change proceeds with a notice. A discard proceeds only on an approval tied
 to that vault, its root and the build it was prepared for. Anything else
 is withheld with its cause, and the other vaults keep serving. Record an
@@ -178,8 +181,8 @@ never require a second parser in the database.
 | `norn-fs` | Observes vault files, watches paths and publishes checked file changes. | Filesystem races and durability have one owner. |
 | `norn-text` | Reads and edits Markdown and frontmatter. | The same syntax governs extraction and rewriting. |
 | `norn-config` | Parses configuration and schemas and stores machine-local settings, registrations, credentials, installation receipts with each copy's update preference, and the user service's definition. | Configuration meaning stays independent of vault I/O. |
-| `norn-db` | Opens SQLite connections and handles database mechanics and damage. | Databases share one implementation of storage safety. |
-| `norn-store` | Defines the main projection, writes related facts together and answers indexed queries. | Queries and the schema they rely on evolve together. |
+| `norn-db` | Opens SQLite connections and handles database mechanics and damage. It rebuilds a derived database and refuses to rebuild a durable one. | Databases share one implementation of storage safety. |
+| `norn-store` | Defines the main projection, writes related facts together and answers indexed queries. Defines the audit history, in a separate database that shares no table or transaction with the projection. | Queries and the schema they rely on evolve together. |
 | `norn-semantic` | Maintains and queries the separate vector index. | Costly results have their own lifetime and freshness. |
 | `norn-embed` | Converts text to vectors under an identified model. | Isolates the model runtime from vault and storage access. |
 | `norn-trust` | Verifies signed release manifests against trusted roots. | Package authenticity can be established independently. |
@@ -196,7 +199,7 @@ never require a second parser in the database.
 5. **Give each operation one meaning.** Flags and tool schemas can present it differently. Parameters that change its meaning belong in the shared vocabulary.
 6. **Render through the console.** A verb returns data. One place handles output, color and terminal behavior.
 7. **Keep the console independent.** The client translates Norn concepts into presentation. The console imports no Norn crate.
-8. **Limit vault access.** File effects pass through `norn-fs`. Main-index access passes through `norn-store`. The semantic engine owns only its separate database.
+8. **Limit vault access.** File effects pass through `norn-fs`. Main-index and audit-history access passes through `norn-store`. The semantic engine owns only its separate database.
 9. **Keep the watcher factual.** It reports possible filesystem changes. The host decides what those changes mean.
 10. **Use one document grammar.** A query, a repair and a rewrite must recognize the same passage through `norn-text`.
 11. **Separate registry storage from registration policy.** `norn-config` owns machine settings, credentials, registry storage and the version-change records. Only the host uses its registry and version-change APIs to decide which vaults are served and opened.
