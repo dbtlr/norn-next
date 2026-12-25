@@ -8,6 +8,7 @@
 
 mod applier;
 mod apply;
+mod audit;
 mod cat;
 #[cfg(test)]
 mod child_gate;

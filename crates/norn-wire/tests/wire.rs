@@ -235,6 +235,15 @@ mod verbs {
             },
             Spelling {
                 vault_at: VaultAt::Params,
+                verb: Verb::VaultSetAudit,
+                params_type: "VaultSetAuditParams",
+                report_type: "VaultSetAuditReport",
+                report_rows: None,
+                params: serde_json::to_value(Verb::VaultSetAudit.params_schema()).unwrap(),
+                report: schema_of::<norn_wire::VaultSetAuditReport>(),
+            },
+            Spelling {
+                vault_at: VaultAt::Params,
                 verb: Verb::VaultResolve,
                 params_type: "ResolveParams",
                 report_type: "ResolveReport",
@@ -909,6 +918,15 @@ mod schema {
             schema_of::<Resolves>(),
             schema_of::<LinkAdvisory>(),
             schema_of::<FilePath>(),
+            schema_of::<norn_wire::HistoryId>(),
+            schema_of::<norn_wire::RecordId>(),
+            schema_of::<norn_wire::AuditDetail>(),
+            schema_of::<norn_wire::AuditMaxAge>(),
+            schema_of::<norn_wire::AuditFault>(),
+            schema_of::<norn_wire::AuditSettings>(),
+            schema_of::<norn_wire::UnsavedMark>(),
+            schema_of::<norn_wire::VaultSetAuditParams>(),
+            schema_of::<norn_wire::VaultSetAuditReport>(),
         ]
     }
 
@@ -1281,6 +1299,7 @@ mod schema {
                     "serve/host-unprepared",
                     "vault/rebuild-refused",
                     "vault/source-refused",
+                    "host/audit-unavailable",
                 ])
             );
         }
@@ -1356,6 +1375,7 @@ mod schema {
                     "serve/host-unprepared",
                     "vault/rebuild-refused",
                     "vault/source-refused",
+                    "host/audit-unavailable",
                 ])
             );
         }
@@ -3231,6 +3251,7 @@ mod round_trip {
             ReasonCode::TokenLastToken,
             ReasonCode::TokenFileUnwritable,
             ReasonCode::HostTransitionLedgerRefused,
+            ReasonCode::HostAuditUnavailable,
             ReasonCode::VaultTransitionWithheld,
             ReasonCode::HostTransitionUnapproved,
             ReasonCode::ServeReportStale,
@@ -3410,6 +3431,10 @@ mod round_trip {
             details.push(ErrorDetail::engine_failed(rung, "the answer failed"));
         }
         details.extend(apply_details());
+        details.extend(
+            norn_wire::AuditFault::ALL
+                .map(|cause| ErrorDetail::audit_unavailable(name("notes"), cause, "refused")),
+        );
         details.extend([
             ErrorDetail::bad_request(),
             ErrorDetail::unauthorized(),

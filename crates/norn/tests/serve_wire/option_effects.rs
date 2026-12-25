@@ -1116,6 +1116,8 @@ const OPTION_TESTS: &[(&str, &[&str])] = &[
     ("latest", &["a_downgrade_needs_the_confirmed_latest_stable_return", "a_claimed_latest_stable_is_verified_at_the_origin_before_a_downgrade"]),
     ("confirm-downgrade", &["a_downgrade_needs_the_confirmed_latest_stable_return", "the_stable_return_records_the_preference_and_needs_its_exact_confirmation"]),
     ("github-actions", &["a_later_github_actions_step_resolves_the_installed_copy"]),
+    ("audit-detail", &["audit_settings_are_set_shown_and_refused_whole"]),
+    ("audit-max-age", &["audit_settings_are_set_shown_and_refused_whole"]),
     ("approve-regeneration", &["the_preparation_flags_are_refused_outside_their_mode", "a_withheld_vault_recovers_through_the_approval_its_preview_printed"]),
     ("vault", &["named_count_reads_one_page_through_the_verified_host", "vault_selects_the_same_registration_before_after_and_attached"]),
     ("C", &["the_working_directory_selects_the_most_specific_registration"]),

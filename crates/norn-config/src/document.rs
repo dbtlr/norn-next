@@ -269,15 +269,15 @@ pub(crate) fn required_string(
         .ok_or_else(|| corrupt(path, format!("{context}: `{key}` is required")))
 }
 
-/// The integer under `key`, or a refusal naming the entry that omitted it.
-pub(crate) fn required_integer(
+/// The integer under `key`, or `None` when the entry does not carry it.
+pub(crate) fn optional_integer(
     path: &Path,
     context: &str,
     entry: &Table,
     key: &str,
-) -> Result<i64, ConfigError> {
+) -> Result<Option<i64>, ConfigError> {
     match entry.get(key) {
-        Some(Value::Integer(value)) => Ok(*value),
+        Some(Value::Integer(value)) => Ok(Some(*value)),
         Some(other) => Err(corrupt(
             path,
             format!(
@@ -285,8 +285,19 @@ pub(crate) fn required_integer(
                 other.type_str()
             ),
         )),
-        None => Err(corrupt(path, format!("{context}: `{key}` is required"))),
+        None => Ok(None),
     }
+}
+
+/// The integer under `key`, or a refusal naming the entry that omitted it.
+pub(crate) fn required_integer(
+    path: &Path,
+    context: &str,
+    entry: &Table,
+    key: &str,
+) -> Result<i64, ConfigError> {
+    optional_integer(path, context, entry, key)?
+        .ok_or_else(|| corrupt(path, format!("{context}: `{key}` is required")))
 }
 
 /// The sub-table under `key` of a section, or a refusal saying what is there

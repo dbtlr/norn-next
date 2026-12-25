@@ -48,6 +48,12 @@
 //! from the new one, and the next attach derives the new root under a new
 //! store epoch. The vault's own documents, at either root, are never touched.
 //!
+//! **A root move is marked in the vault's audit history first**, where the
+//! vault has one. A history that cannot take the mark for a cause that can
+//! pass refuses the move as `host/audit-unavailable`. A damaged, lost or newer
+//! one does not hold the move back, and the report says the mark was not
+//! saved.
+//!
 //! The other refusals are `host/unknown-vault` where no such registration
 //! exists, `host/registration-changed` for a stale selection,
 //! `host/entry-held` where the entry is in use,
@@ -70,6 +76,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::address::{PollBackend, RegistrationTarget, SchemaSource, VaultRoot};
+use crate::audit::UnsavedMark;
 use crate::name::VaultName;
 use crate::status::{Published, Registration};
 
@@ -247,6 +254,11 @@ pub struct VaultSetReport {
     pub registration: Registration,
     /// What the edited entry publishes.
     pub published: Published,
+    /// The audit mark of a moved root, where the vault's audit history could
+    /// not take it. Absent where it was saved, and where there was none to
+    /// save.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unsaved_mark: Option<UnsavedMark>,
 }
 
 impl VaultSetReport {
@@ -255,7 +267,15 @@ impl VaultSetReport {
         VaultSetReport {
             registration,
             published,
+            unsaved_mark: None,
         }
+    }
+
+    /// The edit whose audit mark could not be saved, if there is one.
+    #[must_use]
+    pub fn with_unsaved_mark(mut self, unsaved_mark: Option<UnsavedMark>) -> Self {
+        self.unsaved_mark = unsaved_mark;
+        self
     }
 }
 

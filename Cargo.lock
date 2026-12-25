@@ -1392,6 +1392,7 @@ dependencies = [
  "norn-text",
  "norn-wire",
  "norn-workspace-hack",
+ "serde",
  "serde_json",
  "sha2",
  "unicode-normalization",

@@ -36,6 +36,38 @@ already begun does not finish within five seconds. The message names which.
 Retry once that work has finished, or once more after routine work or a
 detach that did not finish.
 
+### Set what the audit history stores
+
+Norn's [audit history](audit.md) stores metadata by default and keeps it
+forever. Two flags of `vault set` change that for one vault on this machine:
+
+```sh
+norn vault set --vault notes --audit-detail full
+norn vault set --vault notes --audit-detail metadata --audit-max-age 365
+norn vault set --vault notes --audit-max-age off
+```
+
+`--audit-detail full` also stores the whole text of each note a later change
+touches. `metadata` stores no field value and no note text. `--audit-max-age`
+takes a number of days from 1 to 36500, or `off`. The answer and `vault status
+--vault NAME` show the settings in force and the history's ID, which names its
+directory under `audit/` in Norn's data directory.
+
+The settings are in the registry file, not in the vault, so nothing a vault
+holds or syncs can change them. A change detaches nothing and makes no saved
+plan stale. The two flags go in a command of their own: with `--root`,
+`--schema`, `--default-schema` or `--watch` the command exits 2 and changes
+nothing.
+
+Once the vault has a history, a change of these settings or of the root is
+marked there first. If the history cannot take the mark for a cause that can
+pass, such as a full disk, nothing changes and the command stops with
+`host/audit-unavailable` (exit 25, or 24 while something holds the history). A
+damaged, lost or newer history does not hold the change back. The answer then
+warns that the change has no mark.
+
+### Select a vault by directory
+
 When you select a vault by directory, the command keeps the registration the
 host found, even if it reconnects. If the name now refers to a different
 registration, the command stops with `host/registration-changed` (exit 22).
@@ -1344,7 +1376,8 @@ finding names its path. Each registration names the build the ledger records
 as the last to open it, as `activated` in the JSON report. For every registration it reads the
 root, the schema source, including an external one, the vault's
 `.norn/config.toml` and the engine settings, and it judges the derived store
-and semantic sidecar by their metadata. It reads no notes, computes no
+and semantic sidecar by their metadata. It judges every
+[audit history](audit.md) the same way, live and archived. It reads no notes, computes no
 embeddings, starts no host, binds no port, writes no token and changes no
 file or database.
 
@@ -1358,8 +1391,21 @@ Each registration gets one class:
 - `offline`: nothing stands at the root's path.
 - `blocked`: a control file or schema cannot be read or parsed, the schema
   states a version this build cannot read, the root is not a readable
-  directory, or derived state cannot be read. Each finding names the path and
-  the remedy.
+  directory, derived state cannot be read, or this build cannot use the vault's
+  audit history. Each finding names the path and the remedy.
+
+An audit history that is newer than this build, damaged, lost or open to other
+users blocks, because this build would refuse every write to the vault. One the
+check cannot read blocks too, because the check cannot judge it, though it may
+still open: Norn can read a `-wal` file left without its `-shm` file only when
+it next records a change. Delete none of the history's files. An older one is a
+`warning` finding and leaves the class as it is: the first write migrates it
+without loss, and the build you are replacing could then no longer write to the
+vault. An archived history, which no registration names, blocks nothing. One
+this build cannot read is a `warning` finding beside the machine files. The
+check reads what an open reads, so damage deeper in a history is found only
+when Norn uses it or by a recovery. When the registry is refused, no history is
+judged, since nothing says which are live.
 
 A host can stop while the check runs. The check then judges the closed
 databases. If the host closes a database while the check is reading it, SQLite
@@ -1475,7 +1521,9 @@ selection rule and exit.
 The host records which build last opened each vault safely, in
 `transitions.toml` beside the registry. When a different build first opens a
 vault, or a build opens a vault whose index an earlier build wrote, the host
-runs the check's own judgment over that vault before it opens anything:
+runs the check's own judgment over that vault before it opens anything. The
+audit history is left out: a vault opens and answers reads whatever its history
+holds.
 
 - A `compatible` or `lossless_work` vault opens. `norn vault status --vault
   NAME` shows a `version_transition` warning naming both builds and the work,

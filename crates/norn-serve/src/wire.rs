@@ -58,7 +58,7 @@ use norn_wire::{
     MigrateParams, MoveParams, NewParams, RebuildParams, RegisterParams, ReloadParams,
     RepairParams, ResolveParams, RewriteWikilinkParams, SearchParams, SetParams, StatusParams,
     TokenAddParams, TokenListParams, TokenRevokeParams, TransitionRequest, UnregisterParams,
-    ValidateParams, VaultAddress, VaultName, VaultSetParams, Verb,
+    ValidateParams, VaultAddress, VaultName, VaultSetAuditParams, VaultSetParams, Verb,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -135,6 +135,7 @@ pub(crate) fn lane(verb: Verb) -> Option<Runs> {
         | Verb::VaultRegister
         | Verb::VaultUnregister
         | Verb::VaultSet
+        | Verb::VaultSetAudit
         | Verb::VaultReload
         | Verb::VaultRebuild
         | Verb::VaultMigrate
@@ -191,6 +192,7 @@ pub(crate) fn at_bound_as(verb: Verb, body: &[u8], mode: Option<ApplyMode>) -> A
             Verb::VaultRegister
             | Verb::VaultUnregister
             | Verb::VaultSet
+            | Verb::VaultSetAudit
             | Verb::TokenAdd
             | Verb::TokenRevoke
             | Verb::TransitionPrepare => AtBound::OutcomeUnknown,
@@ -244,7 +246,7 @@ pub(crate) fn mutation_vault(verb: Verb, body: &[u8]) -> Result<VaultName, Strin
         Verb::VaultRegister => {
             read::<Registered>(body).map(|registered| registered.registration.name)
         }
-        Verb::VaultUnregister | Verb::VaultSet => {
+        Verb::VaultUnregister | Verb::VaultSet | Verb::VaultSetAudit => {
             read::<Changing>(body).map(|target| target.name.registered_name().clone())
         }
         _ => read::<Addressed>(body).map(|addressed| addressed.vault.registered_name().clone()),
@@ -307,6 +309,9 @@ pub(crate) fn dispatch(
         }),
         Verb::VaultSet => call(body, |params: VaultSetParams| {
             encoded(host.vault_set(&params))
+        }),
+        Verb::VaultSetAudit => call(body, |params: VaultSetAuditParams| {
+            encoded(host.vault_set_audit(&params))
         }),
         Verb::VaultResolve => call(body, |params: ResolveParams| {
             let answer = host.vault_resolve(&params);
@@ -562,6 +567,7 @@ mod tests {
                 Verb::VaultRegister,
                 Verb::VaultUnregister,
                 Verb::VaultSet,
+                Verb::VaultSetAudit,
                 Verb::VaultReload,
                 Verb::VaultRebuild,
                 Verb::VaultMigrate,
@@ -585,6 +591,7 @@ mod tests {
                 | Verb::VaultRegister
                 | Verb::VaultUnregister
                 | Verb::VaultSet
+                | Verb::VaultSetAudit
                 | Verb::VaultMigrate
                 | Verb::VaultReload
                 | Verb::VaultRebuild
@@ -688,6 +695,7 @@ mod tests {
             ),
             (Verb::VaultUnregister, r#"{"name":"notes"}"#.to_string()),
             (Verb::VaultSet, r#"{"name":"notes"}"#.to_string()),
+            (Verb::VaultSetAudit, r#"{"name":"notes"}"#.to_string()),
         ];
         for (verb, body) in cases {
             assert_eq!(
@@ -810,6 +818,7 @@ mod report_tests {
             Verb::VaultUnregister => encoded(ServedHost::vault_unregister),
             Verb::VaultList => infallible(ServedHost::vault_list),
             Verb::VaultSet => encoded(ServedHost::vault_set),
+            Verb::VaultSetAudit => encoded(ServedHost::vault_set_audit),
             Verb::VaultResolve => encoded(ServedHost::vault_resolve),
             Verb::VaultStatus => encoded(ServedHost::vault_status),
             Verb::VaultReload => behind_host_death(ServedHost::vault_reload),

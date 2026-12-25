@@ -11,20 +11,28 @@
 //! files through [`ReloadCandidate::read_at`], the reader an attach uses, so
 //! the check judges with the readers the build would serve with.
 //!
+//! **Every audit history is judged here and nowhere else.** The judgment sits
+//! beside the per-registration one the first-use guard shares
+//! ([`judge_registration`]), because a vault opens and answers reads whatever
+//! its history holds: only its writes need one.
+//!
 //! The classes are the contract's: a read failure is never an empty vault,
 //! only an unavailable root is offline, a missing default file is its
 //! default, and optional settings keep the severity an attach gives them.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::ErrorKind;
 use std::path::Path;
 
+use norn_config::registry::HistoryId;
 use norn_config::{ConfigDirs, ConfigError};
 use norn_embed::{Embedder, StubEmbedder};
 use norn_store::AtRest;
+use norn_store::audit::DurableStanding;
 use norn_wire::{
-    CheckCost, CheckFinding, CheckLevel, Compatibility, CompatibilityReport, EngineSetting,
-    InstallationsFileState, LedgerFileState, MachineCheck, PlannedWork, RegistrationCheck,
-    RegistryFileState, TokenFileState,
+    AuditFault, CheckCost, CheckFinding, CheckLevel, Compatibility, CompatibilityReport,
+    EngineSetting, InstallationsFileState, LedgerFileState, MachineCheck, PlannedWork,
+    RegistrationCheck, RegistryFileState, TokenFileState,
 };
 
 use crate::Registration;
@@ -146,12 +154,40 @@ fn judge_installation(
             InstallationsFileState::Refused
         }
     };
+    // A refused registry names no history, so nothing says which are live and
+    // none is judged. The refusal blocks the switch by itself.
+    let live: BTreeMap<&norn_wire::VaultName, &HistoryId> = read_registry
+        .iter()
+        .flat_map(|registry| registry.histories())
+        .collect();
+    if read_registry.is_ok() {
+        judge_archives(dirs, &live, &mut findings, &mut cost);
+    }
     let registry_path = path_text(&dirs.config_dir().join(REGISTRY_FILE));
     let (checks, identities): (Vec<RegistrationCheck>, Vec<_>) = registrations
         .iter()
         .map(|registration| {
             let (mut check, identity) = judge_registration(dirs, registration, &mut cost);
             check.activated = activated(&registration.name);
+            let sharing = read_registry
+                .iter()
+                .flat_map(|registry| crate::audit::sharing(registry, &registration.name))
+                .collect::<Vec<_>>();
+            if !sharing.is_empty() {
+                check.compatibility = Compatibility::Blocked;
+                check.findings.push(
+                    CheckFinding::new(
+                        CheckLevel::Refusal,
+                        HISTORY_SUBJECT,
+                        crate::audit::shared_told(&registration.name, &sharing),
+                    )
+                    .at(registry_path.clone())
+                    .remedy("correct the registry file, then check again"),
+                );
+            }
+            if let Some(history) = live.get(&registration.name) {
+                judge_live_history(dirs, history, &mut check, &mut cost);
+            }
             let unread = read_registry
                 .iter()
                 .flat_map(|registry| registry.unread_keys(&registration.name));
@@ -463,6 +499,125 @@ fn judge_derived(
         }
         Err(error) => judgment.refuse(unreadable("sidecar", &sidecar, &error.to_string())),
     }
+}
+
+/// The subject of a finding about a registration's audit history.
+const HISTORY_SUBJECT: &str = "audit history";
+
+/// The subject of a finding about a history no registration names.
+const ARCHIVE_SUBJECT: &str = "audit archive";
+
+/// Judge the audit history the registration of `check` names.
+///
+/// One this build cannot use blocks: after the switch every write to the vault
+/// would be refused. So does one this look could not judge, though it may
+/// still open. An older format does not, since the first write migrates it
+/// without loss. It is a warning, because the installed build could not read
+/// the history after that. None of these is planned work: a history has no
+/// part in whether the vault opens, which is what the class and the work
+/// describe.
+fn judge_live_history(
+    dirs: &ConfigDirs,
+    history: &HistoryId,
+    check: &mut RegistrationCheck,
+    cost: &mut CheckCost,
+) {
+    cost.databases_inspected += 1;
+    let Some(finding) = live_history_finding(crate::audit::judge_at_rest(dirs, history)) else {
+        return;
+    };
+    if finding.level == CheckLevel::Refusal {
+        check.compatibility = Compatibility::Blocked;
+    }
+    check
+        .findings
+        .push(finding.at(path_text(&dirs.history_dir(history))));
+}
+
+/// What a live history's standing is reported as, where it is anything but
+/// this build's own format.
+fn live_history_finding(
+    standing: Result<DurableStanding, norn_store::audit::DurableRefusal>,
+) -> Option<CheckFinding> {
+    Some(match standing {
+        Ok(DurableStanding::Current) => return None,
+        Ok(DurableStanding::Older { found }) => CheckFinding::new(
+            CheckLevel::Warning,
+            HISTORY_SUBJECT,
+            format!(
+                "the vault's audit history is format {found}: the first write by this build \
+                 migrates it without loss, and an earlier build can then no longer write to the \
+                 vault"
+            ),
+        )
+        .remedy("back up the history's directory first if you may return to an earlier build"),
+        // Only a change opens a history to write: starting a host does not.
+        Err(refusal) if crate::audit::fault(&refusal) == AuditFault::Io => CheckFinding::new(
+            CheckLevel::Refusal,
+            HISTORY_SUBJECT,
+            format!(
+                "the vault's audit history could not be judged, so whether this build can use it \
+                 is not known: {refusal}"
+            ),
+        )
+        .remedy(
+            "delete none of the history's files; make one change to the vault with the installed \
+             Norn, or restore a complete copy of the history's directory; then check again",
+        ),
+        Err(refusal) => CheckFinding::new(
+            CheckLevel::Refusal,
+            HISTORY_SUBJECT,
+            format!(
+                "this build cannot use the vault's audit history, so it would refuse every write \
+                 to the vault: {refusal}"
+            ),
+        )
+        .remedy(history_remedy(&refusal)),
+    })
+}
+
+/// Judge every history on disk that no registration names. No vault uses one,
+/// so whatever is wrong with it is reported and blocks nothing.
+fn judge_archives(
+    dirs: &ConfigDirs,
+    live: &BTreeMap<&norn_wire::VaultName, &HistoryId>,
+    findings: &mut Vec<CheckFinding>,
+    cost: &mut CheckCost,
+) {
+    let warning =
+        |message: String| CheckFinding::new(CheckLevel::Warning, ARCHIVE_SUBJECT, message);
+    let on_disk = match dirs.history_ids() {
+        Ok(on_disk) => on_disk,
+        Err(error) => {
+            findings.push(
+                warning(format!(
+                    "the archived histories could not be listed: {error}"
+                ))
+                .at(path_text(&dirs.audit_dir()))
+                .remedy("make the directory readable to its owner, then check again"),
+            );
+            return;
+        }
+    };
+    let live: BTreeSet<&HistoryId> = live.values().copied().collect();
+    for history in on_disk.iter().filter(|history| !live.contains(history)) {
+        cost.databases_inspected += 1;
+        if let Err(refusal) = crate::audit::judge_at_rest(dirs, history) {
+            findings.push(
+                warning(format!(
+                    "this build cannot read an archived audit history, which no vault uses: \
+                     {refusal}"
+                ))
+                .at(path_text(&dirs.history_dir(history)))
+                .remedy(history_remedy(&refusal)),
+            );
+        }
+    }
+}
+
+fn history_remedy(refusal: &norn_store::audit::DurableRefusal) -> String {
+    let remedy = crate::refusal::audit_remedy(crate::audit::fault(refusal));
+    format!("{remedy}; then check again")
 }
 
 /// Derived state that could not be read, so its risk is unknown.
@@ -1233,5 +1388,246 @@ mod tests {
         assert_eq!(finding.path.as_deref(), file.to_str());
         assert!(finding.remedy.is_some());
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "version = 2\n");
+    }
+
+    /// One history made for `name` and no longer open, and its ID.
+    fn history(installation: &Installation, name: &str) -> HistoryId {
+        let registration = read_registration(installation, name);
+        crate::audit::AuditHistories::new(installation.dirs.clone())
+            .record(&registration, |history, _| Ok(history.id().clone()))
+            .unwrap()
+    }
+
+    fn read_registration(installation: &Installation, name: &str) -> Registration {
+        norn_config::registry::read(&installation.dirs)
+            .unwrap()
+            .get(&VaultName::new(name).unwrap())
+            .unwrap()
+            .clone()
+    }
+
+    fn history_file(installation: &Installation, history: &HistoryId) -> PathBuf {
+        installation
+            .dirs
+            .history_dir(history)
+            .join("history.sqlite3")
+    }
+
+    /// One vault with a finished store and a history.
+    fn with_history(label: &str) -> (Installation, HistoryId) {
+        let installation = Installation::new(label);
+        installation.vault("notes", 1, None, None);
+        installation.store("notes", crate::DERIVATION_VERSION);
+        let id = history(&installation, "notes");
+        (installation, id)
+    }
+
+    /// **A history of this build's own format is ready and says nothing**,
+    /// live or archived, and is read as one database.
+    #[test]
+    fn a_sound_history_is_ready_live_or_archived() {
+        let (installation, _) = with_history("audit-sound");
+        installation.vault("gone", 1, None, None);
+        let archived = history(&installation, "gone");
+        norn_config::registry::mutate(&installation.dirs, |registry| {
+            registry.remove(&VaultName::new("gone").unwrap());
+            Ok(())
+        })
+        .unwrap();
+        assert!(installation.dirs.history_dir(&archived).is_dir());
+        let report = installation.check();
+        assert_eq!(report.verdict, CheckVerdict::Ready);
+        assert_eq!(only(&report).compatibility, Compatibility::Compatible);
+        assert!(only(&report).findings.is_empty() && report.machine.findings.is_empty());
+        // The store, the live history and the archived one.
+        assert_eq!(report.cost.databases_inspected, 3);
+    }
+
+    /// **A live history this build cannot use blocks, and the first use does
+    /// not**: the judgment an attach runs says nothing of it, so the vault
+    /// opens and answers reads. The same history blocks nothing once no
+    /// registration names it.
+    #[test]
+    fn an_unusable_history_blocks_live_and_warns_archived() {
+        use std::os::unix::fs::PermissionsExt;
+        type Arrange = fn(&Path);
+        let arrangements: [(&str, &str, Arrange); 3] = [
+            ("damaged", "damaged", |file| {
+                std::fs::write(file, vec![b'x'; 8192]).unwrap();
+            }),
+            ("lost", "no database", |file| {
+                std::fs::remove_file(file).unwrap()
+            }),
+            ("open to others", "0700", |file| {
+                let directory = file.parent().unwrap();
+                std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o755))
+                    .unwrap();
+            }),
+        ];
+        for (label, says, arrange) in arrangements {
+            let (installation, id) = with_history("audit-unusable");
+            arrange(&history_file(&installation, &id));
+            let directory = installation.dirs.history_dir(&id);
+
+            let report = installation.check();
+            assert_eq!(report.verdict.exit_status(), 9, "{label}");
+            let notes = only(&report);
+            assert_eq!(notes.compatibility, Compatibility::Blocked, "{label}");
+            assert!(notes.work.is_empty(), "{label}: {notes:?}");
+            let [finding] = &notes.findings[..] else {
+                panic!("{label}: {notes:?}");
+            };
+            assert_eq!(
+                (
+                    finding.level,
+                    finding.subject.as_str(),
+                    finding.path.as_deref()
+                ),
+                (CheckLevel::Refusal, "audit history", directory.to_str()),
+                "{label}"
+            );
+            assert!(finding.message.contains(says), "{label}: {finding:?}");
+            assert!(finding.remedy.is_some());
+            let (first_use, _) = judge_registration(
+                &installation.dirs,
+                &read_registration(&installation, "notes"),
+                &mut CheckCost::default(),
+            );
+            assert_eq!(
+                first_use.compatibility,
+                Compatibility::Compatible,
+                "{label}"
+            );
+
+            // Registering the name again leaves the history to no one.
+            installation.register("notes", None);
+            let report = installation.check();
+            assert_eq!(report.verdict, CheckVerdict::Ready, "{label}");
+            assert!(only(&report).findings.is_empty(), "{label}");
+            let [finding] = &report.machine.findings[..] else {
+                panic!("{label}: {:?}", report.machine);
+            };
+            assert_eq!(
+                (
+                    finding.level,
+                    finding.subject.as_str(),
+                    finding.path.as_deref()
+                ),
+                (CheckLevel::Warning, "audit archive", directory.to_str()),
+                "{label}"
+            );
+        }
+    }
+
+    /// A later build's history blocks as newer, with the remedy a newer
+    /// history has: starting another is not one.
+    #[cfg(feature = "induced-failure")]
+    #[test]
+    fn a_newer_history_blocks_as_newer() {
+        let (installation, id) = with_history("audit-newer");
+        let registration = read_registration(&installation, "notes");
+        crate::audit::AuditHistories::new(installation.dirs.clone())
+            .record(&registration, |history, _| {
+                norn_store::induced_failure::execute_in_audit_history(
+                    history,
+                    "UPDATE meta SET value = 2 WHERE key = 'store_schema_version'",
+                )
+                .unwrap();
+                Ok(())
+            })
+            .unwrap();
+        let report = installation.check();
+        assert_eq!(report.verdict, CheckVerdict::Blocked);
+        let finding = &only(&report).findings[0];
+        assert!(finding.message.contains("format 2"), "{finding:?}");
+        assert!(
+            finding
+                .remedy
+                .as_deref()
+                .unwrap()
+                .contains("the Norn build that wrote"),
+            "{finding:?}"
+        );
+        assert_eq!(
+            finding.path.as_deref(),
+            installation.dirs.history_dir(&id).to_str()
+        );
+    }
+
+    /// An older format is ready and is reported, since the build being
+    /// replaced could not write to the vault after the migration.
+    #[test]
+    fn an_older_history_is_reported_and_blocks_nothing() {
+        let finding = live_history_finding(Ok(DurableStanding::Older { found: 1 })).unwrap();
+        assert_eq!(finding.level, CheckLevel::Warning);
+        assert!(finding.message.contains("format 1"), "{finding:?}");
+        assert!(live_history_finding(Ok(DurableStanding::Current)).is_none());
+    }
+
+    /// A registry this build refuses names no history, so no history on disk
+    /// is called an archive.
+    #[test]
+    fn a_refused_registry_leaves_the_histories_unjudged() {
+        let (installation, id) = with_history("audit-refused-registry");
+        std::fs::write(history_file(&installation, &id), "damaged").unwrap();
+        std::fs::write(
+            installation.dirs.config_dir().join("registry.toml"),
+            "not a registry",
+        )
+        .unwrap();
+        let report = installation.check();
+        assert_eq!(report.verdict, CheckVerdict::Blocked);
+        assert_eq!(report.cost.databases_inspected, 0);
+        assert!(
+            report
+                .machine
+                .findings
+                .iter()
+                .all(|finding| finding.subject == "registry"),
+            "{:?}",
+            report.machine
+        );
+    }
+
+    /// **Two registrations that name one history block, both of them**, with
+    /// the other named in each finding. A third vault is unaffected, and the
+    /// first use of the two is too.
+    #[test]
+    fn a_shared_history_blocks_both_registrations() {
+        let (installation, id) = with_history("audit-shared");
+        for name in ["copy", "work"] {
+            installation.vault(name, 1, None, None);
+            installation.store(name, crate::DERIVATION_VERSION);
+        }
+        history(&installation, "work");
+        norn_config::registry::mutate(&installation.dirs, |registry| {
+            let copy = VaultName::new("copy").unwrap();
+            let mut settings = registry.audit(&copy).unwrap();
+            settings.history = Some(id);
+            registry.set_audit(&copy, settings);
+            Ok(())
+        })
+        .unwrap();
+        let report = installation.check();
+        assert_eq!(report.verdict, CheckVerdict::Blocked);
+        let [copy, notes, work] = &report.registrations[..] else {
+            panic!("{report:?}");
+        };
+        for (check, other) in [(copy, "`notes`"), (notes, "`copy`")] {
+            assert_eq!(check.compatibility, Compatibility::Blocked);
+            let [finding] = &check.findings[..] else {
+                panic!("{check:?}");
+            };
+            assert_eq!(finding.subject, "audit history");
+            assert!(finding.message.contains(other), "{finding:?}");
+            let (first_use, _) = judge_registration(
+                &installation.dirs,
+                &read_registration(&installation, check.name.as_str()),
+                &mut CheckCost::default(),
+            );
+            assert_eq!(first_use.compatibility, Compatibility::Compatible);
+        }
+        assert_eq!(work.compatibility, Compatibility::Compatible, "{work:?}");
+        assert!(report.machine.findings.is_empty(), "{:?}", report.machine);
     }
 }

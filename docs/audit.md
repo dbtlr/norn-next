@@ -28,9 +28,11 @@ Each record holds:
 - the folders it made, and the emptied folders it removed
 - what Norn saw later, when it had to [settle the record](#after-a-crash)
 - the number of findings a repair skipped, by reason
-- one entry for each target: its path, its earlier path when it moved, what
-  kind of change it was, the names of the changed fields, the SHA-256 of the
-  whole file before and after, and the target's result
+- one entry for each target: its path, the file's own path when it is a schema
+  outside the vault, its earlier path when it moved, what kind of change it
+  was, the names of the changed fields, the SHA-256 of the whole file before
+  and after, and the target's result. For a schema outside the vault, its path
+  is `.norn/schema.yaml`, where no file need stand
 
 The record does not say who asked. Norn does not know.
 
@@ -89,10 +91,11 @@ checks that the vault's root has the identity the record saved. If it has not,
 it reads nothing there, and every target counts as one that cannot be read.
 Otherwise it reads each target and saves what it saw: the file matches the
 planned state, matches the earlier state, holds something else, is absent, or
-cannot be read. The outcome becomes `unknown` and stays `unknown`. A file that
-matches the planned state does not prove that Norn wrote it, since another
-writer could have made the same edit. The observation is stored with its own
-time, apart from the results.
+cannot be read. It reads a schema outside the vault at the file's own path in
+the record, and does not check whether that folder was replaced. The outcome
+becomes `unknown` and stays `unknown`. A file that matches the planned state
+does not prove that Norn wrote it, since another writer could have made the
+same edit. The observation is stored with its own time, apart from the results.
 
 Settling reads files and writes only to the history. If it cannot be saved, the
 next write is refused.
@@ -189,9 +192,9 @@ and new root. The registration goes on, so its history does too.
 
 A change of root, detail level or age limit saves its mark first and then
 changes the registry. When the history cannot take the mark, the rule for
-unregistering applies. If Norn stops between the two, the mark describes a
-change that did not take effect. A vault with no history yet gets neither a
-mark nor a history.
+unregistering applies. If Norn stops between the two, or the registry change is
+refused after the mark was saved, the mark describes a change that did not take
+effect. A vault with no history yet gets neither a mark nor a history.
 
 ## Age limit
 
@@ -274,7 +277,8 @@ Lists, exports and cursors follow the history's own order, never the clock.
 
 - `--since` and `--until` take a time or a day, compared with a record's start
   and a mark's own time.
-- `--path` matches a target's path, its earlier path, or a folder above either.
+- `--path` matches a target's path, its earlier path, the file's own path when
+  it is a schema outside the vault, or a folder above any of them.
 - `--record ID` names one record.
 - `--outcome` takes any of the outcomes, and can be repeated.
 - `--history ID` reads an archive in place of a registered vault.

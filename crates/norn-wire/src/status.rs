@@ -60,6 +60,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 
 use crate::address::{PollBackend, SchemaSource, VaultRoot};
+use crate::audit::AuditSettings;
 use crate::compatibility::PlannedWork;
 use crate::error::{ErrorEnvelope, ReasonCode};
 use crate::name::VaultName;
@@ -650,6 +651,10 @@ pub struct VaultStatus {
     /// ledger holds no record for it or could not be read.
     #[serde(default)]
     pub transition: Option<VaultTransition>,
+    /// The vault's audit settings on this machine. Absent where the registry
+    /// file could not be read, and in a report an earlier build wrote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit: Option<AuditSettings>,
 }
 
 impl VaultStatus {
@@ -667,6 +672,7 @@ impl VaultStatus {
         VaultStatus {
             rolling_heal: None,
             transition: None,
+            audit: None,
             registration,
             published,
             fingerprints: None,
@@ -690,6 +696,13 @@ impl VaultStatus {
     #[must_use]
     pub fn with_transition(mut self, transition: VaultTransition) -> Self {
         self.transition = Some(transition);
+        self
+    }
+
+    /// The status carrying the registration's audit settings.
+    #[must_use]
+    pub fn with_audit(mut self, audit: AuditSettings) -> Self {
+        self.audit = Some(audit);
         self
     }
 

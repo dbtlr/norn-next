@@ -281,6 +281,7 @@ impl RegistrationRefusal {
                 ),
                 ErrorDetail::entry_untrusted(UntrustedReason::environmental_refusal(refusal)),
             ),
+            RegistrationRefusal::AuditUnavailable(refusal) => audit_unavailable(name, &refusal),
             RegistrationRefusal::RegistryUnwritable(refusal) => ErrorEnvelope::new(
                 "the registry file could not be read or written, so the registration that \
                  stood before still stands",
@@ -822,6 +823,49 @@ pub(crate) fn engine_refusal_told(error: &EngineError) -> String {
         | EngineError::WrongWidth { .. }
         | EngineError::NonFiniteScore { .. } => error.to_string(),
         EngineError::SidecarDamaged { .. } => "the sidecar is damaged".to_string(),
+    }
+}
+
+/// `host/audit-unavailable` for the vault `name`: its audit history could not
+/// save what the change needs saved first, so the change was not made.
+fn audit_unavailable(
+    name: &VaultName,
+    refusal: &norn_store::audit::DurableRefusal,
+) -> ErrorEnvelope {
+    let cause = crate::audit::fault(refusal);
+    ErrorEnvelope::new(
+        format!(
+            "the audit history of `{name}` could not record this change, so nothing was changed: \
+             {refusal}. To correct it, {}, then ask again",
+            audit_remedy(cause)
+        ),
+        ErrorDetail::audit_unavailable(name.clone(), cause, refusal.to_string()),
+    )
+}
+
+/// What makes a history that refused for `cause` usable again, as a clause.
+pub(crate) fn audit_remedy(cause: norn_wire::AuditFault) -> &'static str {
+    use norn_wire::AuditFault;
+    match cause {
+        AuditFault::Busy => "let whatever holds the history finish",
+        AuditFault::NoSpace => "free space on the disk that holds Norn's data directory",
+        AuditFault::NotPermitted => {
+            "give the history's directory mode 0700 and each file in it mode 0600, owned by the \
+             user Norn runs as"
+        }
+        AuditFault::Damaged => {
+            "put a backup of the history's directory back and recover the history: Norn never \
+             replaces a history by itself"
+        }
+        AuditFault::Lost => {
+            "mount the volume that holds Norn's data directory if it is not mounted; otherwise put \
+             a backup of the history's directory back and recover the history, which Norn never \
+             replaces by itself"
+        }
+        AuditFault::NewerFormat => "use the Norn build that wrote the history",
+        // The cause named can be a file of the history, which holds records.
+        // The vocabulary is `norn-wire`'s and grows there.
+        _ => "correct the cause named here and delete none of the history's files",
     }
 }
 
@@ -2318,5 +2362,16 @@ mod page_refusal_tests {
             !detail.contains("store.sqlite3") && !envelope.message().contains("store.sqlite3"),
             "the refusal names the database file: {envelope:?}"
         );
+    }
+
+    /// **No remedy for a history tells anyone to remove a file.** The cause
+    /// it follows can name the log, which holds committed records.
+    #[test]
+    fn no_audit_remedy_reads_as_an_instruction_to_remove_a_file() {
+        for cause in norn_wire::AuditFault::ALL {
+            let remedy = super::audit_remedy(cause);
+            assert!(!remedy.contains("remove"), "{cause:?}: {remedy}");
+        }
+        assert!(super::audit_remedy(norn_wire::AuditFault::Io).contains("delete none"));
     }
 }

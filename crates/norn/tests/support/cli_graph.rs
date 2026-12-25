@@ -403,6 +403,11 @@ pub fn cli_path_of(verb: Verb) -> String {
     if verb == Verb::DoctorRegistry {
         return "doctor".to_owned();
     }
+    // The audit settings are flags of `vault set`, sent as their own verb so
+    // no MCP tool carries them.
+    if verb == Verb::VaultSetAudit {
+        return "vault set".to_owned();
+    }
     // Preparation is the host entry's own step, `serve --prepare`.
     if verb == Verb::TransitionPrepare {
         return "serve".to_owned();
@@ -440,6 +445,7 @@ pub fn expected_cli_paths() -> Vec<String> {
     let mut paths: Vec<String> = Verb::ALL.into_iter().map(cli_path_of).collect();
     paths.extend(LOCAL_COMMANDS.map(str::to_owned));
     paths.sort();
+    paths.dedup();
     paths
 }
 

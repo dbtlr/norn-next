@@ -152,8 +152,14 @@ impl<O: EntryOps> Host<O> {
             return Ok(StatusReport::roll_up(RollUp::of(&self.statuses())));
         };
         let ledger = self.ops().transition_ledger();
-        self.selected_observation(address)
-            .map(|observation| StatusReport::vault(self.status_of(observation, &ledger)))
+        let audit = self.ops().audit_settings(address.registered_name());
+        self.selected_observation(address).map(|observation| {
+            let status = self.status_of(observation, &ledger);
+            StatusReport::vault(match audit {
+                Some(audit) => status.with_audit(audit),
+                None => status,
+            })
+        })
     }
 
     /// The status of every entry this host serves, ascending by name: the

@@ -365,7 +365,7 @@
 //! [`ErrorDetail::unknown_vault`],
 //! [`ErrorDetail::already_served`], [`ErrorDetail::entry_held`],
 //! [`ErrorDetail::entry_not_ready`], [`ErrorDetail::reader_unavailable`],
-//! [`ErrorDetail::registry_unwritable`],
+//! [`ErrorDetail::registry_unwritable`], [`ErrorDetail::audit_unavailable`],
 //! [`ErrorDetail::ambiguous_root`], [`ErrorDetail::ambiguous_target`],
 //! [`ErrorDetail::unknown_target`], [`ErrorDetail::reload_busy`],
 //! [`ErrorDetail::reload_failed`], [`ErrorDetail::cursor_order_changed`],
@@ -638,6 +638,7 @@
 
 mod address;
 mod apply;
+mod audit;
 mod base64url;
 mod build;
 mod calendar;
@@ -679,6 +680,10 @@ pub use address::{
 };
 pub use apply::{
     AppliedTarget, ApplyMode, ApplyParams, ApplyReport, ChangesetOutcome, TargetResult,
+};
+pub use audit::{
+    AuditDetail, AuditFault, AuditMaxAge, AuditSettings, HistoryId, IllegalAuditId,
+    IllegalAuditMaxAge, RecordId, UnsavedMark, VaultSetAuditParams, VaultSetAuditReport,
 };
 pub use build::BuildIdentity;
 pub use calendar::{CalendarDay, IllegalDay, OnDay, WrittenDate};
