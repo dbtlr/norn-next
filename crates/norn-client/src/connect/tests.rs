@@ -36,6 +36,20 @@ const PACE: Pace = Pace {
     probe_every: Duration::from_millis(20),
 };
 
+/// [`PACE`] for a case that tests no bound: a slow machine cannot end its
+/// wait, and a passing run never waits this long.
+const PATIENT: Pace = Pace {
+    verify: Duration::from_secs(30),
+    release: Duration::from_secs(30),
+    stall: Duration::from_secs(30),
+    ..PACE
+};
+
+/// How long the fake holds each `count` in a case whose result must not
+/// depend on when checks run: not at all, so a refusal comes before the first
+/// check, and long enough for several checks to come before it.
+const COUNT_DELAYS: [Duration; 2] = [Duration::ZERO, Duration::from_millis(100)];
+
 fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -1149,28 +1163,47 @@ fn a_redial_that_outlasts_the_stall_interval_never_resends() {
 
 #[test]
 fn a_redial_takes_a_fresh_warming_baseline() {
-    let case = Case::new("norn-connect-new-run");
-    runtime().block_on(async {
-        // Each host refuses before its first probe. Only the subsequent
-        // advance in that host's own run licenses another attempt.
-        let fake = Arc::new(Fake::new(|verb, call| match (verb, call) {
-            ("count", 1) => Reply::Answer(503, not_ready(reading(7, 50))),
-            ("vault_status", 1) => Reply::Answer(200, status(7, 51)),
-            ("count", 2) => Reply::Answer(503, draining()),
-            ("count", 3) => Reply::Answer(503, not_ready(reading(8, 2))),
-            ("vault_status", 2) => Reply::Answer(200, status(8, 3)),
-            _ => Reply::Answer(200, json!({})),
-        }));
-        let _serving = serve(Arc::clone(&fake), case.address);
-        let mut connection = Connection::open(case.service(Reach::Launch, never(), None))
-            .await
-            .map_err(|(_, u)| u)
-            .unwrap();
-        let answer = exchange(&mut connection).await;
-        assert!(matches!(answer, Ok(Answer::Report(_))), "{answer:?}");
-        assert_eq!(fake.calls("vault_status"), 2);
-        assert_eq!(case.counters().warming_retries, 2);
-    });
+    for delay in COUNT_DELAYS {
+        let case = Case::new("norn-connect-new-run");
+        runtime().block_on(async {
+            // Only an advance in the serving host's own run licenses another
+            // attempt. Any number of checks may run, so every check advances,
+            // in the run of the host then serving: the second host serves
+            // from the first one's draining refusal, the second count.
+            let counts = AtomicUsize::new(0);
+            let fake = Arc::new(Fake::new(move |verb, call| {
+                if verb == "vault_status" {
+                    let done = call as u64;
+                    return Reply::Answer(
+                        200,
+                        match counts.load(Ordering::SeqCst) {
+                            0 | 1 => status(7, 50 + done),
+                            _ => status(8, 2 + done),
+                        },
+                    );
+                }
+                counts.store(call, Ordering::SeqCst);
+                match call {
+                    1 => Reply::After(delay, 503, not_ready(reading(7, 50))),
+                    2 => Reply::After(delay, 503, draining()),
+                    3 => Reply::After(delay, 503, not_ready(reading(8, 2))),
+                    _ => Reply::After(delay, 200, json!({})),
+                }
+            }));
+            let _serving = serve(Arc::clone(&fake), case.address);
+            let mut service = case.service(Reach::Launch, never(), None);
+            service.pace = PATIENT;
+            let mut connection = Connection::open(service).await.map_err(|(_, u)| u).unwrap();
+            let answer = exchange(&mut connection).await;
+            assert!(
+                matches!(answer, Ok(Answer::Report(_))),
+                "{delay:?}: {answer:?}"
+            );
+            assert_eq!(fake.calls("count"), 4, "{delay:?}");
+            assert!(fake.calls("vault_status") >= 2, "{delay:?}");
+            assert_eq!(case.counters().warming_retries, 2, "{delay:?}");
+        });
+    }
 }
 
 #[test]
@@ -1214,21 +1247,25 @@ fn a_stall_while_redialing_reports_the_last_reading() {
 /// the same name on a different root cannot authorize another warming retry.
 #[test]
 fn a_redial_and_its_progress_checks_keep_the_resolved_registration() {
-    for same in [false, true] {
+    for (same, delay) in [false, true]
+        .into_iter()
+        .flat_map(|same| COUNT_DELAYS.map(|delay| (same, delay)))
+    {
         let case = Case::new("norn-connect-selected");
         runtime().block_on(async {
+            // Every check advances, so only the root decides the retry,
+            // however many checks run.
             let fake = Arc::new(Fake::new(move |verb, call| match (verb, call) {
-                ("count", 1) => Reply::Answer(503, draining()),
-                ("count", 2) => Reply::Answer(503, not_ready(reading(7, 50))),
-                ("vault_status", _) => Reply::Answer(200, status(7, 51)),
-                ("count", 3) => Reply::Answer(200, json!({})),
+                ("count", 1) => Reply::After(delay, 503, draining()),
+                ("count", 2) => Reply::After(delay, 503, not_ready(reading(7, 50))),
+                ("vault_status", _) => Reply::Answer(200, status(7, 50 + call as u64)),
+                ("count", 3) => Reply::After(delay, 200, json!({})),
                 _ => panic!("unexpected request: {verb}"),
             }));
             let _serving = serve(Arc::clone(&fake), case.address);
-            let mut connection = Connection::open(case.service(Reach::Launch, never(), None))
-                .await
-                .map_err(|(_, u)| u)
-                .unwrap();
+            let mut service = case.service(Reach::Launch, never(), None);
+            service.pace = PATIENT;
+            let mut connection = Connection::open(service).await.map_err(|(_, u)| u).unwrap();
             let root = if same { "/vault" } else { "/original" };
             let address = VaultAddress::resolved(Registration::new(
                 VaultName::new("notes").unwrap(),
@@ -1241,15 +1278,18 @@ fn a_redial_and_its_progress_checks_keep_the_resolved_registration() {
                 })
                 .await;
             if same {
-                assert!(matches!(answer, Ok(Answer::Report(_))), "{answer:?}");
+                assert!(
+                    matches!(answer, Ok(Answer::Report(_))),
+                    "{delay:?}: {answer:?}"
+                );
             } else {
                 let Ok(Answer::Refused(refusal)) = answer else {
-                    panic!("the replacement authorized a retry: {answer:?}")
+                    panic!("the replacement authorized a retry: {delay:?}: {answer:?}")
                 };
                 assert_eq!(refusal.code(), &ReasonCode::HostEntryNotReady);
             }
             assert_eq!(fake.calls("count"), if same { 3 } else { 2 });
-            assert_eq!(fake.calls("vault_status"), 1);
+            assert!(fake.calls("vault_status") >= 1);
             assert_eq!(case.counters().verified_hellos, 2);
             for (verb, body) in fake.requests.lock().unwrap().iter() {
                 let value: Value = serde_json::from_slice(body).unwrap();
