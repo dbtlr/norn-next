@@ -876,3 +876,6 @@ mod excluded;
 
 #[path = "plan_cli/exempt.rs"]
 mod exempt;
+
+#[path = "plan_cli/yaml.rs"]
+mod yaml;

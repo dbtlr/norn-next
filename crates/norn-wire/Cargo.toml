@@ -27,9 +27,8 @@ publish.workspace = true
 schemars = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+# The second format an author writes operations in (`read_yaml_plan`).
+serde_yaml = { workspace = true }
 
-# A second format to read plans in, so a test can hold a plan read alone and
-# the same plan read inside a request to one reading outside JSON too.
 [dev-dependencies]
 norn-workspace-hack = { path = "../norn-workspace-hack", features = ["unify"] }
-serde_yaml = { workspace = true }

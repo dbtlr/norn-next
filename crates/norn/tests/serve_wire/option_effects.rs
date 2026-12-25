@@ -1183,6 +1183,7 @@ const OPTION_TESTS: &[(&str, &[&str])] = &[
     ("insert-before-heading", &["single_edit_flags_match_native_edits_and_stdin_keeps_the_frontmatter"]),
     ("insert-after-heading", &["single_edit_flags_match_native_edits_and_stdin_keeps_the_frontmatter"]),
     ("edit", &["edit_composes_in_order_and_shows_each_operation_before_approval"]),
+    ("input-format", &["a_file_ending_a_pipe_and_the_override_choose_the_format_of_one_change"]),
     ("rewrite-to", &["delete_refuses_backlinks_until_the_caller_chooses_their_fate"]),
     ("allow-broken-links", &["delete_refuses_backlinks_until_the_caller_chooses_their_fate"]),
     ("threshold", &["one_repair_batch_keeps_whole_documents_and_the_native_continuation"]),
