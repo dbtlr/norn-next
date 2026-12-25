@@ -7,18 +7,18 @@ use norn_testkit::scratch::Scratch;
 
 use super::*;
 
-const RECOVERY: Mark = Mark::Recovery {
+pub(super) const RECOVERY: Mark = Mark::Recovery {
     cause: None,
     log_missing: false,
     unsaved: Vec::new(),
 };
 const MOMENT: u64 = 1_800_000_000_123;
 
-fn moment(after: u64) -> SystemTime {
+pub(super) fn moment(after: u64) -> SystemTime {
     UNIX_EPOCH + Duration::from_millis(MOMENT + after)
 }
 
-fn document(path: &str) -> DocumentPath {
+pub(super) fn document(path: &str) -> DocumentPath {
     DocumentPath::new(path).unwrap()
 }
 
@@ -26,35 +26,35 @@ fn hash(byte: u8) -> ContentHash {
     ContentHash::from_sha256([byte; 32])
 }
 
-fn root() -> RootIdentity {
+pub(super) fn root() -> RootIdentity {
     RootIdentity::from_device_and_inode(7, 42)
 }
 
-fn vault_root(path: &str) -> VaultRoot {
+pub(super) fn vault_root(path: &str) -> VaultRoot {
     VaultRoot::new(path).unwrap()
 }
 
-struct Fixture {
+pub(super) struct Fixture {
     scratch: Scratch,
-    id: HistoryId,
+    pub(super) id: HistoryId,
 }
 
 impl Fixture {
-    fn new(label: &str) -> Self {
+    pub(super) fn new(label: &str) -> Self {
         Fixture {
             scratch: Scratch::new(&format!("norn-store-audit-{label}")),
             id: mint_history_id().unwrap(),
         }
     }
 
-    fn path(&self) -> PathBuf {
+    pub(super) fn path(&self) -> PathBuf {
         self.scratch
             .join("audit")
             .join(self.id.as_str())
             .join("history.sqlite3")
     }
 
-    fn create(&self) -> History {
+    pub(super) fn create(&self) -> History {
         History::create(
             &self.path(),
             &self.id,
@@ -65,12 +65,12 @@ impl Fixture {
         .unwrap()
     }
 
-    fn open(&self) -> History {
+    pub(super) fn open(&self) -> History {
         History::open(&self.path(), &self.id).unwrap()
     }
 
     /// Every stored byte of the history.
-    fn bytes(&self) -> Vec<u8> {
+    pub(super) fn bytes(&self) -> Vec<u8> {
         std::fs::read_dir(self.path().parent().unwrap())
             .unwrap()
             .flat_map(|entry| std::fs::read(entry.unwrap().path()).unwrap())
@@ -79,7 +79,7 @@ impl Fixture {
 }
 
 /// An edit of one note and a move of another.
-fn targets() -> Vec<Target> {
+pub(super) fn targets() -> Vec<Target> {
     vec![
         Target {
             path: document("plans/spring.md"),
@@ -102,7 +102,11 @@ fn targets() -> Vec<Target> {
     ]
 }
 
-fn change<'a>(id: &'a RecordId, root: &'a RootIdentity, targets: &'a [Target]) -> Change<'a> {
+pub(super) fn change<'a>(
+    id: &'a RecordId,
+    root: &'a RootIdentity,
+    targets: &'a [Target],
+) -> Change<'a> {
     Change {
         id,
         started: moment(1),
@@ -115,7 +119,7 @@ fn change<'a>(id: &'a RecordId, root: &'a RootIdentity, targets: &'a [Target]) -
     }
 }
 
-fn begin(history: &mut History) -> RecordId {
+pub(super) fn begin(history: &mut History) -> RecordId {
     let id = mint_record_id().unwrap();
     history
         .begin(&change(&id, &root(), &targets()), Capture::Metadata)
@@ -123,7 +127,7 @@ fn begin(history: &mut History) -> RecordId {
     id
 }
 
-fn ending(outcome: Outcome, results: &[TargetResult]) -> Ending<'_> {
+pub(super) fn ending(outcome: Outcome, results: &[TargetResult]) -> Ending<'_> {
     Ending {
         ended: moment(9),
         outcome,
@@ -134,7 +138,7 @@ fn ending(outcome: Outcome, results: &[TargetResult]) -> Ending<'_> {
     }
 }
 
-const WROTE: [TargetResult; 2] = [TargetResult::Wrote, TargetResult::Wrote];
+pub(super) const WROTE: [TargetResult; 2] = [TargetResult::Wrote, TargetResult::Wrote];
 
 /// One column of every row of `table`, as text, in order.
 fn column(history: &History, table: &str, column: &str) -> Vec<Option<String>> {
@@ -520,9 +524,10 @@ fn marks_stand_in_the_order_with_their_facts() {
 }
 
 /// **A place in the order is never used twice**, even once its entry is
-/// gone, and a deleted entry takes everything of its record along.
+/// gone, and a deleted entry takes its record and its targets along. A text
+/// has a deletion of its own.
 #[test]
-fn a_position_is_never_reused_and_a_deletion_is_whole() {
+fn a_position_is_never_reused() {
     let fixture = Fixture::new("positions");
     let mut history = fixture.create();
     let id = mint_record_id().unwrap();
@@ -537,7 +542,7 @@ fn a_position_is_never_reused_and_a_deletion_is_whole() {
         .connection()
         .execute("DELETE FROM entries", [])
         .unwrap();
-    for table in ["records", "targets", "texts"] {
+    for table in ["records", "targets"] {
         assert!(column(&history, table, "position").is_empty(), "{table}");
     }
     history.mark(moment(6), &RECOVERY).unwrap();
@@ -576,6 +581,10 @@ fn every_lookup_uses_an_index() {
         PENDING_SQL,
         PENDING_TARGETS_SQL,
         RECORD_STATE_SQL,
+        &format!(
+            "SELECT position FROM entries CROSS JOIN records USING (position)
+              WHERE {PAST_THE_LIMIT}"
+        ),
         "SELECT position FROM entries WHERE at_ms >= 1 AND at_ms < 2",
         "SELECT position FROM entries WHERE mark IN ('gap', 'recovery')",
         "SELECT position FROM targets WHERE path = 'a.md'",
@@ -625,7 +634,7 @@ fn two_histories_are_isolated() {
 fn the_format_changes_only_with_a_version_and_a_step() {
     assert_eq!(
         (FORMAT, norn_db::digest(STATEMENTS.iter().copied()).as_str()),
-        (1, "88952e42a1e69015"),
+        (1, "4e98a660c0c4ea0c"),
         "raise FORMAT and add a step from the version before it"
     );
     assert_eq!(schema().steps.len() as i64, FORMAT - 1);

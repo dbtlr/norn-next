@@ -414,6 +414,22 @@ fn every_served_verb_is_answered_over_loopback_behind_the_bearer() {
         assert_eq!(reply.status, 404, "an unregistered vault is missing");
         assert_eq!(reply.code(), "host/unknown-vault");
     }
+    let reply = answered(
+        Verb::AuditArchives,
+        call::<norn_wire::AuditArchivesParams>(port, &bearer, Verb::AuditArchives, &json!({})),
+    );
+    assert_eq!(reply.status, 200, "{}", reply.body_text());
+    let reply = answered(
+        Verb::AuditPurge,
+        call::<norn_wire::AuditPurgeParams>(
+            port,
+            &bearer,
+            Verb::AuditPurge,
+            &json!({ "history": "01".repeat(16) }),
+        ),
+    );
+    assert_eq!(reply.status, 404, "{}", reply.body_text());
+    assert_eq!(reply.code(), "host/audit-purge-refused");
 
     // The token commands, on the installation rather than a vault.
     let reply = answered(

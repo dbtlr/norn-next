@@ -54,7 +54,7 @@ Audit settings are CLI only. Change them alone and only when the user asks: `--a
 norn vault set --vault notes --audit-max-age 365 --format json
 ```
 
-Unregistering preserves documents but discards derived state unless kept explicitly.
+Unregistering keeps documents, archives audit history and discards derived state unless kept.
 
 ```sh
 norn vault unregister --vault scratch --keep-state --format json

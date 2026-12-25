@@ -31,8 +31,8 @@ use norn_store::{
     SubjectScope,
 };
 use norn_wire::{
-    AuditRecovery, FindingKind, FindingScope, MaintainerIdentity, PlanDocument, UnsavedMark,
-    UntrustedReason, VaultName, VaultRecoverAuditReport, Verb,
+    ArchivedHistory, AuditRecovery, FindingKind, FindingScope, MaintainerIdentity, PlanDocument,
+    UnsavedMark, UntrustedReason, VaultName, VaultRecoverAuditReport, Verb,
 };
 
 use crate::applier::Applier;
@@ -1951,6 +1951,7 @@ impl ProductionEntryOps {
     /// so another writer of the file waits for it too. The lock refusals and
     /// the registry file's are told without the paths they name.
     ///
+    /// `ahead` runs under the vault's lock and before the registry file's.
     /// `first` runs once the file has been read and before anything is
     /// discarded, and its refusal leaves both as they stood.
     #[allow(clippy::disallowed_methods)] // The registry surface is this crate's.
@@ -1959,6 +1960,7 @@ impl ProductionEntryOps {
         registration: &Registration,
         discard: bool,
         standing: &[Registration],
+        ahead: impl FnOnce(),
         first: impl FnOnce(&norn_config::registry::Registry) -> Result<(), RetireRefusal>,
         write: impl FnOnce(&mut norn_config::registry::Registry),
     ) -> Result<(), RetireRefusal> {
@@ -1979,6 +1981,7 @@ impl ProductionEntryOps {
         // A maintainership that is ending holds no engine: the slot goes
         // back before the sidecar it would read from is discarded.
         self.discard(name);
+        ahead();
         settled(norn_config::registry::mutate(&self.dirs, |registry| {
             if let Err(refused) = first(registry) {
                 return Ok(Err(refused));
@@ -3653,33 +3656,35 @@ impl EntryOps for ProductionEntryOps {
         registration: &Registration,
         keep_state: bool,
         standing: &[Registration],
-    ) -> Result<(), RetireRefusal> {
+    ) -> Result<Option<ArchivedHistory>, RetireRefusal> {
         let mut archived = None;
+        let root = norn_fs::canonical_spelling(registration.root.as_path());
+        let look =
+            |record: &norn_store::audit::PendingRecord| crate::applier::observed(record, &root);
         self.retire_state(
             registration,
             !keep_state,
             standing,
+            || self.audit.settle_ahead(registration, &look),
             |registry| {
-                // What an archive needs saved in it before its registration
-                // goes belongs here, ahead of the discard: the outcomes this
-                // host still knows, its pending records settled, and the age
-                // limit in force. Until then it is archived as it stands.
-                archived = registry
-                    .audit(&registration.name)
-                    .and_then(|settings| settings.history);
+                archived = self
+                    .audit
+                    .archive(registry, registration, &look)
+                    .map_err(RetireRefusal::AuditUnavailable)?;
                 Ok(())
             },
             |registry| {
                 registry.remove(&registration.name);
             },
         )?;
-        if let Some(history) = archived {
-            self.audit.release(&history);
+        crate::audit::stop_at("unregistered");
+        if let Some(archived) = &archived {
+            self.audit.release(&archived.history);
         }
         self.audit.forget_vault(&registration.name);
         // The registry change is made, so the name's record goes with it.
         crate::transition::forget(&self.ledger, &registration.name, keep_state);
-        Ok(())
+        Ok(archived)
     }
 
     /// An amendment that leaves the root standing is the file's change
@@ -3730,7 +3735,7 @@ impl EntryOps for ProductionEntryOps {
                     .map_err(RetireRefusal::AuditUnavailable)?;
                 Ok(())
             };
-            self.retire_state(current, true, &standing, mark_first, amend)?;
+            self.retire_state(current, true, &standing, || (), mark_first, amend)?;
         }
         // The registry change is made: the record follows it, and the consent
         // it carried was given for the registration as it stood.
@@ -3771,6 +3776,7 @@ impl EntryOps for ProductionEntryOps {
             registry.set_audit(name, now.clone());
             Ok(Ok(()))
         }))?;
+        self.audit.expire_soon();
         Ok((now, unsaved))
     }
 
@@ -3827,6 +3833,29 @@ impl EntryOps for ProductionEntryOps {
             }
         };
         answered.map_err(|refused| refused.answer(name, &self.dirs))
+    }
+
+    fn audit_archives(
+        &self,
+        params: &norn_wire::AuditArchivesParams,
+    ) -> Result<norn_wire::AuditArchivesReport, norn_wire::ErrorEnvelope> {
+        self.audit.archives(params)
+    }
+
+    fn purge_audit(
+        &self,
+        params: &norn_wire::AuditPurgeParams,
+    ) -> Result<norn_wire::AuditPurgeReport, norn_wire::ErrorEnvelope> {
+        self.audit.purge(params)
+    }
+
+    /// The audit histories' age limits, which belong to no attachment.
+    fn host_unit(&self) -> crate::BackgroundUnit {
+        self.audit.expire_step()
+    }
+
+    fn host_deadline(&self) -> Option<Instant> {
+        Some(self.audit.expiry_due())
     }
 
     #[allow(clippy::disallowed_methods)] // The registry surface is this crate's.
@@ -9887,7 +9916,7 @@ mod tests {
             fn maintain(&self, name: &VaultName, attachment: &mut Self::Attachment) -> Result<(), JobFailure>;
             fn detach(&self, name: &VaultName, attachment: Self::Attachment);
             fn record(&self, registration: &Registration) -> Result<(), RecordRefusal>;
-            fn retire(&self, registration: &Registration, keep_state: bool, standing: &[Registration]) -> Result<(), RetireRefusal>;
+            fn retire(&self, registration: &Registration, keep_state: bool, standing: &[Registration]) -> Result<Option<ArchivedHistory>, RetireRefusal>;
             fn amend(&self, current: &Registration, amended: &Registration, standing: &[Registration]) -> Result<Option<UnsavedMark>, RetireRefusal>;
             fn discard(&self, name: &VaultName);
         }

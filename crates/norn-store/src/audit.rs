@@ -47,20 +47,29 @@ use sha2::{Digest, Sha256};
 
 pub use norn_db::{
     Absence, DurableCheck, DurableRefusal, DurableStanding, EnvironmentCause, LastingCause,
+    LeftFile,
 };
 
+mod age;
+mod archive;
 mod check;
+
+pub use age::{AgeCutoff, Expirable, Expired, Governing, PAST_THE_LIMIT};
+pub use archive::ArchiveSummary;
 
 /// The format this build writes. It changes only with a step in
 /// [`schema`]'s list that brings the one before it here.
 const FORMAT: i64 = 1;
 
-/// The name the registration had when the history was created.
+/// The name the registration had when the history was archived, or created.
 const VAULT_NAME: &str = "vault_name";
-/// The root the registration had when the history was created.
+/// The root the registration had when the history was archived, or created.
 const VAULT_ROOT: &str = "vault_root";
 /// When the history was created.
 const CREATED: &str = "created_ms";
+/// The age limit in force when the history was archived, in days. Absent where
+/// there was none, and in a history that is not archived.
+const MAX_AGE: &str = "max_age_days";
 
 const STATEMENTS: &[&str] = &[
     "CREATE TABLE entries (
@@ -110,10 +119,16 @@ const STATEMENTS: &[&str] = &[
     ordinal  INTEGER NOT NULL,
     before   BLOB,
     after    BLOB,
-    PRIMARY KEY (position, ordinal),
-    FOREIGN KEY (position, ordinal) REFERENCES targets (position, ordinal) ON DELETE CASCADE
+    PRIMARY KEY (position, ordinal)
 ) STRICT",
+    // The records that are deleted and whose text is not yet, which can take
+    // many steps.
+    "CREATE TABLE texts_left (position INTEGER PRIMARY KEY) STRICT",
 ];
+
+/// What tells one state of a history's files from another
+/// ([`History::stamp_of_the_files`]).
+pub type Stamp = Vec<(PathBuf, [i64; 5])>;
 
 fn schema() -> DurableSchema {
     DurableSchema {
@@ -568,6 +583,15 @@ impl History {
         })
     }
 
+    /// [`History::open`], beside another handle of this process on the same
+    /// history ([`norn_db::open_durable_beside`]).
+    pub fn open_beside(path: &Path, id: &HistoryId) -> Result<Self, DurableRefusal> {
+        Ok(History {
+            database: norn_db::open_durable_beside(path, &schema(), id.as_str())?,
+            id: id.clone(),
+        })
+    }
+
     /// [`History::open`] for a recovery, which has checked the history and
     /// opens it past what is remembered against it
     /// ([`norn_db::open_past_the_refusal`]).
@@ -640,7 +664,7 @@ impl History {
 
     /// What tells one state of the files of the history at `path` from
     /// another without reading them ([`norn_db::stamp_of_the_files`]).
-    pub fn stamp_of_the_files(path: &Path) -> Result<Vec<(PathBuf, [i64; 5])>, DurableRefusal> {
+    pub fn stamp_of_the_files(path: &Path) -> Result<Stamp, DurableRefusal> {
         norn_db::stamp_of_the_files(path)
     }
 
@@ -810,8 +834,14 @@ impl History {
     }
 
     /// Save `mark` as the history's newest entry.
+    ///
+    /// A change of settings also takes back a limit that an unregistration
+    /// saved and then did not finish, so no later one can be judged by it.
     pub fn mark(&mut self, at: SystemTime, mark: &Mark) -> Result<(), AuditError> {
         self.database.write("saving a mark", |transaction| {
+            if let Mark::Settings { .. } = mark {
+                archive::forget_the_limit(transaction)?;
+            }
             insert_mark(transaction, at, mark)
         })
     }

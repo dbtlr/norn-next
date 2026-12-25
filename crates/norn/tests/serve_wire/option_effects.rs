@@ -731,7 +731,8 @@ fn help_lists_the_same_options_short_and_long_and_describes_a_shared_option_once
 /// `doctor` takes it with `--recover-audit` alone. Every other command selects
 /// none: `serve` and `mcp` serve the whole installation, `completions` and `manpage` generate files
 /// that cover every vault, `vault register` names a new registration,
-/// `vault list` and `vault resolve` read the registry, the token commands
+/// `vault list` and `vault resolve` read the registry, no vault has the
+/// archives the audit commands name, the token commands
 /// act on the installation's credentials, and the service commands run the
 /// channel's one host.
 const TAKES_VAULT: [&str; 23] = [
@@ -1121,7 +1122,7 @@ const OPTION_TESTS: &[(&str, &[&str])] = &[
     ("audit-max-age", &["audit_settings_are_set_shown_and_refused_whole"]),
     ("recover-audit", &["an_operator_recovers_a_history_or_approves_a_new_one"]),
     ("start-new", &["an_operator_recovers_a_history_or_approves_a_new_one"]),
-    ("approve", &["an_operator_recovers_a_history_or_approves_a_new_one"]),
+    ("approve", &["an_operator_recovers_a_history_or_approves_a_new_one", "an_operator_lists_archives_and_purges_one"]),
     ("approve-regeneration", &["the_preparation_flags_are_refused_outside_their_mode", "a_withheld_vault_recovers_through_the_approval_its_preview_printed"]),
     ("vault", &["named_count_reads_one_page_through_the_verified_host", "vault_selects_the_same_registration_before_after_and_attached"]),
     ("C", &["the_working_directory_selects_the_most_specific_registration"]),

@@ -31,7 +31,7 @@ pub(crate) struct Doctor {
     /// would mean, and the token that approves it.
     #[option(name = "start-new")]
     start_new: bool,
-    /// With --start-new: replace the history, by the token it showed.
+    /// Approve exactly what the command shows without this, by its token.
     #[option]
     approve: Option<String>,
 }

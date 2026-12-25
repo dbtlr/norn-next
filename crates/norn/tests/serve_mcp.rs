@@ -217,16 +217,17 @@ fn wait_for_ready(client: &mut Client) {
     });
 }
 
-/// The token commands, `transition_prepare`, `vault_set_audit` and
-/// `vault_recover_audit`: served on the native route,
+/// The token commands, `transition_prepare`, `vault_set_audit`,
+/// `vault_recover_audit` and `audit_purge`: served on the native route,
 /// and never MCP tools.
-const NATIVE_ONLY: [&str; 6] = [
+const NATIVE_ONLY: [&str; 7] = [
     "token_add",
     "token_list",
     "token_revoke",
     "transition_prepare",
     "vault_set_audit",
     "vault_recover_audit",
+    "audit_purge",
 ];
 
 /// The tool names the round-trip test walks: every served verb but the
@@ -639,13 +640,25 @@ fn every_served_mcp_tool_is_enrolled() {
         ))
         .unwrap(),
     );
-    answered(
+    let left = answered(
         "vault_unregister",
         serde_json::to_value(norn_wire::UnregisterParams::new(
             VaultName::new("notes").unwrap(),
         ))
         .unwrap(),
     );
+    // The changes above were recorded. Their history is an archive, unless
+    // the rebuild just asked for still held the vault.
+    let archives = answered("audit_archives", json!({}));
+    let archives = &archives["structuredContent"]["archives"];
+    if left["isError"] == true {
+        assert_eq!(archives, &json!([]));
+    } else {
+        let archived = &left["structuredContent"]["archived"]["history"];
+        assert_eq!(&archives[0]["history"], archived, "{archives}");
+        assert_eq!(archives[0]["contents"]["vault"], "notes", "{archives}");
+        assert!(archives[0]["contents"]["records"].as_u64().unwrap() > 0);
+    }
     assert_eq!(
         called.into_iter().collect::<Vec<_>>(),
         {
@@ -669,6 +682,7 @@ fn every_served_mcp_tool_is_enrolled() {
             }
             "vault_unregister" | "vault_set" => json!({"name": "absent"}),
             "vault_resolve" => json!({"directory": ""}),
+            "audit_archives" => json!({"limit": 0}),
             "apply" => json!({"plan": {}}),
             "help" => json!({"topic":"unknown"}),
             _ => json!({"vault": absent}),
@@ -696,8 +710,8 @@ fn every_served_mcp_tool_is_enrolled() {
 
 /// **The native-only verbs are not MCP tools, at the
 /// service.** Both revisions' `tools/list` omit `token_add`, `token_list`,
-/// `token_revoke`, `transition_prepare`, `vault_set_audit` and
-/// `vault_recover_audit`, and a
+/// `token_revoke`, `transition_prepare`, `vault_set_audit`,
+/// `vault_recover_audit` and `audit_purge`, and a
 /// `tools/call` naming each is refused as an unknown tool (`-32602`) with no
 /// token change, no ledger and no audit setting written; the same host serves them on the native route.
 #[test]
@@ -741,6 +755,7 @@ fn the_token_commands_are_neither_listed_nor_callable_over_mcp() {
                 "vault_recover_audit",
                 json!({"name": "notes", "recovery": {"mode": "recover"}}),
             ),
+            ("audit_purge", json!({"history": "01".repeat(16)})),
         ] {
             let (reply, value) = client.exchange(
                 "tools/call",

@@ -14,8 +14,8 @@
 //! preparation like any verb. [`lane`] says which pool a verb runs on —
 //! reads on the read pool, and mutations (every write verb, the registration
 //! verbs, `init`, `vault migrate` and `vault reload`) on the mutation pool,
-//! keyed by the vault whose turn they take; a token change and
-//! `transition_prepare` run on the mutation pool under no vault's turn, since
+//! keyed by the vault whose turn they take; a token change, the purge of an
+//! audit archive and `transition_prepare` run on the mutation pool under no vault's turn, since
 //! their files' own locks (and, for preparation, the registration lock)
 //! serialize them. Because [`Verb`] is `#[non_exhaustive]` to this
 //! crate, each match over it needs a wildcard arm, so a new verb is caught by
@@ -53,13 +53,13 @@ use std::time::Instant;
 
 use norn_host::{Host, HostError, PendingApply, ProductionEntryOps};
 use norn_wire::{
-    Addressing, ApplyMode, ApplyParams, CatParams, CountParams, DeleteParams, DescribeParams,
-    DoctorRegistryParams, EditParams, ErrorEnvelope, FindParams, GetParams, InitParams, ListParams,
-    MigrateParams, MoveParams, NewParams, RebuildParams, RegisterParams, ReloadParams,
-    RepairParams, ResolveParams, RewriteWikilinkParams, SearchParams, SetParams, StatusParams,
-    TokenAddParams, TokenListParams, TokenRevokeParams, TransitionRequest, UnregisterParams,
-    ValidateParams, VaultAddress, VaultName, VaultRecoverAuditParams, VaultSetAuditParams,
-    VaultSetParams, Verb,
+    Addressing, ApplyMode, ApplyParams, AuditArchivesParams, AuditPurgeParams, CatParams,
+    CountParams, DeleteParams, DescribeParams, DoctorRegistryParams, EditParams, ErrorEnvelope,
+    FindParams, GetParams, InitParams, ListParams, MigrateParams, MoveParams, NewParams,
+    RebuildParams, RegisterParams, ReloadParams, RepairParams, ResolveParams,
+    RewriteWikilinkParams, SearchParams, SetParams, StatusParams, TokenAddParams, TokenListParams,
+    TokenRevokeParams, TransitionRequest, UnregisterParams, ValidateParams, VaultAddress,
+    VaultName, VaultRecoverAuditParams, VaultSetAuditParams, VaultSetParams, Verb,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -89,8 +89,10 @@ impl Runs {
         match self {
             Runs::Read => Ok(Lane::Read),
             // A token change mutates the installation, not a vault, and
-            // takes no vault's turn.
-            Runs::Mutation if verb.addressing() == Addressing::Installation => {
+            // takes no vault's turn. No vault has an archive.
+            Runs::Mutation
+                if verb.addressing() == Addressing::Installation || verb == Verb::AuditPurge =>
+            {
                 Ok(Lane::Installation)
             }
             Runs::Mutation => mutation_vault(verb, body).map(Lane::Mutation),
@@ -120,6 +122,7 @@ pub(crate) fn lane(verb: Verb) -> Option<Runs> {
         | Verb::Validate
         | Verb::Describe
         | Verb::VaultList
+        | Verb::AuditArchives
         | Verb::VaultResolve
         | Verb::VaultStatus
         | Verb::DoctorRegistry
@@ -138,6 +141,7 @@ pub(crate) fn lane(verb: Verb) -> Option<Runs> {
         | Verb::VaultSet
         | Verb::VaultSetAudit
         | Verb::VaultRecoverAudit
+        | Verb::AuditPurge
         | Verb::VaultReload
         | Verb::VaultRebuild
         | Verb::VaultMigrate
@@ -153,7 +157,7 @@ pub(crate) fn lane(verb: Verb) -> Option<Runs> {
 /// What the drain does with `verb` still running at its bound: a read's
 /// connection closes with the process, an apply is abandoned, and a
 /// synchronous mutation — the registration verbs, the token changes, a
-/// recovery of an audit history, `transition_prepare`, `init`, `vault migrate`, an activating
+/// recovery or a purge of an audit history, `transition_prepare`, `init`, `vault migrate`, an activating
 /// `vault reload` and a started `vault rebuild` — is answered
 /// `serve/outcome-unknown`. A dry-run reload or rebuild and an `init` or
 /// `vault migrate` preview change nothing, so each is cut off as a read is.
@@ -204,6 +208,12 @@ pub(crate) fn at_bound_as(verb: Verb, body: &[u8], mode: Option<ApplyMode>) -> A
                     _ => AtBound::OutcomeUnknown,
                 }
             }
+            // Asked without an approval it can still finish an approved
+            // purge, which the same request finishes again.
+            Verb::AuditPurge => match serde_json::from_slice::<AuditPurgeParams>(body) {
+                Ok(params) if params.approve.is_none() => AtBound::CloseWithProcess,
+                _ => AtBound::OutcomeUnknown,
+            },
             Verb::VaultReload | Verb::VaultRebuild => {
                 if serde_json::from_slice::<DryRun>(body).is_ok_and(|asked| asked.dry_run) {
                     AtBound::CloseWithProcess
@@ -323,6 +333,12 @@ pub(crate) fn dispatch(
         }),
         Verb::VaultRecoverAudit => call(body, |params: VaultRecoverAuditParams| {
             encoded(host.vault_recover_audit(&params))
+        }),
+        Verb::AuditArchives => call(body, |params: AuditArchivesParams| {
+            encoded(host.audit_archives(&params))
+        }),
+        Verb::AuditPurge => call(body, |params: AuditPurgeParams| {
+            encoded(host.audit_purge(&params))
         }),
         Verb::VaultResolve => call(body, |params: ResolveParams| {
             let answer = host.vault_resolve(&params);
@@ -580,6 +596,7 @@ mod tests {
                 Verb::VaultSet,
                 Verb::VaultSetAudit,
                 Verb::VaultRecoverAudit,
+                Verb::AuditPurge,
                 Verb::VaultReload,
                 Verb::VaultRebuild,
                 Verb::VaultMigrate,
@@ -605,6 +622,7 @@ mod tests {
                 | Verb::VaultSet
                 | Verb::VaultSetAudit
                 | Verb::VaultRecoverAudit
+                | Verb::AuditPurge
                 | Verb::VaultMigrate
                 | Verb::VaultReload
                 | Verb::VaultRebuild
@@ -648,6 +666,18 @@ mod tests {
             let kind = at_bound(Verb::VaultRecoverAudit, body.as_bytes());
             assert_eq!(kind, expected, "{recovery}");
         }
+        // Nor does asking what a purge would delete.
+        let id = "01".repeat(16);
+        let body = format!(r#"{{"history":"{id}"}}"#);
+        assert_eq!(
+            at_bound(Verb::AuditPurge, body.as_bytes()),
+            AtBound::CloseWithProcess
+        );
+        let body = format!(r#"{{"history":"{id}","approve":"t"}}"#);
+        assert_eq!(
+            at_bound(Verb::AuditPurge, body.as_bytes()),
+            AtBound::OutcomeUnknown
+        );
         for verb in [Verb::Init, Verb::VaultMigrate] {
             assert_eq!(
                 at_bound(verb, br#"{"vault":{},"mode":"preview"}"#),
@@ -731,6 +761,9 @@ mod tests {
                 "{verb}: {body}"
             );
         }
+        // A purge names no vault, so it takes no vault's turn.
+        let lane = Runs::Mutation.request_lane(Verb::AuditPurge, b"{}");
+        assert!(matches!(lane, Ok(Lane::Installation)));
         assert!(mutation_vault(Verb::Set, b"{}").is_err());
         assert!(
             mutation_vault(Verb::Set, br#"{"vault":{"by":"name","name":"Not A Name"}}"#).is_err()
@@ -847,6 +880,8 @@ mod report_tests {
             Verb::VaultSet => encoded(ServedHost::vault_set),
             Verb::VaultSetAudit => encoded(ServedHost::vault_set_audit),
             Verb::VaultRecoverAudit => encoded(ServedHost::vault_recover_audit),
+            Verb::AuditArchives => encoded(ServedHost::audit_archives),
+            Verb::AuditPurge => encoded(ServedHost::audit_purge),
             Verb::VaultResolve => encoded(ServedHost::vault_resolve),
             Verb::VaultStatus => encoded(ServedHost::vault_status),
             Verb::VaultReload => behind_host_death(ServedHost::vault_reload),

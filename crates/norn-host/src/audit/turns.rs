@@ -1,11 +1,19 @@
-//! Who writes to a vault's history: one change after another, or a recovery
-//! alone.
+//! Who writes to a vault's history: one change after another, a recovery
+//! alone, or one batch of an expiry alone.
 //!
 //! A change holds its turn from before its files are staged until its outcome
 //! is saved, so a recovery never runs beside a write to the same vault.
 //! **A recovery that waits goes before every change that comes after it**,
 //! however many wait. Both waits are bounded, and nothing else waits here:
-//! a read, a preview and a detach take no turn.
+//! a read, a preview and a detach take no turn. Neither does an
+//! unregistration, nor the expiry of an archive. The server runs one change of
+//! a vault at a time, which keeps an unregistration from a recovery, and a
+//! history is an archive only after it.
+//!
+//! **An expiry never waits and is never waited for here by a change.** It
+//! takes a turn for one batch, and only where no change or recovery runs. A
+//! change that comes meanwhile takes its own turn at once and waits for that
+//! one batch at the history's lock. No other batch begins before it ends.
 
 use std::collections::BTreeMap;
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
@@ -29,6 +37,7 @@ struct Vault {
     changes: usize,
     recovering: bool,
     recoveries_waiting: usize,
+    expiring: bool,
 }
 
 /// The turn did not come within the bound.
@@ -39,6 +48,7 @@ pub(crate) struct Waited;
 enum Kind {
     Change,
     Recovery,
+    Expiry,
 }
 
 /// A turn, given back when it is dropped.
@@ -70,7 +80,7 @@ impl Turns {
 
     /// The turn of a change to `vault`, or the refusal it is answered with.
     pub(super) fn change(&self, vault: &VaultName) -> Result<Turn<'_>, DurableRefusal> {
-        self.take(vault, Kind::Change)
+        self.take(vault, Kind::Change, self.bound)
             .map_err(|Waited| DurableRefusal::Environment {
                 cause: EnvironmentCause::Busy,
                 detail: "a recovery of the history has not finished".to_owned(),
@@ -79,11 +89,17 @@ impl Turns {
 
     /// The turn of a recovery of `vault`'s history.
     pub(super) fn recovery(&self, vault: &VaultName) -> Result<Turn<'_>, Waited> {
-        self.take(vault, Kind::Recovery)
+        self.take(vault, Kind::Recovery, self.bound)
     }
 
-    fn take(&self, vault: &VaultName, kind: Kind) -> Result<Turn<'_>, Waited> {
-        let deadline = Instant::now() + self.bound;
+    /// The turn of one batch of an expiry, or `None` where anything else runs
+    /// or waits.
+    pub(super) fn expiry(&self, vault: &VaultName) -> Option<Turn<'_>> {
+        self.take(vault, Kind::Expiry, Duration::ZERO).ok()
+    }
+
+    fn take(&self, vault: &VaultName, kind: Kind, bound: Duration) -> Result<Turn<'_>, Waited> {
+        let deadline = Instant::now() + bound;
         let mut vaults = self.lock();
         if let Kind::Recovery = kind {
             vaults.entry(vault.clone()).or_default().recoveries_waiting += 1;
@@ -93,7 +109,10 @@ impl Turns {
             let free = !now.recovering
                 && match kind {
                     Kind::Change => now.recoveries_waiting == 0,
-                    Kind::Recovery => now.changes == 0,
+                    Kind::Recovery => now.changes == 0 && !now.expiring,
+                    Kind::Expiry => {
+                        now.changes == 0 && now.recoveries_waiting == 0 && !now.expiring
+                    }
                 };
             let left = deadline.saturating_duration_since(Instant::now());
             if free || left.is_zero() {
@@ -112,6 +131,7 @@ impl Turns {
                 now.recoveries_waiting -= 1;
                 now.recovering |= came;
             }
+            Kind::Expiry => now.expiring |= came,
         }
         self.settle(vaults, vault);
         if !came {
@@ -130,6 +150,7 @@ impl Turns {
             && now.changes == 0
             && !now.recovering
             && now.recoveries_waiting == 0
+            && !now.expiring
         {
             vaults.remove(vault);
         }
@@ -149,6 +170,7 @@ impl Drop for Turn<'_> {
             match self.kind {
                 Kind::Change => now.changes -= 1,
                 Kind::Recovery => now.recovering = false,
+                Kind::Expiry => now.expiring = false,
             }
         }
         self.turns.settle(vaults, &self.vault);
@@ -199,6 +221,35 @@ mod tests {
         let order: Vec<_> = order.try_iter().collect();
         assert_eq!(order[0], "recovery");
         assert_eq!(order.len(), 9);
+        assert!(turns.lock().is_empty());
+    }
+
+    /// **A batch begins beside nothing.** A change does not wait for its turn
+    /// and keeps the next batch back; a recovery waits for the batch.
+    #[test]
+    fn an_expiry_takes_its_turn_beside_nothing() {
+        let turns = Turns::bounded_by(Duration::from_secs(30));
+        let batch = turns.expiry(&notes()).unwrap();
+        assert!(turns.expiry(&notes()).is_none());
+        let change = turns.change(&notes()).unwrap();
+        drop(batch);
+        assert!(turns.expiry(&notes()).is_none());
+        drop(change);
+
+        let batch = turns.expiry(&notes()).unwrap();
+        std::thread::scope(|scope| {
+            let recovered = scope.spawn(|| drop(turns.recovery(&notes()).unwrap()));
+            while turns.lock()[&notes()].recoveries_waiting == 0 {
+                std::thread::yield_now();
+            }
+            assert!(!recovered.is_finished());
+            drop(batch);
+            recovered.join().unwrap();
+        });
+        let recovery = turns.recovery(&notes()).unwrap();
+        assert!(turns.expiry(&notes()).is_none());
+        drop(recovery);
+        drop(turns.expiry(&notes()).unwrap());
         assert!(turns.lock().is_empty());
     }
 

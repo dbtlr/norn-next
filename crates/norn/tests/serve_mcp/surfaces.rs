@@ -41,7 +41,8 @@ fn names(tools: &[Value]) -> Vec<String> {
 /// - the tools are MCP help and the served verbs' tools and previews, less the
 ///   names `norn_mcp::NATIVE_ONLY` holds, which have commands
 ///   (`transition_prepare`'s is `serve --prepare`, `vault_set_audit`'s is
-///   `vault set` and `vault_recover_audit`'s `doctor --recover-audit`);
+///   `vault set`, `vault_recover_audit`'s `doctor --recover-audit` and
+///   `audit_purge`'s `audit purge`);
 /// - a verb that takes a mode has `--dry-run` and `--yes` on its command and
 ///   a `_preview` twin as a tool, the two spellings of one choice; no other
 ///   verb has either, except `vault reload`, whose `--dry-run` validates.
@@ -106,6 +107,7 @@ fn the_cli_and_the_mcp_tools_follow_the_wire_registry_with_only_the_named_differ
             "transition_prepare",
             "vault_set_audit",
             "vault_recover_audit",
+            "audit_purge",
         ]
     );
     for verb in Verb::ALL {
@@ -194,7 +196,7 @@ fn modern_rpc(id: u64, method: &str, mut params: Value) -> Value {
 
 /// **Through the stdio bridge, the native-only verbs are not tools in either
 /// revision.** `tools/list` omits `token_add`, `token_list`, `token_revoke`,
-/// `transition_prepare`, `vault_set_audit` and `vault_recover_audit` and lists the very tools the registry derives, and a
+/// `transition_prepare`, `vault_set_audit`, `vault_recover_audit` and `audit_purge` and lists the very tools the registry derives, and a
 /// `tools/call` of each is refused as an unknown tool (`-32602`) with no
 /// token change. The same host serves the verbs on the native route the CLI
 /// uses. (HTTP `/mcp`: `the_token_commands_are_neither_listed_nor_callable_over_mcp`;
@@ -221,6 +223,7 @@ fn the_token_verbs_are_unknown_tools_through_the_stdio_bridge_in_both_revisions(
             "vault_recover_audit",
             json!({"name": "notes", "recovery": {"mode": "recover"}}),
         ),
+        ("audit_purge", json!({"history": "01".repeat(16)})),
     ];
     let mut lines = vec![
         rpc(

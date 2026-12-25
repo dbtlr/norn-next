@@ -366,6 +366,7 @@
 //! [`ErrorDetail::already_served`], [`ErrorDetail::entry_held`],
 //! [`ErrorDetail::entry_not_ready`], [`ErrorDetail::reader_unavailable`],
 //! [`ErrorDetail::registry_unwritable`], [`ErrorDetail::audit_unavailable`], [`ErrorDetail::audit_recovery_refused`],
+//! [`ErrorDetail::audit_purge_refused`],
 //! [`ErrorDetail::ambiguous_root`], [`ErrorDetail::ambiguous_target`],
 //! [`ErrorDetail::unknown_target`], [`ErrorDetail::reload_busy`],
 //! [`ErrorDetail::reload_failed`], [`ErrorDetail::cursor_order_changed`],
@@ -638,6 +639,7 @@
 
 mod address;
 mod apply;
+mod archive;
 mod audit;
 mod base64url;
 mod build;
@@ -680,6 +682,11 @@ pub use address::{
 };
 pub use apply::{
     AppliedTarget, ApplyMode, ApplyParams, ApplyReport, ChangesetOutcome, TargetResult,
+};
+pub use archive::{
+    ArchiveContents, ArchiveFile, ArchiveToPurge, ArchivedHistory, ArchivedRecords, AuditArchive,
+    AuditArchivesParams, AuditArchivesReport, AuditPurgeParams, AuditPurgeRefusal,
+    AuditPurgeReport, UnsavedArchive,
 };
 pub use audit::{
     AuditDetail, AuditFault, AuditLook, AuditMaxAge, AuditSettings, AuditTrouble, ChangeRecord,

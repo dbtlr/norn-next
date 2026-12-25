@@ -17,7 +17,7 @@ const GUIDE: &str = "docs/cli.md";
 /// The root help's order of commands: the contract's job grouping. Read,
 /// change documents, set up and diagnose, registrations, host and bridge,
 /// credentials.
-const ROOT_ORDER: [&str; 26] = [
+const ROOT_ORDER: [&str; 27] = [
     "find",
     "search",
     "get",
@@ -36,6 +36,7 @@ const ROOT_ORDER: [&str; 26] = [
     "init",
     "doctor",
     "vault",
+    "audit",
     "serve",
     "service",
     "mcp",
@@ -295,13 +296,7 @@ fn the_skill_and_the_root_help_name_exactly_the_commands_the_graph_declares() {
     );
 
     // Terms from the tool this one replaced stay out of the skill.
-    for stale in [
-        "--fields",
-        "norn config",
-        "norn cache",
-        "norn audit",
-        "--paths",
-    ] {
+    for stale in ["--fields", "norn config", "norn cache", "--paths"] {
         assert!(
             !skill.iter().any(|(_, text)| text.contains(stale)),
             "the skill teaches `{stale}`"
@@ -334,7 +329,7 @@ fn skill_vault(root: &Path) {
 /// example meet the state it assumes: a vault is registered before it is
 /// read, and nothing is unregistered or revoked before its use. `serve` is
 /// the host every one of them runs against.
-const RUN_ORDER: [&str; 32] = [
+const RUN_ORDER: [&str; 33] = [
     "vault register",
     "vault set",
     "find",
@@ -367,11 +362,13 @@ const RUN_ORDER: [&str; 32] = [
     "completions",
     "manpage",
     "vault unregister",
+    "audit archives",
 ];
 
 /// **A skill example of every command works on a disposable host.** The
 /// first example the skill gives for each command (but `serve`, which is the
-/// host itself, started by the fixture, and the `service` commands, whose
+/// host itself, started by the fixture, `audit purge`, which is refused until
+/// a person approves it and is run by its own suite, and the `service` commands, whose
 /// examples the service suite runs in a session with no host of its own)
 /// runs against a real host, in the
 /// order the examples assume, over a vault arranged to match them. Each
@@ -396,9 +393,10 @@ fn a_representative_skill_example_of_each_command_runs_on_a_disposable_host() {
         .count();
     assert_eq!(services, 6);
     assert_eq!(
-        RUN_ORDER.len() + 3 + services,
+        RUN_ORDER.len() + 4 + services,
         graph.commands.len(),
-        "every command but serve, install, self-update and the service commands is walked"
+        "every command but serve, audit purge, install, self-update and the service commands is \
+         walked"
     );
     let skill = cli_graph::installed_skill(&fixture);
     let examples: Vec<_> = skill

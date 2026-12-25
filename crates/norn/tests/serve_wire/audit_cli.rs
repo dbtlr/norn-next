@@ -140,6 +140,13 @@ fn serve_check_reports_a_lost_history_and_an_unreadable_archive() {
         "{human}"
     );
 
+    // One whose purge has begun is reported no more.
+    let mark = dirs.audit_dir().join(format!("{}.purged", "a".repeat(32)));
+    std::fs::write(&mark, "").unwrap();
+    let human = check(0);
+    assert!(!human.contains("audit archive"), "{human}");
+    std::fs::remove_file(&mark).unwrap();
+
     let lost = "b".repeat(32);
     let registry = dirs.config_dir().join("registry.toml");
     let text = std::fs::read_to_string(&registry).unwrap();
@@ -405,5 +412,155 @@ fn an_operator_recovers_a_history_or_approves_a_new_one() {
     assert!(human.contains("Audit record "), "{human}");
     assert_eq!(stood(&directory), before, "the earlier history changed");
     cli(&fixture, port, &["get", "a.md", "--vault", "notes"], 0);
+    assert_eq!(served.terminate().0.code(), Some(0));
+}
+
+/// **An unregistration names the archive it leaves, `audit archives` lists it,
+/// and only its own token purges it.** No name, path or live history is taken
+/// for one, no other flag approves, and the other archive stays.
+#[test]
+fn an_operator_lists_archives_and_purges_one() {
+    let (fixture, served, port, bearer) = host("cli-audit-archives", "");
+    let data = fixture.dirs().audit_dir();
+    assert!(
+        data.starts_with(fixture.sandbox.work_dir()) || data.starts_with(fixture.sandbox.root()),
+        "only the fixture's own archives are ever purged: {data:?}"
+    );
+    let json = |args: &[&str], exit| {
+        let out = cli(
+            &fixture,
+            port,
+            &[args, &["--format", "json"]].concat(),
+            exit,
+        );
+        match exit {
+            0 => json_of_run(&out),
+            _ => {
+                assert!(out.stdout.is_empty(), "{}", out.stdout_text());
+                serde_json::from_slice::<Value>(&out.stderr).unwrap()["error"].clone()
+            }
+        }
+    };
+    let none = cli(&fixture, port, &["audit", "archives"], 0).stdout_text();
+    assert!(none.contains("No archived audit histories"), "{none}");
+
+    let archive = |name: &str| {
+        let root = a_vault(&fixture, name);
+        std::fs::write(root.join("a.md"), "---\nstatus: open\n---\n").unwrap();
+        let registered = register(port, &bearer, name, &root);
+        assert_eq!(registered.status, 200);
+        let args = [
+            "set",
+            "a.md",
+            "--set",
+            "status=done",
+            "--vault",
+            name,
+            "--yes",
+        ];
+        cli(&fixture, port, &args, 0);
+        let report = json(&["vault", "unregister", "--vault", name], 0);
+        assert_eq!(report["archived"]["max_age_days"], Value::Null);
+        report["archived"]["history"].as_str().unwrap().to_owned()
+    };
+    let (one, other) = (archive("notes"), archive("other"));
+    let root = a_vault(&fixture, "again");
+    std::fs::write(root.join("a.md"), "---\nstatus: open\n---\n").unwrap();
+    assert_eq!(register(port, &bearer, "notes", &root).status, 200);
+    let args = [
+        "set",
+        "a.md",
+        "--set",
+        "status=done",
+        "--vault",
+        "notes",
+        "--yes",
+    ];
+    cli(&fixture, port, &args, 0);
+    let live = json(&["vault", "status", "--vault", "notes"], 0)["status"]["audit"]["history"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let words = cli(&fixture, port, &["audit", "archives"], 0).stdout_text();
+    for part in [
+        one.as_str(),
+        &other,
+        "\"notes\"",
+        "Records: 1, from",
+        "Kept: forever",
+    ] {
+        assert!(words.contains(part), "{part}: {words}");
+    }
+    assert!(!words.contains(&live), "{words}");
+    let first = json(&["audit", "archives", "--limit", "1"], 0);
+    let next = first["next"].as_str().unwrap();
+    let second = json(&["audit", "archives", "--limit", "1", "--cursor", next], 0);
+    assert_eq!(second.get("next"), None);
+    let mut listed =
+        [&first, &second].map(|page| page["archives"][0]["history"].as_str().unwrap().to_owned());
+    listed.sort();
+    let mut expected = [one.clone(), other.clone()];
+    expected.sort();
+    assert_eq!(listed, expected);
+
+    // What names no archive is no request, and no other flag approves.
+    let path = data.join(&one);
+    for args in [
+        &["audit", "purge"][..],
+        &["audit", "purge", "notes"],
+        &["audit", "purge", path.to_str().unwrap()],
+        &["audit", "purge", &one[..8]],
+        &["audit", "purge", &one, "--yes"],
+        &["audit", "purge", &one, "--force"],
+        &["audit", "purge", "--vault", "notes"],
+        &["audit", "archives", "--vault", "notes"],
+    ] {
+        let out = cli(&fixture, port, args, 2);
+        assert!(out.stdout.is_empty(), "{args:?}: {}", out.stdout_text());
+    }
+    let kind = |error: &Value| {
+        error["detail"]["refused"]["kind"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    assert_eq!(kind(&json(&["audit", "purge", &live], 22)), "live");
+    assert_eq!(
+        kind(&json(&["audit", "purge", &"0".repeat(32)], 21)),
+        "unknown"
+    );
+    let shown = json(&["audit", "purge", &one], 22);
+    assert_eq!(kind(&shown), "unapproved");
+    let approval = shown["detail"]["refused"]["approval"].as_str().unwrap();
+    let human = cli(&fixture, port, &["audit", "purge", &one], 22).stderr_text();
+    for part in [
+        "nothing was deleted",
+        &format!("norn audit purge {one} --approve {approval}"),
+        "history.sqlite3 (",
+        &format!("norn --port {port}"),
+    ] {
+        assert!(human.contains(part), "{part}: {human}");
+    }
+    let wrong = json(&["audit", "purge", &other, "--approve", approval], 22);
+    assert_eq!(kind(&wrong), "approval_stale");
+    assert!(path.is_dir());
+
+    let done = cli(
+        &fixture,
+        port,
+        &["audit", "purge", &one, "--approve", approval],
+        0,
+    );
+    assert!(
+        done.stdout_text().contains("Purged"),
+        "{}",
+        done.stdout_text()
+    );
+    assert!(!path.exists());
+    let again = json(&["audit", "purge", &one, "--approve", approval], 21);
+    assert_eq!(kind(&again), "unknown");
+    let left = json(&["audit", "archives"], 0);
+    assert_eq!(left["archives"].as_array().unwrap().len(), 1);
+    assert_eq!(left["archives"][0]["history"], other);
     assert_eq!(served.terminate().0.code(), Some(0));
 }

@@ -28,7 +28,7 @@ use norn_config::registry::HistoryId;
 use norn_config::{ConfigDirs, ConfigError};
 use norn_embed::{Embedder, StubEmbedder};
 use norn_store::AtRest;
-use norn_store::audit::DurableStanding;
+use norn_store::audit::{Absence, DurableRefusal, DurableStanding};
 use norn_wire::{
     AuditFault, CheckCost, CheckFinding, CheckLevel, Compatibility, CompatibilityReport,
     EngineSetting, InstallationsFileState, LedgerFileState, MachineCheck, PlannedWork,
@@ -590,7 +590,7 @@ fn judge_archives(
 ) {
     let warning =
         |message: String| CheckFinding::new(CheckLevel::Warning, ARCHIVE_SUBJECT, message);
-    let on_disk = match dirs.history_ids() {
+    let on_disk = match norn_store::audit::History::ids_under(&dirs.audit_dir()) {
         Ok(on_disk) => on_disk,
         Err(error) => {
             findings.push(
@@ -606,7 +606,10 @@ fn judge_archives(
     let live: BTreeSet<&HistoryId> = live.values().copied().collect();
     for history in on_disk.iter().filter(|history| !live.contains(history)) {
         cost.databases_inspected += 1;
-        if let Err(refusal) = crate::audit::judge_archive(dirs, history) {
+        if let Err(refusal) = crate::audit::judge_archive(dirs, history)
+            // One being purged is on its way out, by a person's approval.
+            && refusal != DurableRefusal::Absent(Absence::Purged)
+        {
             findings.push(
                 warning(format!(
                     "this build cannot read an archived audit history, which no vault uses: \
@@ -1550,6 +1553,25 @@ mod tests {
             let found = installation.check().machine.findings;
             assert_eq!(!found.is_empty(), warned, "{found:?}");
         }
+    }
+
+    /// **An archive whose directory is gone is reported**, as the archive list
+    /// does, and blocks nothing. One that is being purged is not.
+    #[test]
+    fn a_lost_archive_is_reported() {
+        let (installation, id) = with_history("audit-archive-lost");
+        installation.register("notes", None);
+        std::fs::remove_dir_all(installation.dirs.history_dir(&id)).unwrap();
+        let report = installation.check();
+        assert_eq!(report.verdict, CheckVerdict::Ready);
+        let [finding] = &report.machine.findings[..] else {
+            panic!("{:?}", report.machine);
+        };
+        assert_eq!(finding.level, CheckLevel::Warning);
+        let directory = installation.dirs.history_dir(&id);
+        assert_eq!(finding.path.as_deref(), directory.to_str());
+        norn_store::audit::History::mark_purged(&history_file(&installation, &id)).unwrap();
+        assert!(installation.check().machine.findings.is_empty());
     }
 
     /// A later build's history blocks as newer, with the remedy a newer

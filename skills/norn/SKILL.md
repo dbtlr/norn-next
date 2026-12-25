@@ -24,18 +24,18 @@ Review paths and `report.forecast.links` warnings. After approval submit `report
 
 MCP `help` `{}` lists `topic` values.
 
-- [Find, page or read sections](references/read.md)
+- [Find, page, sections](references/read.md)
 - [Whole file](references/source.md), [several notes](references/several.md)
 - [Filters, columns](references/filters.md)
-- [Search, count and rules](references/discover.md)
+- [Search, count](references/discover.md)
 - Edit [text](references/edit.md) or [fields](references/set.md), then [apply](references/change.md); [by hand](references/operations.md)
 - [Create](references/create.md), [creation rules](references/templates.md), [guard matches](references/guard.md)
-- [Move, delete, retarget](references/files.md)
+- [Move, delete](references/files.md)
 - [Validate](references/validate.md), [linked types](references/link-types.md)
 - [Repair](references/repair.md), [one field or link](references/subject.md)
 - [Recover](references/recover.md)
-- [Registrations](references/registration.md)
-- [Vault setup, migration, upkeep](references/vault.md)
+- [Registrations](references/registration.md), [archives](references/archives.md)
+- [Vault upkeep](references/vault.md)
 - [Host](references/operator.md), [MCP, tokens](references/connection.md)
 - [Install](references/install.md), [transitions](references/transition.md)
 - CLI [reports](references/output.md), [exits](references/exits.md), [aliases](references/aliases.md), [shell](references/shell.md)

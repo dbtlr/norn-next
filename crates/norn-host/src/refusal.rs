@@ -747,6 +747,14 @@ pub(crate) fn page_refusal(refusal: PageRefusal) -> PageRefused {
     PageRefused::Answered(ErrorEnvelope::new(message, detail))
 }
 
+/// [`page_refusal`] for a page bound, which reads no store.
+pub(crate) fn page_limit_refusal(refusal: PageRefusal) -> ErrorEnvelope {
+    match page_refusal(refusal) {
+        PageRefused::Answered(envelope) => envelope,
+        PageRefused::Damaged(told) => unreachable!("a page bound reads no store: {told}"),
+    }
+}
+
 /// A store refusal in words, naming no file.
 ///
 /// A refusal told here reaches a caller holding no hold — a read's refusal

@@ -331,6 +331,9 @@ fn read_or_registry_description(verb: Verb) -> String {
         Verb::Validate => {
             "List findings or summarize by kind and severity. `resolves` is unsatisfied here. Use `find` to resolve a target."
         }
+        Verb::AuditArchives => {
+            "List the audit histories of unregistered vaults with `{}`. For another page, pass `structuredContent.next` unchanged as `after`. No tool deletes one: a person runs `norn audit purge`."
+        }
         _ => verb.summary(),
     };
     let (page, cursor) = match verb {

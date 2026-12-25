@@ -416,7 +416,7 @@ pub fn cli_path_of(verb: Verb) -> String {
     if verb == Verb::TransitionPrepare {
         return "serve".to_owned();
     }
-    for group in ["vault", "token"] {
+    for group in ["vault", "audit", "token"] {
         if let Some(child) = name.strip_prefix(&format!("{group}_")) {
             return format!("{group} {child}");
         }

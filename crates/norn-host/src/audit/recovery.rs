@@ -34,7 +34,9 @@ use norn_wire::{
     RecoveryWork, ReplacedHistory, VaultName, VaultRecoverAuditReport,
 };
 
-use super::{AuditHistories, Look, Owed, fault, history_file, lock, refusal_of, settings_in};
+use super::{
+    AuditHistories, Look, Owed, fault, history_file, lock, refusal_of, settings_in, stop_at,
+};
 use crate::Registration;
 use crate::registry::{HeldBy, RegistrationRefusal};
 
@@ -120,6 +122,7 @@ impl AuditHistories {
         let name = &registration.name;
         let _turn = self.recovery_turn(name)?;
         let history = self.history_to_recover(registration)?;
+        self.stop_expiring(&history);
         let refused = |refusal: DurableRefusal| {
             let _ = self.noting::<()>(name, || Err(refusal.clone().into()));
             Unrecovered::Refused {
@@ -146,9 +149,7 @@ impl AuditHistories {
         let saved = self.save_recovery(&history, look, cause, checked.log_missing, &mut done);
         if let Err(refusal) = saved {
             // What this host knows and the history lacks is still known.
-            for missing in done.missing.into_iter().rev() {
-                lock(&self.slot(&history)).changes.owed.push_front(missing);
-            }
+            self.owe_again(&history, done.missing);
             drop(recovering);
             return Err(refused(refusal));
         }
@@ -166,6 +167,13 @@ impl AuditHistories {
             history,
             work,
         ))
+    }
+
+    /// Keep what a catch-up took from this host and could not save.
+    pub(super) fn owe_again(&self, history: &HistoryId, missing: Vec<Owed>) {
+        for missing in missing.into_iter().rev() {
+            lock(&self.slot(history)).changes.owed.push_front(missing);
+        }
     }
 
     fn save_recovery(
@@ -204,6 +212,7 @@ impl AuditHistories {
         let name = &registration.name;
         let _turn = self.recovery_turn(name)?;
         let earlier = self.history_to_recover(registration)?;
+        self.stop_expiring(&earlier);
         let refused = |refusal: DurableRefusal| Unrecovered::Refused {
             history: Some(earlier.clone()),
             refusal,
@@ -344,7 +353,9 @@ impl AuditHistories {
             held.open.is_some()
         };
         // Without the lock, which a detach of any vault takes. The recovery's
-        // turn keeps every write to this history away.
+        // turn keeps this vault's changes and expiry away. An unregistration
+        // takes none: the server runs one change of a vault at a time, and
+        // what follows an unregistration follows that.
         let checked = History::check(&file, history, held_open);
         if let Err(refusal) = &checked
             && refusal.lasting().is_some()
@@ -407,6 +418,9 @@ impl AuditHistories {
             };
             if settings.history.as_ref() != Some(earlier) {
                 return Ok(Err(super::another_history_named(&registration.name)));
+            }
+            if let Err(refusal) = super::demand_unpurged(&history_file(&self.dirs, history)) {
+                return Ok(Err(refusal));
             }
             settings.history = Some(history.clone());
             registry.set_audit(&registration.name, settings);
@@ -550,17 +564,6 @@ impl Unrecovered {
         )
     }
 }
-
-/// End the process at `step` where a suite armed it, as a kill there would.
-#[cfg(feature = "induced-failure")]
-fn stop_at(step: &str) {
-    if std::env::var("NORN_AUDIT_STOP_AT").as_deref() == Ok(step) {
-        std::process::abort();
-    }
-}
-
-#[cfg(not(feature = "induced-failure"))]
-fn stop_at(_: &str) {}
 
 #[cfg(test)]
 #[path = "recovery_tests.rs"]

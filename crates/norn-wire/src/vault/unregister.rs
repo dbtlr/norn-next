@@ -35,11 +35,19 @@
 //! discard was refused — in the data directory, or in the shadow home under
 //! the vault root. After any of them the registration that stood before still
 //! stands.
+//!
+//! **The vault's audit history stays, as an archive** ([`ArchivedHistory`]),
+//! whether or not the derived state is kept. What the archive must still say
+//! is saved in it first. A history that cannot take that for a cause that can
+//! pass refuses the unregistration as `host/audit-unavailable`, with nothing
+//! discarded and the registration standing. A damaged, lost or newer one does
+//! not hold it, and the answer says what was not saved.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::address::RegistrationTarget;
+use crate::archive::ArchivedHistory;
 use crate::name::VaultName;
 
 /// What a `vault unregister` request carries.
@@ -86,6 +94,10 @@ pub struct UnregisterReport {
     /// were discarded. The maintainer lock file is never unlinked, and the
     /// vault's own documents are never touched.
     pub state_discarded: bool,
+    /// The vault's audit history, which is an archive now. Absent where it
+    /// had none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived: Option<ArchivedHistory>,
 }
 
 impl UnregisterReport {
@@ -94,6 +106,14 @@ impl UnregisterReport {
         UnregisterReport {
             name,
             state_discarded,
+            archived: None,
         }
+    }
+
+    /// The report beside the audit history the unregistration archived.
+    #[must_use]
+    pub fn with_archived(mut self, archived: Option<ArchivedHistory>) -> Self {
+        self.archived = archived;
+        self
     }
 }

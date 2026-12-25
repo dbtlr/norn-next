@@ -16,7 +16,8 @@ use norn_config::registry::Entry as Registration;
 use norn_fs::{Batch, Identity, RescanScope, WatchError};
 use norn_store::{ContentModel, StoreReading};
 use norn_wire::{
-    AnswerReading, AuditRecovery, AuditSettings, AuditTrouble, BuildStep, ErrorDetail,
+    AnswerReading, ArchivedHistory, AuditArchivesParams, AuditArchivesReport, AuditPurgeParams,
+    AuditPurgeReport, AuditRecovery, AuditSettings, AuditTrouble, BuildStep, ErrorDetail,
     ErrorEnvelope, MaintainerIdentity, NotReady, PlanDocument, RegistrationTarget, TrustState,
     UnsavedMark, UntrustedReason, VaultAddress, VaultAnswer, VaultName, VaultRecoverAuditParams,
     VaultRecoverAuditReport, VaultSetAuditParams, VaultSetAuditReport, VaultSetParams, Verb,
@@ -899,6 +900,11 @@ pub trait EntryOps: Send + Sync + 'static {
     /// own, nor a directory that is the root of one of the `standing`
     /// registrations or of a registration the file records.
     ///
+    /// **The vault's audit history is left as an archive, whatever
+    /// `keep_state` says.** What it must still say is saved in it once the file
+    /// is read and before anything is discarded. The answer is that archive. A
+    /// history refusing for a cause that can pass refuses the retirement.
+    ///
     /// The caller keeps every door of its own off the vault before this runs,
     /// so nothing in this process reaches for the lock while it is held here.
     ///
@@ -908,7 +914,7 @@ pub trait EntryOps: Send + Sync + 'static {
         registration: &Registration,
         keep_state: bool,
         standing: &[Registration],
-    ) -> Result<(), RetireRefusal> {
+    ) -> Result<Option<ArchivedHistory>, RetireRefusal> {
         let _ = (registration, keep_state, standing);
         Err(RetireRefusal::Unrecorded(RegistryUnwritable::new(
             "this host keeps no registry file to write",
@@ -989,6 +995,39 @@ pub trait EntryOps: Send + Sync + 'static {
             "this host keeps no audit history to recover",
             ErrorDetail::unknown_verb(),
         ))
+    }
+    /// One page of the audit histories no registration names. The default
+    /// keeps none, and refuses as a host that does not serve the verb.
+    fn audit_archives(
+        &self,
+        params: &AuditArchivesParams,
+    ) -> Result<AuditArchivesReport, ErrorEnvelope> {
+        let _ = params;
+        Err(ErrorEnvelope::new(
+            "this host keeps no audit history to list",
+            ErrorDetail::unknown_verb(),
+        ))
+    }
+    /// Delete one archived audit history for good, where `params` approves
+    /// exactly that. The caller holds the registration lock. The default is
+    /// [`EntryOps::audit_archives`]'s.
+    fn purge_audit(&self, params: &AuditPurgeParams) -> Result<AuditPurgeReport, ErrorEnvelope> {
+        let _ = params;
+        Err(ErrorEnvelope::new(
+            "this host keeps no audit history to purge",
+            ErrorDetail::unknown_verb(),
+        ))
+    }
+    /// Run one background unit that belongs to the host and to no vault's
+    /// attachment, on a lane thread. The default runs none.
+    fn host_unit(&self) -> BackgroundUnit {
+        BackgroundUnit::NothingOwed
+    }
+    /// When the next [`EntryOps::host_unit`] is due, or `None` where there is
+    /// none. The scheduler reads it at each ask, so it is cheap and takes no
+    /// lock an entry gate is ever taken under. The default keeps no clock.
+    fn host_deadline(&self) -> Option<Instant> {
+        None
     }
     /// What the registry file holds of audit settings, and why any vault's
     /// history cannot take a record, for a status. The default keeps no
@@ -6502,14 +6541,14 @@ impl<O: EntryOps> Host<O> {
         &self,
         target: &RegistrationTarget,
         keep_state: bool,
-    ) -> Result<(), RegistrationRefusal> {
+    ) -> Result<Option<ArchivedHistory>, RegistrationRefusal> {
         let shared = &self.shared;
         let _changing = registration_gate(shared);
         let name = target.registered_name();
         let entry = self.registration_to_change(target)?;
         let withdrawal = Withdrawal::begin(shared, &entry)?;
         let standing = shared.entries.registrations();
-        shared
+        let archived = shared
             .ops
             .retire(&entry.registration, keep_state, &standing)?;
         withdrawal.commit();
@@ -6519,7 +6558,7 @@ impl<O: EntryOps> Host<O> {
             .remove(name)
             .expect("an entry withdrawn under the registration lock leaves the set as it stands");
         reclassify_after_departure(shared, name);
-        Ok(())
+        Ok(archived)
     }
 
     /// Amend `name`'s registration in the registry file and the serving set
@@ -6666,6 +6705,8 @@ impl<O: EntryOps> Host<O> {
                     }
                     settings.max_age_days = params.max_age_days.applied_to(settings.max_age_days);
                 })?;
+        // A new limit can put records past it now.
+        shared.scheduler.wake();
         Ok(VaultSetAuditReport::new(
             entry.registration.clone(),
             settings,
@@ -6708,6 +6749,27 @@ impl<O: EntryOps> Host<O> {
         shared
             .ops
             .recover_audit(&registration, &params.recovery, &mut settle)
+    }
+
+    /// One page of the archived audit histories. It waits for no lock.
+    pub(crate) fn list_audit_archives(
+        &self,
+        params: &AuditArchivesParams,
+    ) -> Result<AuditArchivesReport, ErrorEnvelope> {
+        self.shared.ops.audit_archives(params)
+    }
+
+    /// Purge one archived audit history under the registration lock, so no
+    /// change of a registration, no other purge and nothing a recovery writes
+    /// runs beside it. A recovery reads without that lock, and the server
+    /// keeps the unregistration that comes before a purge away from it.
+    pub(crate) fn purge_audit_archive(
+        &self,
+        params: &AuditPurgeParams,
+    ) -> Result<AuditPurgeReport, ErrorEnvelope> {
+        let shared = &self.shared;
+        let _changing = registration_gate(shared);
+        shared.ops.purge_audit(params)
     }
 
     /// The registration the vault `address` names, as the set serves it:
@@ -6876,6 +6938,10 @@ impl<O: EntryOps> Host<O> {
         let lanes = (0..policy.background_threads)
             .map(|_| lane::spawn(Arc::downgrade(&shared), Arc::clone(&shared.lane)))
             .collect();
+        // No entry's wake announces what the host itself owes.
+        if let Some(at) = shared.ops.host_deadline() {
+            shared.scheduler.retry_at(at);
+        }
         Ok(Self {
             shared,
             workers,
@@ -13408,7 +13474,7 @@ mod tests {
             registration: &Registration,
             keep_state: bool,
             _: &[Registration],
-        ) -> Result<(), RetireRefusal> {
+        ) -> Result<Option<ArchivedHistory>, RetireRefusal> {
             if let Some(incumbent) = self
                 .maintained_elsewhere
                 .lock()
@@ -13443,7 +13509,7 @@ mod tests {
                 .lock()
                 .expect("retirements poisoned")
                 .push((registration.name.clone(), !keep_state));
-            Ok(())
+            Ok(None)
         }
 
         /// A root move meets the maintainer another process is arranged to

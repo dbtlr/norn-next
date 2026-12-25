@@ -87,11 +87,12 @@ the host's authenticated native route. It also uses that route for
 `transition_prepare` when you run `norn serve --prepare`, and for
 `vault_set_audit` when you change a vault's audit settings with
 `norn vault set`, and for `vault_recover_audit` when you
-[recover an audit history](cli.md#recover-an-audit-history) with `norn doctor`.
-MCP refuses all six as unknown tools. Any client with a
+[recover an audit history](cli.md#recover-an-audit-history) with `norn doctor`,
+and for `audit_purge` when you [delete an archive](cli.md#purge-an-archive).
+MCP refuses all seven as unknown tools. Any client with a
 valid token can send the same requests on the native route. Give a token only
 to a client you trust to manage tokens, prepare version changes, decide
-what the [audit history](audit.md) stores and replace one.
+what the [audit history](audit.md) stores, and replace or delete one.
 
 The local commands `serve`, `mcp`, `service`, `completions`, `manpage` and
 `install` have no MCP tools. `completions` and `manpage` generate files from the CLI grammar,
@@ -251,9 +252,9 @@ every caller. Each tool's description covers its own use.
 
 ## The tools
 
-`tools/list` returns all 37 tools in one page. Every served verb has a tool
-except the six native-only verbs `token_add`, `token_list`, `token_revoke`,
-`transition_prepare`, `vault_set_audit` and `vault_recover_audit`. The host prepares the list once at startup. It is
+`tools/list` returns all 38 tools in one page. Every served verb has a tool
+except the seven native-only verbs `token_add`, `token_list`, `token_revoke`,
+`transition_prepare`, `vault_set_audit`, `vault_recover_audit` and `audit_purge`. The host prepares the list once at startup. It is
 the same for every caller and changes only when the host restarts. Under
 2026-07-28 it carries `ttlMs: 300000`, which tells a client it may reuse
 the list for five minutes.
@@ -523,7 +524,7 @@ which tools a caller may see.
 
 | Group | Tools | `readOnlyHint` | `destructiveHint` |
 |---|---|---|---|
-| `read` | `help`, `find`, `search`, `get`, `cat`, `count`, `validate`, `describe`, `vault_list`, `vault_resolve`, `vault_status`, `doctor_registry`, and every `_preview` tool | true | not set |
+| `read` | `help`, `find`, `search`, `get`, `cat`, `count`, `validate`, `describe`, `vault_list`, `vault_resolve`, `vault_status`, `audit_archives`, `doctor_registry`, and every `_preview` tool | true | not set |
 | `write` | `new` | false | false (it only creates) |
 | `write` | `apply`, `set`, `edit`, `move`, `delete`, `rewrite_wikilink`, `repair` | false | true |
 | `admin` | `vault_register`, `vault_reload`, `init` | false | false |

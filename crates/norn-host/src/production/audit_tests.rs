@@ -677,3 +677,50 @@ fn another_vault_is_registered_while_a_recovery_waits() {
         assert!(contended(&refused), "{refused:?}");
     });
 }
+
+/// **An unregistration reads the files of a pending record before it takes the
+/// registry file's lock**, which every other vault's first write needs.
+#[test]
+fn nothing_pending_is_read_under_the_registry_files_lock() {
+    let case = Case::new("audit-settled-ahead");
+    let (host, _engines) = audited(&case);
+    let history = recorded(&host, &case);
+    let id = norn_store::audit::mint_record_id().unwrap();
+    let change = norn_store::audit::Change {
+        id: &id,
+        started: std::time::SystemTime::now(),
+        command: norn_wire::Verb::Set,
+        forced: false,
+        root: &norn_wire::RootIdentity::from_device_and_inode(1, 2),
+        build: "stopped",
+        skipped: &[],
+        targets: &[],
+    };
+    crate::audit::AuditHistories::new(case.dirs.clone())
+        .record(&registered(&case), |history, _| {
+            history.begin(&change, norn_store::audit::Capture::Metadata)
+        })
+        .unwrap();
+    let file = case.dirs.history_dir(&history).join("history.sqlite3");
+    let outcome = || -> String {
+        let read_only = norn_db::rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY;
+        norn_db::rusqlite::Connection::open_with_flags(&file, read_only)
+            .unwrap()
+            .query_row("SELECT outcome FROM records", [], |row| row.get(0))
+            .unwrap()
+    };
+    assert_eq!(outcome(), "pending");
+    let unregister = UnregisterParams::new(case.name());
+    std::thread::scope(|scope| {
+        let gone = norn_config::registry::mutate(&case.dirs, |_| {
+            let gone = scope.spawn(|| host.vault_unregister(&unregister));
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while outcome() != "unknown" {
+                assert!(Instant::now() < deadline, "it waits for the registry file");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Ok(gone)
+        });
+        gone.unwrap().join().unwrap().unwrap();
+    });
+}

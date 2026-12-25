@@ -28,13 +28,13 @@ use norn_console::{
     table,
 };
 use norn_wire::{
-    AuditDetail, AuditMaxAge, AuditSettings, Directory, ErrorDetail, ErrorEnvelope, ListParams,
-    ListReport, PlannedWork, PollBackend, Published, RebuildParams, RebuildReason, RebuildReport,
-    RegisterParams, RegisterReport, Registration, ReloadOutcome, ReloadParams, ReloadReport,
-    ResolveParams, ResolveReport, SchemaSource, StatusParams, StatusReport, TrustState,
-    UnregisterParams, UnregisterReport, UnsavedMark, VaultAddress, VaultChange, VaultName,
-    VaultReplace, VaultRoot, VaultSetAuditParams, VaultSetAuditReport, VaultSetParams,
-    VaultSetReport, VectorImpact, Verb,
+    ArchivedHistory, AuditDetail, AuditMaxAge, AuditSettings, Directory, ErrorDetail,
+    ErrorEnvelope, ListParams, ListReport, PlannedWork, PollBackend, Published, RebuildParams,
+    RebuildReason, RebuildReport, RegisterParams, RegisterReport, Registration, ReloadOutcome,
+    ReloadParams, ReloadReport, ResolveParams, ResolveReport, SchemaSource, StatusParams,
+    StatusReport, TrustState, UnregisterParams, UnregisterReport, UnsavedMark, VaultAddress,
+    VaultChange, VaultName, VaultReplace, VaultRoot, VaultSetAuditParams, VaultSetAuditReport,
+    VaultSetParams, VaultSetReport, VectorImpact, Verb,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -290,9 +290,42 @@ fn unregistered(report: &UnregisterReport, _: &ViewContext) -> Result<String, Er
         "Its derived state was kept"
     };
     Ok(format!(
-        "Unregistered \"{}\". {state}; its documents were not touched.\n",
-        literal(report.name.as_str())
+        "Unregistered \"{}\". {state}; its documents were not touched.\n{}",
+        literal(report.name.as_str()),
+        report.archived.as_ref().map_or_else(String::new, archived)
     ))
+}
+
+/// Where the vault's audit history went, and what is missing from it.
+fn archived(archive: &ArchivedHistory) -> String {
+    let kept = archive.max_age_days.map_or_else(
+        || "until it is purged".to_owned(),
+        |days| format!("for {} days", days.days()),
+    );
+    let mut text = format!(
+        "Its audit history is archived as {}. Each record is kept {kept}.\n",
+        archive.history
+    );
+    if let Some(unsaved) = &archive.unsaved {
+        text.push_str(&format!(
+            "Warning: the history could not be used ({}: {}), so it is archived as it stood. \
+             An age limit that was set does not apply to it.\n",
+            unsaved.cause,
+            literal(&unsaved.detail)
+        ));
+    }
+    if !archive.unsaved_outcomes.is_empty() {
+        let records: Vec<_> = archive
+            .unsaved_outcomes
+            .iter()
+            .map(|record| record.as_str())
+            .collect();
+        text.push_str(&format!(
+            "Warning: the archive lacks the outcome of these changes, which the host knew: {}.\n",
+            records.join(", ")
+        ));
+    }
+    text
 }
 
 // ---- list --------------------------------------------------------------
