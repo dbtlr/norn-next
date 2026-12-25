@@ -31,7 +31,8 @@ use norn_store::StoreReading;
 
 use crate::request_tally::RequestTally;
 use norn_wire::{
-    ApplyReport, ErrorDetail, ErrorEnvelope, PlanDocument, ResolvedPlan, VaultAnswer, VaultName,
+    ApplyReport, ChangeRecord, ErrorDetail, ErrorEnvelope, PlanDocument, ResolvedPlan, VaultAnswer,
+    VaultName, Verb,
 };
 
 /// What an apply answers its caller with: the report, inside the answer a
@@ -66,6 +67,8 @@ struct ProgressRecord {
     /// the answer is sent, and added to the waiting caller's request tally
     /// once it is answered.
     tally: RequestTally,
+    /// What the vault's audit history holds of the change.
+    record: Option<ChangeRecord>,
 }
 
 impl ApplyProgress {
@@ -102,6 +105,26 @@ impl ApplyProgress {
         self.lock().publishing
     }
 
+    /// Record what the vault's audit history holds of the change. The last
+    /// word stands.
+    pub(crate) fn recorded(&self, record: ChangeRecord) {
+        self.lock().record = Some(record);
+    }
+
+    /// `answer` naming what the audit history holds of the change.
+    pub(crate) fn naming_the_record(
+        &self,
+        answer: Result<ApplyReport, ErrorEnvelope>,
+    ) -> Result<ApplyReport, ErrorEnvelope> {
+        match self.lock().record.clone() {
+            None => answer,
+            Some(record) => match answer {
+                Ok(report) => Ok(report.with_record(record)),
+                Err(refused) => Err(refused.with_record(record)),
+            },
+        }
+    }
+
     /// Add `tally` to what this apply's job cost.
     pub(crate) fn tally(&self, tally: RequestTally) {
         let mut record = self.lock();
@@ -131,25 +154,28 @@ impl ApplyProgress {
         if let Ok(answered) = answer.try_recv() {
             return answered;
         }
-        match (&record.plan, record.publishing) {
-            (Some(plan), true) => Err(ErrorEnvelope::new(
+        let recorded = record.record.clone();
+        let refused = match (&record.plan, record.publishing) {
+            (Some(plan), true) => ErrorEnvelope::new(
                 "the host stopped while the apply was publishing, so some of its targets may \
                  have landed; send the plan again to finish it",
                 ErrorDetail::apply_outcome_unknown(plan.clone()),
-            )),
+            ),
             (plan, _) => {
                 let plan = plan.clone();
                 record.abandoned = true;
-                Err(not_run(cause, plan))
+                not_run(cause, plan)
             }
-        }
+        };
+        Err(naming(refused, recorded))
     }
 
     /// The answer a dropped reply is given: unknown once publication began,
     /// and not applied, for `cause`, before it.
     pub(super) fn unanswered(&self, cause: impl FnOnce() -> ErrorEnvelope) -> ErrorEnvelope {
         let record = self.lock();
-        match (&record.plan, record.publishing) {
+        let recorded = record.record.clone();
+        let refused = match (&record.plan, record.publishing) {
             (Some(plan), true) => ErrorEnvelope::new(
                 "the apply was dropped after its publication began, so some of its targets may \
                  have landed; send the plan again to finish it",
@@ -160,7 +186,8 @@ impl ApplyProgress {
                 drop(record);
                 not_run(cause(), plan)
             }
-        }
+        };
+        naming(refused, recorded)
     }
 }
 
@@ -173,6 +200,14 @@ impl fmt::Debug for ApplyProgress {
             .field("publishing", &record.publishing)
             .field("abandoned", &record.abandoned)
             .finish()
+    }
+}
+
+/// `refused`, naming `record` where the change reached one.
+fn naming(refused: ErrorEnvelope, record: Option<ChangeRecord>) -> ErrorEnvelope {
+    match record {
+        Some(record) => refused.with_record(record),
+        None => refused,
     }
 }
 
@@ -246,6 +281,8 @@ impl ApplyEnd {
 
 /// One admitted apply, waiting in its entry's queue or running.
 pub(super) struct QueuedApply {
+    /// The command the caller asked with.
+    pub(super) command: Verb,
     /// The plan the caller sent.
     pub(super) plan: PlanDocument,
     /// Where its caller waits.

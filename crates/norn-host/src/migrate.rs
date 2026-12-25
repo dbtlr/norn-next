@@ -50,7 +50,7 @@ use norn_store::Snapshot;
 use norn_wire::{
     ApplyMode, ApplyReport, AuthoredPlan, ContentHash, ControlFile, ErrorDetail, ErrorEnvelope,
     MigrateParams, MigrateReport, MigrationRefusal, Operation, OperationKind, PlanDocument,
-    PlanFault, RefusedCheck, ResolvedPlan, VaultAddress, VaultName,
+    PlanFault, RefusedCheck, ResolvedPlan, VaultAddress, VaultName, Verb,
 };
 
 use crate::apply::{PlanGround, unreadable};
@@ -166,9 +166,13 @@ fn changed_since(refusal: ErrorEnvelope) -> ErrorEnvelope {
         RefusedCheck::Drifted { path, .. } => role_at(path.as_str()),
         _ => None,
     });
-    match drifted {
-        Some(file) => refused(file, MigrationRefusal::changed()),
-        None => refusal,
+    let Some(file) = drifted else {
+        return refusal;
+    };
+    let changed = refused(file, MigrationRefusal::changed());
+    match refusal.record() {
+        Some(record) => changed.with_record(record.clone()),
+        None => changed,
     }
 }
 
@@ -250,7 +254,7 @@ where
                 let plan = params.expected.as_deref().cloned().unwrap_or(plan);
                 let vault = plan.vault.clone();
                 let applied = self
-                    .admit_apply(name, PlanDocument::resolved(plan))?
+                    .admit_apply(name, Verb::VaultMigrate, PlanDocument::resolved(plan))?
                     .wait()
                     .map_err(changed_since)?;
                 // What landed stands whatever the reload answers, so a

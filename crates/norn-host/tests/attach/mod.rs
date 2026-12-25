@@ -59,6 +59,23 @@ use norn_wire::{
     VaultAddress, VaultName,
 };
 
+/// Put `entries` in the registry file under `dirs`, as a registration does: a
+/// host records its writes in the audit history that file names. An entry the
+/// file already holds keeps its audit settings.
+pub fn register(dirs: &ConfigDirs, entries: &[Entry]) {
+    norn_config::registry::mutate(dirs, |registry| {
+        for entry in entries {
+            if registry.get(&entry.name).is_some() {
+                registry.amend(entry.clone());
+            } else {
+                registry.insert(entry.clone());
+            }
+        }
+        Ok(())
+    })
+    .expect("the registry file");
+}
+
 /// The seed every generated tree is drawn at. One value, so two readings
 /// differ by the profile alone.
 pub const SEED: u64 = 7;
@@ -318,7 +335,7 @@ impl Vault {
         &self.vault
     }
 
-    fn dirs(&self) -> ConfigDirs {
+    pub fn dirs(&self) -> ConfigDirs {
         ConfigDirs::new(self.machine.join("config"), self.machine.join("data"))
             .expect("config directories")
     }
@@ -419,11 +436,16 @@ impl Vault {
         compose: impl FnOnce(ProductionEntryOps) -> ProductionEntryOps,
     ) -> ServingHost {
         let root = VaultRoot::new(&self.vault).expect("vault root");
-        let registry = RegistryRead::from_entries(names.into_iter().map(|name| {
-            let mut entry = Entry::new(name, root.clone());
-            entry.schema_source = schema_source.clone();
-            entry
-        }));
+        let entries: Vec<Entry> = names
+            .into_iter()
+            .map(|name| {
+                let mut entry = Entry::new(name, root.clone());
+                entry.schema_source = schema_source.clone();
+                entry
+            })
+            .collect();
+        register(&self.dirs(), &entries);
+        let registry = RegistryRead::from_entries(entries);
         // Taken before the host exists, because the watcher is installed by
         // the attach the host runs and there is no later moment that is still
         // ahead of it.
@@ -561,12 +583,20 @@ impl Deref for ServingHost {
 /// A caller that only wants the derived store on disk lets the lease drop: the
 /// host it attached through is dropped in the same breath, and that detaches
 /// the entry outright.
+///
+/// An entry that meets a held maintainer lock parks until it is asked again,
+/// so this asks again: a child that another case spawns meanwhile holds a copy
+/// of a closed host's lock until it execs.
 pub fn attach_and_wait(
     host: &Host<ProductionEntryOps>,
     name: &VaultName,
 ) -> DemandLease<ProductionEntryOps> {
-    let lease = host.demand(name).expect("request attachment");
-    wait_for_ready(host, name, READY_LIMIT);
+    let mut lease = host.demand(name).expect("request attachment");
+    wait_for_ready_and(host, name, READY_LIMIT, |refused| {
+        if refused.code() == &ReasonCode::HostMaintainerContended {
+            lease = host.retry(name).expect("request attachment again");
+        }
+    });
     lease
 }
 
@@ -578,6 +608,16 @@ pub fn attach_and_wait(
 /// without sub-millisecond wakeups competing with parallel test work. The
 /// caller's work limit and the state probe bound are unchanged.
 pub fn wait_for_ready(host: &Host<ProductionEntryOps>, name: &VaultName, limit: Duration) {
+    wait_for_ready_and(host, name, limit, |_| ());
+}
+
+/// [`wait_for_ready`], with `met` told each refusal the entry stands on.
+fn wait_for_ready_and(
+    host: &Host<ProductionEntryOps>,
+    name: &VaultName,
+    limit: Duration,
+    mut met: impl FnMut(&ErrorEnvelope),
+) {
     wait_until_with_interval(
         &format!("the entry under `{name}` to serve the vault"),
         state_budget(limit),
@@ -589,6 +629,9 @@ pub fn wait_for_ready(host: &Host<ProductionEntryOps>, name: &VaultName, limit: 
                     !names_no_vault(&observed),
                     "the host serves no vault under `{name}`: {observed:?}"
                 );
+                if let Err(refused) = &observed {
+                    met(refused);
+                }
                 Observed::pending(format!("the state is {observed:?}"))
             }
         },

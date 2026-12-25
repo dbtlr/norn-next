@@ -586,6 +586,9 @@ impl<R> Link<R> {
             Some(step) => format!("{}. {step}", error.message().trim_end_matches('.')),
             None => error.message().to_owned(),
         };
+        if !machine && let Some(record) = super::plan::refused_record_text(error) {
+            message = format!("{}. {record}", message.trim_end().trim_end_matches('.'));
+        }
         if recovery.is_some() {
             message.push(' ');
             message.push_str(&super::plan::recovery_advice(

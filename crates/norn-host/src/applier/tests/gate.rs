@@ -450,6 +450,7 @@ fn refused_and_interrupted_forced_plans_cite_their_rule_sets() {
         schema: &fixture.schema,
         shadows: &fixture.shadows,
         own_writes: &fixture.recorded,
+        recorder: &fixture.tape,
         publishing: &publishing,
         overtaken: &|| false,
         links: &links.index(),

@@ -411,6 +411,7 @@ fn a_change_observed_before_publication_refuses_the_plan() {
             schema: &fixture.schema,
             shadows: &fixture.shadows,
             own_writes: &fixture.recorded,
+            recorder: &fixture.tape,
             publishing: &|| {
                 assert!(!asked, "an overtaken plan reached publication");
                 true

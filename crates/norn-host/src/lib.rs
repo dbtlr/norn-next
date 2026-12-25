@@ -86,8 +86,8 @@ pub fn copied_sources(
 #[cfg(any(test, feature = "induced-failure"))]
 pub use clock::SetClock;
 pub use lifecycle::{
-    ApplyEnd, ApplyEnding, ApplyProgress, BackgroundUnit, Demand, DemandLease, EntryOps,
-    EntryReloadFailure, Established, Healing, HoldReading, Host, HostError, JobFailure,
+    ApplyEnd, ApplyEnding, ApplyProgress, AuditStanding, BackgroundUnit, Demand, DemandLease,
+    EntryOps, EntryReloadFailure, Established, Healing, HoldReading, Host, HostError, JobFailure,
     LaneReading, LifecyclePolicy, LifecyclePolicyError, MaintenanceReading, MaintenanceTurn,
     MintedReader, PendingApply, ProgressReporter, ReadHold, ReadRefusal, ReadSource,
     ReaderUnavailable, ReconcileWork, SchedulerReading, SnapshotSource, StanceListener,

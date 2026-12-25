@@ -259,6 +259,13 @@ impl Fixture {
         bound: Duration,
         tick: Duration,
     ) -> Host<ProductionEntryOps> {
+        crate::attach::register(
+            &self.dirs,
+            &[Registration::new(
+                name(),
+                VaultRoot::new(&self.root).unwrap(),
+            )],
+        );
         Host::new(
             RegistryRead::from_entries([Registration::new(
                 name(),

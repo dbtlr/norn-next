@@ -336,6 +336,13 @@ preview sets a field to `1.0` and you change it to `1`, the operation
 no longer matches the previewed transition. Norn refuses the plan and
 writes nothing.
 
+An applied report names the change's audit record in `report.record.id`, and an
+error that answers a write names it in `error.record.id`. `record.unsaved` means
+that the history could not take the outcome. It does not mean that the change
+failed. If the history cannot take the change itself, the call is refused as
+`host/audit-unavailable` and writes nothing. See
+[the causes and remedies](cli.md#read-what-the-audit-history-holds-of-a-change).
+
 ### Guard a write with a read
 
 Add `{"col":"content_hash"}` to the `columns` of `find` or `get`. Each row

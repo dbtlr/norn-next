@@ -83,7 +83,7 @@ use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 
 use crate::address::VaultRoot;
-use crate::audit::AuditFault;
+use crate::audit::{AuditFault, ChangeRecord};
 use crate::cursor::{CursorOrderChanged, PagedRows};
 use crate::document::DocumentPath;
 use crate::finding_row::{CandidateHead, Hint};
@@ -2019,16 +2019,21 @@ impl ErrorDetail {
 
 /// A refusal, in the one shape every refusal takes.
 ///
-/// Three fields and no others: the `code` a program switches on, the `message`
-/// a person reads, and the `detail` the code pairs with. The code and the
-/// detail name the same refusal: an envelope whose `code` is not the code its
-/// `detail` carries does not parse.
+/// The `code` a program switches on, the `message` a person reads, and the
+/// `detail` the code pairs with. The code and the detail name the same
+/// refusal: an envelope whose `code` is not the code its `detail` carries does
+/// not parse. An answer to a write also carries the `record` the vault's audit
+/// history holds of it, whatever its code.
 #[derive(Clone, Debug, Eq, JsonSchema, PartialEq, Serialize)]
 #[non_exhaustive]
 pub struct ErrorEnvelope {
     code: ReasonCode,
     message: String,
     detail: Box<ErrorDetail>,
+    /// What the vault's audit history holds of the change this answers.
+    /// Absent where the request reached no record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    record: Option<Box<ChangeRecord>>,
 }
 
 impl ErrorEnvelope {
@@ -2041,7 +2046,21 @@ impl ErrorEnvelope {
             code: detail.code(),
             message: message.into(),
             detail: Box::new(detail),
+            record: None,
         }
+    }
+
+    /// The envelope naming `record` as what the audit history holds of the
+    /// change it answers.
+    #[must_use]
+    pub fn with_record(mut self, record: ChangeRecord) -> Self {
+        self.record = Some(Box::new(record));
+        self
+    }
+
+    /// What the audit history holds of the change this answers.
+    pub fn record(&self) -> Option<&ChangeRecord> {
+        self.record.as_deref()
     }
 
     /// What was refused.
@@ -2068,6 +2087,8 @@ struct EnvelopeFields {
     code: ReasonCode,
     message: String,
     detail: Box<ErrorDetail>,
+    #[serde(default)]
+    record: Option<Box<ChangeRecord>>,
 }
 
 impl<'de> Deserialize<'de> for ErrorEnvelope {
@@ -2087,6 +2108,7 @@ impl<'de> Deserialize<'de> for ErrorEnvelope {
             code: fields.code,
             message: fields.message,
             detail: fields.detail,
+            record: fields.record,
         })
     }
 }

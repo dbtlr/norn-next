@@ -4,11 +4,11 @@ use std::collections::{HashMap, HashSet};
 use loomcli_core::{Error, ViewContext};
 use norn_console::literal;
 use norn_wire::{
-    AmbiguousEnd, ApplyReport, Backlinks, ChangesetOutcome, ControlFile, DocumentPath,
-    DocumentPathHead, ErrorDetail, ErrorEnvelope, Forecast, InterruptionCause, LinkAdvisory,
-    LinkFamily, OperationKind, PlanCondition, PlanMatch, RefusedCheck, RepairAdvisories,
-    ResolvedPlan, Resolves, SchemaViolation, SkippedCandidates, SkippedFinding, TargetResult,
-    UnresolvedReason, ValueHead, VaultAddress, Verb,
+    AmbiguousEnd, ApplyReport, Backlinks, ChangeRecord, ChangesetOutcome, ControlFile,
+    DocumentPath, DocumentPathHead, ErrorDetail, ErrorEnvelope, Forecast, InterruptionCause,
+    LinkAdvisory, LinkFamily, OperationKind, PlanCondition, PlanMatch, RefusedCheck,
+    RepairAdvisories, ResolvedPlan, Resolves, SchemaViolation, SkippedCandidates, SkippedFinding,
+    TargetResult, UnresolvedReason, ValueHead, VaultAddress, Verb,
 };
 use serde::Serialize;
 
@@ -100,6 +100,43 @@ fn interruption_text(plan: &ResolvedPlan, cause: &InterruptionCause) -> String {
         ),
         other => format!("Cause: {}.", raw(other)),
     }
+}
+
+/// What the audit history holds of the change `error` answers, where it says
+/// so.
+pub(crate) fn refused_record_text(error: &ErrorEnvelope) -> Option<String> {
+    let record = error.record()?;
+    Some(match (&record.id, &record.unsaved) {
+        (Some(id), None) => format!("Audit record {id}."),
+        (Some(id), Some(unsaved)) => format!(
+            "Audit record {id}, whose outcome is not saved yet ({}).",
+            unsaved.cause
+        ),
+        (None, Some(unsaved)) => format!(
+            "The audit history has no record of this ({}: {}).",
+            unsaved.cause,
+            unsaved.detail.trim_end_matches('.')
+        ),
+        (None, None) => return None,
+    })
+}
+
+/// What the audit history holds of a change that was applied, as its own
+/// line.
+fn applied_record_text(record: &ChangeRecord) -> String {
+    let mut text = record
+        .id
+        .as_ref()
+        .map_or_else(String::new, |id| format!("Audit record {id}\n"));
+    if let Some(unsaved) = &record.unsaved {
+        text.push_str(&format!(
+            "Warning: the change was made, and its outcome is not recorded ({}): {}. Norn saves it \
+             before the vault's next write.\n",
+            unsaved.cause,
+            literal(unsaved.detail.trim_end_matches('.'))
+        ));
+    }
+    text
 }
 
 pub(crate) fn refusal(verb: Verb, error: &ErrorEnvelope) -> Option<String> {
@@ -816,6 +853,7 @@ pub(crate) fn apply_text(report: &ApplyReport, context: &ViewContext) -> Result<
             links,
             incomplete_link_holders,
             forced,
+            record,
             ..
         } => {
             let mut text = format!("Applied to {}.\n", plan.vault.registered_name());
@@ -858,6 +896,9 @@ pub(crate) fn apply_text(report: &ApplyReport, context: &ViewContext) -> Result<
             if *changeset == ChangesetOutcome::Healing {
                 text.push_str("The index is healing.\n");
             }
+            if let Some(record) = record {
+                text.push_str(&applied_record_text(record));
+            }
             (text, forced, plan)
         }
         _ => return Err(crate::dispatch::unavailable("Unrecognized apply report.")),
@@ -893,6 +934,31 @@ pub(crate) fn apply_text(report: &ApplyReport, context: &ViewContext) -> Result<
 mod tests {
     use super::*;
     use norn_wire::{RootIdentity, VaultName};
+
+    /// A change is told with its record, and one whose outcome is not saved
+    /// says that first of all it was made.
+    #[test]
+    fn a_change_is_told_with_its_record() {
+        let id = norn_wire::RecordId::new("00112233445566778899aabbccddeeff").unwrap();
+        let why = norn_wire::UnsavedOutcome::new(norn_wire::AuditFault::NoSpace, "disk full");
+        assert_eq!(
+            applied_record_text(&ChangeRecord::saved(id.clone())),
+            "Audit record 00112233445566778899aabbccddeeff\n"
+        );
+        let unsaved = ChangeRecord::unsaved(Some(id), why.clone());
+        let text = applied_record_text(&unsaved);
+        assert!(
+            text.contains("the change was made") && text.contains("no_space): disk full."),
+            "{text}"
+        );
+        let refusal = ErrorEnvelope::new("refused", ErrorDetail::reload_busy());
+        assert_eq!(refused_record_text(&refusal), None);
+        let text = refused_record_text(&refusal.clone().with_record(unsaved)).unwrap();
+        assert!(text.contains("not saved yet (no_space)"), "{text}");
+        let text =
+            refused_record_text(&refusal.with_record(ChangeRecord::unsaved(None, why))).unwrap();
+        assert!(text.contains("no record of this (no_space"), "{text}");
+    }
 
     #[test]
     fn an_interruption_names_what_landed_and_what_to_check_before_recovery() {

@@ -223,6 +223,8 @@ stored_words! {
         ConditionFailed => "condition_failed",
         /// A result would break the vault's schema.
         SchemaViolation => "schema_violation",
+        /// The plan is not what its own operations do.
+        PlanInvalid => "plan_invalid",
         /// Something stood where a file was to be created.
         NameTaken => "name_taken",
         /// Other notes matched than the plan expected, or which matched was
@@ -249,6 +251,10 @@ pub struct Cause {
     /// The target it was met at.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<DocumentPath>,
+    /// The earlier path of each moved file that still stands, where the
+    /// change stopped after the file was written at its new path.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left: Vec<DocumentPath>,
     /// The operating system's error number.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub os_error: Option<i32>,
@@ -260,6 +266,7 @@ impl Cause {
         Cause {
             kind,
             path: None,
+            left: Vec::new(),
             os_error: None,
         }
     }
@@ -268,6 +275,13 @@ impl Cause {
     #[must_use]
     pub fn at(mut self, path: DocumentPath) -> Self {
         self.path = Some(path);
+        self
+    }
+
+    /// The cause of a change that left the earlier paths `left` standing.
+    #[must_use]
+    pub fn leaving(mut self, left: Vec<DocumentPath>) -> Self {
+        self.left = left;
         self
     }
 
@@ -536,6 +550,11 @@ impl History {
     #[cfg(feature = "induced-failure")]
     pub(crate) fn connection_out_of_band(&self) -> &Connection {
         self.database.connection()
+    }
+
+    #[cfg(feature = "induced-failure")]
+    pub(crate) fn database_out_of_band(&self) -> &norn_db::Database {
+        self.database.database()
     }
 
     /// Rows this handle has inserted, updated or deleted.

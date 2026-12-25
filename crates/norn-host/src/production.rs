@@ -32,7 +32,7 @@ use norn_store::{
 };
 use norn_wire::{
     FindingKind, FindingScope, MaintainerIdentity, PlanDocument, UnsavedMark, UntrustedReason,
-    VaultName,
+    VaultName, Verb,
 };
 
 use crate::applier::Applier;
@@ -539,9 +539,11 @@ type WatchEntrypoint = fn(&Path, &Path, &[&Path]) -> Result<(Subscription, OwnWr
 ///
 /// **The ground is the coverage's**, as a preview's is, and the root is asked
 /// whether it still stands there before anything is planned.
+#[allow(clippy::too_many_arguments)] // The job's own seven, and where it is recorded.
 fn apply_over(
     name: &VaultName,
     attachment: &mut ProductionAttachment,
+    recording: Recording<'_>,
     plan: PlanDocument,
     progress: &ApplyProgress,
     reporter: &ProgressReporter<ProductionAttachment>,
@@ -551,6 +553,7 @@ fn apply_over(
     let since_intake = SinceIntake::default();
     let ended = applied_over(
         (name, attachment),
+        recording,
         plan,
         (progress, reporter),
         evidence,
@@ -572,6 +575,10 @@ fn apply_over(
         }
     }
 }
+
+/// Where an apply is recorded: the host's histories, the build that writes,
+/// and the command the change was asked for by.
+type Recording<'a> = (&'a crate::audit::AuditHistories, &'a str, Verb);
 
 /// What the watcher observed between an apply's intake and its first
 /// publication, asked once and only of a plan requiring a match set.
@@ -597,6 +604,7 @@ fn can_move_a_match(batch: &norn_fs::Batch, root: &Path) -> bool {
 /// `since_intake`.
 fn applied_over(
     (name, attachment): (&VaultName, &mut ProductionAttachment),
+    (histories, build, command): Recording<'_>,
     plan: PlanDocument,
     (progress, reporter): (&ApplyProgress, &ProgressReporter<ProductionAttachment>),
     evidence: &JobEvidence,
@@ -670,6 +678,11 @@ fn applied_over(
         }
     };
     progress.planned(&resolved);
+    let registration = attachment.registration.clone();
+    let look =
+        |record: &norn_store::audit::PendingRecord| crate::applier::observed(record, &ground.root);
+    let recorder =
+        crate::audit::JobRecorder::new(histories, &registration, (command, build), progress, &look);
     let outcome = Applier {
         anchor: &ground.root,
         root: ground.identity,
@@ -677,6 +690,7 @@ fn applied_over(
         schema: &ground.schema,
         shadows: &attachment.shadows,
         own_writes: &attachment.own_writes,
+        recorder: &recorder,
         publishing: &|| reporter.begin_publishing(progress),
         overtaken: &|| {
             let Some(subscription) = &attachment.subscription else {
@@ -726,7 +740,11 @@ fn applied_over(
         });
     ApplyEnd {
         answer: match outcome.into_wire() {
-            Some(answer) => ApplyEnding::Answered(answer.map(|report| (snapshot, report))),
+            Some(answer) => ApplyEnding::Answered(
+                progress
+                    .naming_the_record(answer)
+                    .map(|report| (snapshot, report)),
+            ),
             None => ApplyEnding::StoodDown,
         },
         heal,
@@ -3052,6 +3070,7 @@ impl EntryOps for ProductionEntryOps {
         &self,
         name: &VaultName,
         attachment: &mut Self::Attachment,
+        command: Verb,
         plan: PlanDocument,
         progress: &ApplyProgress,
         reporter: &ProgressReporter<Self::Attachment>,
@@ -3070,6 +3089,7 @@ impl EntryOps for ProductionEntryOps {
         let ended = apply_over(
             name,
             attachment,
+            (&self.audit, &self.build, command),
             plan,
             progress,
             reporter,
@@ -3504,6 +3524,7 @@ impl EntryOps for ProductionEntryOps {
     }
 
     fn detach(&self, name: &VaultName, attachment: Self::Attachment) {
+        self.audit.rest(name);
         // The engine goes back with the rest of the entry's resources: an
         // idled-out or deregistered vault holds no open sidecar connection
         // and answers nothing. Its sidecar file is retained state.
@@ -3608,6 +3629,7 @@ impl EntryOps for ProductionEntryOps {
         if let Some(history) = archived {
             self.audit.release(&history);
         }
+        self.audit.forget_vault(&registration.name);
         // The registry change is made, so the name's record goes with it.
         crate::transition::forget(&self.ledger, &registration.name, keep_state);
         Ok(())
@@ -3706,8 +3728,13 @@ impl EntryOps for ProductionEntryOps {
     }
 
     #[allow(clippy::disallowed_methods)] // The registry surface is this crate's.
-    fn audit_settings(&self, name: &VaultName) -> Option<AuditSettings> {
-        norn_config::registry::read(&self.dirs).ok()?.audit(name)
+    fn audit_standing(&self) -> crate::lifecycle::AuditStanding<'_> {
+        let registry = norn_config::registry::read(&self.dirs)
+            .map_err(|error| crate::audit::AuditHistories::registry_trouble(&error));
+        crate::lifecycle::AuditStanding::of(move |name| match &registry {
+            Ok(registry) => (registry.audit(name), self.audit.trouble(registry, name)),
+            Err(trouble) => (None, Some(trouble.clone())),
+        })
     }
 
     /// The engine goes back for a leg whose attachment went with an unwinding
@@ -8285,6 +8312,19 @@ mod tests {
             let folding = norn_testkit::churn::folding(&self.vault()).expect("the volume answers");
             norn_testkit::churn::runs_where_the_volume_folds(folding, case)
         }
+        /// Put the vault in the registry file, as a registration does: a write
+        /// is recorded in the history that file names.
+        fn register(&self) {
+            let dirs = ConfigDirs::new(self.root.join("config"), self.root.join("data")).unwrap();
+            norn_config::registry::mutate(&dirs, |registry| {
+                if registry.get(&self.registration().name).is_none() {
+                    registry.insert(self.registration());
+                }
+                Ok(())
+            })
+            .unwrap();
+        }
+
         /// The registration every attach in these cases is handed.
         fn registration(&self) -> Registration {
             Registration::new(
@@ -8669,6 +8709,7 @@ mod tests {
         f: &Fixture,
         ops: O,
     ) -> (crate::Host<O>, VaultName, crate::DemandLease<O>) {
+        f.register();
         let registration = f.registration();
         let name = registration.name.clone();
         let registry = crate::RegistryRead::from_entries([registration]);
@@ -9254,12 +9295,14 @@ mod tests {
             &self,
             name: &VaultName,
             attachment: &mut Self::Attachment,
+            command: norn_wire::Verb,
             plan: PlanDocument,
             progress: &ApplyProgress,
             reporter: &ProgressReporter<Self::Attachment>,
         ) -> Result<ApplyEnd, JobFailure> {
             make_observed(&self.edit, attachment, self.settled);
-            self.inner.apply(name, attachment, plan, progress, reporter)
+            self.inner
+                .apply(name, attachment, command, plan, progress, reporter)
         }
         fn active_content_model(&self, attachment: &Self::Attachment) -> Arc<ContentModel> {
             self.inner.active_content_model(attachment)
@@ -9716,7 +9759,7 @@ mod tests {
             fn active_content_model(&self, attachment: &Self::Attachment) -> Arc<ContentModel>;
             fn control_root(&self, attachment: &Self::Attachment) -> Option<PathBuf>;
             fn plan_ground(&self, attachment: &Self::Attachment) -> Option<PlanGround>;
-            fn apply(&self, name: &VaultName, attachment: &mut Self::Attachment, plan: PlanDocument, apply: &ApplyProgress, progress: &ProgressReporter<Self::Attachment>) -> Result<ApplyEnd, JobFailure>;
+            fn apply(&self, name: &VaultName, attachment: &mut Self::Attachment, command: norn_wire::Verb, plan: PlanDocument, apply: &ApplyProgress, progress: &ProgressReporter<Self::Attachment>) -> Result<ApplyEnd, JobFailure>;
             fn withheld_trust(&self, attachment: &Self::Attachment) -> Option<UntrustedReason>;
             fn advisories(&self, attachment: &Self::Attachment) -> Vec<AttachmentAdvisory>;
             fn count_leg_mint(&self, statements: u64);
@@ -11639,6 +11682,7 @@ rules:
             VaultName,
             crate::DemandLease<ProductionEntryOps>,
         ) {
+            f.register();
             let registration = f.registration();
             let name = registration.name.clone();
             let host = crate::Host::new(
@@ -24768,11 +24812,14 @@ rules:
             &self,
             name: &VaultName,
             attachment: &mut Self::Attachment,
+            command: norn_wire::Verb,
             plan: PlanDocument,
             progress: &ApplyProgress,
             reporter: &ProgressReporter<Self::Attachment>,
         ) -> Result<ApplyEnd, JobFailure> {
-            let ended = self.inner.apply(name, attachment, plan, progress, reporter);
+            let ended = self
+                .inner
+                .apply(name, attachment, command, plan, progress, reporter);
             if let Some(meanwhile) = self.meanwhile.lock().unwrap().take() {
                 meanwhile();
             }
@@ -24860,6 +24907,7 @@ rules:
             &self,
             name: &VaultName,
             attachment: &mut Self::Attachment,
+            command: norn_wire::Verb,
             plan: PlanDocument,
             progress: &ApplyProgress,
             reporter: &ProgressReporter<Self::Attachment>,
@@ -24867,7 +24915,8 @@ rules:
             let lock = attachment.maintainership.path().to_path_buf();
             fs::remove_file(&lock).unwrap();
             fs::write(&lock, "replacement lock identity").unwrap();
-            self.inner.apply(name, attachment, plan, progress, reporter)
+            self.inner
+                .apply(name, attachment, command, plan, progress, reporter)
         }
     }
 
@@ -25055,12 +25104,14 @@ rules:
             &self,
             name: &VaultName,
             attachment: &mut Self::Attachment,
+            command: norn_wire::Verb,
             plan: PlanDocument,
             progress: &ApplyProgress,
             reporter: &ProgressReporter<Self::Attachment>,
         ) -> Result<ApplyEnd, JobFailure> {
             fs::write(&self.schema, self.theirs).unwrap();
-            self.inner.apply(name, attachment, plan, progress, reporter)
+            self.inner
+                .apply(name, attachment, command, plan, progress, reporter)
         }
     }
 
@@ -25081,6 +25132,7 @@ rules:
         let schema = f.vault().join(".norn/schema.yaml");
         let theirs = "version: 1\n# theirs\n";
         fs::create_dir_all(f.vault().join(".norn")).unwrap();
+        f.register();
         let name = VaultName::new("notes").unwrap();
         let entry = Registration::new(name.clone(), VaultRoot::new(f.vault()).unwrap());
         let registry = crate::RegistryRead::from_entries([entry]);
@@ -25115,11 +25167,19 @@ rules:
             theirs,
             "init replaced the schema another writer created: {answered:?}"
         );
-        assert_eq!(
-            answered,
-            Ok(norn_wire::InitReport::already_set_up(
-                norn_wire::DocumentPath::new(".norn/schema.yaml").unwrap()
-            ))
+        // Its own write was refused, and the answer names the record of that.
+        let norn_wire::InitReport::AlreadySetUp {
+            schema: stands,
+            record: Some(record),
+            ..
+        } = answered.unwrap()
+        else {
+            panic!("init did not answer the vault set up");
+        };
+        assert_eq!(stands.as_str(), ".norn/schema.yaml");
+        assert!(
+            record.id.is_some() && record.unsaved.is_none(),
+            "{record:?}"
         );
     }
 
@@ -25139,6 +25199,7 @@ rules:
         let bystander = f.vault().join("other.md");
         fs::write(&target, "status draft\n").unwrap();
         fs::write(&bystander, "other before\n").unwrap();
+        f.register();
         let name = VaultName::new("notes").unwrap();
         let entry = Registration::new(name.clone(), VaultRoot::new(f.vault()).unwrap());
         let registry = crate::RegistryRead::from_entries([entry]);
@@ -25269,6 +25330,7 @@ rules:
         ops.apply(
             name,
             attachment,
+            norn_wire::Verb::Apply,
             plan,
             &ApplyProgress::default(),
             &ProgressReporter::disconnected(),

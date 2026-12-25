@@ -539,3 +539,29 @@ fn an_interrupted_record_is_found_by_the_next_host() {
     })
     .unwrap();
 }
+
+/// **A vault that goes to rest waits for no other vault's history**, and its
+/// own is closed.
+#[test]
+fn a_resting_vault_waits_for_no_other_history() {
+    let machine = Machine::new("rest");
+    let (busy, quiet) = (machine.register("busy"), machine.register("quiet"));
+    let host = machine.host();
+    for vault in [&busy, &quiet] {
+        record(&host, vault).unwrap();
+        lock(&host.slot(&machine.named(vault))).vault = Some(vault.name.clone());
+    }
+    let (writing, wait) = (host.slot(&machine.named(&busy)), std::sync::mpsc::channel());
+    let held = lock(&writing);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            host.rest(&quiet.name);
+            wait.0.send(()).unwrap();
+        });
+        let rested = wait.1.recv_timeout(std::time::Duration::from_secs(5));
+        drop(held);
+        rested.expect("the quiet vault waited for the busy one");
+    });
+    assert!(lock(&host.slot(&machine.named(&quiet))).open.is_none());
+    assert!(lock(&writing).open.is_some());
+}

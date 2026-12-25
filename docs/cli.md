@@ -967,6 +967,55 @@ grants no approval and leaves all other checks in place. For `apply`, these
 settings come from the plan. The host supplies the conditions for `repair`
 and `vault migrate`. Neither command accepts `--force` or `--condition`.
 
+### Read what the audit history holds of a change
+
+Norn saves each change in the vault's [audit history](audit.md) before it
+writes a file, and the outcome after. The answer names the record:
+
+```text
+Applied to notes.
+Changed projects/plan.md
+Audit record 55fec8cec31ef5c009bd01cbb1a9c480
+```
+
+In JSON the record is `report.record`, or `error.record` for a change that was
+refused, interrupted or failed. It is absent from a preview, and from a request
+that was refused before it had a complete plan. When the history could not take
+the outcome, `record.unsaved` gives the `cause`:
+
+- With `record.id`, the record stands without its outcome. An applied change
+  was made all the same. Norn saves the outcome before the vault's next write.
+- Without `record.id`, the history holds nothing of the request. This happens
+  only when nothing was written.
+
+With `host/apply-outcome-unknown`, the record named may not have its outcome
+yet.
+
+The record names the command you ran, also when you approve its change at the
+prompt. A plan you saved and send with `norn apply`, or over MCP with `apply`,
+is recorded as `apply`.
+
+**A change that cannot be saved first is not made.** The command stops with
+`host/audit-unavailable`, and no file has changed. `--force` does not bypass it.
+Previews, reads and other vaults go on working. `detail.cause` in the JSON error
+says why, and the message gives the remedy:
+
+| `cause` | Class | Exit | What to do |
+|---|---|---|---|
+| `busy` | `unavailable` | 24 | Let whatever holds the history finish. |
+| `no_space` | `operator` | 25 | Free space on the disk that holds Norn's data directory. |
+| `not_permitted` | `operator` | 25 | Give the history's directory mode 0700 and its files mode 0600. |
+| `io` | `operator` | 25 | Correct the cause the message names. |
+| `damaged` | `operator` | 25 | Put a backup of the history's directory back and recover the history. |
+| `lost` | `operator` | 25 | Mount the data directory's volume if it is not mounted. Otherwise treat it as `damaged`. |
+| `newer_format` | `operator` | 25 | Use the Norn build that wrote the history. |
+
+After one of the first four, repeat the command once the cause is gone. The
+others stay until the history is recovered or the right build runs. Do not
+delete any of the history's files. `norn vault status --vault NAME` and
+`norn doctor` show that a vault's writes are refused, with the same cause and
+remedy.
+
 ### Numbers in JSON field values
 
 For `new`, `set`, `--condition` and `apply`, a JSON number without a fraction
@@ -1313,7 +1362,8 @@ registry's health as the running host sees it. The installation half checks
 that the config directory and the token file are present, whether the private
 host log of an auto-launched host could be opened, and that a verified host
 answers at the endpoint. The registry report counts vaults in each
-state, lists vaults needing attention, and shows each vault's search engine
+state, lists vaults needing attention, such as one whose audit history refuses
+its writes, and shows each vault's search engine
 health. It also flags problems such as a missing root or two names sharing
 one root.
 

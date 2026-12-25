@@ -27,6 +27,9 @@ pub(super) struct Progress {
     pub(super) effects: Vec<PlanEffect>,
     /// Each landed transition, by index, and whether this apply wrote it.
     pub(super) results: Vec<(usize, TargetResult)>,
+    /// The old spelling's transition of a case-only rename that stopped
+    /// between its two steps: its new content stands under the old name.
+    pub(super) halfway: Option<usize>,
     /// The folders the creates made, relative to the vault root.
     pub(super) folders_made: BTreeSet<PathBuf>,
     /// The folders the removals left empty, which were removed.
@@ -79,6 +82,7 @@ impl Publisher<'_> {
             forced: _,
             links: _,
             pre_derived: _,
+            seen: _,
         } = staged;
         let mut remaining = targets.into_iter();
         while let Some(target) = remaining.next() {
@@ -181,9 +185,11 @@ impl Publisher<'_> {
                 own_writes.acted(act);
             }
         };
-        match norn_fs::publish(landing.anchor, staged, self.shadows, &mut acted)
-            .map_err(|refusal| stop(&refusal))?
-        {
+        let published = norn_fs::publish(landing.anchor, staged, self.shadows, &mut acted);
+        if let Err(norn_fs::Refusal::FoldersLeft { folders, .. }) = &published {
+            progress.folders_made.extend(folders.iter().cloned());
+        }
+        match published.map_err(|refusal| stop(&refusal))? {
             Publication::Wrote(published) => {
                 progress.published = true;
                 progress
@@ -208,6 +214,7 @@ impl Publisher<'_> {
                 let Unit::Respell { old, new } = unit else {
                     unreachable!("only a respell publishes in two steps");
                 };
+                progress.halfway = Some(old);
                 let old_path = &plan.transitions[old].path;
                 if let FileState::Present { hash, .. } = &plan.transitions[new].after {
                     progress.effects.push(PlanEffect {

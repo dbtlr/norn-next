@@ -324,6 +324,7 @@ impl Fixture {
             schema: &self.schema,
             shadows: &self.shadows,
             own_writes: &self.recorded,
+            recorder: &self.tape,
             publishing: &|| true,
             overtaken: &|| false,
             links: &index,

@@ -161,7 +161,11 @@ fn held_claim_marks_entry_without_spinning_and_starts_at_release() {
         let (host, name, lease) = a_ready_vault(&ops);
         ops.block_apply.store(true, Ordering::SeqCst);
         let pending = host
-            .admit_apply(&name, PlanDocument::resolved(an_empty_plan(&name)))
+            .admit_apply(
+                &name,
+                norn_wire::Verb::Apply,
+                PlanDocument::resolved(an_empty_plan(&name)),
+            )
             .expect("admitted");
         wait_for_flag("apply_started", &ops.apply_started);
 
@@ -187,7 +191,11 @@ fn held_claim_marks_entry_without_spinning_and_starts_at_release() {
         let (host, name, lease) = a_ready_vault(&ops);
         ops.block_apply.store(true, Ordering::SeqCst);
         let pending = host
-            .admit_apply(&name, PlanDocument::resolved(an_empty_plan(&name)))
+            .admit_apply(
+                &name,
+                norn_wire::Verb::Apply,
+                PlanDocument::resolved(an_empty_plan(&name)),
+            )
             .expect("admitted");
         wait_for_flag("apply_started", &ops.apply_started);
         wait_for_the_mark(&host, &name);

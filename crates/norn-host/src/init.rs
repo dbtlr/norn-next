@@ -73,7 +73,7 @@ use norn_wire::{
     ApplyMode, ApplyReport, AuthoredPlan, ContainerKind, ControlFile, CountParams, DescribeParams,
     DocumentPath, ErrorDetail, ErrorEnvelope, Facet, FacetKind, FileState, Forecast, InitParams,
     InitReport, Operation, OperationKind, PlanDocument, PlanFault, Predicate, ResolvedPlan,
-    VaultAddress, VaultName,
+    VaultAddress, VaultName, Verb,
 };
 
 use crate::apply::{PlanGround, unreadable};
@@ -340,13 +340,16 @@ where
                 let plan = params.expected.as_deref().cloned().unwrap_or(plan);
                 let vault = plan.vault.clone();
                 let applied = match self
-                    .admit_apply(&name, PlanDocument::resolved(plan))?
+                    .admit_apply(&name, Verb::Init, PlanDocument::resolved(plan))?
                     .wait()
                 {
                     Ok(applied) => applied,
                     Err(refused) => {
                         return match schema_written_since(&refused) {
-                            Some(schema) => Ok(InitReport::already_set_up(schema)),
+                            Some(schema) => Ok(InitReport::set_up_meanwhile(
+                                schema,
+                                refused.record().cloned(),
+                            )),
                             None => Err(refused),
                         };
                     }

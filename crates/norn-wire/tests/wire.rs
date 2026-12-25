@@ -925,6 +925,9 @@ mod schema {
             schema_of::<norn_wire::AuditFault>(),
             schema_of::<norn_wire::AuditSettings>(),
             schema_of::<norn_wire::UnsavedMark>(),
+            schema_of::<norn_wire::ChangeRecord>(),
+            schema_of::<norn_wire::UnsavedOutcome>(),
+            schema_of::<norn_wire::AuditTrouble>(),
             schema_of::<norn_wire::VaultSetAuditParams>(),
             schema_of::<norn_wire::VaultSetAuditReport>(),
         ]
@@ -1191,13 +1194,15 @@ mod schema {
     /// ErrorEnvelope, ReasonCode, ErrorDetail, FindingKind, TrustState, UntrustedReason, NameSet, and Severity advertise their contracted tags and references.
     #[test]
     fn envelope_error_and_trust_schema_tags_and_references() {
-        // an_envelope_advertises_exactly_three_fields
+        // an_envelope_requires_three_fields_and_can_name_a_record
         {
             let schema = schema_of::<ErrorEnvelope>();
             assert_eq!(schema.get("type").and_then(Value::as_str), Some("object"));
             assert_eq!(
                 property_names(&schema),
-                ["code", "message", "detail"].into_iter().collect()
+                ["code", "message", "detail", "record"]
+                    .into_iter()
+                    .collect()
             );
             let required: BTreeSet<&str> = schema["required"]
                 .as_array()
@@ -4672,6 +4677,10 @@ mod round_trip {
                 .map(|failure| Attention::reload_failed(name("notes"), failure)),
         );
         attentions.push(Attention::reload_pending(name("notes")));
+        attentions.push(Attention::audit_unavailable(
+            name("notes"),
+            norn_wire::AuditTrouble::new(norn_wire::AuditFault::Lost, "gone", "restore it"),
+        ));
         attentions.push(Attention::transition_pending(
             name("notes"),
             "0.2.0+def",
@@ -5485,6 +5494,37 @@ mod round_trip {
                 Vec::new(),
             ),
         ]
+    }
+
+    /// **An answer to a write names its record, and one without a record is
+    /// the answer an earlier build gave**, so either side can be the older.
+    #[test]
+    fn a_record_is_added_to_an_answer_and_changes_nothing_else() {
+        let id = norn_wire::RecordId::new("00112233445566778899aabbccddeeff").unwrap();
+        let why = norn_wire::UnsavedOutcome::new(norn_wire::AuditFault::NoSpace, "disk full");
+        for record in [
+            norn_wire::ChangeRecord::saved(id.clone()),
+            norn_wire::ChangeRecord::unsaved(Some(id), why.clone()),
+            norn_wire::ChangeRecord::unsaved(None, why),
+        ] {
+            let bare = serde_json::to_value(a_park()).unwrap();
+            assert!(bare.get("record").is_none(), "{bare}");
+            let refused = a_park().with_record(record.clone());
+            round_trip(&refused);
+            assert_eq!(refused.record(), Some(&record));
+            let mut value = serde_json::to_value(&refused).unwrap();
+            value.as_object_mut().unwrap().remove("record").unwrap();
+            assert_eq!(value, bare);
+
+            let [previewed, applied, _] = apply_reports().try_into().unwrap();
+            assert_eq!(previewed.clone().with_record(record.clone()), previewed);
+            let bare = serde_json::to_value(&applied).unwrap();
+            let named = applied.with_record(record);
+            round_trip(&named);
+            let mut value = serde_json::to_value(&named).unwrap();
+            value.as_object_mut().unwrap().remove("record").unwrap();
+            assert_eq!(value, bare);
+        }
     }
 
     /// A lifecycle refusal an apply that did not run carries as its cause.
@@ -6973,7 +7013,9 @@ mod round_trip {
             }
             for document in plan_documents() {
                 for mode in apply_modes() {
-                    round_trip(&ApplyParams::new(mode, document.clone()));
+                    let params = ApplyParams::new(mode, document.clone());
+                    round_trip(&params.clone().previewed_by(Verb::Set));
+                    round_trip(&params);
                 }
             }
             round_trip(&VaultAnswer::new(

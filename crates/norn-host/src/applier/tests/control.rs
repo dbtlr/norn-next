@@ -269,6 +269,7 @@ fn outside_schema_source_replacement_removal_and_fallback_stop_cleanly() {
         schema: &fixture.schema,
         shadows: &fixture.shadows,
         own_writes: &fixture.recorded,
+        recorder: &fixture.tape,
         publishing: &swap,
         overtaken: &|| false,
         links: &links.index(),

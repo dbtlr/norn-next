@@ -2379,6 +2379,7 @@ impl Vault {
             self.name.clone(),
             VaultRoot::new(self.path()).expect("a vault root"),
         );
+        attach::register(&self.dirs(), std::slice::from_ref(&entry));
         let registry = RegistryRead::from_entries([entry]);
         let lease = Lease::hold(
             isolation::REAL_WATCHER,

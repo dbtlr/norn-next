@@ -344,6 +344,18 @@ pub(crate) fn shadow_hashed_from<H: Read + Seek>(
     hashed_from(handle)
 }
 
+/// The staged shadow at `path`, read whole and counted as
+/// [`shadow_hashed_from`] counts its read.
+pub(crate) fn shadow_read_whole(
+    handle: &mut impl Read,
+    path: &std::path::Path,
+) -> std::io::Result<Vec<u8>> {
+    crate::reads::count_shadow_read(path);
+    let mut content = Vec::new();
+    handle.read_to_end(&mut content)?;
+    Ok(content)
+}
+
 /// The watcher's echo check: the stream hash over a file it opened itself,
 /// **counted in no [`crate::reads::ReadTally`] field**. The check runs on the
 /// watcher's thread, outside every job's account, so there is no window its

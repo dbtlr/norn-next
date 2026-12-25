@@ -10,7 +10,7 @@ use serde::Serialize;
 mod fault;
 mod view;
 use view::human;
-pub(super) use view::{apply_text, recovery, recovery_advice, refusal};
+pub(super) use view::{apply_text, recovery, recovery_advice, refusal, refused_record_text};
 
 use super::dispatch::{Client, Effect, Link};
 use super::select::{Selection, VaultOption};
@@ -136,7 +136,7 @@ pub(super) async fn document<I, P: Serialize>(
             refusal(verb, error)
         })
         .await?;
-    finish(client, ctx, &mut link, approval, answer).await
+    finish(client, ctx, &mut link, approval, verb, answer).await
 }
 
 fn changes(plan: &ResolvedPlan, forecast: &Forecast) -> bool {
@@ -150,6 +150,7 @@ pub(super) async fn finish<I>(
     ctx: &Context<I, Output>,
     link: &mut Link<Output>,
     approval: &Approval,
+    command: Verb,
     mut answer: Answer,
 ) -> Result<(), Error> {
     let code = match approval
@@ -159,7 +160,8 @@ pub(super) async fn finish<I>(
         Decision::Report => 0,
         Decision::Declined => 5,
         Decision::Apply(plan) => {
-            answer = apply(link, PlanDocument::resolved(plan.clone()), ApplyMode::Apply).await?;
+            let approved = ApplyParams::new(ApplyMode::Apply, PlanDocument::resolved(plan.clone()));
+            answer = apply(link, approved.previewed_by(command)).await?;
             0
         }
     };
@@ -167,12 +169,7 @@ pub(super) async fn finish<I>(
     client.finish(ctx, code).await
 }
 
-pub(super) async fn apply(
-    link: &mut Link<Output>,
-    plan: PlanDocument,
-    mode: ApplyMode,
-) -> Result<Answer, Error> {
-    let params = ApplyParams::new(mode, plan);
+pub(super) async fn apply(link: &mut Link<Output>, params: ApplyParams) -> Result<Answer, Error> {
     let resolved = match &params.plan {
         PlanDocument::Resolved(plan) => Some(plan),
         _ => None,
@@ -181,7 +178,7 @@ pub(super) async fn apply(
         Verb::Apply,
         &params,
         Some(params.plan.vault()),
-        Effect::plan(mode),
+        Effect::plan(params.mode),
         resolved,
         |error| refusal(Verb::Apply, error),
     )
