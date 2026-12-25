@@ -515,13 +515,14 @@ pub enum Attention {
         /// Whether the root was unavailable when it was prepared.
         offline: bool,
     },
-    /// The vault's audit history cannot take a record, so its writes are
-    /// refused. Its reads are not affected.
+    /// Something is wrong with the vault's audit history: it cannot take a
+    /// record, so the vault's writes are refused, or it may lack earlier ones.
+    /// The vault's reads are not affected.
     #[non_exhaustive]
     AuditUnavailable {
         /// The vault.
         name: VaultName,
-        /// Why, and what makes the history usable again.
+        /// What is wrong, and what corrects it.
         trouble: AuditTrouble,
     },
     /// The vault carries an advisory that wants attention.

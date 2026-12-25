@@ -105,6 +105,7 @@ use crate::transition::TransitionWithheld;
 use crate::trust::{NotReady, UntrustedReason};
 use crate::vault::migrate::MigrationRefusal;
 use crate::vault::rebuild::RebuildRefusal;
+use crate::vault::recover_audit::AuditRecoveryRefusal;
 
 /// Who holds a contended maintainer lock, as far as its diagnostic says.
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
@@ -808,6 +809,12 @@ pub enum ReasonCode {
     /// detail is the vault and why.
     #[serde(rename = "host/audit-unavailable")]
     HostAuditUnavailable,
+    /// `vault/audit-recovery-refused` — the vault's audit history could not be
+    /// made usable, or a new one was not started: the history still refuses,
+    /// a new one was not approved or is not needed, or there is none. The
+    /// detail is the vault and why.
+    #[serde(rename = "vault/audit-recovery-refused")]
+    VaultAuditRecoveryRefused,
 }
 
 impl ReasonCode {
@@ -817,7 +824,7 @@ impl ReasonCode {
     /// table, an exit-code table — walks this list in its tests, so a code
     /// minted without a row there fails a test rather than falling through a
     /// wildcard. The error suite holds it equal to the enum itself.
-    pub const ALL: [ReasonCode; 60] = [
+    pub const ALL: [ReasonCode; 61] = [
         ReasonCode::HostDuplicateRoot,
         ReasonCode::HostSharedSchema,
         ReasonCode::HostEntryUntrusted,
@@ -878,6 +885,7 @@ impl ReasonCode {
         ReasonCode::VaultRebuildRefused,
         ReasonCode::VaultSourceRefused,
         ReasonCode::HostAuditUnavailable,
+        ReasonCode::VaultAuditRecoveryRefused,
     ];
 }
 
@@ -1469,6 +1477,16 @@ pub enum ErrorDetail {
         /// log. Clients never match on it.
         detail: String,
     },
+    /// The detail of `vault/audit-recovery-refused`: the vault, and why its
+    /// audit history was not recovered or replaced.
+    #[serde(rename = "vault/audit-recovery-refused")]
+    #[non_exhaustive]
+    AuditRecoveryRefused {
+        /// The registration, echoed back as the typed name.
+        name: VaultName,
+        /// Why the recovery was refused.
+        refused: AuditRecoveryRefusal,
+    },
     /// The detail of `vault/transition-withheld`: the registration and why
     /// the attach withheld it.
     #[serde(rename = "vault/transition-withheld")]
@@ -1912,6 +1930,12 @@ impl ErrorDetail {
         }
     }
 
+    /// The detail of `vault/audit-recovery-refused`, for the vault `name`
+    /// whose recovery was refused for `refused`.
+    pub const fn audit_recovery_refused(name: VaultName, refused: AuditRecoveryRefusal) -> Self {
+        ErrorDetail::AuditRecoveryRefused { name, refused }
+    }
+
     /// The detail of `vault/transition-withheld`, for the registration `name`
     /// withheld for `withheld`.
     pub const fn transition_withheld(name: VaultName, withheld: TransitionWithheld) -> Self {
@@ -2007,6 +2031,7 @@ impl ErrorDetail {
             ErrorDetail::TokenFileUnwritable { .. } => ReasonCode::TokenFileUnwritable,
             ErrorDetail::TransitionLedgerRefused { .. } => ReasonCode::HostTransitionLedgerRefused,
             ErrorDetail::AuditUnavailable { .. } => ReasonCode::HostAuditUnavailable,
+            ErrorDetail::AuditRecoveryRefused { .. } => ReasonCode::VaultAuditRecoveryRefused,
             ErrorDetail::TransitionWithheld { .. } => ReasonCode::VaultTransitionWithheld,
             ErrorDetail::TransitionUnapproved { .. } => ReasonCode::HostTransitionUnapproved,
             ErrorDetail::ReportStale { .. } => ReasonCode::ServeReportStale,
@@ -2240,6 +2265,7 @@ pub(crate) mod tests {
             ReasonCode::TokenFileUnwritable => "token/file-unwritable",
             ReasonCode::HostTransitionLedgerRefused => "host/transition-ledger-refused",
             ReasonCode::HostAuditUnavailable => "host/audit-unavailable",
+            ReasonCode::VaultAuditRecoveryRefused => "vault/audit-recovery-refused",
             ReasonCode::VaultTransitionWithheld => "vault/transition-withheld",
             ReasonCode::HostTransitionUnapproved => "host/transition-unapproved",
             ReasonCode::ServeReportStale => "serve/report-stale",
@@ -2396,6 +2422,9 @@ pub(crate) mod tests {
                 AuditFault::NoSpace,
                 "saving the mark failed: database or disk is full",
             ),
+            ReasonCode::VaultAuditRecoveryRefused => {
+                ErrorDetail::audit_recovery_refused(a_name(), AuditRecoveryRefusal::no_history())
+            }
             ReasonCode::HostTransitionLedgerRefused => ErrorDetail::transition_ledger_refused(
                 "/config/transitions.toml",
                 "remove the file or restore a readable one, then ask again",

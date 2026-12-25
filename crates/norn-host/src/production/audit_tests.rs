@@ -7,6 +7,13 @@ use norn_wire::{
     VaultSetAuditParams, VaultSetAuditReport,
 };
 
+/// A mark that says nothing more than that it was saved.
+const MARK: Mark = Mark::Recovery {
+    cause: None,
+    log_missing: false,
+    unsaved: Vec::new(),
+};
+
 /// A host serving `case`'s vault from the registry file.
 fn audited(case: &Case) -> (crate::Host<ProductionEntryOps>, Arc<SemanticEngines>) {
     norn_config::registry::mutate(&case.dirs, |registry| {
@@ -25,7 +32,7 @@ fn recorded(host: &crate::Host<ProductionEntryOps>, case: &Case) -> HistoryId {
     host.ops()
         .audit
         .record(&registered(case), |history, _| {
-            history.mark(std::time::SystemTime::now(), &Mark::Recovery {})?;
+            history.mark(std::time::SystemTime::now(), &MARK)?;
             Ok(history.id().clone())
         })
         .unwrap()
@@ -334,7 +341,12 @@ fn a_log_the_check_cannot_read_is_told_apart_from_a_refused_history() {
         "{finding:?}"
     );
     let remedy = finding.remedy.as_deref().unwrap();
-    for says in ["delete none", "one change", "installed Norn", "complete copy"] {
+    for says in [
+        "delete none",
+        "norn doctor --recover-audit --vault notes",
+        "installed Norn",
+        "complete copy",
+    ] {
         assert!(remedy.contains(says), "{remedy}");
     }
     assert!(history_bytes(&case) == before, "the check changed a file");
@@ -578,4 +590,90 @@ fn a_write_costs_the_same_on_a_long_history() {
     // again: linear in the targets.
     assert_eq!([one[1], one[3]], [5, 3], "rows for one target");
     assert_eq!([four[1], four[3]], [11, 6], "rows for four targets");
+}
+
+/// Another host's hold of the vault's maintainer lock, as its file stands now.
+fn held_elsewhere(case: &Case) -> Maintainership {
+    fs::create_dir_all(case.derived()).unwrap();
+    crate::child_gate::await_spawns_in_flight();
+    match try_acquire(&case.derived().join(MAINTAINER_LOCK_FILE)).unwrap() {
+        Acquisition::Acquired(held) => held,
+        Acquisition::Contended { incumbent } => panic!("held by {incumbent:?}"),
+    }
+}
+
+fn contended(refused: &norn_wire::ErrorEnvelope) -> bool {
+    matches!(refused.detail(), ErrorDetail::MaintainerContended { .. })
+}
+
+/// **A recovery settles no change of a host that has the vault by now.** The
+/// lock file under this host's attachment was removed, so its own hold keeps
+/// nobody away, and another host writes under the one that stands.
+#[test]
+fn a_replaced_lock_lets_no_recovery_beside_another_hosts_write() {
+    let case = Case::new("audit-replaced-lock");
+    let (host, engines) = audited(&case);
+    settled(&host, &engines, &case.name());
+    recorded(&host, &case);
+    let _lease = host.demand(&case.name()).unwrap();
+    let name = || RegistrationTarget::Name(case.name());
+    let recover = norn_wire::VaultRecoverAuditParams::recover(name());
+    host.vault_recover_audit(&recover).unwrap();
+
+    fs::remove_file(case.derived().join(MAINTAINER_LOCK_FILE)).unwrap();
+    let _theirs = held_elsewhere(&case);
+    let other = crate::audit::AuditHistories::new(case.dirs.clone());
+    let id = norn_store::audit::mint_record_id().unwrap();
+    let change = norn_store::audit::Change {
+        id: &id,
+        started: std::time::SystemTime::now(),
+        command: norn_wire::Verb::Set,
+        forced: false,
+        root: &norn_wire::RootIdentity::from_device_and_inode(1, 2),
+        build: "other",
+        skipped: &[],
+        targets: &[],
+    };
+    other
+        .record(&registered(&case), |history, _| {
+            history.begin(&change, norn_store::audit::Capture::Metadata)
+        })
+        .unwrap();
+    let refused = host.vault_recover_audit(&recover).unwrap_err();
+    assert!(contended(&refused), "{refused:?}");
+    let ending = norn_store::audit::Ending {
+        ended: std::time::SystemTime::now(),
+        outcome: norn_store::audit::Outcome::Complete,
+        cause: None,
+        results: &[],
+        folders_made: &[],
+        folders_removed: &[],
+    };
+    other
+        .record(&registered(&case), |history, _| history.finish(&id, &ending))
+        .expect("the change is still the other host's to end");
+}
+
+/// **A recovery that waits for another host holds back its own vault alone.**
+#[test]
+fn another_vault_is_registered_while_a_recovery_waits() {
+    let case = Case::new("audit-waiting-recovery");
+    let (host, _engines) = audited(&case);
+    recorded(&host, &case);
+    let _theirs = held_elsewhere(&case);
+    let work = canonical_spelling(case.f.root.root()).join("work");
+    fs::create_dir_all(&work).unwrap();
+    let recover =
+        norn_wire::VaultRecoverAuditParams::recover(RegistrationTarget::Name(case.name()));
+    std::thread::scope(|scope| {
+        let recovery = scope.spawn(|| host.vault_recover_audit(&recover));
+        // Time enough to read the history and ask for the lock.
+        std::thread::sleep(Duration::from_millis(300));
+        let root = VaultRoot::new(&work).unwrap();
+        let other = Registration::new(VaultName::new("work").unwrap(), root);
+        host.vault_register(&RegisterParams::new(other)).unwrap();
+        assert!(!recovery.is_finished(), "the recovery waits longer");
+        let refused = recovery.join().unwrap().unwrap_err();
+        assert!(contended(&refused), "{refused:?}");
+    });
 }

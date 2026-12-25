@@ -836,36 +836,69 @@ pub(crate) fn audit_unavailable(
     ErrorEnvelope::new(
         format!(
             "the audit history of `{name}` could not record this change, so nothing was changed: \
-             {refusal}. To correct it, {}, then ask again",
-            audit_remedy(cause)
+             {refusal}. To correct it, {}",
+            audit_remedy(cause, Some(name))
         ),
         ErrorDetail::audit_unavailable(name.clone(), cause, refusal.to_string()),
     )
 }
 
+/// The command that recovers the audit history of the vault `name`.
+pub(crate) fn recovery_command(name: &VaultName) -> String {
+    format!("norn doctor --recover-audit --vault {name}")
+}
+
 /// What makes a history that refused for `cause` usable again, as a clause.
-pub(crate) fn audit_remedy(cause: norn_wire::AuditFault) -> &'static str {
+/// `recoverable` names the vault whose history a recovery can help, and is
+/// `None` for a history no vault uses and for a vault that has none.
+pub(crate) fn audit_remedy(
+    cause: norn_wire::AuditFault,
+    recoverable: Option<&VaultName>,
+) -> String {
     use norn_wire::AuditFault;
-    match cause {
+    const BACKUP: &str = "put a backup of the history's directory back";
+    let command = recoverable.map(recovery_command);
+    let corrected = match cause {
+        AuditFault::NewerFormat => return "use the Norn build that wrote the history".to_owned(),
+        AuditFault::Damaged | AuditFault::Lost => {
+            let mounted = match cause {
+                AuditFault::Lost => {
+                    "mount the volume that holds Norn's data directory if it is not mounted; \
+                     otherwise "
+                }
+                _ => "",
+            };
+            return match command {
+                None => format!("{mounted}{BACKUP}"),
+                Some(command) => format!(
+                    "{mounted}{BACKUP} if there is one, then run `{command}`. Without a backup, \
+                     `{command} --start-new` shows what starting a new history would mean and \
+                     changes nothing"
+                ),
+            };
+        }
         AuditFault::Busy => "let whatever holds the history finish",
         AuditFault::NoSpace => "free space on the disk that holds Norn's data directory",
         AuditFault::NotPermitted => {
-            "give the history's directory mode 0700 and each file in it mode 0600, owned by the \
-             user Norn runs as"
+            "give the history's directory, and the `audit` directory that holds it, mode 0700, \
+             and each file in the history's directory mode 0600, all owned by the user Norn runs \
+             as"
         }
-        AuditFault::Damaged => {
-            "put a backup of the history's directory back and recover the history: Norn never \
-             replaces a history by itself"
-        }
-        AuditFault::Lost => {
-            "mount the volume that holds Norn's data directory if it is not mounted; otherwise put \
-             a backup of the history's directory back and recover the history, which Norn never \
-             replaces by itself"
-        }
-        AuditFault::NewerFormat => "use the Norn build that wrote the history",
         // The cause named can be a file of the history, which holds records.
         // The vocabulary is `norn-wire`'s and grows there.
         _ => "correct the cause named here and delete none of the history's files",
+    };
+    match command {
+        None => format!("{corrected}, then ask again"),
+        // It can be the registry file that failed, which no recovery repairs.
+        Some(command) if cause == AuditFault::Io => format!(
+            "{corrected}, then ask again; where the cause is in the history, `{command}` shows \
+             whether it takes a record"
+        ),
+        Some(command) => format!(
+            "{corrected}, then ask again, or run `{command}` to see whether the history takes a \
+             record"
+        ),
     }
 }
 
@@ -2368,10 +2401,20 @@ mod page_refusal_tests {
     /// it follows can name the log, which holds committed records.
     #[test]
     fn no_audit_remedy_reads_as_an_instruction_to_remove_a_file() {
+        let name = norn_wire::VaultName::new("notes").unwrap();
         for cause in norn_wire::AuditFault::ALL {
-            let remedy = super::audit_remedy(cause);
-            assert!(!remedy.contains("remove"), "{cause:?}: {remedy}");
+            for recoverable in [None, Some(&name)] {
+                let remedy = super::audit_remedy(cause, recoverable);
+                assert!(!remedy.contains("remove"), "{cause:?}: {remedy}");
+                // The command is named exactly where a recovery can help.
+                assert_eq!(
+                    remedy.contains("norn doctor --recover-audit --vault notes"),
+                    recoverable.is_some() && cause != norn_wire::AuditFault::NewerFormat,
+                    "{cause:?}: {remedy}"
+                );
+            }
         }
-        assert!(super::audit_remedy(norn_wire::AuditFault::Io).contains("delete none"));
+        let remedy = super::audit_remedy(norn_wire::AuditFault::Io, None);
+        assert!(remedy.contains("delete none"));
     }
 }

@@ -1089,6 +1089,7 @@ mod tests {
             Verb::VaultUnregister,
             Verb::VaultSet,
             Verb::VaultSetAudit,
+            Verb::VaultRecoverAudit,
             Verb::VaultReload,
             Verb::VaultRebuild,
             Verb::TokenAdd,

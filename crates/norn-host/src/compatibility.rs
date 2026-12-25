@@ -523,7 +523,8 @@ fn judge_live_history(
     cost: &mut CheckCost,
 ) {
     cost.databases_inspected += 1;
-    let Some(finding) = live_history_finding(crate::audit::judge_at_rest(dirs, history)) else {
+    let standing = crate::audit::judge_at_rest(dirs, history);
+    let Some(finding) = live_history_finding(&check.name, standing) else {
         return;
     };
     if finding.level == CheckLevel::Refusal {
@@ -537,6 +538,7 @@ fn judge_live_history(
 /// What a live history's standing is reported as, where it is anything but
 /// this build's own format.
 fn live_history_finding(
+    name: &norn_wire::VaultName,
     standing: Result<DurableStanding, norn_store::audit::DurableRefusal>,
 ) -> Option<CheckFinding> {
     Some(match standing {
@@ -551,7 +553,8 @@ fn live_history_finding(
             ),
         )
         .remedy("back up the history's directory first if you may return to an earlier build"),
-        // Only a change opens a history to write: starting a host does not.
+        // Only a change or a recovery opens a history to write: starting a
+        // host does not.
         Err(refusal) if crate::audit::fault(&refusal) == AuditFault::Io => CheckFinding::new(
             CheckLevel::Refusal,
             HISTORY_SUBJECT,
@@ -560,10 +563,11 @@ fn live_history_finding(
                  is not known: {refusal}"
             ),
         )
-        .remedy(
-            "delete none of the history's files; make one change to the vault with the installed \
-             Norn, or restore a complete copy of the history's directory; then check again",
-        ),
+        .remedy(format!(
+            "delete none of the history's files; run `{}` with the installed Norn, or restore a \
+             complete copy of the history's directory; then check again",
+            crate::refusal::recovery_command(name)
+        )),
         Err(refusal) => CheckFinding::new(
             CheckLevel::Refusal,
             HISTORY_SUBJECT,
@@ -572,7 +576,7 @@ fn live_history_finding(
                  to the vault: {refusal}"
             ),
         )
-        .remedy(history_remedy(&refusal)),
+        .remedy(history_remedy(&refusal, Some(name))),
     })
 }
 
@@ -602,21 +606,25 @@ fn judge_archives(
     let live: BTreeSet<&HistoryId> = live.values().copied().collect();
     for history in on_disk.iter().filter(|history| !live.contains(history)) {
         cost.databases_inspected += 1;
-        if let Err(refusal) = crate::audit::judge_at_rest(dirs, history) {
+        if let Err(refusal) = crate::audit::judge_archive(dirs, history) {
             findings.push(
                 warning(format!(
                     "this build cannot read an archived audit history, which no vault uses: \
                      {refusal}"
                 ))
                 .at(path_text(&dirs.history_dir(history)))
-                .remedy(history_remedy(&refusal)),
+                .remedy(history_remedy(&refusal, None)),
             );
         }
     }
 }
 
-fn history_remedy(refusal: &norn_store::audit::DurableRefusal) -> String {
-    let remedy = crate::refusal::audit_remedy(crate::audit::fault(refusal));
+/// `recoverable` names the vault whose history it is, and `None` an archive.
+fn history_remedy(
+    refusal: &norn_store::audit::DurableRefusal,
+    recoverable: Option<&norn_wire::VaultName>,
+) -> String {
+    let remedy = crate::refusal::audit_remedy(crate::audit::fault(refusal), recoverable);
     format!("{remedy}; then check again")
 }
 
@@ -1519,6 +1527,31 @@ mod tests {
         }
     }
 
+    /// **An archive found damaged is warned of until its files are sound
+    /// again**, which is what the warning asks for. Damage that only a whole
+    /// reading finds goes on being told.
+    #[test]
+    fn a_backup_put_back_ends_the_warning_of_a_damaged_archive() {
+        let (installation, id) = with_history("audit-archive-backup");
+        let file = history_file(&installation, &id);
+        let sound = std::fs::read(&file).unwrap();
+        installation.register("notes", None);
+        norn_store::audit::History::remember_refusal(
+            &file,
+            norn_store::audit::LastingCause::Damaged,
+            "met",
+        )
+        .unwrap();
+        let mut torn = sound.clone();
+        let last = torn.len() - 4096;
+        torn[last..].fill(0xa5);
+        for (bytes, warned) in [(&torn, true), (&sound, false)] {
+            std::fs::write(&file, bytes).unwrap();
+            let found = installation.check().machine.findings;
+            assert_eq!(!found.is_empty(), warned, "{found:?}");
+        }
+    }
+
     /// A later build's history blocks as newer, with the remedy a newer
     /// history has: starting another is not one.
     #[cfg(feature = "induced-failure")]
@@ -1558,10 +1591,11 @@ mod tests {
     /// replaced could not write to the vault after the migration.
     #[test]
     fn an_older_history_is_reported_and_blocks_nothing() {
-        let finding = live_history_finding(Ok(DurableStanding::Older { found: 1 })).unwrap();
+        let name = VaultName::new("notes").unwrap();
+        let finding = live_history_finding(&name, Ok(DurableStanding::Older { found: 1 })).unwrap();
         assert_eq!(finding.level, CheckLevel::Warning);
         assert!(finding.message.contains("format 1"), "{finding:?}");
-        assert!(live_history_finding(Ok(DurableStanding::Current)).is_none());
+        assert!(live_history_finding(&name, Ok(DurableStanding::Current)).is_none());
     }
 
     /// A registry this build refuses names no history, so no history on disk

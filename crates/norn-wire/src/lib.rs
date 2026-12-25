@@ -365,7 +365,7 @@
 //! [`ErrorDetail::unknown_vault`],
 //! [`ErrorDetail::already_served`], [`ErrorDetail::entry_held`],
 //! [`ErrorDetail::entry_not_ready`], [`ErrorDetail::reader_unavailable`],
-//! [`ErrorDetail::registry_unwritable`], [`ErrorDetail::audit_unavailable`],
+//! [`ErrorDetail::registry_unwritable`], [`ErrorDetail::audit_unavailable`], [`ErrorDetail::audit_recovery_refused`],
 //! [`ErrorDetail::ambiguous_root`], [`ErrorDetail::ambiguous_target`],
 //! [`ErrorDetail::unknown_target`], [`ErrorDetail::reload_busy`],
 //! [`ErrorDetail::reload_failed`], [`ErrorDetail::cursor_order_changed`],
@@ -682,9 +682,9 @@ pub use apply::{
     AppliedTarget, ApplyMode, ApplyParams, ApplyReport, ChangesetOutcome, TargetResult,
 };
 pub use audit::{
-    AuditDetail, AuditFault, AuditMaxAge, AuditSettings, AuditTrouble, ChangeRecord, HistoryId,
-    IllegalAuditId, IllegalAuditMaxAge, RecordId, UnsavedMark, UnsavedOutcome, VaultSetAuditParams,
-    VaultSetAuditReport,
+    AuditDetail, AuditFault, AuditLook, AuditMaxAge, AuditSettings, AuditTrouble, ChangeRecord,
+    HistoryId, IllegalAuditId, IllegalAuditMaxAge, RecordId, UnsavedMark, UnsavedOutcome,
+    VaultSetAuditParams, VaultSetAuditReport,
 };
 pub use build::BuildIdentity;
 pub use calendar::{CalendarDay, IllegalDay, OnDay, WrittenDate};
@@ -803,6 +803,10 @@ pub use vault::list::{ListParams, ListReport};
 pub use vault::migrate::{MigrateParams, MigrateReport, MigrationRefusal};
 pub use vault::rebuild::{
     RebuildParams, RebuildReason, RebuildRefusal, RebuildReport, Regeneration, VectorImpact,
+};
+pub use vault::recover_audit::{
+    AuditRecovery, AuditRecoveryRefusal, PreservedFile, RecoveryWork, ReplacedHistory,
+    VaultRecoverAuditParams, VaultRecoverAuditReport,
 };
 pub use vault::register::{RegisterParams, RegisterReport};
 pub use vault::reload::{ReloadOutcome, ReloadParams, ReloadReport};

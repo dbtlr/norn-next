@@ -86,10 +86,12 @@ The command line sends `token_add`, `token_list` and `token_revoke` over
 the host's authenticated native route. It also uses that route for
 `transition_prepare` when you run `norn serve --prepare`, and for
 `vault_set_audit` when you change a vault's audit settings with
-`norn vault set`. MCP refuses all five as unknown tools. Any client with a
+`norn vault set`, and for `vault_recover_audit` when you
+[recover an audit history](cli.md#recover-an-audit-history) with `norn doctor`.
+MCP refuses all six as unknown tools. Any client with a
 valid token can send the same requests on the native route. Give a token only
-to a client you trust to manage tokens, prepare version changes and decide
-what the [audit history](audit.md) stores.
+to a client you trust to manage tokens, prepare version changes, decide
+what the [audit history](audit.md) stores and replace one.
 
 The local commands `serve`, `mcp`, `service`, `completions`, `manpage` and
 `install` have no MCP tools. `completions` and `manpage` generate files from the CLI grammar,
@@ -250,8 +252,8 @@ every caller. Each tool's description covers its own use.
 ## The tools
 
 `tools/list` returns all 37 tools in one page. Every served verb has a tool
-except the five native-only verbs `token_add`, `token_list`, `token_revoke`,
-`transition_prepare` and `vault_set_audit`. The host prepares the list once at startup. It is
+except the six native-only verbs `token_add`, `token_list`, `token_revoke`,
+`transition_prepare`, `vault_set_audit` and `vault_recover_audit`. The host prepares the list once at startup. It is
 the same for every caller and changes only when the host restarts. Under
 2026-07-28 it carries `ttlMs: 300000`, which tells a client it may reuse
 the list for five minutes.

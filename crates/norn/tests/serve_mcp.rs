@@ -217,14 +217,16 @@ fn wait_for_ready(client: &mut Client) {
     });
 }
 
-/// The token commands, `transition_prepare` and `vault_set_audit`: served on the native route,
+/// The token commands, `transition_prepare`, `vault_set_audit` and
+/// `vault_recover_audit`: served on the native route,
 /// and never MCP tools.
-const NATIVE_ONLY: [&str; 5] = [
+const NATIVE_ONLY: [&str; 6] = [
     "token_add",
     "token_list",
     "token_revoke",
     "transition_prepare",
     "vault_set_audit",
+    "vault_recover_audit",
 ];
 
 /// The tool names the round-trip test walks: every served verb but the
@@ -694,7 +696,8 @@ fn every_served_mcp_tool_is_enrolled() {
 
 /// **The native-only verbs are not MCP tools, at the
 /// service.** Both revisions' `tools/list` omit `token_add`, `token_list`,
-/// `token_revoke`, `transition_prepare` and `vault_set_audit`, and a
+/// `token_revoke`, `transition_prepare`, `vault_set_audit` and
+/// `vault_recover_audit`, and a
 /// `tools/call` naming each is refused as an unknown tool (`-32602`) with no
 /// token change, no ledger and no audit setting written; the same host serves them on the native route.
 #[test]
@@ -734,6 +737,10 @@ fn the_token_commands_are_neither_listed_nor_callable_over_mcp() {
                 json!({"target": "0.0.1+a", "registrations": []}),
             ),
             ("vault_set_audit", full_detail()),
+            (
+                "vault_recover_audit",
+                json!({"name": "notes", "recovery": {"mode": "recover"}}),
+            ),
         ] {
             let (reply, value) = client.exchange(
                 "tools/call",

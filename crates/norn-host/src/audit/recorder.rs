@@ -6,6 +6,7 @@ use std::time::SystemTime;
 use norn_store::audit::{AuditError, Cause, Change, DurableRefusal, Unwritten, mint_record_id};
 use norn_wire::{AuditDetail, ChangeRecord, HistoryId, RecordId, UnsavedOutcome, Verb};
 
+use super::turns::Turn;
 use super::{AuditHistories, Look, Running, fault, refusal_of};
 use crate::Registration;
 use crate::applier::{ChangeEnding, ChangeRecorder, PlannedChange, TextOf};
@@ -22,6 +23,9 @@ pub(crate) struct JobRecorder<'a> {
     started: SystemTime,
     progress: &'a ApplyProgress,
     look: Look<'a>,
+    /// The change's turn, from before its files are staged until its outcome
+    /// is saved. Without one it is refused like a history that is busy.
+    turn: Result<Turn<'a>, DurableRefusal>,
     /// The history and its detail level when the job first asked. Whether the
     /// check keeps text follows from it.
     named: OnceCell<Result<(HistoryId, AuditDetail), DurableRefusal>>,
@@ -44,6 +48,7 @@ impl<'a> JobRecorder<'a> {
             started: SystemTime::now(),
             progress,
             look,
+            turn: histories.turns.change(&registration.name),
             named: OnceCell::new(),
             begun: RefCell::new(None),
         }
@@ -52,7 +57,10 @@ impl<'a> JobRecorder<'a> {
     fn named(&self) -> Result<&(HistoryId, AuditDetail), DurableRefusal> {
         self.named
             .get_or_init(|| {
-                let named = || self.histories.named(self.registration);
+                let named = || {
+                    self.turn.as_ref().map_err(Clone::clone)?;
+                    self.histories.named(self.registration)
+                };
                 // Reaching it saves nothing, so only a refusal is noted.
                 named().map_err(|error| {
                     let refused = self
@@ -63,6 +71,12 @@ impl<'a> JobRecorder<'a> {
             })
             .as_ref()
             .map_err(Clone::clone)
+    }
+
+    /// Whether the change can reach its history, as its first use asks.
+    #[cfg(test)]
+    pub(super) fn reached(&self) -> Result<(), DurableRefusal> {
+        self.named().map(|_| ())
     }
 
     fn change<'c>(&'c self, id: &'c RecordId, planned: &'c PlannedChange) -> Change<'c> {

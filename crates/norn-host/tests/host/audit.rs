@@ -13,10 +13,10 @@ use norn_testkit::process::{Run, RunStatus, Sandbox};
 use norn_wire::{
     ApplyMode, ApplyParams, ApplyReport, AuditFault, AuthoredPlan, AuthoredValue, ChangeRecord,
     DeleteParams, DocumentEdit, DocumentPath, EditParams, ErrorDetail, ErrorEnvelope, FieldChange,
-    FindParams, InitParams, InitReport, MigrateParams, MigrateReport, MoveParams, MoveSubject,
-    NewParams, NewSubject, Operation, OperationKind, PlanDocument, ReasonCode, RepairParams,
-    ResolutionTarget, ResolvedPlan, RewriteWikilinkParams, SetParams, StatusParams, StatusReport,
-    ValueMap, Variables, VaultAddress, Verb, VerbEffect, WriteTarget,
+    FindParams, InitParams, InitReport, MaintainerIdentity, MigrateParams, MigrateReport,
+    MoveParams, MoveSubject, NewParams, NewSubject, Operation, OperationKind, PlanDocument,
+    ReasonCode, RepairParams, ResolutionTarget, ResolvedPlan, RewriteWikilinkParams, SetParams,
+    StatusParams, StatusReport, ValueMap, Variables, VaultAddress, Verb, VerbEffect, WriteTarget,
 };
 
 use crate::attach;
@@ -26,7 +26,7 @@ const ROOT: &str = "NORN_AUDIT_CRASH_ROOT";
 const PLAN: &str = "NORN_AUDIT_CRASH_PLAN";
 
 /// A registered vault holding exactly `files`.
-fn a_vault(label: &str, files: &[(&str, &str)]) -> (Sandbox, attach::Vault) {
+pub(crate) fn a_vault(label: &str, files: &[(&str, &str)]) -> (Sandbox, attach::Vault) {
     let sandbox = Sandbox::new(Path::new(env!("CARGO_TARGET_TMPDIR")), label).expect("a sandbox");
     let root = sandbox.work_dir().join("attached");
     std::fs::create_dir_all(root.join("vault")).expect("the vault root");
@@ -51,11 +51,11 @@ fn path(text: &str) -> DocumentPath {
     DocumentPath::new(text).expect("a document path")
 }
 
-fn address(vault: &attach::Vault) -> VaultAddress {
+pub(crate) fn address(vault: &attach::Vault) -> VaultAddress {
     VaultAddress::name(vault.name().clone())
 }
 
-fn settings(vault: &attach::Vault) -> AuditSettings {
+pub(crate) fn settings(vault: &attach::Vault) -> AuditSettings {
     norn_config::registry::read(&vault.dirs())
         .expect("the registry file")
         .audit(vault.name())
@@ -75,26 +75,51 @@ fn store_texts(vault: &attach::Vault) {
     .expect("the registry file");
 }
 
-fn history_dir(vault: &attach::Vault) -> PathBuf {
+pub(crate) fn history_dir(vault: &attach::Vault) -> PathBuf {
     let history = settings(vault).history.expect("a history");
     vault.dirs().history_dir(&history)
 }
 
-fn chmod(path: &Path, mode: u32) {
+/// What `ask` answers once no spawn in flight holds a vault's lock. A child
+/// that another case forks while a host of this one holds the lock keeps a
+/// copy of it until it execs, so a host that has just closed can read as this
+/// very process still holding it.
+#[allow(clippy::result_large_err)] // The refusal is what the cases look at.
+pub(crate) fn past_spawns<T>(
+    ask: impl Fn() -> Result<T, ErrorEnvelope>,
+) -> Result<T, ErrorEnvelope> {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let answer = ask();
+        let ours = matches!(
+            answer.as_ref().map_err(ErrorEnvelope::detail),
+            Err(ErrorDetail::MaintainerContended {
+                incumbent: MaintainerIdentity::Named { pid, .. },
+                ..
+            }) if *pid == std::process::id()
+        );
+        if !ours || Instant::now() >= deadline {
+            return answer;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+pub(crate) fn chmod(path: &Path, mode: u32) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("chmod");
 }
 
 /// One stored record, with each target as `change path result observed`.
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct Record {
-    id: String,
+pub(crate) struct Record {
+    pub(crate) id: String,
     command: String,
-    outcome: String,
+    pub(crate) outcome: String,
     forced: bool,
     targets: Vec<String>,
 }
 
-fn records(vault: &attach::Vault) -> Vec<Record> {
+pub(crate) fn records(vault: &attach::Vault) -> Vec<Record> {
     let file = history_dir(vault).join("history.sqlite3");
     let norn_db::Attempt::Connected(connection) = norn_db::connect(&file).expect("the history")
     else {
@@ -133,7 +158,7 @@ fn records(vault: &attach::Vault) -> Vec<Record> {
         .collect()
 }
 
-fn applied(
+pub(crate) fn applied(
     answered: Result<norn_host::PendingApply, ErrorEnvelope>,
 ) -> Result<ChangeRecord, ErrorEnvelope> {
     recorded_in(answered?.wait()?.report)
@@ -149,7 +174,7 @@ fn recorded_in(report: ApplyReport) -> Result<ChangeRecord, ErrorEnvelope> {
     }
 }
 
-fn setting(vault: &attach::Vault, at: &str, field: &str, value: &str) -> SetParams {
+pub(crate) fn setting(vault: &attach::Vault, at: &str, field: &str, value: &str) -> SetParams {
     SetParams::new(
         address(vault),
         ApplyMode::Apply,
@@ -250,6 +275,7 @@ fn change_through(
         | Verb::VaultUnregister
         | Verb::VaultSet
         | Verb::VaultSetAudit
+        | Verb::VaultRecoverAudit
         | Verb::VaultReload
         | Verb::VaultRebuild
         | Verb::TokenAdd
@@ -607,6 +633,15 @@ fn an_unreadable_registry_is_every_vaults_trouble() {
         let met = trouble(&host, &vault).expect("a status says so");
         assert_eq!(met.cause, AuditFault::Io, "{met:?}");
         assert!(met.detail.contains("registry"), "{met:?}");
+        // A recovery reads the same file first.
+        assert!(!met.remedy.contains("--recover-audit"), "{met:?}");
+        let recovery = norn_wire::VaultRecoverAuditParams::recover(
+            norn_wire::RegistrationTarget::Name(vault.name().clone()),
+        );
+        let refused = host.vault_recover_audit(&recovery).expect_err("refused");
+        assert_eq!(refused.code(), &ReasonCode::VaultAuditRecoveryRefused);
+        assert!(refused.message().contains("registry"), "{refused:?}");
+        assert!(!refused.message().contains("--recover-audit"));
     }
     std::fs::write(&registry, sound).unwrap();
     applied(host.set(setting(&vault, "a.md", "third", "write"))).expect("a write");
@@ -650,17 +685,28 @@ fn a_repeated_send_and_a_lost_reply_are_recorded() {
     assert_eq!(stored[1].targets, ["edit a.md already -"]);
 }
 
-/// Every file under `root`, by name.
-fn files(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+/// Every file under `root`, by name. A file or a folder that a host deletes
+/// meanwhile is not there.
+pub(crate) fn files(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    fn there<T>(found: std::io::Result<T>, what: &str) -> Option<T> {
+        match found {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            found => Some(found.expect(what)),
+        }
+    }
     let mut found = BTreeMap::new();
     let mut folders = vec![root.to_owned()];
     while let Some(folder) = folders.pop() {
-        for entry in std::fs::read_dir(folder).expect("a folder") {
-            let path = entry.expect("an entry").path();
+        let entries = there(std::fs::read_dir(folder), "a folder");
+        for entry in entries.into_iter().flatten() {
+            let Some(entry) = there(entry, "an entry") else {
+                continue;
+            };
+            let path = entry.path();
             if path.is_dir() {
                 folders.push(path);
-            } else {
-                found.insert(path.clone(), std::fs::read(&path).expect("a file"));
+            } else if let Some(bytes) = there(std::fs::read(&path), "a file") {
+                found.insert(path, bytes);
             }
         }
     }
@@ -668,7 +714,10 @@ fn files(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
 }
 
 /// The trouble a status of the vault reports.
-fn trouble(host: &attach::ServingHost, vault: &attach::Vault) -> Option<norn_wire::AuditTrouble> {
+pub(crate) fn trouble(
+    host: &attach::ServingHost,
+    vault: &attach::Vault,
+) -> Option<norn_wire::AuditTrouble> {
     let report = host
         .vault_status(&StatusParams::new().with_vault(address(vault)))
         .expect("a status");
@@ -792,7 +841,15 @@ fn refuses_alone(cause: AuditFault, arrange: fn(&Path) -> Box<dyn std::any::Any>
             panic!("{refused:?}");
         };
         assert_eq!(*met, cause);
-        assert!(!refused.message().contains("recover-audit"));
+        // A recovery helps with everything but a later build's history.
+        assert_eq!(
+            refused.message().contains(&format!(
+                "norn doctor --recover-audit --vault {}",
+                vault.name()
+            )),
+            cause != AuditFault::NewerFormat,
+            "{refused:?}"
+        );
     }
     assert_eq!(files(vault.path()), before, "{cause}");
 

@@ -244,6 +244,15 @@ mod verbs {
             },
             Spelling {
                 vault_at: VaultAt::Params,
+                verb: Verb::VaultRecoverAudit,
+                params_type: "VaultRecoverAuditParams",
+                report_type: "VaultRecoverAuditReport",
+                report_rows: None,
+                params: serde_json::to_value(Verb::VaultRecoverAudit.params_schema()).unwrap(),
+                report: schema_of::<norn_wire::VaultRecoverAuditReport>(),
+            },
+            Spelling {
+                vault_at: VaultAt::Params,
                 verb: Verb::VaultResolve,
                 params_type: "ResolveParams",
                 report_type: "ResolveReport",
@@ -930,6 +939,13 @@ mod schema {
             schema_of::<norn_wire::AuditTrouble>(),
             schema_of::<norn_wire::VaultSetAuditParams>(),
             schema_of::<norn_wire::VaultSetAuditReport>(),
+            schema_of::<norn_wire::AuditLook>(),
+            schema_of::<norn_wire::VaultRecoverAuditParams>(),
+            schema_of::<norn_wire::VaultRecoverAuditReport>(),
+            schema_of::<norn_wire::AuditRecovery>(),
+            schema_of::<norn_wire::AuditRecoveryRefusal>(),
+            schema_of::<norn_wire::ReplacedHistory>(),
+            schema_of::<norn_wire::PreservedFile>(),
         ]
     }
 
@@ -1305,6 +1321,7 @@ mod schema {
                     "vault/rebuild-refused",
                     "vault/source-refused",
                     "host/audit-unavailable",
+                    "vault/audit-recovery-refused",
                 ])
             );
         }
@@ -1381,6 +1398,7 @@ mod schema {
                     "vault/rebuild-refused",
                     "vault/source-refused",
                     "host/audit-unavailable",
+                    "vault/audit-recovery-refused",
                 ])
             );
         }
@@ -3262,6 +3280,7 @@ mod round_trip {
             ReasonCode::ServeReportStale,
             ReasonCode::ServeHostUnprepared,
             ReasonCode::VaultRebuildRefused,
+            ReasonCode::VaultAuditRecoveryRefused,
             ReasonCode::VaultSourceRefused,
         ]
     }
@@ -3440,6 +3459,11 @@ mod round_trip {
             norn_wire::AuditFault::ALL
                 .map(|cause| ErrorDetail::audit_unavailable(name("notes"), cause, "refused")),
         );
+        details.extend(
+            recovery_refusals()
+                .into_iter()
+                .map(|refused| ErrorDetail::audit_recovery_refused(name("notes"), refused)),
+        );
         details.extend([
             ErrorDetail::bad_request(),
             ErrorDetail::unauthorized(),
@@ -3520,6 +3544,105 @@ mod round_trip {
             "the sidecar was written for model other/9",
             "regenerate-0123456789abcdef",
         )
+    }
+
+    fn a_replaced_history() -> norn_wire::ReplacedHistory {
+        norn_wire::ReplacedHistory::new(
+            norn_wire::HistoryId::from_bytes([1; 16]),
+            (norn_wire::AuditFault::Damaged, "torn".to_owned()),
+            (
+                "/data/audit/01".to_owned(),
+                vec![norn_wire::PreservedFile::new("history.sqlite3", 8192)],
+            ),
+            vec![norn_wire::RecordId::from_bytes([2; 16])],
+        )
+    }
+
+    /// Every reason a recovery of an audit history is refused for.
+    fn recovery_refusals() -> Vec<norn_wire::AuditRecoveryRefusal> {
+        use norn_wire::{AuditFault, AuditLook, AuditRecoveryRefusal, AuditTrouble};
+        let trouble = AuditTrouble::new(AuditFault::Lost, "gone", "restore it");
+        let history = norn_wire::HistoryId::from_bytes([1; 16]);
+        let looks = [
+            AuditLook::nothing_wrong(),
+            AuditLook::trouble(AuditFault::Busy, "held"),
+        ];
+        let mut refusals: Vec<_> = looks
+            .map(|look| {
+                let placed = Some((history.clone(), "/data/audit/01".to_owned()));
+                AuditRecoveryRefusal::unusable(trouble.clone().with_look(look), placed)
+            })
+            .into();
+        refusals.extend([
+            AuditRecoveryRefusal::unusable(trouble.with_writes_accepted(), None),
+            AuditRecoveryRefusal::new_history_unapproved(a_replaced_history(), "token"),
+            AuditRecoveryRefusal::approval_stale(a_replaced_history(), "token"),
+            AuditRecoveryRefusal::recovery_is_enough(history),
+            AuditRecoveryRefusal::no_history(),
+        ]);
+        refusals
+    }
+
+    /// **A recovery is asked for and answered in one spelling each**, and a
+    /// new history without its approval is a request that changes nothing.
+    #[test]
+    fn a_recovery_crosses_as_it_was_said() {
+        use norn_wire::{
+            RecoveryWork, RegistrationTarget, VaultRecoverAuditParams, VaultRecoverAuditReport,
+        };
+        let target = || RegistrationTarget::Name(name("notes"));
+        for (params, recovery, changes) in [
+            (
+                VaultRecoverAuditParams::recover(target()),
+                serde_json::json!({"mode": "recover"}),
+                true,
+            ),
+            (
+                VaultRecoverAuditParams::start_new(target(), None),
+                serde_json::json!({"mode": "start_new"}),
+                false,
+            ),
+            (
+                VaultRecoverAuditParams::start_new(target(), Some("t".to_owned())),
+                serde_json::json!({"mode": "start_new", "approve": "t"}),
+                true,
+            ),
+        ] {
+            let sent = serde_json::json!({"name": "notes", "recovery": recovery});
+            assert_eq!(serde_json::to_value(&params).unwrap(), sent);
+            assert_eq!(params.changes(), changes);
+            let read: VaultRecoverAuditParams = serde_json::from_value(sent).unwrap();
+            assert_eq!(read, params);
+        }
+        let history = norn_wire::HistoryId::from_bytes([3; 16]);
+        let work = RecoveryWork {
+            cause: Some(norn_wire::AuditFault::Lost),
+            saved: 1,
+            settled: 2,
+            log_missing: true,
+            missing_records: vec![norn_wire::RecordId::from_bytes([2; 16])],
+        };
+        for (report, outcome) in [
+            (
+                VaultRecoverAuditReport::recovered(name("notes"), history.clone(), work),
+                "recovered",
+            ),
+            (
+                VaultRecoverAuditReport::started_new(
+                    name("notes"),
+                    history,
+                    true,
+                    a_replaced_history(),
+                ),
+                "started_new",
+            ),
+        ] {
+            let sent = serde_json::to_value(&report).unwrap();
+            assert_eq!(sent["outcome"], outcome);
+            assert_eq!(sent["writable"], true);
+            let read: VaultRecoverAuditReport = serde_json::from_value(sent).unwrap();
+            assert_eq!(read, report);
+        }
     }
 
     /// Every reason a rebuild is refused for.

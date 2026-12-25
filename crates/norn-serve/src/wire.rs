@@ -58,7 +58,8 @@ use norn_wire::{
     MigrateParams, MoveParams, NewParams, RebuildParams, RegisterParams, ReloadParams,
     RepairParams, ResolveParams, RewriteWikilinkParams, SearchParams, SetParams, StatusParams,
     TokenAddParams, TokenListParams, TokenRevokeParams, TransitionRequest, UnregisterParams,
-    ValidateParams, VaultAddress, VaultName, VaultSetAuditParams, VaultSetParams, Verb,
+    ValidateParams, VaultAddress, VaultName, VaultRecoverAuditParams, VaultSetAuditParams,
+    VaultSetParams, Verb,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -136,6 +137,7 @@ pub(crate) fn lane(verb: Verb) -> Option<Runs> {
         | Verb::VaultUnregister
         | Verb::VaultSet
         | Verb::VaultSetAudit
+        | Verb::VaultRecoverAudit
         | Verb::VaultReload
         | Verb::VaultRebuild
         | Verb::VaultMigrate
@@ -150,8 +152,8 @@ pub(crate) fn lane(verb: Verb) -> Option<Runs> {
 
 /// What the drain does with `verb` still running at its bound: a read's
 /// connection closes with the process, an apply is abandoned, and a
-/// synchronous mutation — the registration verbs, the token changes,
-/// `transition_prepare`, `init`, `vault migrate`, an activating
+/// synchronous mutation — the registration verbs, the token changes, a
+/// recovery of an audit history, `transition_prepare`, `init`, `vault migrate`, an activating
 /// `vault reload` and a started `vault rebuild` — is answered
 /// `serve/outcome-unknown`. A dry-run reload or rebuild and an `init` or
 /// `vault migrate` preview change nothing, so each is cut off as a read is.
@@ -196,6 +198,12 @@ pub(crate) fn at_bound_as(verb: Verb, body: &[u8], mode: Option<ApplyMode>) -> A
             | Verb::TokenAdd
             | Verb::TokenRevoke
             | Verb::TransitionPrepare => AtBound::OutcomeUnknown,
+            Verb::VaultRecoverAudit => {
+                match serde_json::from_slice::<VaultRecoverAuditParams>(body) {
+                    Ok(params) if !params.changes() => AtBound::CloseWithProcess,
+                    _ => AtBound::OutcomeUnknown,
+                }
+            }
             Verb::VaultReload | Verb::VaultRebuild => {
                 if serde_json::from_slice::<DryRun>(body).is_ok_and(|asked| asked.dry_run) {
                     AtBound::CloseWithProcess
@@ -246,7 +254,7 @@ pub(crate) fn mutation_vault(verb: Verb, body: &[u8]) -> Result<VaultName, Strin
         Verb::VaultRegister => {
             read::<Registered>(body).map(|registered| registered.registration.name)
         }
-        Verb::VaultUnregister | Verb::VaultSet | Verb::VaultSetAudit => {
+        Verb::VaultUnregister | Verb::VaultSet | Verb::VaultSetAudit | Verb::VaultRecoverAudit => {
             read::<Changing>(body).map(|target| target.name.registered_name().clone())
         }
         _ => read::<Addressed>(body).map(|addressed| addressed.vault.registered_name().clone()),
@@ -312,6 +320,9 @@ pub(crate) fn dispatch(
         }),
         Verb::VaultSetAudit => call(body, |params: VaultSetAuditParams| {
             encoded(host.vault_set_audit(&params))
+        }),
+        Verb::VaultRecoverAudit => call(body, |params: VaultRecoverAuditParams| {
+            encoded(host.vault_recover_audit(&params))
         }),
         Verb::VaultResolve => call(body, |params: ResolveParams| {
             let answer = host.vault_resolve(&params);
@@ -568,6 +579,7 @@ mod tests {
                 Verb::VaultUnregister,
                 Verb::VaultSet,
                 Verb::VaultSetAudit,
+                Verb::VaultRecoverAudit,
                 Verb::VaultReload,
                 Verb::VaultRebuild,
                 Verb::VaultMigrate,
@@ -592,6 +604,7 @@ mod tests {
                 | Verb::VaultUnregister
                 | Verb::VaultSet
                 | Verb::VaultSetAudit
+                | Verb::VaultRecoverAudit
                 | Verb::VaultMigrate
                 | Verb::VaultReload
                 | Verb::VaultRebuild
@@ -621,6 +634,19 @@ mod tests {
                 AtBound::OutcomeUnknown,
                 "{verb}"
             );
+        }
+        // Asking what a new history would mean changes nothing.
+        for (recovery, expected) in [
+            (r#"{"mode":"recover"}"#, AtBound::OutcomeUnknown),
+            (r#"{"mode":"start_new"}"#, AtBound::CloseWithProcess),
+            (
+                r#"{"mode":"start_new","approve":"t"}"#,
+                AtBound::OutcomeUnknown,
+            ),
+        ] {
+            let body = format!(r#"{{"name":"notes","recovery":{recovery}}}"#);
+            let kind = at_bound(Verb::VaultRecoverAudit, body.as_bytes());
+            assert_eq!(kind, expected, "{recovery}");
         }
         for verb in [Verb::Init, Verb::VaultMigrate] {
             assert_eq!(
@@ -696,6 +722,7 @@ mod tests {
             (Verb::VaultUnregister, r#"{"name":"notes"}"#.to_string()),
             (Verb::VaultSet, r#"{"name":"notes"}"#.to_string()),
             (Verb::VaultSetAudit, r#"{"name":"notes"}"#.to_string()),
+            (Verb::VaultRecoverAudit, r#"{"name":"notes"}"#.to_string()),
         ];
         for (verb, body) in cases {
             assert_eq!(
@@ -819,6 +846,7 @@ mod report_tests {
             Verb::VaultList => infallible(ServedHost::vault_list),
             Verb::VaultSet => encoded(ServedHost::vault_set),
             Verb::VaultSetAudit => encoded(ServedHost::vault_set_audit),
+            Verb::VaultRecoverAudit => encoded(ServedHost::vault_recover_audit),
             Verb::VaultResolve => encoded(ServedHost::vault_resolve),
             Verb::VaultStatus => encoded(ServedHost::vault_status),
             Verb::VaultReload => behind_host_death(ServedHost::vault_reload),

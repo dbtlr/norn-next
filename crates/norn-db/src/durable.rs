@@ -23,7 +23,7 @@
 //!
 //! # What stands beside the directory
 //!
-//! A database has a directory of its own, and two kinds of file beside that
+//! A database has a directory of its own, and three kinds of file beside that
 //! directory, which a backup or a loss of the directory leaves standing:
 //!
 //! - **The anchor**, made with the database, says that one was put here. A
@@ -33,6 +33,8 @@
 //!   state is made anew in it ([`Absence`]).
 //! - **A remembered refusal** ([`remember_refusal`]) says that the database
 //!   was found damaged or lost, until a recovery takes it away.
+//! - **The note of a missing log** ([`log_lacks_entries`]) keeps a sign the next
+//!   open destroys, until a recovery takes it away too. It refuses nothing.
 //!
 //! # The identity
 //!
@@ -60,6 +62,7 @@ use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
 use crate::ceremony::Operations;
 use crate::database::{self, Database, database_paths};
 use crate::error::{self, DbError};
+use crate::log_look;
 use crate::meta;
 use crate::schema::schema_digest;
 
@@ -74,6 +77,9 @@ const BEYOND_OWNER: u32 = 0o077;
 
 /// What the name of an anchor adds to its database's directory's name.
 const ANCHOR: &str = ".anchor";
+
+/// What the name of the note of a log that lacks entries adds to it.
+const LOG_MISSING: &str = ".log-missing";
 
 /// What a client hands the durable open: the shape it writes, and how an
 /// older one becomes it.
@@ -289,6 +295,15 @@ impl DurableRefusal {
     }
 }
 
+/// What a check found of a database that is whole ([`check_durable`]).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DurableCheck {
+    pub standing: DurableStanding,
+    /// Whether entries committed last may be missing, because the write-ahead
+    /// log is gone, cut short or damaged ([`log_lacks_entries`]).
+    pub log_missing: bool,
+}
+
 /// What a sound durable database is to this build.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DurableStanding {
@@ -452,7 +467,8 @@ fn create_in<E: From<DurableRefusal>>(
     Ok(DurableDatabase::bind(connection, path)?)
 }
 
-/// Open the database at `path`, which must be the one `identity` names.
+/// Open the database at `path`, which must be the one `identity` names. No
+/// other connection of this process may hold it ([`log_lacks_entries`]).
 ///
 /// An older format is migrated in one transaction. Anything else that is not
 /// this build's format is refused with the files as they stood.
@@ -461,7 +477,24 @@ pub fn open_durable(
     schema: &DurableSchema,
     identity: &str,
 ) -> Result<DurableDatabase, DurableRefusal> {
+    refuse_the_remembered(path)?;
+    open_past_the_refusal(path, schema, identity)
+}
+
+/// Open the database at `path` as [`open_durable`] does, whatever is
+/// remembered against it. For the recovery that is to take the refusal back,
+/// once [`check_durable`] has found the database whole.
+pub fn open_past_the_refusal(
+    path: &Path,
+    schema: &DurableSchema,
+    identity: &str,
+) -> Result<DurableDatabase, DurableRefusal> {
     look(path)?;
+    if log_lacks_entries(path)? {
+        // Opening begins the log anew, and destroys the sign with it.
+        place_beside(path, LOG_MISSING, "")?;
+        synchronize_directory(parent_of(parent_of(path)?)?)?;
+    }
     // A refusal must not fold a log that holds content into the database.
     // Where none does, the close removes the empty one this open makes.
     let [_, log, ..] = database_paths(path);
@@ -499,11 +532,223 @@ pub fn inspect_durable_at_rest(
     schema: &DurableSchema,
     identity: &str,
 ) -> Result<DurableStanding, DurableRefusal> {
+    refuse_the_remembered(path)?;
+    inspect_past_the_refusal(path, schema, identity)
+}
+
+/// Judge the database at `path` as [`inspect_durable_at_rest`] does, whatever
+/// is remembered against it: what stands there now.
+pub fn inspect_past_the_refusal(
+    path: &Path,
+    schema: &DurableSchema,
+    identity: &str,
+) -> Result<DurableStanding, DurableRefusal> {
     look(path)?;
-    let connection = database::connect_at_rest(path)
+    let [_, log, shared, _] = database_paths(path);
+    let at_rest =
+        if metadata(&shared)?.is_some() && log_look::is_unreadable(&log).map_err(at_the_log)? {
+            // An open reads nothing from it, and a look would wait for a writer
+            // to finish its header.
+            database::connect_without_the_log(path)
+        } else {
+            database::connect_at_rest(path)
+        };
+    let connection = at_rest
         .map_err(DurableRefusal::shared)?
         .ok_or(DurableRefusal::Absent(Absence::Unanchored))?;
     judge(&connection, schema, identity)
+}
+
+/// Check the whole database at `path`, whatever is remembered against it, and
+/// change none of its files: what a recovery relies on before it opens the
+/// database to write.
+///
+/// Every page, index and reference is read, and then `rules` reads what the
+/// client's own readers rely on. An older format is held to the first two
+/// alone, since its rules are those of the build that wrote it.
+///
+/// `held` says that this process holds an open handle whose files stand at
+/// their names ([`DurableDatabase::stands`]). It reads the log by the index it
+/// holds, so a log cut under it is damage here. Without one, no connection of
+/// this process may hold the database ([`log_lacks_entries`]).
+pub fn check_durable(
+    path: &Path,
+    schema: &DurableSchema,
+    identity: &str,
+    held: bool,
+    rules: impl FnOnce(&Connection) -> Result<(), DurableRefusal>,
+) -> Result<DurableCheck, DurableRefusal> {
+    look(path)?;
+    let [_, log, _, journal] = database_paths(path);
+    if metadata(&journal)?.is_some_and(|journal| journal.len() > 0) {
+        // A connection that writes would undo a change with it.
+        return Err(DurableRefusal::Damaged {
+            detail: "a rollback journal stands beside it, which it never has".to_owned(),
+        });
+    }
+    let log_missing = match held {
+        true => log_is_missing(path)?,
+        false => log_lacks_entries(path)?,
+    };
+    let log_len = metadata(&log)?.map(|log| log.len());
+    let shared = metadata(&shared_memory(path))?.is_some();
+    let connection = if log_len.is_some_and(|len| len > 0) && !shared {
+        connect_alone(path)?
+    } else {
+        // An open reads nothing from a log whose header is none, either. A
+        // handle that holds the log reads it by its index.
+        let unread =
+            log_len.is_none() || !held && log_look::is_unreadable(&log).map_err(at_the_log)?;
+        let at_rest = if unread && shared {
+            database::connect_without_the_log(path)
+        } else {
+            database::connect_at_rest_to_check(path)
+        };
+        at_rest
+            .map_err(DurableRefusal::shared)?
+            .ok_or(DurableRefusal::Absent(Absence::Unanchored))?
+    };
+    let standing = check_in(&connection, schema, identity, rules)?;
+    Ok(DurableCheck {
+        standing,
+        log_missing,
+    })
+}
+
+fn check_in(
+    connection: &Connection,
+    schema: &DurableSchema,
+    identity: &str,
+    rules: impl FnOnce(&Connection) -> Result<(), DurableRefusal>,
+) -> Result<DurableStanding, DurableRefusal> {
+    const CHECKING: &str = "checking the database";
+    let refused = |error| DurableRefusal::of(CHECKING, &error);
+    let standing = judge(connection, schema, identity)?;
+    let found: String = connection
+        .query_row("PRAGMA integrity_check(1)", [], |row| row.get(0))
+        .map_err(refused)?;
+    if found != "ok" {
+        // SQLite names tables, indexes and row numbers here, and no value.
+        return Err(DurableRefusal::Damaged { detail: found });
+    }
+    let unreferenced = connection
+        .prepare("PRAGMA foreign_key_check")
+        .and_then(|mut statement| statement.exists([]))
+        .map_err(refused)?;
+    if unreferenced {
+        return Err(DurableRefusal::Damaged {
+            detail: "a row refers to one that is not there".to_owned(),
+        });
+    }
+    if standing == DurableStanding::Current {
+        rules(connection)?;
+    }
+    Ok(standing)
+}
+
+/// Whether the write-ahead log of the database at `path` is gone while its
+/// shared-memory file remains, or was when an open found it so.
+///
+/// SQLite's own close removes the shared-memory file first, and an open makes
+/// the log first, so neither leaves this pair. Whatever took the log took the
+/// entries that were committed to it and not yet folded into the database.
+/// With both files gone, nothing can tell. The next open makes both anew, so
+/// it leaves a note beside the directory, which [`forget_refusal`] takes away.
+pub fn log_is_missing(path: &Path) -> Result<bool, DurableRefusal> {
+    if metadata(&beside_directory(path, LOG_MISSING)?)?.is_some() {
+        return Ok(true);
+    }
+    let [main, log, ..] = database_paths(path);
+    Ok(metadata(&main)?.is_some()
+        && metadata(&shared_memory(path))?.is_some()
+        && metadata(&log)?.is_none())
+}
+
+/// Whether the database at `path` may lack entries committed last, or did when
+/// an open found it so: its log is gone ([`log_is_missing`]), cut short, or
+/// damaged ahead of a committed entry. An open and a check read such a log up
+/// to where it ends and pass over the rest.
+///
+/// **No other connection of this process may hold the database**: the look
+/// opens its shared-memory file, and closing any descriptor of a file drops
+/// every lock the process holds on it.
+pub fn log_lacks_entries(path: &Path) -> Result<bool, DurableRefusal> {
+    let [_, log, shared, _] = database_paths(path);
+    Ok(log_is_missing(path)? || log_look::lacks_entries(&log, &shared).map_err(at_the_log)?)
+}
+
+/// What tells one state of the files in the directory of the database at
+/// `path` from another without reading them: a file written, replaced, added
+/// or taken away changes it. A directory that is not there has none.
+#[allow(clippy::disallowed_methods)] // The database's own directory; this crate owns the file lifecycle.
+pub fn stamp_of_the_files(path: &Path) -> Result<Vec<(PathBuf, [i64; 5])>, DurableRefusal> {
+    let refused = |error| DurableRefusal::io("looking at the database's files", &error);
+    let entries = match std::fs::read_dir(parent_of(path)?) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(refused(error)),
+    };
+    let mut stamps = Vec::new();
+    for entry in entries {
+        let file = entry.map_err(refused)?.path();
+        if let Some(found) = metadata(&file)? {
+            // The inode's own time moves with every write, and no call sets it.
+            let [inode, length] = [found.ino(), found.len()].map(|n| n as i64);
+            let of = [
+                inode,
+                length,
+                found.mtime_nsec(),
+                found.ctime(),
+                found.ctime_nsec(),
+            ];
+            stamps.push((file, of));
+        }
+    }
+    stamps.sort();
+    Ok(stamps)
+}
+
+fn at_the_log(error: std::io::Error) -> DurableRefusal {
+    DurableRefusal::io("reading the database's log", &error)
+}
+
+fn shared_memory(path: &Path) -> PathBuf {
+    let [_, _, shared, _] = database_paths(path);
+    shared
+}
+
+/// Read a database and its log where no shared-memory file stands, and make
+/// none: a connection that holds the database alone keeps the log's index in
+/// its own memory. It writes nothing and leaves the log as it stands.
+fn connect_alone(path: &Path) -> Result<Connection, DurableRefusal> {
+    let refused = |error| DurableRefusal::of("checking the database", &error);
+    let connection = connect(path)?;
+    leave_log_on_close(&connection, true)?;
+    let mode: String = connection
+        .query_row("PRAGMA locking_mode = EXCLUSIVE", [], |row| row.get(0))
+        .map_err(refused)?;
+    debug_assert_eq!(mode, "exclusive");
+    connection
+        .pragma_update(None, "query_only", true)
+        .map_err(refused)?;
+    Ok(connection)
+}
+
+/// The cause remembered for the database at `path`, if there is one.
+pub fn remembered_refusal(path: &Path) -> Result<Option<LastingCause>, DurableRefusal> {
+    for cause in LastingCause::ALL {
+        if metadata(&beside_directory(path, cause.suffix())?)?.is_some() {
+            return Ok(Some(cause));
+        }
+    }
+    Ok(None)
+}
+
+fn refuse_the_remembered(path: &Path) -> Result<(), DurableRefusal> {
+    match remembered_refusal(path)? {
+        Some(cause) => Err(cause.refusal()),
+        None => Ok(()),
+    }
 }
 
 /// Record that the database at `path` was found damaged or lost, so every
@@ -514,34 +759,27 @@ pub fn inspect_durable_at_rest(
 /// directory from a backup therefore leaves it standing, and so what was
 /// written after the backup is not passed over in silence. Only
 /// [`forget_refusal`] takes it away. One that already stands is kept.
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)] // Beside the database's own directory; this crate owns the file lifecycle.
 pub fn remember_refusal(
     path: &Path,
     cause: LastingCause,
     detail: &str,
 ) -> Result<(), DurableRefusal> {
-    if remembered(path)?.is_some() {
+    if remembered_refusal(path)?.is_some() {
         return Ok(());
     }
-    let refused = |error| DurableRefusal::io("recording what the database refused for", &error);
-    let mark = beside_directory(path, cause.suffix())?;
-    let mut mark_file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(FILE_MODE)
-        .open(&mark)
-        .map_err(refused)?;
-    mark_file.write_all(detail.as_bytes()).map_err(refused)?;
-    mark_file.sync_all().map_err(refused)?;
-    synchronize_directory(parent_of(&mark)?)
+    place_beside(path, cause.suffix(), detail)?;
+    synchronize_directory(parent_of(parent_of(path)?)?)
 }
 
 /// Take back what [`remember_refusal`] recorded for the database at `path`,
-/// once a person has recovered it. Nothing recorded is nothing to do.
+/// and the note of a missing log, once a person has recovered it. Nothing
+/// recorded is nothing to do.
 #[allow(clippy::disallowed_methods)] // Beside the database's own directory; this crate owns the file lifecycle.
 pub fn forget_refusal(path: &Path) -> Result<(), DurableRefusal> {
-    for cause in LastingCause::ALL {
-        let mark = beside_directory(path, cause.suffix())?;
+    let refusals = LastingCause::ALL.map(LastingCause::suffix);
+    // The refusal goes last, so a stop between the two leaves it standing.
+    for suffix in [LOG_MISSING].into_iter().chain(refusals) {
+        let mark = beside_directory(path, suffix)?;
         match std::fs::remove_file(&mark) {
             Ok(()) => synchronize_directory(parent_of(&mark)?)?,
             Err(error) if error.kind() == ErrorKind::NotFound => {}
@@ -689,29 +927,67 @@ fn beside_directory(path: &Path, suffix: &str) -> Result<PathBuf, DurableRefusal
 
 /// Make the anchor of the database at `path`, and answer its name where none
 /// stood. The caller synchronizes the directory it is in.
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)] // Beside the database's own directory; this crate owns the file lifecycle.
 fn place_anchor(path: &Path) -> Result<Option<PathBuf>, DurableRefusal> {
-    let anchor = beside_directory(path, ANCHOR)?;
+    place_beside(path, ANCHOR, "")
+}
+
+/// Put a file holding `text` beside the directory of the database at `path`,
+/// and answer its name where none stood. One that stands is kept. The caller
+/// synchronizes the directory it is in.
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)] // Beside the database's own directory; this crate owns the file lifecycle.
+fn place_beside(path: &Path, suffix: &str, text: &str) -> Result<Option<PathBuf>, DurableRefusal> {
+    let refused = |error| DurableRefusal::io("making a file beside the database", &error);
+    let file = beside_directory(path, suffix)?;
     match std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(FILE_MODE)
-        .open(&anchor)
+        .open(&file)
     {
-        Ok(_) => Ok(Some(anchor)),
+        Ok(mut placed) => {
+            if !text.is_empty() {
+                placed.write_all(text.as_bytes()).map_err(refused)?;
+                placed.sync_all().map_err(refused)?;
+            }
+            Ok(Some(file))
+        }
         Err(error) if error.kind() == ErrorKind::AlreadyExists => Ok(None),
-        Err(error) => Err(DurableRefusal::io("making the database's anchor", &error)),
+        Err(error) => Err(refused(error)),
     }
 }
 
-/// The cause remembered for the database at `path`, if there is one.
-fn remembered(path: &Path) -> Result<Option<LastingCause>, DurableRefusal> {
-    for cause in LastingCause::ALL {
-        if metadata(&beside_directory(path, cause.suffix())?)?.is_some() {
-            return Ok(Some(cause));
-        }
+/// Hand `each` the name, the length and the content of every file in the
+/// directory of the database at `path`, by name. A directory that is not
+/// there holds none. Something that is no file is handed over with neither.
+///
+/// **Not beside a connection of this process to the same database.** Closing
+/// any descriptor of a file drops every lock the process holds on it.
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)] // The database's own directory; this crate owns the file lifecycle.
+pub fn read_each_file(
+    path: &Path,
+    mut each: impl FnMut(&std::ffi::OsStr, u64, &mut dyn std::io::Read) -> std::io::Result<()>,
+) -> Result<(), DurableRefusal> {
+    let refused = |error| DurableRefusal::io("reading the database's files", &error);
+    let entries = match std::fs::read_dir(parent_of(path)?) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(refused(error)),
+    };
+    let mut names = entries
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(refused)?;
+    names.sort();
+    for file in names {
+        let name = file.file_name().unwrap_or_default().to_owned();
+        let read = match metadata(&file)? {
+            Some(found) if found.is_file() => std::fs::File::open(&file)
+                .and_then(|mut content| each(&name, found.len(), &mut content)),
+            _ => each(&name, 0, &mut std::io::empty()),
+        };
+        read.map_err(refused)?;
     }
-    Ok(None)
+    Ok(())
 }
 
 /// How the database at `path`, just found absent, is absent.
@@ -775,9 +1051,6 @@ fn log_file(path: &Path) -> Result<Option<(u64, u64)>, DurableRefusal> {
 /// An empty main file is refused here because SQLite would take it for a new
 /// database, and would delete a write-ahead log standing beside it.
 fn look(path: &Path) -> Result<(), DurableRefusal> {
-    if let Some(cause) = remembered(path)? {
-        return Err(cause.refusal());
-    }
     main_file(path)?;
     demand_private(path)?;
     if metadata(path)?.is_some_and(|found| found.len() == 0) {

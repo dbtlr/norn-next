@@ -7,9 +7,10 @@ use std::path::{Path, PathBuf};
 
 use norn_db::rusqlite::Connection;
 use norn_db::{
-    Absence, DurableDatabase, DurableRefusal, DurableSchema, DurableStanding, DurableStep,
-    EnvironmentCause, LastingCause, create_durable, forget_refusal, inspect_durable_at_rest,
-    mint_an_identity, open_durable, remember_refusal,
+    Absence, DurableCheck, DurableDatabase, DurableRefusal, DurableSchema, DurableStanding,
+    DurableStep, EnvironmentCause, LastingCause, check_durable, create_durable, forget_refusal,
+    inspect_durable_at_rest, inspect_past_the_refusal, log_is_missing, log_lacks_entries,
+    mint_an_identity, open_durable, open_past_the_refusal, remember_refusal, remembered_refusal,
 };
 use norn_testkit::scratch::Scratch;
 
@@ -640,13 +641,21 @@ fn an_inspection_keeps_the_locks_of_a_writer_in_its_process() {
     let mut writer = create(&path);
     insert(&mut writer, "first").unwrap();
     let file = format!(":{}", std::fs::metadata(&path).unwrap().ino());
-    let held = || -> Vec<String> {
+    let listed = || -> Vec<String> {
         std::fs::read_to_string("/proc/locks")
             .unwrap()
             .lines()
             .filter(|line| line.split_whitespace().any(|word| word.ends_with(&file)))
             .map(|line| line.split_once(' ').unwrap().1.to_owned())
             .collect()
+    };
+    // The system lists the locks of every process a part at a time, so one
+    // that changes meanwhile can show another twice or not at all.
+    let held = || loop {
+        let [once, again] = [(); 2].map(|()| listed());
+        if once == again {
+            break once;
+        }
     };
     let before = held();
     assert!(!before.is_empty(), "the writer holds no lock");
@@ -841,4 +850,279 @@ fn a_minted_identity_is_random_hex() {
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
         );
     }
+}
+
+/// Every file in the database's directory and beside it, by name.
+fn everything(path: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    let directory = path.parent().unwrap();
+    [directory, directory.parent().unwrap()]
+        .into_iter()
+        .flat_map(|directory| std::fs::read_dir(directory).unwrap())
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.is_file())
+        .map(|path| (path.clone(), std::fs::read(path).unwrap()))
+        .collect()
+}
+
+/// Check the database at `path`, whose files must stand as they stood.
+fn checked(path: &Path) -> Result<DurableCheck, DurableRefusal> {
+    let before = everything(path);
+    let found = check_durable(path, &first(), IDENTITY, false, |connection| {
+        connection
+            .query_row("SELECT count(*) FROM entries", [], |_| Ok(()))
+            .map_err(|error| DurableRefusal::of("reading the entries", &error))
+    });
+    assert!(everything(path) == before, "a check changed a file");
+    found
+}
+
+fn a_database_of(notes: usize, path: &Path) -> DurableDatabase {
+    let mut database = create(path);
+    for _ in 0..notes {
+        insert(&mut database, &"n".repeat(200)).unwrap();
+    }
+    database
+}
+
+/// **A check reads the database as each kind of stop leaves it, and changes
+/// no file**: closed, beside an open writer, after a power cut, after a kill,
+/// and with its log taken away.
+#[test]
+fn a_check_changes_no_file_however_the_database_was_left() {
+    let scratch = Scratch::new("norn-db-durable-check");
+    let path = database(&scratch);
+    let whole = |log_missing| {
+        Ok(DurableCheck {
+            standing: DurableStanding::Current,
+            log_missing,
+        })
+    };
+    let mut writer = a_database_of(20, &path);
+    insert(&mut writer, "last").unwrap();
+    // A reader in the writer's process marks its place in the shared memory.
+    let before = content(&path);
+    let beside_its_writer = check_durable(&path, &first(), IDENTITY, true, |_| Ok(()));
+    assert_eq!(beside_its_writer, whole(false));
+    assert!(content(&path) == before, "a check changed the database");
+
+    let cut = scratch.join("cut").join("trial.sqlite3");
+    copy_as_a_power_cut_leaves(&path, &cut);
+    assert_eq!(checked(&cut), whole(false), "a log without its index");
+    std::fs::copy(beside(&path, "-shm"), beside(&cut, "-shm")).unwrap();
+    assert_eq!(checked(&cut), whole(false), "a killed writer's files");
+    assert_eq!(
+        notes(&open_durable(&cut, &first(), IDENTITY).unwrap()).len(),
+        21
+    );
+    drop(writer);
+    assert_eq!(checked(&path), whole(false), "closed");
+
+    std::fs::write(beside(&path, "-shm"), "x").unwrap();
+    chmod(&beside(&path, "-shm"), 0o600);
+    assert!(log_is_missing(&path).unwrap());
+    assert_eq!(checked(&path), whole(true), "its log taken away");
+    // An open makes the log anew and keeps the sign, until it is forgotten.
+    drop(open_durable(&path, &first(), IDENTITY).unwrap());
+    assert!(!beside(&path, "-shm").exists());
+    assert_eq!(checked(&path), whole(true), "opened since");
+    assert_eq!(remembered_refusal(&path), Ok(None));
+    forget_refusal(&path).unwrap();
+    assert_eq!(checked(&path), whole(false), "forgotten");
+}
+
+/// **A check finds what an open does not read**, and refuses in the terms an
+/// open would, with every byte as it stood.
+#[test]
+fn a_check_finds_damage_an_open_does_not_see() {
+    let scratch = Scratch::new("norn-db-durable-check-deep");
+    let path = database(&scratch);
+    drop(a_database_of(200, &path));
+    let good = std::fs::read(&path).unwrap();
+    let mut torn = good.clone();
+    let from = torn.len() - 2 * 4096;
+    torn[from..from + 4096].fill(0xa5);
+    std::fs::write(&path, &torn).unwrap();
+    assert!(inspect_durable_at_rest(&path, &first(), IDENTITY).is_ok());
+    assert!(damaged(&checked(&path).unwrap_err()));
+    // In a log no shared-memory file indexes, too.
+    std::fs::write(&path, &good).unwrap();
+    let mut writer = open_durable(&path, &first(), IDENTITY).unwrap();
+    insert(&mut writer, "logged").unwrap();
+    let cut = scratch.join("cut").join("trial.sqlite3");
+    copy_as_a_power_cut_leaves(&path, &cut);
+    std::fs::write(&cut, &torn).unwrap();
+    assert!(damaged(&checked(&cut).unwrap_err()));
+
+    drop(writer);
+    std::fs::write(beside(&path, "-journal"), "x").unwrap();
+    chmod(&beside(&path, "-journal"), 0o600);
+    assert!(damaged(&checked(&path).unwrap_err()));
+    std::fs::remove_file(beside(&path, "-journal")).unwrap();
+    let refusal = DurableRefusal::Damaged {
+        detail: "arranged".to_owned(),
+    };
+    let by_rule = check_durable(&path, &first(), IDENTITY, false, |_| Err(refusal.clone()));
+    assert_eq!(by_rule, Err(refusal));
+    tamper(
+        &path,
+        "UPDATE meta SET value = 9 WHERE key = 'store_schema_version'",
+    );
+    assert!(matches!(
+        checked(&path),
+        Err(DurableRefusal::Newer { found: 9, .. })
+    ));
+}
+
+/// A check that needs a database to itself says who holds it, and one whose
+/// writer lives elsewhere is not disturbed.
+#[test]
+fn a_check_of_a_held_log_is_busy() {
+    let scratch = Scratch::new("norn-db-durable-check-held");
+    let path = database(&scratch);
+    let mut writer = create(&path);
+    insert(&mut writer, "kept").unwrap();
+    std::fs::remove_file(beside(&path, "-shm")).unwrap();
+    assert!(caused_by(EnvironmentCause::Busy)(
+        &checked(&path).unwrap_err()
+    ));
+    insert(&mut writer, "still written").unwrap();
+}
+
+/// **The open for a recovery passes a remembered refusal and leaves it
+/// standing**, and refuses everything else an open refuses.
+#[test]
+fn a_recovery_opens_past_the_refusal_and_leaves_it() {
+    let scratch = Scratch::new("norn-db-durable-past-refusal");
+    let path = database(&scratch);
+    insert(&mut create(&path), "kept").unwrap();
+    remember_refusal(&path, LastingCause::Damaged, "met").unwrap();
+    assert!(checked(&path).is_ok());
+    assert!(inspect_past_the_refusal(&path, &first(), IDENTITY).is_ok());
+    let opened = open_past_the_refusal(&path, &first(), IDENTITY).unwrap();
+    assert_eq!(notes(&opened), ["kept"]);
+    drop(opened);
+    assert_eq!(remembered_refusal(&path), Ok(Some(LastingCause::Damaged)));
+    assert!(open_durable(&path, &first(), IDENTITY).is_err());
+    std::fs::write(&path, "x".repeat(8192)).unwrap();
+    assert!(damaged(
+        &open_past_the_refusal(&path, &first(), IDENTITY).unwrap_err()
+    ));
+}
+
+/// The length of a log's header, and of one frame of a database whose page is
+/// 4096 bytes.
+const LOG_HEADER: usize = 32;
+const FRAME: usize = 24 + 4096;
+
+/// **A log that lost committed entries is told from one that did not**,
+/// whether it was cut, emptied or damaged, and by its own bytes alone where
+/// they show it. The check changes no file, and the sign outlives the open
+/// that destroys what it was read from.
+#[test]
+fn a_log_that_lost_entries_is_told() {
+    let scratch = Scratch::new("norn-db-durable-log-lost");
+    let path = database(&scratch);
+    drop(a_database_of(20, &path));
+    let mut writer = open_durable(&path, &first(), IDENTITY).unwrap();
+    for note in ["one", "two", "three", "four"] {
+        insert(&mut writer, note).unwrap();
+    }
+    let good = std::fs::read(beside(&path, "-wal")).unwrap();
+    assert_eq!((good.len() - LOG_HEADER) % FRAME, 0);
+    let frames = (good.len() - LOG_HEADER) / FRAME;
+    assert!(frames >= 4, "{frames}");
+    let at = |frame: usize| LOG_HEADER + frame * FRAME;
+    let flipped = |byte: usize| {
+        let mut log = good.clone();
+        log[byte] ^= 1;
+        log
+    };
+    let cut = |to: usize| good[..to].to_vec();
+    let unfinished = {
+        let mut log = good.clone();
+        log.extend(vec![7; FRAME]);
+        log
+    };
+    // What is told with the log's index beside it, and what without.
+    let cases = [
+        ("as it was written", good.clone(), false, false),
+        ("an unfinished commit after it", unfinished, false, false),
+        ("a bit of its header", flipped(0), true, true),
+        ("a bit of its salt", flipped(17), true, true),
+        ("a bit of the first page", flipped(at(0) + 100), true, true),
+        ("a bit of a later page", flipped(at(2) + 100), true, true),
+        ("a bit of a frame's header", flipped(at(1) + 9), true, true),
+        ("cut between two frames", cut(at(frames - 1)), true, false),
+        ("cut inside a frame", cut(at(1) + 50), true, false),
+        ("cut inside its header", cut(20), true, false),
+        ("emptied", Vec::new(), true, false),
+    ];
+    for (index, (what, log, with_index, alone)) in cases.into_iter().enumerate() {
+        for (indexed, expected) in [(true, with_index), (false, alone)] {
+            let what = format!("{what}, indexed: {indexed}");
+            let copy = scratch
+                .join(format!("{index}-{indexed}"))
+                .join(IDENTITY)
+                .join("trial.sqlite3");
+            copy_as_a_power_cut_leaves(&path, &copy);
+            std::fs::write(beside(&copy, "-wal"), &log).unwrap();
+            if indexed {
+                std::fs::copy(beside(&path, "-shm"), beside(&copy, "-shm")).unwrap();
+            }
+            let whole = Ok(DurableCheck {
+                standing: DurableStanding::Current,
+                log_missing: expected,
+            });
+            assert_eq!(checked(&copy), whole, "{what}");
+            assert_eq!(log_lacks_entries(&copy), Ok(expected), "{what}");
+            if indexed {
+                let inspected = inspect_durable_at_rest(&copy, &first(), IDENTITY);
+                assert_eq!(inspected, Ok(DurableStanding::Current), "{what}");
+            }
+            let mut opened = open_durable(&copy, &first(), IDENTITY).unwrap();
+            insert(&mut opened, "since").unwrap();
+            drop(opened);
+            assert_eq!(checked(&copy), whole, "{what}, opened since");
+            forget_refusal(&copy).unwrap();
+            assert_eq!(log_lacks_entries(&copy), Ok(false), "{what}, forgotten");
+        }
+    }
+}
+
+/// **A log folded into its database has lost nothing with its content**, and
+/// one begun again is not judged by what it held before.
+#[test]
+fn a_folded_log_is_not_taken_for_a_lost_one() {
+    let scratch = Scratch::new("norn-db-durable-log-folded");
+    let path = database(&scratch);
+    let mut writer = a_database_of(20, &path);
+    let folded: (i64, i64) = writer
+        .connection()
+        .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| {
+            Ok((row.get(1)?, row.get(2)?))
+        })
+        .unwrap();
+    assert!(folded.0 > 1 && folded.0 == folded.1, "{folded:?}");
+    let copied = |name: &str, change: &dyn Fn(&mut Vec<u8>)| {
+        let copy = scratch.join(name).join("trial.sqlite3");
+        copy_as_a_power_cut_leaves(&path, &copy);
+        std::fs::copy(beside(&path, "-shm"), beside(&copy, "-shm")).unwrap();
+        let mut log = std::fs::read(beside(&copy, "-wal")).unwrap();
+        change(&mut log);
+        std::fs::write(beside(&copy, "-wal"), log).unwrap();
+        copy
+    };
+    let emptied = copied("emptied", &|log| log.clear());
+    assert_eq!(log_lacks_entries(&emptied), Ok(false));
+    // Its first frames would be read over what they became since.
+    let cut = copied("cut", &|log| log.truncate(LOG_HEADER + 9 * FRAME));
+    assert_eq!(log_lacks_entries(&cut), Ok(true));
+
+    insert(&mut writer, "after the folding").unwrap();
+    let begun_again = copied("again", &|log| assert!(log.len() > LOG_HEADER + 9 * FRAME));
+    assert_eq!(log_lacks_entries(&begun_again), Ok(false));
+    // An index a power cut left behind counts the log's earlier run.
+    let index = std::fs::read(beside(&cut, "-shm")).unwrap();
+    std::fs::write(beside(&begun_again, "-shm"), index).unwrap();
+    assert_eq!(log_lacks_entries(&begun_again), Ok(false));
 }

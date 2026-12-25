@@ -213,10 +213,9 @@ const SERVE_HELP: &str = "Use --config and --port before or after serve. Attach 
 
 /// Why each command that selects no registered vault declares no `--vault`:
 /// the hint under Loom's unknown-option refusal, by command path.
-const NO_VAULT: [(&str, &str); 19] = [
+const NO_VAULT: [(&str, &str); 18] = [
     ("serve", "The host serves every registration."),
     ("mcp", mcp::NO_VAULT),
-    ("doctor", doctor::NO_VAULT),
     ("vault register", vault::REGISTER_NO_VAULT),
     ("vault list", vault::LIST_NO_VAULT),
     ("vault resolve", vault::RESOLVE_NO_VAULT),

@@ -43,8 +43,13 @@ use norn_wire::{
     RecordId, RootIdentity, SkipReason, VaultName, VaultRoot, Verb,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
-pub use norn_db::{Absence, DurableRefusal, DurableStanding, EnvironmentCause, LastingCause};
+pub use norn_db::{
+    Absence, DurableCheck, DurableRefusal, DurableStanding, EnvironmentCause, LastingCause,
+};
+
+mod check;
 
 /// The format this build writes. It changes only with a step in
 /// [`schema`]'s list that brings the one before it here.
@@ -388,6 +393,11 @@ pub enum Mark {
         cause: AuditFault,
         /// The directory the earlier history's files are in.
         files: String,
+        /// The outcomes the host still knew and the earlier history could not
+        /// take. That history holds each of these records as pending, or not
+        /// at all.
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        unsaved: Vec<KnownOutcome>,
     },
     /// The registration's root moved.
     Root { from: VaultRoot, to: VaultRoot },
@@ -397,7 +407,26 @@ pub enum Mark {
         to: AuditSettings,
     },
     /// A recovery found the history usable.
-    Recovery {},
+    Recovery {
+        /// Why it had last refused, where that was known.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cause: Option<AuditFault>,
+        /// Whether its log was gone, so entries saved before this mark may be
+        /// missing.
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        log_missing: bool,
+        /// The outcomes the host still knew of changes this history has no
+        /// record of, as one put back from a backup may not.
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        unsaved: Vec<KnownOutcome>,
+    },
+}
+
+/// The outcome of one change, known to a host and not to the change's record.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct KnownOutcome {
+    pub id: RecordId,
+    pub outcome: Outcome,
 }
 
 impl Mark {
@@ -407,9 +436,17 @@ impl Mark {
             Mark::Gap { .. } => "gap",
             Mark::Root { .. } => "root",
             Mark::Settings { .. } => "settings",
-            Mark::Recovery {} => "recovery",
+            Mark::Recovery { .. } => "recovery",
         }
     }
+}
+
+/// One file of a history, as it stands on the disk.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HistoryFile {
+    pub name: String,
+    pub bytes: u64,
+    pub hash: ContentHash,
 }
 
 /// A record that has no saved outcome.
@@ -485,10 +522,36 @@ impl History {
         root: &VaultRoot,
         at: SystemTime,
     ) -> Result<Self, AuditError> {
+        Self::create_with(path, id, (vault, root), at, None)
+    }
+
+    /// [`History::create`], with `gap` as the history's first entry, in the
+    /// commit that makes it.
+    pub fn create_after_a_gap(
+        path: &Path,
+        id: &HistoryId,
+        of: (&VaultName, &VaultRoot),
+        at: SystemTime,
+        gap: &Mark,
+    ) -> Result<Self, AuditError> {
+        Self::create_with(path, id, of, at, Some(gap))
+    }
+
+    fn create_with(
+        path: &Path,
+        id: &HistoryId,
+        (vault, root): (&VaultName, &VaultRoot),
+        at: SystemTime,
+        first: Option<&Mark>,
+    ) -> Result<Self, AuditError> {
         let database = norn_db::create_durable(path, &schema(), id.as_str(), |transaction| {
             put(transaction, VAULT_NAME, vault.as_str())?;
             put(transaction, VAULT_ROOT, root.as_str())?;
-            put(transaction, CREATED, milliseconds(at))
+            put(transaction, CREATED, milliseconds(at))?;
+            match first {
+                Some(mark) => insert_mark(transaction, at, mark),
+                None => Ok(()),
+            }
         })?;
         Ok(History {
             database,
@@ -505,10 +568,85 @@ impl History {
         })
     }
 
+    /// [`History::open`] for a recovery, which has checked the history and
+    /// opens it past what is remembered against it
+    /// ([`norn_db::open_past_the_refusal`]).
+    pub fn open_past_the_refusal(path: &Path, id: &HistoryId) -> Result<Self, DurableRefusal> {
+        Ok(History {
+            database: norn_db::open_past_the_refusal(path, &schema(), id.as_str())?,
+            id: id.clone(),
+        })
+    }
+
+    /// Check the whole history at `path`, whatever is remembered against it,
+    /// and change none of its files ([`norn_db::check_durable`]).
+    ///
+    /// `held` says that this process holds an open handle on it.
+    pub fn check(path: &Path, id: &HistoryId, held: bool) -> Result<DurableCheck, DurableRefusal> {
+        norn_db::check_durable(path, &schema(), id.as_str(), held, check::hold_to_the_rules)
+    }
+
+    /// Every file in the directory of the history at `path`, by name. No
+    /// handle of this process may hold the history
+    /// ([`norn_db::read_each_file`]).
+    pub fn files(path: &Path) -> Result<Vec<HistoryFile>, DurableRefusal> {
+        let mut files = Vec::new();
+        norn_db::read_each_file(path, |name, bytes, content| {
+            let mut hasher = Sha256::new();
+            let mut chunk = vec![0; 64 * 1024];
+            loop {
+                match content.read(&mut chunk)? {
+                    0 => break,
+                    read => hasher.update(&chunk[..read]),
+                }
+            }
+            files.push(HistoryFile {
+                name: name.to_string_lossy().into_owned(),
+                bytes,
+                hash: ContentHash::from_sha256(hasher.finalize().into()),
+            });
+            Ok(())
+        })?;
+        Ok(files)
+    }
+
     /// Judge the history at `path` for [`History::open`] without changing a
     /// file ([`norn_db::inspect_durable_at_rest`]).
     pub fn inspect_at_rest(path: &Path, id: &HistoryId) -> Result<DurableStanding, DurableRefusal> {
         norn_db::inspect_durable_at_rest(path, &schema(), id.as_str())
+    }
+
+    /// [`History::inspect_at_rest`], whatever is remembered against the
+    /// history: what stands there now.
+    pub fn inspect_past_the_refusal(
+        path: &Path,
+        id: &HistoryId,
+    ) -> Result<DurableStanding, DurableRefusal> {
+        norn_db::inspect_past_the_refusal(path, &schema(), id.as_str())
+    }
+
+    /// Whether the log of the history at `path` is gone, so entries saved last
+    /// may be missing ([`norn_db::log_is_missing`]).
+    pub fn log_is_missing(path: &Path) -> Result<bool, DurableRefusal> {
+        norn_db::log_is_missing(path)
+    }
+
+    /// Whether the history at `path` may lack entries saved last, because its
+    /// log is gone, cut short or damaged. No handle of this process may hold
+    /// the history ([`norn_db::log_lacks_entries`]).
+    pub fn log_lacks_entries(path: &Path) -> Result<bool, DurableRefusal> {
+        norn_db::log_lacks_entries(path)
+    }
+
+    /// What tells one state of the files of the history at `path` from
+    /// another without reading them ([`norn_db::stamp_of_the_files`]).
+    pub fn stamp_of_the_files(path: &Path) -> Result<Vec<(PathBuf, [i64; 5])>, DurableRefusal> {
+        norn_db::stamp_of_the_files(path)
+    }
+
+    /// What is remembered against the history at `path`.
+    pub fn remembered_refusal(path: &Path) -> Result<Option<LastingCause>, DurableRefusal> {
+        norn_db::remembered_refusal(path)
     }
 
     /// Remember that the history at `path` was found damaged or lost
@@ -674,7 +812,7 @@ impl History {
     /// Save `mark` as the history's newest entry.
     pub fn mark(&mut self, at: SystemTime, mark: &Mark) -> Result<(), AuditError> {
         self.database.write("saving a mark", |transaction| {
-            insert_entry(transaction, at, Some((mark.kind(), &json(mark)))).map(|_| ())
+            insert_mark(transaction, at, mark)
         })
     }
 
@@ -809,7 +947,7 @@ fn outside_text(path: &Path) -> Result<&str, DurableRefusal> {
 
 /// Take the next place in the order, for a record or for a mark.
 fn insert_entry(
-    transaction: &Transaction<'_>,
+    transaction: &Connection,
     at: SystemTime,
     mark: Option<(&str, &str)>,
 ) -> Result<i64, AuditError> {
@@ -821,6 +959,10 @@ fn insert_entry(
         params![milliseconds(at), kind, facts],
     )?;
     Ok(transaction.last_insert_rowid())
+}
+
+fn insert_mark(transaction: &Connection, at: SystemTime, mark: &Mark) -> Result<(), AuditError> {
+    insert_entry(transaction, at, Some((mark.kind(), &json(mark)))).map(|_| ())
 }
 
 /// Write one word to each target of the record at `position`, in order, or

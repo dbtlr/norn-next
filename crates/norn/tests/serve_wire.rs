@@ -376,6 +376,18 @@ fn every_served_verb_is_answered_over_loopback_behind_the_bearer() {
         ),
     );
     assert_eq!(reply.status, 200, "{}", reply.body_text());
+    // The changes above were recorded, and their history is whole.
+    let reply = answered(
+        Verb::VaultRecoverAudit,
+        call::<norn_wire::VaultRecoverAuditParams>(
+            port,
+            &bearer,
+            Verb::VaultRecoverAudit,
+            &json!({ "name": "notes", "recovery": { "mode": "recover" } }),
+        ),
+    );
+    assert_eq!(reply.status, 200, "{}", reply.body_text());
+    assert_eq!(json_of(&reply)["outcome"], "recovered");
     let reply = answered(
         Verb::VaultUnregister,
         call::<UnregisterParams>(

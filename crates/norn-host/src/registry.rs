@@ -14,8 +14,8 @@ use norn_wire::{
     DoctorRegistryParams, DoctorRegistryReport, EngineHealth, ErrorEnvelope, ListParams,
     ListReport, MaintainerIdentity, NameSet, RegisterParams, RegisterReport, RegistryProblem,
     RegistrySanity, ResolveParams, ResolveReport, RollUp, TooFewNames, UnregisterParams,
-    UnregisterReport, VaultName, VaultSetAuditParams, VaultSetAuditReport, VaultSetParams,
-    VaultSetReport,
+    UnregisterReport, VaultName, VaultRecoverAuditParams, VaultRecoverAuditReport,
+    VaultSetAuditParams, VaultSetAuditReport, VaultSetParams, VaultSetReport,
 };
 
 use crate::lifecycle::{EntryOps, Host, StandingPark};
@@ -395,6 +395,20 @@ impl<O: EntryOps> Host<O> {
     ) -> Result<VaultSetAuditReport, ErrorEnvelope> {
         self.change_audit_settings(params)
             .map_err(|refusal| refusal.answer(params.name.registered_name()))
+    }
+
+    /// Answer a `vault_recover_audit`: make the vault's audit history usable
+    /// again, or start a new one where the request approves exactly that.
+    ///
+    /// The vault need not be attached, and one that is stays in service: its
+    /// reads go on. No file of the vault is written. Damage or a loss found
+    /// refuses the vault's writes from then on, also where they were accepted.
+    /// Any other refusal leaves them as they were.
+    pub fn vault_recover_audit(
+        &self,
+        params: &VaultRecoverAuditParams,
+    ) -> Result<VaultRecoverAuditReport, ErrorEnvelope> {
+        self.recover_audit_history(params)
     }
 }
 

@@ -714,8 +714,9 @@ fn standing(answer: &Standing, _: &ViewContext) -> Result<String, Error> {
             }
             if let Some(trouble) = &status.audit_trouble {
                 text.push_str(&format!(
-                    "Writes refused: {}\n",
-                    standing::audit_trouble_text(trouble)
+                    "{}: {}\n",
+                    standing::audit_trouble_label(trouble),
+                    standing::audit_trouble_text(name, trouble, command)
                 ));
             }
             for advisory in &status.advisories {

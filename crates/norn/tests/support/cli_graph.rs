@@ -408,6 +408,10 @@ pub fn cli_path_of(verb: Verb) -> String {
     if verb == Verb::VaultSetAudit {
         return "vault set".to_owned();
     }
+    // A recovery is asked for as `doctor --recover-audit`.
+    if verb == Verb::VaultRecoverAudit {
+        return "doctor".to_owned();
+    }
     // Preparation is the host entry's own step, `serve --prepare`.
     if verb == Verb::TransitionPrepare {
         return "serve".to_owned();
