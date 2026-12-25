@@ -454,8 +454,8 @@ mod messages {
 
     /// **The native-only verbs are never tools.** The
     /// named exception to the served-verb rule is exactly `token_add`,
-    /// `token_list`, `token_revoke`, `transition_prepare` and
-    /// `vault_set_audit`: derived from
+    /// `token_list`, `token_revoke`, `transition_prepare`,
+    /// `vault_set_audit` and `vault_recover_audit`: derived from
     /// every verb, the list holds every other
     /// verb's tool and none of theirs, and a call naming one is refused as an
     /// unknown tool in both revisions, with no wire code in the answer.
@@ -467,6 +467,7 @@ mod messages {
             "token_revoke",
             "transition_prepare",
             "vault_set_audit",
+            "vault_recover_audit",
         ];
         assert_eq!(norn_mcp::NATIVE_ONLY.map(|verb| verb.as_str()), token_verbs);
         let named: std::collections::BTreeSet<&str> = prepared()

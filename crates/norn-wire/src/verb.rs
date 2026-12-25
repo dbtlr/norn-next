@@ -251,6 +251,9 @@ pub enum Verb {
     VaultSet,
     /// Change one registration's audit settings on this machine.
     VaultSetAudit,
+    /// Make one vault's audit history usable again, or start a new one on an
+    /// approval.
+    VaultRecoverAudit,
     /// Which registered vault contains a directory.
     VaultResolve,
     /// Where one vault's entry stands and what it is serving from, or, naming
@@ -312,6 +315,7 @@ impl Verb {
             Self::VaultList => VerbEffect::Reads,
             Self::VaultSet => VerbEffect::Administers { destructive: true },
             Self::VaultSetAudit => VerbEffect::Administers { destructive: true },
+            Self::VaultRecoverAudit => VerbEffect::Administers { destructive: true },
             Self::VaultResolve => VerbEffect::Reads,
             Self::VaultStatus => VerbEffect::Reads,
             Self::VaultReload => VerbEffect::Administers { destructive: false },
@@ -349,6 +353,7 @@ impl Verb {
             Self::VaultList => false,
             Self::VaultSet => false,
             Self::VaultSetAudit => false,
+            Self::VaultRecoverAudit => false,
             Self::VaultResolve => false,
             Self::VaultStatus => false,
             Self::VaultReload => false,
@@ -394,6 +399,9 @@ impl Verb {
             Self::VaultList => "Every registration this installation holds.",
             Self::VaultSet => "Change a field of one registration.",
             Self::VaultSetAudit => "Change one registration's audit settings on this machine.",
+            Self::VaultRecoverAudit => {
+                "Make one vault's audit history usable again, or start a new one on an approval."
+            }
             Self::VaultResolve => "Which registered vault contains a directory.",
             Self::VaultStatus => {
                 "Where one vault's entry stands and what it is serving from, or, naming no vault, where every entry this installation serves stands."
@@ -439,6 +447,7 @@ impl Verb {
             Self::VaultList => schemars::schema_for!(crate::ListParams),
             Self::VaultSet => schemars::schema_for!(crate::VaultSetParams),
             Self::VaultSetAudit => schemars::schema_for!(crate::VaultSetAuditParams),
+            Self::VaultRecoverAudit => schemars::schema_for!(crate::VaultRecoverAuditParams),
             Self::VaultResolve => schemars::schema_for!(crate::ResolveParams),
             Self::VaultStatus => schemars::schema_for!(crate::StatusParams),
             Self::VaultReload => schemars::schema_for!(crate::ReloadParams),
@@ -457,7 +466,7 @@ impl Verb {
     /// Reading a verb back and enumerating the registry both walk this list,
     /// so a variant absent here is unreadable and unadvertisable — the schema
     /// suite holds this list equal to the enum itself.
-    pub const ALL: [Verb; 31] = [
+    pub const ALL: [Verb; 32] = [
         Verb::Find,
         Verb::Search,
         Verb::Get,
@@ -479,6 +488,7 @@ impl Verb {
         Verb::VaultList,
         Verb::VaultSet,
         Verb::VaultSetAudit,
+        Verb::VaultRecoverAudit,
         Verb::VaultResolve,
         Verb::VaultStatus,
         Verb::VaultReload,
@@ -515,6 +525,7 @@ impl Verb {
             Verb::VaultList => "vault_list",
             Verb::VaultSet => "vault_set",
             Verb::VaultSetAudit => "vault_set_audit",
+            Verb::VaultRecoverAudit => "vault_recover_audit",
             Verb::VaultResolve => "vault_resolve",
             Verb::VaultStatus => "vault_status",
             Verb::VaultReload => "vault_reload",
@@ -566,6 +577,7 @@ impl Verb {
             | Verb::VaultList
             | Verb::VaultSet
             | Verb::VaultSetAudit
+            | Verb::VaultRecoverAudit
             | Verb::VaultResolve
             | Verb::DoctorRegistry => Addressing::None,
             // One vault's standing, or every entry's. Naming a vault reports

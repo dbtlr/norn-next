@@ -265,6 +265,7 @@ fn every_shape_has_one_step() {
         (Verb::VaultList, Boundary::Ready),
         (Verb::VaultSet, Boundary::Ready),
         (Verb::VaultSetAudit, Boundary::Ready),
+        (Verb::VaultRecoverAudit, Boundary::Ready),
         (Verb::VaultResolve, Boundary::Ready),
         (Verb::VaultStatus, Boundary::Ready),
         (Verb::VaultReload, Boundary::Ready),

@@ -403,18 +403,63 @@ impl UnsavedOutcome {
     }
 }
 
-/// Why a vault's writes are refused, or were when it was last written to: its
-/// audit history cannot take a record. Its reads are not affected.
+/// What is wrong with a vault's audit history. Its reads are not affected.
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[non_exhaustive]
 pub struct AuditTrouble {
-    /// Why the history cannot take a record.
+    /// Why the history cannot take a record, or could not when a write last
+    /// tried.
     pub cause: AuditFault,
+    /// Whether the vault's writes are refused, or were when one last tried.
+    /// `false` means the history takes records and may lack earlier ones.
+    pub writes_refused: bool,
     /// What the host met, in words, for a person reading a message or a log.
     /// Clients never match on it.
     pub detail: String,
     /// What makes the history usable again, in words.
     pub remedy: String,
+    /// What a look at the history's files finds now, which can differ from
+    /// what the host met earlier. Absent where nobody looked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub look: Option<AuditLook>,
+}
+
+/// What a look at a history's files finds. It changes none of them and reads
+/// only what opening the history reads, so it cannot promise that the next
+/// record is saved.
+///
+/// On the wire a look is an object tagged `found`.
+#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(tag = "found", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum AuditLook {
+    /// Nothing wrong.
+    #[non_exhaustive]
+    NothingWrong {},
+    /// The history cannot be used, or the look could not read it.
+    #[non_exhaustive]
+    Trouble {
+        /// Why.
+        cause: AuditFault,
+        /// What was found, in words, for a person reading a message or a log.
+        /// Clients never match on it.
+        detail: String,
+    },
+}
+
+impl AuditLook {
+    /// The look found nothing wrong.
+    pub const fn nothing_wrong() -> Self {
+        AuditLook::NothingWrong {}
+    }
+
+    /// The look found `cause`, described by `detail`.
+    pub fn trouble(cause: AuditFault, detail: impl Into<String>) -> Self {
+        AuditLook::Trouble {
+            cause,
+            detail: detail.into(),
+        }
+    }
 }
 
 impl AuditTrouble {
@@ -423,9 +468,25 @@ impl AuditTrouble {
     pub fn new(cause: AuditFault, detail: impl Into<String>, remedy: impl Into<String>) -> Self {
         AuditTrouble {
             cause,
+            writes_refused: true,
             detail: detail.into(),
             remedy: remedy.into(),
+            look: None,
         }
+    }
+
+    /// The trouble of a history that takes records all the same.
+    #[must_use]
+    pub const fn with_writes_accepted(mut self) -> Self {
+        self.writes_refused = false;
+        self
+    }
+
+    /// The trouble beside what a look at the history's files finds now.
+    #[must_use]
+    pub fn with_look(mut self, look: AuditLook) -> Self {
+        self.look = Some(look);
+        self
     }
 }
 

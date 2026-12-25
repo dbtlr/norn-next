@@ -31,7 +31,7 @@
 //! Neither is a passing cause, so once a use has met one the history refuses
 //! every later one, here and in any later process, whatever is put back in its
 //! place: a file beside its directory says so ([`History::remember_refusal`]).
-//! Only a recovery takes that away ([`AuditHistories::forget_refusal`]). A
+//! Only a recovery takes that away ([`AuditHistories::recover`]). A
 //! history whose whole surroundings are gone, as on a volume that is not
 //! mounted, is refused as lost and not remembered.
 //!
@@ -56,14 +56,20 @@ use norn_store::audit::{
     EnvironmentCause, History, Mark, Observed, Outcome, PendingRecord, TargetResult, Unwritten,
     mint_history_id,
 };
-use norn_wire::{AuditDetail, AuditFault, AuditTrouble, RecordId, UnsavedMark, VaultName};
+use norn_wire::{
+    AuditDetail, AuditFault, AuditLook, AuditTrouble, RecordId, UnsavedMark, VaultName,
+};
 
 use crate::Registration;
 use crate::applier::{ChangeEnding, TextOf};
 
 mod recorder;
+mod recovery;
+mod turns;
 
 pub(crate) use recorder::JobRecorder;
+use recovery::CaughtUp;
+use turns::Turns;
 
 /// What looks at the vault's files for a record left pending
 /// ([`crate::applier::observed`]).
@@ -85,6 +91,8 @@ pub(crate) struct AuditHistories {
     /// The last refusal each vault's history met, until it takes something
     /// again: what a status shows.
     refusing: Mutex<BTreeMap<VaultName, DurableRefusal>>,
+    /// Keeps a recovery and the changes of one vault apart.
+    turns: Turns,
 }
 
 /// One history as this host holds it. Its lock is what orders the writes to
@@ -95,6 +103,8 @@ struct Held {
     /// The lasting refusal a use has met and could not write down. One written
     /// down is read from the disk at each open.
     refused: Option<DurableRefusal>,
+    /// Whether a recovery runs, whose uses pass what is remembered.
+    recovering: bool,
     /// Whether this process has taken the registry change that names the
     /// history to the disk. A host that stopped between the two leaves a name
     /// a power cut could still take back.
@@ -126,6 +136,9 @@ struct Owed {
     id: RecordId,
     ended: SystemTime,
     ending: ChangeEnding,
+    /// Whether the history took the record, so one it does not hold now went
+    /// missing. A record it refused may never have landed.
+    begun: bool,
 }
 
 /// A change saved as pending whose write is running in this process.
@@ -153,6 +166,7 @@ impl AuditHistories {
             held: Mutex::default(),
             unnamed: Mutex::default(),
             refusing: Mutex::default(),
+            turns: Turns::default(),
         }
     }
 
@@ -221,7 +235,7 @@ impl AuditHistories {
                 lock(&slot)
                     .changes
                     .owed
-                    .push_back(Owed::of(change.id, nothing_written(change.targets.len())));
+                    .push_back(Owed::unbegun(change.id, change.targets.len()));
             }
             saved.map(|()| running)
         })
@@ -241,7 +255,7 @@ impl AuditHistories {
         lock(&self.slot(history))
             .changes
             .owed
-            .push_back(Owed::of(id, nothing_written(0)));
+            .push_back(Owed::unbegun(id, 0));
     }
 
     /// Save how the change `running` ended. An outcome its history cannot
@@ -298,6 +312,17 @@ impl AuditHistories {
     /// one whose outcome that write could not save meanwhile. A refusal leaves
     /// what was not saved to the next call.
     pub(crate) fn catch_up(&self, history: &HistoryId, look: Look<'_>) -> Result<(), AuditError> {
+        self.catch_up_into(history, look, &mut CaughtUp::default())
+    }
+
+    /// [`AuditHistories::catch_up`], saying in `done` what it did, also where
+    /// it is refused part-way.
+    fn catch_up_into(
+        &self,
+        history: &HistoryId,
+        look: Look<'_>,
+        done: &mut CaughtUp,
+    ) -> Result<(), AuditError> {
         let slot = self.slot(history);
         // Each is taken under a lock given back before it is saved, which
         // takes the same lock again.
@@ -308,9 +333,12 @@ impl AuditHistories {
                     lock(&slot).changes.owed.push_front(owed);
                     return Err(refused);
                 }
+                Ok(()) => done.saved += 1,
                 // The history has no such record to finish: its change was
-                // refused and had not landed.
-                Ok(()) | Err(AuditError::NotPending | AuditError::TargetCount { .. }) => {}
+                // refused and had not landed, or the record went missing.
+                Err(AuditError::NotPending | AuditError::TargetCount { .. }) => {
+                    done.missing.extend(owed.begun.then_some(owed));
+                }
             }
         }
         let pending = self.with(history, |open| open.pending())?;
@@ -323,8 +351,9 @@ impl AuditHistories {
                 open.settle(&record.id, SystemTime::now(), &seen)
             });
             match settled {
+                Ok(()) => done.settled += 1,
                 // It has its outcome by now.
-                Ok(()) | Err(AuditError::NotPending) => {}
+                Err(AuditError::NotPending) => {}
                 Err(error) => return Err(error),
             }
         }
@@ -352,50 +381,72 @@ impl AuditHistories {
         answer
     }
 
-    /// Why the writes of the vault `name` are refused, or `None` where nothing
-    /// is known to be wrong with its history.
+    /// What is wrong with the history of the vault `name`, or `None` where
+    /// nothing is known to be. Nothing of the history is changed.
     ///
-    /// The last refusal this host met stands until something is saved. A
-    /// history this host has not reached for is looked at, and nothing of it
-    /// is changed.
+    /// The last refusal this host met stands until something is saved, beside
+    /// what a look finds now: the cause may have passed. A look alone tells of
+    /// a history this host has not reached for.
     pub(crate) fn trouble(&self, registry: &Registry, name: &VaultName) -> Option<AuditTrouble> {
         let met = lock(&self.refusing).get(name).cloned();
-        let refusal = met
-            .or_else(|| refuse_shared(registry, name).err())
-            .or_else(|| {
-                let history = registry.audit(name)?.history?;
-                let slot = self.slot(&history);
-                // A history busy with a write is one that takes records.
-                let held = slot.try_lock().ok()?;
-                match &held.open {
-                    Some(open) => open.stands().err(),
-                    // A look that could not read it says nothing certain of it.
-                    None => judge_at_rest(&self.dirs, &history).err().filter(|refusal| {
-                        !matches!(
-                            fault(refusal),
-                            AuditFault::Io | AuditFault::Busy | AuditFault::NoSpace
-                        )
-                    }),
+        if let Err(shared) = refuse_shared(registry, name) {
+            // Which vault's the history is comes before what is wrong with it.
+            return Some(trouble_of(&shared, None));
+        }
+        let Some(history) = registry.audit(name)?.history else {
+            return Some(trouble_of(&met?, None));
+        };
+        let slot = self.slot(&history);
+        let Ok(held) = slot.try_lock() else {
+            // A history busy with a write is one that takes records.
+            return Some(trouble_of(&met?, Some(name)));
+        };
+        let file = history_file(&self.dirs, &history);
+        let stands = held.open.as_ref().map(History::stands);
+        let (standing, found) = match &stands {
+            Some(stands) => (None, stands.clone().err()),
+            None => match judge_at_rest(&self.dirs, &history) {
+                Ok(_) => (None, None),
+                Err(refusal) => {
+                    let now = History::inspect_past_the_refusal(&file, &history);
+                    (Some(refusal), now.err())
                 }
-            })?;
-        let cause = fault(&refusal);
-        Some(AuditTrouble::new(
-            cause,
-            refusal.to_string(),
-            crate::refusal::audit_remedy(cause),
-        ))
+            },
+        };
+        // A look that could not read it says nothing certain of it.
+        let certain = |refusal: &DurableRefusal| {
+            !matches!(
+                fault(refusal),
+                AuditFault::Io | AuditFault::Busy | AuditFault::NoSpace
+            )
+        };
+        let refusing = met
+            .or_else(|| held.refused.clone())
+            .or(standing.filter(certain))
+            .or_else(|| found.clone().filter(certain));
+        let log_missing = match stands {
+            None => matches!(History::log_lacks_entries(&file), Ok(true)),
+            // Its next open or recovery reads what the log holds.
+            Some(Ok(true)) => matches!(History::log_is_missing(&file), Ok(true)),
+            // A log taken from under an open handle is saved when that closes.
+            Some(_) => false,
+        };
+        let trouble = match refusing {
+            Some(refusal) => trouble_of(&refusal, Some(name)),
+            None if log_missing => entries_may_be_missing(name),
+            None => return None,
+        };
+        Some(trouble.with_look(match &found {
+            Some(refusal) => AuditLook::trouble(fault(refusal), refusal.to_string()),
+            None => AuditLook::nothing_wrong(),
+        }))
     }
 
     /// The trouble of every vault while the registry file gives `error`: each
     /// write reads the file first, to learn which history its vault has.
     pub(crate) fn registry_trouble(error: &norn_config::ConfigError) -> AuditTrouble {
-        let refusal = registry_refusal(error);
-        let cause = fault(&refusal);
-        AuditTrouble::new(
-            cause,
-            refusal.to_string(),
-            crate::refusal::audit_remedy(cause),
-        )
+        // A recovery reads the same file first, so it cannot help.
+        trouble_of(&registry_refusal(error), None)
     }
 
     /// Close the history of the vault `name`, which no longer holds its files
@@ -413,6 +464,7 @@ impl AuditHistories {
                 Err(TryLockError::Poisoned(held)) => held.into_inner(),
                 Err(TryLockError::WouldBlock) => continue,
             };
+            // One a recovery uses is opened again by its next step.
             if held.vault.as_ref() == Some(name) {
                 held.open = None;
             }
@@ -464,17 +516,9 @@ impl AuditHistories {
         lock(&self.held).remove(history);
     }
 
-    /// Let the history `history` be opened again after damage or a loss.
-    ///
-    /// **A dormant carrier.** Its consumer is the recovery of a history, which
-    /// calls this once it has found the history whole. Until that step exists
-    /// a remembered refusal stands, so nothing calls this outside its own
-    /// cases.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the recovery of a history is its consumer")
-    )]
-    pub(crate) fn forget_refusal(&self, history: &HistoryId) -> Result<(), DurableRefusal> {
+    /// Let the history `history` be opened again after damage or a loss, once
+    /// a recovery has found it whole.
+    fn forget_refusal(&self, history: &HistoryId) -> Result<(), DurableRefusal> {
         let slot = self.slot(history);
         let mut held = lock(&slot);
         History::forget_refusal(&history_file(&self.dirs, history))?;
@@ -575,7 +619,7 @@ impl AuditHistories {
         history: &HistoryId,
         held: &'h mut Held,
     ) -> Result<&'h mut History, AuditError> {
-        if let Some(refusal) = &held.refused {
+        if let Some(refusal) = held.refused.as_ref().filter(|_| !held.recovering) {
             return Err(refusal.clone().into());
         }
         let stands = held.open.as_ref().map(History::stands);
@@ -593,7 +637,12 @@ impl AuditHistories {
         match &mut held.open {
             Some(open) => Ok(open),
             closed => {
-                Ok(closed.insert(History::open(&history_file(&self.dirs, history), history)?))
+                let file = history_file(&self.dirs, history);
+                let open = match held.recovering {
+                    true => History::open_past_the_refusal(&file, history),
+                    false => History::open(&file, history),
+                };
+                Ok(closed.insert(open?))
             }
         }
     }
@@ -605,6 +654,16 @@ impl Owed {
             id: id.clone(),
             ended: SystemTime::now(),
             ending,
+            begun: true,
+        }
+    }
+
+    /// The outcome of a change of `targets` entries whose record was refused,
+    /// so nothing of it was written.
+    fn unbegun(id: &RecordId, targets: usize) -> Self {
+        Owed {
+            begun: false,
+            ..Owed::of(id, nothing_written(targets))
         }
     }
 
@@ -652,6 +711,28 @@ pub(crate) fn refusal_of(error: &AuditError) -> DurableRefusal {
     }
 }
 
+/// `refusal` as a status tells it. `name` is the vault a recovery would help,
+/// and `None` where there is no history to recover.
+fn trouble_of(refusal: &DurableRefusal, name: Option<&VaultName>) -> AuditTrouble {
+    let cause = fault(refusal);
+    let remedy = crate::refusal::audit_remedy(cause, name);
+    AuditTrouble::new(cause, refusal.to_string(), remedy)
+}
+
+/// The trouble of a history whose log lacks entries and which refuses nothing.
+fn entries_may_be_missing(name: &VaultName) -> AuditTrouble {
+    let command = crate::refusal::recovery_command(name);
+    AuditTrouble::new(
+        AuditFault::Io,
+        "its write-ahead log is gone, cut short or damaged, so entries saved last may be missing",
+        format!(
+            "put a complete backup of the history's directory back if there is one, and run \
+             `{command}`, which marks the place in the history"
+        ),
+    )
+    .with_writes_accepted()
+}
+
 /// Judge the history `history` under `dirs` and change no file: the
 /// installation check's reading. One it cannot read may still open.
 pub(crate) fn judge_at_rest(
@@ -659,6 +740,18 @@ pub(crate) fn judge_at_rest(
     history: &HistoryId,
 ) -> Result<DurableStanding, DurableRefusal> {
     History::inspect_at_rest(&history_file(dirs, history), history)
+}
+
+/// Judge the history `history`, which no registration names, and change no
+/// file. No recovery takes back what is remembered against an archive, so one
+/// found damaged or lost before is read whole: that alone tells a backup put
+/// back from the files that were refused.
+pub(crate) fn judge_archive(dirs: &ConfigDirs, history: &HistoryId) -> Result<(), DurableRefusal> {
+    let file = history_file(dirs, history);
+    match History::remembered_refusal(&file)? {
+        None => History::inspect_at_rest(&file, history).map(|_| ()),
+        Some(_) => History::check(&file, history, false).map(|_| ()),
+    }
 }
 
 /// The fault a client is told a refusal is.
@@ -756,6 +849,14 @@ fn settings_in(
     }
     refuse_shared(registry, name)?;
     registry.audit(name).ok_or_else(|| not_recorded(name))
+}
+
+/// The registry file names another history for `name` than the one judged.
+fn another_history_named(name: &VaultName) -> DurableRefusal {
+    DurableRefusal::Environment {
+        cause: EnvironmentCause::Io,
+        detail: format!("the registry file now names another history for `{name}`"),
+    }
 }
 
 fn not_recorded(name: &VaultName) -> DurableRefusal {

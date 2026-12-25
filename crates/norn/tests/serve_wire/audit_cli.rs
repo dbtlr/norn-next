@@ -230,10 +230,10 @@ fn a_write_names_its_record_and_a_refusing_history_is_shown() {
             .wait()
             .unwrap();
         let shown = out.stdout_text();
-        assert!(
-            shown.contains("cannot record a change") && shown.contains("mode 0700"),
-            "{args:?}: {shown}"
-        );
+        let recovery = format!("norn --port {port} doctor --recover-audit --vault notes");
+        for part in ["cannot record a change", "mode 0700", &recovery] {
+            assert!(shown.contains(part), "{args:?}: {part}: {shown}");
+        }
     }
     // Reading goes on.
     cli(&fixture, port, &["get", "a.md", "--vault", "notes"], 0);
@@ -250,4 +250,160 @@ fn a_write_names_its_record_and_a_refusing_history_is_shown() {
         assert!(!held.contains(PRIVATE), "the history holds a field's value");
         assert!(held.contains("a.md") && held.contains("status"));
     }
+}
+
+/// **An operator recovers a vault whose history refuses, and starts a new
+/// history only with the token shown for exactly that.** No other flag, no
+/// CI setting and no earlier token approves one, each refusal exits by its
+/// class, and no note changes.
+#[test]
+fn an_operator_recovers_a_history_or_approves_a_new_one() {
+    let (fixture, served, port, bearer) = host("cli-audit-recovery", "");
+    let root = a_vault(&fixture, "notes");
+    std::fs::write(root.join("a.md"), "---\nstatus: open\n---\nbody\n").unwrap();
+    assert_eq!(register(port, &bearer, "notes", &root).status, 200);
+    let set_field = |value: &str, exit| {
+        let field = format!("status={value}");
+        let args = ["set", "a.md", "--set", &field, "--vault", "notes", "--yes"];
+        cli(&fixture, port, &args, exit)
+    };
+    let recover = |more: &[&str], exit| {
+        let mut args = vec!["doctor", "--recover-audit", "--vault", "notes"];
+        args.extend(more);
+        cli(&fixture, port, &args, exit)
+    };
+    let refused = |more: &[&str], exit| {
+        let out = recover(&[more, &["--format", "json"]].concat(), exit);
+        assert!(out.stdout.is_empty(), "{}", out.stdout_text());
+        serde_json::from_slice::<Value>(&out.stderr).unwrap()["error"].clone()
+    };
+    assert_eq!(refused(&[], 22)["detail"]["refused"]["kind"], "no_history");
+    set_field("first", 0);
+    let named = || {
+        let args = ["vault", "status", "--vault", "notes", "--format", "json"];
+        let out = cli(&fixture, port, &args, 0);
+        json_of_run(&out)["status"]["audit"]["history"].clone()
+    };
+    let earlier = named().as_str().unwrap().to_owned();
+    let directory = fixture.dirs().audit_dir().join(&earlier);
+    let note = std::fs::read(root.join("a.md")).unwrap();
+
+    // What is no request at all.
+    for args in [
+        &["doctor", "--recover-audit"][..],
+        &["doctor", "--start-new"],
+        &["doctor", "--approve", "t"],
+        &[
+            "doctor",
+            "--recover-audit",
+            "--vault",
+            "notes",
+            "--approve",
+            "t",
+        ],
+        &["doctor", "--recover-audit", "--vault", "notes", "--yes"],
+        &[
+            "doctor",
+            "--recover-audit",
+            "--vault",
+            "notes",
+            "--start-new",
+            "--force",
+        ],
+        &[
+            "doctor",
+            "--recover-audit",
+            "--vault",
+            "notes",
+            "--start-new",
+            "--yes",
+        ],
+    ] {
+        let out = cli(&fixture, port, args, 2);
+        assert!(out.stdout.is_empty(), "{args:?}: {}", out.stdout_text());
+    }
+    let whole = recover(&[], 0).stdout_text();
+    assert!(whole.contains("Writes: accepted"), "{whole}");
+    assert_eq!(
+        refused(&["--start-new"], 22)["detail"]["refused"]["kind"],
+        "recovery_is_enough"
+    );
+
+    std::fs::write(directory.join("history.sqlite3"), "x".repeat(8192)).unwrap();
+    let words = set_field("late", 25).stderr_text();
+    assert!(
+        words.contains("norn doctor --recover-audit --vault notes"),
+        "{words}"
+    );
+    let stood = |directory: &std::path::Path| -> std::collections::BTreeMap<_, _> {
+        std::fs::read_dir(directory)
+            .unwrap()
+            .map(|file| file.unwrap().path())
+            .map(|file| (file.clone(), std::fs::read(file).unwrap()))
+            .collect()
+    };
+    let before = stood(&directory);
+    let error = refused(&[], 25);
+    assert_eq!(error["detail"]["refused"]["kind"], "unusable");
+    assert_eq!(error["detail"]["refused"]["trouble"]["cause"], "damaged");
+    assert_eq!(
+        error["detail"]["refused"]["directory"],
+        directory.to_str().unwrap()
+    );
+
+    let error = refused(&["--start-new"], 22);
+    assert_eq!(error["detail"]["refused"]["kind"], "new_history_unapproved");
+    assert_eq!(error["detail"]["refused"]["replaced"]["history"], earlier);
+    let approval = error["detail"]["refused"]["approval"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let human = recover(&["--start-new"], 22).stderr_text();
+    for part in [
+        &earlier,
+        directory.to_str().unwrap(),
+        "nothing changed",
+        &format!("--start-new --approve {approval}"),
+        &format!("norn --port {port}"),
+    ] {
+        assert!(human.contains(part), "{part}: {human}");
+    }
+    // Neither the setting that keeps a run from prompting nor CI approves.
+    for (name, value) in [("CI", "1"), ("CI", "true")] {
+        let out = Run::new(&fixture.sandbox, &fixture.binary)
+            .args(["--port", &port.to_string(), "doctor", "--recover-audit"])
+            .args(["--vault", "notes", "--start-new"])
+            .env(name, value)
+            .wait()
+            .unwrap();
+        assert_eq!(out.status, RunStatus::Exited(22));
+    }
+    assert_eq!(
+        refused(&["--start-new", "--no-input"], 22)["detail"]["refused"]["kind"],
+        "new_history_unapproved"
+    );
+    for wrong in ["yes", "new-history-0000000000000000"] {
+        let error = refused(&["--start-new", "--approve", wrong], 22);
+        assert_eq!(error["detail"]["refused"]["kind"], "approval_stale");
+        assert_eq!(error["detail"]["refused"]["approval"], *approval);
+    }
+    assert_eq!(named(), *earlier);
+    assert_eq!(stood(&directory), before, "a refusal changed a file");
+
+    let report = json_of_run(&recover(
+        &["--start-new", "--approve", &approval, "--format", "json"],
+        0,
+    ));
+    assert_eq!(report["outcome"], "started_new");
+    assert_eq!(report["writable"], true);
+    assert_eq!(report["history"], named());
+    assert_ne!(named(), *earlier);
+    let again = refused(&["--start-new", "--approve", &approval], 22);
+    assert_eq!(again["detail"]["refused"]["kind"], "recovery_is_enough");
+    assert_eq!(std::fs::read(root.join("a.md")).unwrap(), note);
+    let human = set_field("late", 0).stdout_text();
+    assert!(human.contains("Audit record "), "{human}");
+    assert_eq!(stood(&directory), before, "the earlier history changed");
+    cli(&fixture, port, &["get", "a.md", "--vault", "notes"], 0);
+    assert_eq!(served.terminate().0.code(), Some(0));
 }

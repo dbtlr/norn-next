@@ -10,17 +10,19 @@ MCP · `doctor_registry`
 {}
 ```
 
-MCP returns just the CLI’s `registry.report` when available. On CLI also inspect the user service.
+MCP returns the CLI’s `registry.report` when available. On CLI also inspect the user service.
 
 ```sh
 norn service status
 ```
 
-Start with these read-only checks. Neither starts a host. `doctor` checks local configuration, the token file, host log location and verified connection, then asks the host for registry health. Even on exit 24 the local report is on stdout. Use `norn vault status --vault notes` for one registered vault.
+Start with these read-only checks, which start no host. `doctor` checks local configuration, the token file, host log and connection, then asks the host for registry health. Even on exit 24 the local report is on stdout. Use `norn vault status --vault notes` for one registered vault.
+
+If writes are refused for the audit history, give the user the cause and remedy. Never run `doctor --recover-audit` or `--start-new` yourself: the user decides, and a new history ends the old record.
 
 ## Run `serve` in a terminal
 
-Most vault commands start a host on demand. An explicit `--port` or `--config` connects only. To serve all registrations in this channel in a terminal, run the following and stop with Ctrl-C to drain requests.
+Most vault commands start a host on demand. An explicit `--port` or `--config` connects only. To serve this channel in a terminal, run this. Ctrl-C drains requests.
 
 ```sh
 norn serve --port 4100
@@ -28,7 +30,7 @@ norn serve --port 4100
 
 ## Enable with `service install` or remove with `service uninstall`
 
-Choose the authorized action. The commands below are alternatives.
+Choose the authorized action. These are alternatives.
 
 ```sh
 norn service install
@@ -38,7 +40,7 @@ norn service stop
 norn service uninstall
 ```
 
-Installation enables a systemd user unit on Linux or LaunchAgent on macOS at login. It uses this executable and its channel directories. Add `--no-start` to enable without starting. Repeating installation leaves a matching service unchanged. The host mints the first token.
+Installation enables a systemd user unit on Linux or LaunchAgent on macOS at login. It uses this executable and channel. Add `--no-start` to enable without starting. Reinstalling leaves a matching service unchanged. The host mints the first token.
 
 ## Choose `service start`, `service restart` or `service stop`
 

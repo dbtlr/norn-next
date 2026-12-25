@@ -39,6 +39,7 @@
 pub(crate) mod list;
 pub(crate) mod migrate;
 pub(crate) mod rebuild;
+pub(crate) mod recover_audit;
 pub(crate) mod register;
 pub(crate) mod reload;
 pub(crate) mod resolve;

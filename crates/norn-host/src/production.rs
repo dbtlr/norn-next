@@ -10,7 +10,7 @@ mod places;
 mod reader_tests;
 mod rolling;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use norn_config::registry::{AuditSettings, Entry as Registration, PollBackend};
@@ -31,8 +31,8 @@ use norn_store::{
     SubjectScope,
 };
 use norn_wire::{
-    FindingKind, FindingScope, MaintainerIdentity, PlanDocument, UnsavedMark, UntrustedReason,
-    VaultName, Verb,
+    AuditRecovery, FindingKind, FindingScope, MaintainerIdentity, PlanDocument, UnsavedMark,
+    UntrustedReason, VaultName, VaultRecoverAuditReport, Verb,
 };
 
 use crate::applier::Applier;
@@ -365,6 +365,11 @@ pub struct ProductionEntryOps {
     ledger: crate::transition::HostLedger,
     /// The audit history of every vault this host serves.
     audit: crate::audit::AuditHistories,
+    /// The maintainer lock each vault's attachment here holds, while it does.
+    /// The guard over one vault's is held by whichever of an attach and a
+    /// recovery takes that lock ([`EntryOps::recover_audit`]), so neither
+    /// meets the other's hold as another maintainer's.
+    maintained: Mutex<BTreeMap<VaultName, Arc<Mutex<Weak<Maintainership>>>>>,
     /// What a rebuild's judgments have read, summed over every rebuild and
     /// dry run: the installation check's own counts.
     rebuild_cost: Mutex<norn_wire::CheckCost>,
@@ -487,7 +492,7 @@ pub struct ProductionAttachment {
     /// order: an attachment dropped rather than released gives its resources
     /// back in the order [`release`] gives them back, so the lock never ends
     /// while this process's watch over the vault still stands.
-    maintainership: Maintainership,
+    maintainership: Arc<Maintainership>,
 }
 
 /// Retires a vault's engine delivery where it is dropped: the slot is marked
@@ -1017,6 +1022,7 @@ impl ProductionEntryOps {
             readers: norn_store::ReadBudget::new(policy.read_budget),
             ledger: crate::transition::HostLedger::new(dirs.clone(), Arc::clone(&evidence)),
             audit: crate::audit::AuditHistories::new(dirs.clone()),
+            maintained: Mutex::default(),
             dirs,
             policy,
             evidence,
@@ -1995,6 +2001,40 @@ impl ProductionEntryOps {
         }))
     }
 
+    /// The maintainer lock of the vault `name`, where this host holds it.
+    fn maintained_here(&self, name: &VaultName) -> Arc<Mutex<Weak<Maintainership>>> {
+        let mut maintained = held(&self.maintained);
+        Arc::clone(maintained.entry(name.clone()).or_default())
+    }
+
+    /// Hold the maintainer lock of the vault `name` for a recovery: the hold
+    /// this host's attachment has, or one of its own. A hold whose lock file
+    /// was replaced keeps no other host away, so it counts for nothing.
+    fn maintain_for_a_recovery(
+        &self,
+        name: &VaultName,
+        held_here: &Weak<Maintainership>,
+    ) -> Result<Arc<Maintainership>, crate::registry::RegistrationRefusal> {
+        use crate::registry::RegistrationRefusal;
+        let refused = |refused: &norn_fs::Refusal| {
+            RegistrationRefusal::StateRefused(crate::refusal::data_dir_refusal_told(refused))
+        };
+        if let Some(held) = held_here.upgrade()
+            && held.still_current().map_err(|error| refused(&error))?
+        {
+            return Ok(held);
+        }
+        #[cfg(test)]
+        crate::child_gate::await_spawns_in_flight();
+        match try_acquire(&self.derived(name).join(MAINTAINER_LOCK_FILE)) {
+            Ok(Acquisition::Acquired(guard)) => Ok(Arc::new(guard)),
+            Ok(Acquisition::Contended { incumbent }) => Err(
+                RegistrationRefusal::MaintainerContended(map_incumbent(incumbent)),
+            ),
+            Err(error) => Err(refused(&error)),
+        }
+    }
+
     /// Resolve the registry's single backend selection directly to the fs
     /// effect entrypoint. Named function pointers make this composition route
     /// independently assertable without exposing backend introspection.
@@ -2198,13 +2238,20 @@ impl ProductionEntryOps {
         let derived = self.derived(&registration.name);
         #[cfg(test)]
         crate::child_gate::await_spawns_in_flight();
-        let maintainership =
+        let maintainership = {
+            let maintained = self.maintained_here(&registration.name);
+            let mut held_here = held(&maintained);
             match try_acquire(&derived.join(MAINTAINER_LOCK_FILE)).map_err(data_dir_effect)? {
-                Acquisition::Acquired(guard) => guard,
+                Acquisition::Acquired(guard) => {
+                    let guard = Arc::new(guard);
+                    *held_here = Arc::downgrade(&guard);
+                    guard
+                }
                 Acquisition::Contended { incumbent } => {
                     return Err(JobFailure::MaintainerContended(map_incumbent(incumbent)));
                 }
-            };
+            }
+        };
         // The startup sweep leaves a registered vault's count residue to this
         // attach, so it is swept here, the moment the lock is held and before
         // any step that can fail (a missing root, a watcher, a store open)
@@ -3725,6 +3772,61 @@ impl EntryOps for ProductionEntryOps {
             Ok(Ok(()))
         }))?;
         Ok((now, unsaved))
+    }
+
+    /// The part that writes runs under the vault's maintainer lock, so no
+    /// other host has a change of its own pending in the history then.
+    fn recover_audit(
+        &self,
+        registration: &Registration,
+        recovery: &AuditRecovery,
+        settle: &mut dyn FnMut(bool) -> bool,
+    ) -> Result<VaultRecoverAuditReport, norn_wire::ErrorEnvelope> {
+        use crate::registry::RegistrationRefusal;
+        const BOUND: Duration = Duration::from_secs(5);
+        let name = &registration.name;
+        let maintained = self.maintained_here(name);
+        // An attach that comes meanwhile waits for the guard, and so for the
+        // recovery to let go of the lock. Whoever has the lock now is waited
+        // for, bounded, with no other vault's registration held back.
+        let claim = || {
+            let deadline = Instant::now() + BOUND;
+            loop {
+                if !settle(true) {
+                    return Err(RegistrationRefusal::Changed);
+                }
+                let held_here = held(&maintained);
+                match self.maintain_for_a_recovery(name, &held_here) {
+                    Err(RegistrationRefusal::MaintainerContended(_))
+                        if Instant::now() < deadline => {}
+                    claimed => return claimed.map(|lock| (lock, held_here)),
+                }
+                drop(held_here);
+                settle(false);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        let answered = match recovery {
+            AuditRecovery::Recover { .. } => {
+                let root = norn_fs::canonical_spelling(registration.root.as_path());
+                let look = |record: &norn_store::audit::PendingRecord| {
+                    crate::applier::observed(record, &root)
+                };
+                self.audit.recover(registration, &look, claim)
+            }
+            AuditRecovery::StartNew { approve, .. } => {
+                self.audit
+                    .start_new(registration, approve.as_deref(), claim)
+            }
+            // The vocabulary is `norn-wire`'s and grows there.
+            _ => {
+                return Err(norn_wire::ErrorEnvelope::new(
+                    "this host does not know this way to recover an audit history",
+                    norn_wire::ErrorDetail::unknown_verb(),
+                ));
+            }
+        };
+        answered.map_err(|refused| refused.answer(name, &self.dirs))
     }
 
     #[allow(clippy::disallowed_methods)] // The registry surface is this crate's.
@@ -7384,6 +7486,12 @@ fn unrebuilt(name: &VaultName, detail: &str) -> norn_wire::ErrorEnvelope {
         format!("`{name}` could not be rebuilt: {detail}"),
         norn_wire::ErrorDetail::entry_untrusted(UntrustedReason::environmental_refusal(detail)),
     )
+}
+
+/// The lock guards no data that a panic could leave half-written.
+fn held<T>(lock: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    lock.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 fn map_incumbent(incumbent: norn_fs::Incumbent) -> MaintainerIdentity {

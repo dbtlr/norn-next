@@ -1002,18 +1002,19 @@ says why, and the message gives the remedy:
 
 | `cause` | Class | Exit | What to do |
 |---|---|---|---|
-| `busy` | `unavailable` | 24 | Let whatever holds the history finish. |
+| `busy` | `unavailable` | 24 | Let whatever holds the history finish. A recovery of it can be what holds it. |
 | `no_space` | `operator` | 25 | Free space on the disk that holds Norn's data directory. |
-| `not_permitted` | `operator` | 25 | Give the history's directory mode 0700 and its files mode 0600. |
+| `not_permitted` | `operator` | 25 | Give the history's directory, and the `audit` directory that holds it, mode 0700, and the history's files mode 0600. |
 | `io` | `operator` | 25 | Correct the cause the message names. |
-| `damaged` | `operator` | 25 | Put a backup of the history's directory back and recover the history. |
+| `damaged` | `operator` | 25 | [Recover the history](#recover-an-audit-history) from a backup, or start a new one. |
 | `lost` | `operator` | 25 | Mount the data directory's volume if it is not mounted. Otherwise treat it as `damaged`. |
 | `newer_format` | `operator` | 25 | Use the Norn build that wrote the history. |
 
 After one of the first four, repeat the command once the cause is gone. The
-others stay until the history is recovered or the right build runs. Do not
-delete any of the history's files. `norn vault status --vault NAME` and
-`norn doctor` show that a vault's writes are refused, with the same cause and
+others stay until the history is [recovered](#recover-an-audit-history) or the
+right build runs. Do not delete any of the history's files. `norn vault status
+--vault NAME` and `norn doctor` show that a vault's writes are refused, with the
+cause the host last met, what a look at the history's files finds now, and the
 remedy.
 
 ### Numbers in JSON field values
@@ -1399,7 +1400,8 @@ quoted for a shell. A path that a terminal would rewrite, such as one holding
 a control character, gets the instruction to restrict it to its owner and no
 command.
 
-`doctor` never starts a host, changes nothing and takes no `--vault`. With no
+Without `--recover-audit`, `doctor` never starts a host, changes nothing and
+takes no `--vault`. With no
 host running, it still reports the installation, says why the registry report
 is unavailable and exits 24. A lost connection after verification keeps the
 installation results and reports why the registry check failed. A reported
@@ -1448,7 +1450,8 @@ An audit history that is newer than this build, damaged, lost or open to other
 users blocks, because this build would refuse every write to the vault. One the
 check cannot read blocks too, because the check cannot judge it, though it may
 still open: Norn can read a `-wal` file left without its `-shm` file only when
-it next records a change. Delete none of the history's files. An older one is a
+it next records a change or [recovers the history](#recover-an-audit-history).
+Delete none of the history's files. An older one is a
 `warning` finding and leaves the class as it is: the first write migrates it
 without loss, and the build you are replacing could then no longer write to the
 vault. An archived history, which no registration names, blocks nothing. One
@@ -1651,6 +1654,141 @@ unavailable root is `vault/root-unavailable`. A regeneration that fails
 after the rebuild started leaves the old embeddings in place and the vault
 serving its index; `vault status` shows the engine's failure, and the same
 approved rebuild runs it again.
+
+## Recover an audit history
+
+When a vault's [audit history](audit.md) cannot take a record, Norn refuses the
+vault's writes with `host/audit-unavailable`. Reading goes on. To accept writes
+again, correct the cause, and then recover the history:
+
+```sh
+norn doctor --recover-audit --vault notes
+```
+
+The recovery goes through the host. It works whether or not the vault is
+attached, and it keeps the vault's reads available. In this order, it:
+
+1. Reads the whole history and checks it, without changing a file.
+2. Saves each outcome the host still knows, and settles each record that a
+   stopped host left as `unknown`.
+3. Saves a recovery mark in the history, which shows that a record can be saved.
+4. Accepts writes again.
+
+If a step fails, writes stay refused and the answer gives the cause. Run the
+recovery again once that is corrected. You can also recover a history that has
+nothing wrong with it.
+
+First find the cause with `norn doctor`. Then:
+
+| Cause | Before you recover |
+|---|---|
+| `busy` | Close whatever holds the history's database, such as a database browser or a backup tool. |
+| `no_space` | Free space on the disk that holds Norn's data directory. |
+| `not_permitted` | Give the history's directory, and the `audit` directory that holds it, mode 0700, and each file in the history's directory mode 0600. The user Norn runs as must own them all. |
+| `io` | Correct what the message names. Delete none of the history's files. |
+| `damaged` | [Put a backup back](#put-a-backup-of-a-history-back). Without a backup, [start a new history](#start-a-new-audit-history). |
+| `lost` | If Norn's data directory is on a volume that is not mounted, mount it. Otherwise treat it as `damaged`. |
+| `newer_format` | Use the Norn build that wrote the history. A recovery by this build cannot help, and a new history is not offered. |
+
+For the first four, a write tries again by itself, so repeating the command is
+enough. A recovery shows that it works before you change a note.
+
+The recovery reports two signs that entries are missing, and keeps both in its
+mark:
+
+- `log_missing`: the history's `-wal` file was gone, cut short or damaged.
+  Entries saved last may be missing. Norn learns of a missing or shortened file
+  from the `-shm` file beside it. A copy that left out both leaves no sign.
+- `missing_records`: changes the host made whose records this history does not
+  hold, as after an older backup is put back.
+
+A recovery waits up to five seconds for a change that is being written, and then
+stops with `host/entry-held` (exit 24). Changes, previews and other recoveries of
+the same vault that arrive meanwhile wait until the recovery ends. Reading a
+history of a million records takes several seconds. Other vaults do not wait for
+that.
+
+### Put a backup of a history back
+
+A history is the whole directory `audit/<history ID>/` in Norn's data directory.
+`norn vault status --vault NAME` shows the ID, and the refused recovery names the
+directory.
+
+1. Stop the host, so nothing holds the files.
+2. Move the damaged directory aside. Keep it: it is the only copy of what was
+   saved after the backup.
+3. Copy the whole directory back from one backup, with every file that is in it.
+   A `-wal` file holds saved entries. Never combine files of two backups.
+4. Give the directory mode 0700 and each file in it mode 0600.
+5. Recover the history.
+
+Leave the files beside the directory, whose names start with the same ID, as
+they are. `.anchor` says that a history was put there, and always stays.
+`.damaged` and `.lost` keep writes refused, and `.log-missing` keeps the sign
+that entries may be missing. Only a recovery clears those three. Norn cannot tell how old a backup is, so changes recorded
+after it are missing from the history without a further sign than the mark.
+
+### Start a new audit history
+
+Do this only when a `damaged` or `lost` history has no backup. The vault's
+records then start over in a new history. First see what that would mean:
+
+```sh
+norn doctor --recover-audit --vault notes --start-new
+```
+
+This changes none of the history's files, starts nothing and exits 22. If it
+finds damage or a loss, writes stay refused from then on. The message names the
+vault, the cause, the history that would stop, the directory its files stay in,
+and a token. To approve exactly that, give the token back:
+
+```sh
+norn doctor --recover-audit --vault notes --start-new --approve new-history-0123456789abcdef
+```
+
+The token covers the vault and every field of its registration, the history, the
+cause, and the name, size and content of each file in the history's directory. If
+any of them changes, the token no longer matches. The command then exits 22,
+changes nothing and gives the token for what stands. `--force` and `--yes` are
+no options of this command, and it never prompts.
+
+The new history begins with a gap mark: the earlier history's ID, the cause and
+its directory. The gap mark also names each change whose outcome the host still
+knew and could not save. The vault keeps its detail level and age limit. The
+earlier history's files stay as they are, and no note changes.
+
+If the new history cannot be made, for example because the disk is full, the
+answer gives that cause. Correct it and repeat the command. The same token works
+while nothing it covers has changed.
+
+If Norn stops before the new history is in use, the vault still has its earlier
+one and still refuses writes. Run the command again without `--approve` to see
+the token. Each attempt that stops part-way can leave one unused directory under
+`audit/`, which no vault uses.
+
+### Read a recovery as JSON
+
+With `--format json`, a recovery answers one object. `outcome` is `recovered`,
+with `history`, `writable`, the `cause` it was refused for, the counts `saved`
+and `settled`, `log_missing` and `missing_records`. For a new history it is
+`started_new`, with `history`, `writable` and `replaced`, which holds the earlier
+`history`, `cause`, `detail`, `directory`, `files` and `unsaved_outcomes`.
+`writable` is `false` only when the change of the registry file could not be
+confirmed on the disk. Each write then confirms it first.
+
+A refusal is `vault/audit-recovery-refused`, with the reason in
+`detail.refused.kind`:
+
+| `kind` | Exit | Meaning |
+|---|---|---|
+| `unusable` | 24 for `busy`, otherwise 25 | The history cannot be used, for `trouble.cause`. `directory` is where its files are. Without `history` and `directory`, the cause kept an approved new history from being made, or the registry file from being read. |
+| `new_history_unapproved` | 22 | `replaced` is what would stop, and `approval` is the token. |
+| `approval_stale` | 22 | The token given does not match. `replaced` and `approval` are what stands now. |
+| `recovery_is_enough` | 22 | The history can be used. Recover it instead. |
+| `no_history` | 22 | The vault has no history yet. Its next change makes one. |
+
+`host/maintainer-contended` (exit 24) means that another host maintains the
+vault. Recover it through that host.
 
 ## Command aliases
 

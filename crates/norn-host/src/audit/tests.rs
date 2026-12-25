@@ -10,20 +10,27 @@ use norn_wire::{RecordId, RootIdentity, Verb};
 
 use super::*;
 
+/// A mark that says nothing more than that it was saved.
+const MARK: Mark = Mark::Recovery {
+    cause: None,
+    log_missing: false,
+    unsaved: Vec::new(),
+};
+
 /// One machine: its config and data bases.
-struct Machine {
-    scratch: Scratch,
-    dirs: ConfigDirs,
+pub(super) struct Machine {
+    pub(super) scratch: Scratch,
+    pub(super) dirs: ConfigDirs,
 }
 
 impl Machine {
-    fn new(label: &str) -> Self {
+    pub(super) fn new(label: &str) -> Self {
         let scratch = Scratch::new(&format!("norn-host-audit-{label}"));
         let dirs = ConfigDirs::new(scratch.join("config"), scratch.join("data")).unwrap();
         Machine { scratch, dirs }
     }
 
-    fn register(&self, name: &str) -> Registration {
+    pub(super) fn register(&self, name: &str) -> Registration {
         let registration = Registration::new(
             VaultName::new(name).unwrap(),
             VaultRoot::new(self.scratch.join(name)).unwrap(),
@@ -37,34 +44,34 @@ impl Machine {
     }
 
     /// A host's histories, as one just started holds them.
-    fn host(&self) -> AuditHistories {
+    pub(super) fn host(&self) -> AuditHistories {
         AuditHistories::new(self.dirs.clone())
     }
 
-    fn settings(&self, registration: &Registration) -> AuditSettings {
+    pub(super) fn settings(&self, registration: &Registration) -> AuditSettings {
         norn_config::registry::read(&self.dirs)
             .unwrap()
             .audit(&registration.name)
             .unwrap()
     }
 
-    fn named(&self, registration: &Registration) -> HistoryId {
+    pub(super) fn named(&self, registration: &Registration) -> HistoryId {
         self.settings(registration)
             .history
             .expect("a named history")
     }
 
-    fn file(&self, registration: &Registration) -> PathBuf {
+    pub(super) fn file(&self, registration: &Registration) -> PathBuf {
         history_file(&self.dirs, &self.named(registration))
     }
 
-    fn on_disk(&self) -> usize {
+    pub(super) fn on_disk(&self) -> usize {
         self.dirs.history_ids().unwrap().len()
     }
 }
 
 /// Save a change of no target as pending.
-fn begin(history: &mut History) -> Result<RecordId, AuditError> {
+pub(super) fn begin(history: &mut History) -> Result<RecordId, AuditError> {
     let id = mint_record_id()?;
     history.begin(
         &Change {
@@ -82,7 +89,10 @@ fn begin(history: &mut History) -> Result<RecordId, AuditError> {
     Ok(id)
 }
 
-fn record(host: &AuditHistories, registration: &Registration) -> Result<RecordId, AuditFault> {
+pub(super) fn record(
+    host: &AuditHistories,
+    registration: &Registration,
+) -> Result<RecordId, AuditFault> {
     host.record(registration, |history, _| begin(history))
         .map_err(|error| match error {
             AuditError::Refused(refusal) => fault(&refusal),
@@ -90,17 +100,17 @@ fn record(host: &AuditHistories, registration: &Registration) -> Result<RecordId
         })
 }
 
-fn pending(host: &AuditHistories, registration: &Registration) -> usize {
+pub(super) fn pending(host: &AuditHistories, registration: &Registration) -> usize {
     host.record(registration, |history, _| Ok(history.pending()?.len()))
         .unwrap()
 }
 
-fn chmod(path: &Path, mode: u32) {
+pub(super) fn chmod(path: &Path, mode: u32) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
 }
 
 /// Overwrite the middle of the database, past what an open reads.
-fn tear(path: &Path) {
+pub(super) fn tear(path: &Path) {
     let mut bytes = std::fs::read(path).unwrap();
     let page = 4096;
     let from = bytes.len() - 3 * page;
@@ -175,7 +185,7 @@ fn vaults_and_machines_are_isolated() {
 }
 
 /// Copy a closed history's directory, or put one in place of another.
-fn copy_directory(from: &Path, to: &Path) {
+pub(super) fn copy_directory(from: &Path, to: &Path) {
     std::fs::create_dir(to).unwrap();
     chmod(to, 0o700);
     for entry in std::fs::read_dir(from).unwrap() {
@@ -343,7 +353,7 @@ fn a_shared_history_refuses_its_vaults_alone() {
                 "{says}"
             );
             let registry = norn_config::registry::read(&machine.dirs).unwrap();
-            let marked = host.mark_change(&registry, &vault.name, &Mark::Recovery {});
+            let marked = host.mark_change(&registry, &vault.name, &MARK);
             assert_eq!(
                 marked.map_err(|refusal| fault(&refusal)),
                 Err(AuditFault::Io)

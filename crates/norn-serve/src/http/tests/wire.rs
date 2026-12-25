@@ -1,12 +1,12 @@
 use std::time::Duration;
 
 use norn_wire::{
-    AnswerShape, AuditFault, Candidate, CandidateHead, ControlFile, CursorOrderChanged,
-    DocumentPath, Forecast, Hint, InterruptionCause, MaintainerIdentity, MigrationRefusal, NameSet,
-    NotReady, Operation, OperationKind, PagedRows, PlanFault, ReadFailure, ReasonCode,
-    RefusedCheck, ReloadFailure, RequestBound, RequestPart, ResolutionTarget, ResolvedPlan,
-    RootIdentity, Rung, SourceRefusal, Unsatisfied, UntrustedReason, VaultAddress, VaultName,
-    WarmingPhase, WatcherLossCause,
+    AnswerShape, AuditFault, AuditRecoveryRefusal, Candidate, CandidateHead, ControlFile,
+    CursorOrderChanged, DocumentPath, Forecast, Hint, InterruptionCause, MaintainerIdentity,
+    MigrationRefusal, NameSet, NotReady, Operation, OperationKind, PagedRows, PlanFault,
+    ReadFailure, ReasonCode, RefusedCheck, ReloadFailure, RequestBound, RequestPart,
+    ResolutionTarget, ResolvedPlan, RootIdentity, Rung, SourceRefusal, Unsatisfied,
+    UntrustedReason, VaultAddress, VaultName, WarmingPhase, WatcherLossCause,
 };
 use std::io::{Read, Write};
 
@@ -394,7 +394,52 @@ pub(super) fn representatives() -> Vec<(ErrorDetail, StatusCode)> {
             ),
             S::INTERNAL_SERVER_ERROR,
         ),
+        (
+            unrecovered(unusable(AuditFault::Busy)),
+            S::SERVICE_UNAVAILABLE,
+        ),
+        (
+            unrecovered(unusable(AuditFault::Damaged)),
+            S::INTERNAL_SERVER_ERROR,
+        ),
+        (
+            unrecovered(AuditRecoveryRefusal::new_history_unapproved(
+                replaced(),
+                "new-history-0123456789abcdef",
+            )),
+            S::CONFLICT,
+        ),
+        (
+            unrecovered(AuditRecoveryRefusal::approval_stale(
+                replaced(),
+                "new-history-0123456789abcdef",
+            )),
+            S::CONFLICT,
+        ),
+        (
+            unrecovered(AuditRecoveryRefusal::recovery_is_enough(replaced().history)),
+            S::CONFLICT,
+        ),
+        (unrecovered(AuditRecoveryRefusal::no_history()), S::CONFLICT),
     ]
+}
+
+fn unrecovered(refused: AuditRecoveryRefusal) -> ErrorDetail {
+    ErrorDetail::audit_recovery_refused(VaultName::new("notes").unwrap(), refused)
+}
+
+fn unusable(cause: AuditFault) -> AuditRecoveryRefusal {
+    let trouble = norn_wire::AuditTrouble::new(cause, "refused", "correct it");
+    AuditRecoveryRefusal::unusable(trouble, None)
+}
+
+fn replaced() -> norn_wire::ReplacedHistory {
+    norn_wire::ReplacedHistory::new(
+        norn_wire::HistoryId::from_bytes([1; 16]),
+        (AuditFault::Lost, "gone".to_owned()),
+        ("/data/audit".to_owned(), Vec::new()),
+        Vec::new(),
+    )
 }
 
 pub(super) fn bearer() -> String {

@@ -7,6 +7,11 @@ use norn_testkit::scratch::Scratch;
 
 use super::*;
 
+const RECOVERY: Mark = Mark::Recovery {
+    cause: None,
+    log_missing: false,
+    unsaved: Vec::new(),
+};
 const MOMENT: u64 = 1_800_000_000_123;
 
 fn moment(after: u64) -> SystemTime {
@@ -466,6 +471,10 @@ fn marks_stand_in_the_order_with_their_facts() {
             earlier: earlier.clone(),
             cause: AuditFault::Damaged,
             files: "/data/audit/earlier".to_owned(),
+            unsaved: vec![KnownOutcome {
+                id: mint_record_id().unwrap(),
+                outcome: Outcome::Complete,
+            }],
         },
         Mark::Root {
             from: vault_root("/srv/notes"),
@@ -475,7 +484,11 @@ fn marks_stand_in_the_order_with_their_facts() {
             from: AuditSettings::default(),
             to: AuditSettings::new(AuditDetail::Full, None, Some(fixture.id.clone())),
         },
-        Mark::Recovery {},
+        Mark::Recovery {
+            cause: Some(AuditFault::Damaged),
+            log_missing: true,
+            unsaved: Vec::new(),
+        },
     ];
     for mark in &marks[..2] {
         history.mark(moment(5), mark).unwrap();
@@ -527,7 +540,7 @@ fn a_position_is_never_reused_and_a_deletion_is_whole() {
     for table in ["records", "targets", "texts"] {
         assert!(column(&history, table, "position").is_empty(), "{table}");
     }
-    history.mark(moment(6), &Mark::Recovery {}).unwrap();
+    history.mark(moment(6), &RECOVERY).unwrap();
     assert_eq!(only(&history, "entries", "position").as_deref(), Some("2"));
 }
 
@@ -732,4 +745,153 @@ fn audit_cost_release_probe() {
             );
         }
     }
+}
+
+/// A history holding each kind of entry a build writes.
+fn of_every_kind(fixture: &Fixture) -> History {
+    let mut history = fixture.create();
+    begin(&mut history);
+    let finished = begin(&mut history);
+    let folder = FolderPath::new("archive").unwrap();
+    let interrupted = Ending {
+        cause: Some(
+            &Cause::of(CauseKind::Io)
+                .at(document("a.md"))
+                .with_os_error(28),
+        ),
+        folders_made: std::slice::from_ref(&folder),
+        folders_removed: std::slice::from_ref(&folder),
+        ..ending(
+            Outcome::Interrupted,
+            &[TargetResult::Wrote, TargetResult::NotWritten],
+        )
+    };
+    history.finish(&finished, &interrupted).unwrap();
+    let unsure = begin(&mut history);
+    history
+        .finish(
+            &unsure,
+            &ending(Outcome::Unknown, &[TargetResult::Unknown; 2]),
+        )
+        .unwrap();
+    let settled = begin(&mut history);
+    history
+        .settle(&settled, moment(20), &[Observed::Planned, Observed::Absent])
+        .unwrap();
+    let full = mint_record_id().unwrap();
+    history
+        .begin(
+            &change(&full, &root(), &targets()),
+            Capture::Full(&mut |_| TargetText::default()),
+        )
+        .unwrap();
+    history
+        .save_unwritten(
+            &change(&mint_record_id().unwrap(), &root(), &targets()),
+            Capture::Metadata,
+            moment(3),
+            Unwritten::Refused,
+            &Cause::of(CauseKind::Drifted),
+        )
+        .unwrap();
+    history.mark(moment(4), &RECOVERY).unwrap();
+    history
+}
+
+/// **A check passes everything a build writes**, and finds a break of each
+/// rule a reader relies on, though the database itself is sound.
+#[test]
+fn a_check_holds_a_history_to_what_its_readers_rely_on() {
+    let fixture = Fixture::new("rules");
+    let check = || History::check(&fixture.path(), &fixture.id, false);
+    let history = of_every_kind(&fixture);
+    assert!(!check().unwrap().log_missing);
+    drop(history);
+    assert_eq!(check().unwrap().standing, DurableStanding::Current);
+    let good = std::fs::read(fixture.path()).unwrap();
+    for broken in [
+        "INSERT INTO entries (at_ms) VALUES (1)",
+        "UPDATE entries SET facts = '[]' WHERE mark IS NOT NULL",
+        "UPDATE entries SET mark = 'gap' WHERE mark IS NOT NULL",
+        "UPDATE entries SET mark = 'recovery', facts = '{}'",
+        "UPDATE sqlite_sequence SET seq = 1 WHERE name = 'entries'",
+        "UPDATE records SET id = x'00' WHERE position = 1",
+        "UPDATE records SET root = 'elsewhere' WHERE position = 1",
+        "UPDATE records SET command = 'a value' WHERE position = 1",
+        "UPDATE records SET detail = 'some' WHERE position = 1",
+        "UPDATE records SET outcome = 'fine' WHERE position = 2",
+        "UPDATE records SET outcome = 'pending' WHERE position = 2",
+        "UPDATE records SET ended_ms = NULL WHERE position = 2",
+        "UPDATE records SET cause = '{' WHERE position = 2",
+        "UPDATE records SET folders_made = '{}' WHERE position = 2",
+        "UPDATE records SET observed_ms = 1 WHERE position = 3",
+        "UPDATE records SET skipped = '7' WHERE position = 3",
+        "DELETE FROM targets WHERE position = 1 AND ordinal = 0",
+        "UPDATE targets SET path = '/etc/passwd' WHERE position = 1",
+        "UPDATE targets SET before_hash = x'00' WHERE position = 1",
+        "UPDATE targets SET result = 'wrote' WHERE position = 1",
+        "UPDATE targets SET observed = NULL WHERE position = 4",
+        "DELETE FROM texts",
+        "UPDATE records SET detail = 'metadata' WHERE detail = 'full'",
+        "PRAGMA foreign_keys = OFF; DELETE FROM targets WHERE position = 5",
+        "UPDATE meta SET value = 'Not A Name' WHERE key = 'vault_name'",
+        "DELETE FROM meta WHERE key = 'created_ms'",
+    ] {
+        let connection = Connection::open(fixture.path()).unwrap();
+        connection.execute_batch(broken).unwrap();
+        drop(connection);
+        let found = check();
+        assert!(
+            matches!(found, Err(DurableRefusal::Damaged { .. })),
+            "{broken}: {found:?}"
+        );
+        std::fs::write(fixture.path(), &good).unwrap();
+    }
+    // A word this build does not know is a later build's, not damage.
+    let connection = Connection::open(fixture.path()).unwrap();
+    connection
+        .execute_batch(
+            "UPDATE records SET command = 'tidy_up', skipped = '{\"boredom\": 1}';
+             UPDATE entries SET mark = 'renamed', facts = '{\"by\": 1}' WHERE mark IS NOT NULL",
+        )
+        .unwrap();
+    drop(connection);
+    assert!(check().is_ok());
+}
+
+/// **A history that replaced another says so in its first entry**, in the
+/// commit that made it.
+#[test]
+fn a_replacing_history_begins_with_its_gap() {
+    let fixture = Fixture::new("gap");
+    let gap = Mark::Gap {
+        earlier: mint_history_id().unwrap(),
+        cause: AuditFault::Lost,
+        files: "/data/audit/earlier".to_owned(),
+        unsaved: Vec::new(),
+    };
+    let history = History::create_after_a_gap(
+        &fixture.path(),
+        &fixture.id,
+        (&VaultName::new("notes").unwrap(), &vault_root("/srv/notes")),
+        moment(0),
+        &gap,
+    )
+    .unwrap();
+    assert_eq!(history.commits(), 0, "the gap took a commit of its own");
+    assert_eq!(only(&history, "entries", "mark").as_deref(), Some("gap"));
+    drop(history);
+    assert!(History::check(&fixture.path(), &fixture.id, false).is_ok());
+    let files = History::files(&fixture.path()).unwrap();
+    let stored = std::fs::read(fixture.path()).unwrap();
+    assert_eq!(
+        files,
+        [HistoryFile {
+            name: "history.sqlite3".to_owned(),
+            bytes: stored.len() as u64,
+            hash: ContentHash::from_sha256(Sha256::digest(&stored).into()),
+        }]
+    );
+    std::fs::remove_dir_all(fixture.path().parent().unwrap()).unwrap();
+    assert_eq!(History::files(&fixture.path()), Ok(Vec::new()));
 }

@@ -9,7 +9,8 @@
 //! host that is not running is a finding, not something to start so that the
 //! check passes. A verified connection carries one `doctor_registry`
 //! request, a read. Nothing here changes a registration, a token or a vault,
-//! and `doctor` takes no `--vault`.
+//! and a diagnosis takes no `--vault`. `--recover-audit` asks for something
+//! else, and is the only part that changes anything ([`recovery`]).
 //!
 //! **Two reports.** The JSON answer is
 //! `{"installation":{…},"registry":{…}}`. The registry half is either
@@ -26,7 +27,7 @@
 
 use std::time::Instant;
 
-use loomcli_core::{Command, Context, Error, FailureFacts, NoInputs, ValueResult, ViewContext};
+use loomcli_core::{Command, Context, Error, FailureFacts, ValueResult, ViewContext};
 use norn_config::machine::host_log::{HostLog, LogPresence};
 use norn_config::machine::tokens::{self, Presence};
 use norn_config::machine::{ConfigDirectory, config_directory};
@@ -44,6 +45,17 @@ use super::check::finding_lines;
 use super::connect::Reach;
 use super::dispatch::{self, Client, Effect, Unreachable};
 use super::vault::{data, engine_stopped_text, follow_up, roll_up_lines};
+
+mod recovery;
+
+/// What the command answered: the diagnosis, or what a recovery came to.
+/// Machine output is either one alone.
+#[derive(Clone, Debug, Serialize)]
+#[serde(untagged)]
+pub(crate) enum Answer {
+    Diagnosis(Box<Doctor>),
+    Recovery(norn_wire::VaultRecoverAuditReport),
+}
 
 /// The composite answer: what this machine holds, and what the host said.
 #[derive(Clone, Debug, Serialize)]
@@ -217,11 +229,10 @@ impl LogCheck {
     }
 }
 
-/// Why `doctor` declares no `--vault`: the hint under Loom's refusal of it
-/// (`lib.rs`).
-pub(super) const NO_VAULT: &str = "It reads the whole installation.";
+/// Why a diagnosis takes no `--vault`.
+const NO_VAULT: &str = "It reads the whole installation.";
 
-pub(super) fn command(client: Client) -> Command<NoInputs, ValueResult<Doctor>> {
+pub(super) fn command(client: Client) -> Command<recovery::Doctor, ValueResult<Answer>> {
     Command::new("doctor")
         .description("Check this installation and report the registry's health.")
         .extend([HELP_COMMAND.value(
@@ -230,22 +241,36 @@ pub(super) fn command(client: Client) -> Command<NoInputs, ValueResult<Doctor>> 
                     "Checks the config directory, the token file, the host log and whether a verified \
                      host answers at the endpoint, then shows the host's registry report. \
                      With no host running, the installation checks still answer and the \
-                     registry report says why it is unavailable (exit 24). doctor never \
-                     starts a host, changes nothing and takes no --vault. \
+                     registry report says why it is unavailable (exit 24). Without \
+                     --recover-audit, doctor never starts a host, changes nothing and takes no \
+                     --vault.\n\n\
+                     --recover-audit --vault NAME checks the whole audit history of a vault \
+                     whose writes are refused, saves what the host still knows, and accepts \
+                     writes again if the history is whole. Correct the cause, or put a backup \
+                     back, first. --start-new shows what replacing a damaged or lost history \
+                     would mean, and changes nothing without --approve and the token it shows. \
+                     No recovery writes to a note or deletes a history's file. \
                      See norn --help for global options.",
                 )
                 .examples([
                     CommandExample::new("doctor"),
                     CommandExample::new("doctor --format json"),
+                    CommandExample::new("doctor --recover-audit --vault notes"),
                 ]),
         )])
-        .result(report_views(diagnosed, Doctor::clone))
-        .action(move |ctx: Context<NoInputs, ValueResult<Doctor>>| {
+        .inputs::<recovery::Doctor>()
+        .result(report_views(answered, Answer::clone))
+        .action(move |ctx: Context<recovery::Doctor, ValueResult<Answer>>| {
             let client = client.clone();
             async move {
                 let globals = ctx.globals::<Globals>()?;
+                if let Some(params) = ctx.inputs.recovery()? {
+                    let report = recovery::run(&client, &ctx, &globals, &params).await?;
+                    ctx.out.results(Answer::Recovery(report)).await?;
+                    return client.finish(&ctx, 0).await;
+                }
                 let (doctor, code) = diagnose(&client, &ctx, &globals).await?;
-                ctx.out.results(doctor).await?;
+                ctx.out.results(Answer::Diagnosis(Box::new(doctor))).await?;
                 client.finish(&ctx, code).await?;
                 Ok(())
             }
@@ -365,6 +390,13 @@ impl Installation {
 }
 
 // ---- human view ---------------------------------------------------------
+
+fn answered(answer: &Answer, ctx: &ViewContext) -> Result<String, Error> {
+    match answer {
+        Answer::Diagnosis(doctor) => diagnosed(doctor, ctx),
+        Answer::Recovery(report) => Ok(recovery::told(report)),
+    }
+}
 
 fn diagnosed(doctor: &Doctor, ctx: &ViewContext) -> Result<String, Error> {
     let installation = &doctor.installation;

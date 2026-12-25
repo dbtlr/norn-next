@@ -16,10 +16,11 @@ use norn_config::registry::Entry as Registration;
 use norn_fs::{Batch, Identity, RescanScope, WatchError};
 use norn_store::{ContentModel, StoreReading};
 use norn_wire::{
-    AnswerReading, AuditSettings, AuditTrouble, BuildStep, ErrorDetail, ErrorEnvelope,
-    MaintainerIdentity, NotReady, PlanDocument, RegistrationTarget, TrustState, UnsavedMark,
-    UntrustedReason, VaultAddress, VaultAnswer, VaultName, VaultSetAuditParams,
-    VaultSetAuditReport, VaultSetParams, Verb, WarmingPhase, WatcherLossCause,
+    AnswerReading, AuditRecovery, AuditSettings, AuditTrouble, BuildStep, ErrorDetail,
+    ErrorEnvelope, MaintainerIdentity, NotReady, PlanDocument, RegistrationTarget, TrustState,
+    UnsavedMark, UntrustedReason, VaultAddress, VaultAnswer, VaultName, VaultRecoverAuditParams,
+    VaultRecoverAuditReport, VaultSetAuditParams, VaultSetAuditReport, VaultSetParams, Verb,
+    WarmingPhase, WatcherLossCause,
 };
 
 use crate::apply::PlanGround;
@@ -961,6 +962,33 @@ pub trait EntryOps: Send + Sync + 'static {
         Err(RetireRefusal::Unrecorded(RegistryUnwritable::new(
             "this host keeps no registry file to write",
         )))
+    }
+    /// Recover the audit history of `registration`, or start a new one in its
+    /// place, as `recovery` asks (the `audit::recovery` module).
+    ///
+    /// It waits, bounded, for a write to the vault that is running, and holds
+    /// the writes that follow back until it ends. The vault's entry stays in
+    /// service, attached or not.
+    ///
+    /// The caller holds no lock: reading a history can take seconds.
+    /// `settle(true)` takes the registration lock until this answers, and says
+    /// whether `registration` still stands. It is called before anything is
+    /// written. `settle(false)` gives the lock back, so that nothing waits for
+    /// it while this waits for another host.
+    ///
+    /// The default keeps no history, and refuses as a host that does not serve
+    /// the verb.
+    fn recover_audit(
+        &self,
+        registration: &Registration,
+        recovery: &AuditRecovery,
+        settle: &mut dyn FnMut(bool) -> bool,
+    ) -> Result<VaultRecoverAuditReport, ErrorEnvelope> {
+        let _ = (registration, recovery, settle);
+        Err(ErrorEnvelope::new(
+            "this host keeps no audit history to recover",
+            ErrorDetail::unknown_verb(),
+        ))
     }
     /// What the registry file holds of audit settings, and why any vault's
     /// history cannot take a record, for a status. The default keeps no
@@ -6643,6 +6671,43 @@ impl<O: EntryOps> Host<O> {
             settings,
             unsaved,
         ))
+    }
+
+    /// Recover the audit history of the registration `params` selects, or
+    /// start a new one, with its entry in service. The history is read without
+    /// the registration lock, so no other vault waits for that. What the
+    /// recovery writes is written under it, once the registration is found as
+    /// it was, so no change to one runs beside that part.
+    pub(crate) fn recover_audit_history(
+        &self,
+        params: &VaultRecoverAuditParams,
+    ) -> Result<VaultRecoverAuditReport, ErrorEnvelope> {
+        let shared = &self.shared;
+        let registration = self
+            .registration_to_change(&params.name)
+            .map_err(|refusal| refusal.answer(params.name.registered_name()))?
+            .registration
+            .clone();
+        let stands = |now: &Registration| match params.recovery {
+            // The history follows the vault through every edit but a move.
+            AuditRecovery::Recover { .. } => now.root == registration.root,
+            // What was approved covers the whole registration.
+            _ => *now == registration,
+        };
+        let mut changing = None;
+        let mut settle = |take: bool| {
+            changing = None;
+            if take {
+                changing = Some(registration_gate(shared));
+            }
+            !take
+                || self
+                    .registration_to_change(&params.name)
+                    .is_ok_and(|now| stands(&now.registration))
+        };
+        shared
+            .ops
+            .recover_audit(&registration, &params.recovery, &mut settle)
     }
 
     /// The registration the vault `address` names, as the set serves it:
