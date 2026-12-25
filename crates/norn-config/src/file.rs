@@ -895,8 +895,25 @@ fn sweep_temporaries(path: &Path) -> Result<(), ConfigError> {
 }
 
 /// Replace `path` with `bytes`, atomically, at the mode `sensitivity` names.
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)] // Config-directory bytes: this crate owns them.
 fn write_atomically(
+    path: &Path,
+    bytes: &[u8],
+    sensitivity: Sensitivity,
+) -> Result<(), ConfigError> {
+    let temporary = parent_of(path)?.join(format!(
+        "{}{}-{}",
+        temporary_prefix(path)?,
+        std::process::id(),
+        SERIAL.fetch_add(1, Ordering::Relaxed)
+    ));
+    write_through(&temporary, path, bytes, sensitivity)
+}
+
+/// [`write_atomically`] through the file `temporary`, a name beside `path`
+/// that nothing may hold yet.
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)] // Config-directory bytes: this crate owns them.
+fn write_through(
+    temporary: &Path,
     path: &Path,
     bytes: &[u8],
     sensitivity: Sensitivity,
@@ -912,13 +929,6 @@ fn write_atomically(
         Err(error) => return Err(io("reading the type of", path, error)),
     }
 
-    let temporary = directory.join(format!(
-        "{}{}-{}",
-        temporary_prefix(path)?,
-        std::process::id(),
-        SERIAL.fetch_add(1, Ordering::Relaxed)
-    ));
-
     // `create_new` is what makes the mode meaningful: the file is created with
     // it rather than adjusted to it afterwards, so there is no window in which
     // a file holding a secret is readable by anyone else. It also refuses a
@@ -928,16 +938,16 @@ fn write_atomically(
         .write(true)
         .create_new(true)
         .mode(sensitivity.mode())
-        .open(&temporary)
-        .map_err(|error| io("creating", &temporary, error))?;
+        .open(temporary)
+        .map_err(|error| io("creating", temporary, error))?;
 
-    let landed = fill(&mut file, bytes, &temporary).and_then(|()| {
-        std::fs::rename(&temporary, path).map_err(|error| io("renaming onto", path, error))
+    let landed = fill(&mut file, bytes, temporary).and_then(|()| {
+        std::fs::rename(temporary, path).map_err(|error| io("renaming onto", path, error))
     });
     if let Err(error) = landed {
         // The temporary file is this call's own; leaving one behind would
         // block the same name later, and its bytes were never anybody's.
-        let _ = std::fs::remove_file(&temporary);
+        let _ = std::fs::remove_file(temporary);
         return Err(error);
     }
 
@@ -1425,17 +1435,17 @@ mod tests {
         let directory = scratch.root();
         let path = directory.join("registry.toml");
 
-        // The name this process's next write will take: the same shape a
-        // writer of an earlier boot took, with the same process id.
+        // The same shape a writer of an earlier boot took. The write below is
+        // handed this name: the serial that would choose it is the whole
+        // process's, and other tests advance it.
         let taken = directory.join(format!(
-            "{}{}-{}",
+            "{}{}-0",
             temporary_prefix(&path).expect("a prefix"),
             std::process::id(),
-            SERIAL.load(Ordering::Relaxed)
         ));
         std::fs::write(&taken, b"somebody else's bytes").expect("a stranger's file");
 
-        let error = write_atomically(&path, b"version = 1\n", Sensitivity::Shared)
+        let error = write_through(&taken, &path, b"version = 1\n", Sensitivity::Shared)
             .expect_err("a name that is already taken");
         assert!(
             matches!(&error, ConfigError::Io { operation, .. } if *operation == "creating"),
