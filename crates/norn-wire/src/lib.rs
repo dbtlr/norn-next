@@ -749,6 +749,7 @@ pub use plan::value::{
     AuthoredValue, DuplicateKey, FiniteFloat, NonFiniteFloat, ValueMap, Variables,
 };
 pub use plan::write_target::WriteTarget;
+pub use plan::yaml::{YamlPlanRefusal, read_yaml_plan};
 pub use predicate::Predicate;
 pub use product::{AnswerAdvisory, ComparedBy, RungSkipReason, Unsatisfied, VaultAnswer};
 pub use read::cat::{CatParams, CatReport, SourceRefusal};

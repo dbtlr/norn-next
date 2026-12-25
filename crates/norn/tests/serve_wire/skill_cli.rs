@@ -134,7 +134,9 @@ fn arrange_files(fixture: &Fixture) {
         std::fs::create_dir_all(work.join(directory)).unwrap();
     }
     let plan = r#"{"plan":"operations","vault":{"by":"name","name":"notes"},"operations":[]}"#;
-    std::fs::write(work.join("plan.json"), plan).unwrap();
+    for file in ["plan.json", "operations.yaml"] {
+        std::fs::write(work.join(file), plan).unwrap();
+    }
     for file in ["update.txt", "capture.txt"] {
         std::fs::write(work.join(file), "text\n").unwrap();
     }
@@ -632,6 +634,36 @@ fn the_edit_recipe_submits_the_reviewed_plan_and_refuses_a_stale_one() {
     let conflict = run("references/change.md", "apply plan.json --yes", 22);
     assert_eq!(conflict["error"]["code"], "vault/plan-refused");
     assert_eq!(read(), expected);
+    assert_eq!(served.terminate().0.code(), Some(0));
+}
+
+/// The file the guide shows is what its recipe previews, and the preview
+/// writes nothing.
+#[test]
+fn the_hand_written_operations_guide_previews_the_file_it_shows() {
+    let (fixture, served, port, bearer) = host("skill-operations", "");
+    let work = fixture.sandbox.work_dir();
+    let notes = work.join("notes");
+    skill_vault(&notes);
+    assert_eq!(register(port, &bearer, "notes", &notes).status, 200);
+    let root = cli_graph::install_skill(&fixture);
+    let guide = "references/operations.md";
+    let text = std::fs::read_to_string(root.join(guide)).unwrap();
+    let file = text
+        .split_once("```yaml\n")
+        .and_then(|(_, rest)| rest.split_once("```"))
+        .expect("the guide shows a YAML file")
+        .0;
+    std::fs::write(work.join("operations.yaml"), file).unwrap();
+    let preview = report(
+        &fixture,
+        port,
+        &recipe(&root, guide, "apply operations.yaml"),
+        0,
+    );
+    assert_eq!(preview["report"]["outcome"], "previewed", "{preview}");
+    assert_eq!(preview["report"]["plan"]["plan"], "resolved");
+    assert!(!notes.join("projects/handoff.md").exists());
     assert_eq!(served.terminate().0.code(), Some(0));
 }
 

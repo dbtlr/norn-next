@@ -39,3 +39,4 @@ pub(crate) mod outcome;
 pub(crate) mod root;
 pub(crate) mod value;
 pub(crate) mod write_target;
+pub(crate) mod yaml;

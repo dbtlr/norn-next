@@ -5147,7 +5147,7 @@ mod round_trip {
     }
 
     /// The fewest parts a resolved plan is written with.
-    fn a_bare_resolved_plan() -> ResolvedPlan {
+    pub(crate) fn a_bare_resolved_plan() -> ResolvedPlan {
         ResolvedPlan::new(
             VaultAddress::name(name("notes")),
             a_root(),
@@ -5229,7 +5229,7 @@ mod round_trip {
     }
 
     /// `json` with its one occurrence of `find` replaced by `with`.
-    fn spliced(json: &str, find: &str, with: &str) -> String {
+    pub(crate) fn spliced(json: &str, find: &str, with: &str) -> String {
         assert_eq!(
             json.matches(find).count(),
             1,
@@ -13857,5 +13857,412 @@ mod several_targets {
             serde_json::to_value(Unsatisfied::ambiguous_target(target("a"))).unwrap(),
             json!({"part":"ambiguous_target","target":"a"})
         );
+    }
+}
+
+/// Operations written in YAML: the same plan as the JSON spells, and a refusal
+/// for what JSON cannot spell.
+mod yaml_plans {
+    use norn_wire::{PlanDocument, YamlPlanRefusal, read_yaml_plan};
+
+    const JSON_HEAD: &str = r#""plan":"operations","vault":{"by":"name","name":"notes"}"#;
+    const YAML_HEAD: &str = "plan: operations\nvault: {by: name, name: notes}\n";
+
+    fn json_plan(operations: &str) -> PlanDocument {
+        serde_json::from_str(&format!(r#"{{{JSON_HEAD},"operations":[{operations}]}}"#))
+            .unwrap_or_else(|e| panic!("{operations}: {e}"))
+    }
+
+    fn yaml_plan(operations: &str) -> String {
+        format!("{YAML_HEAD}operations:\n{operations}")
+    }
+
+    /// The JSON bytes of the plan `yaml` spells, which keep every map's order
+    /// and every number's kind.
+    fn read(yaml: &str) -> Result<String, YamlPlanRefusal> {
+        read_yaml_plan(yaml.as_bytes())
+            .map(|plan| serde_json::to_string(&PlanDocument::operations(plan)).unwrap())
+    }
+
+    fn set_value(value: &str) -> String {
+        yaml_plan(&format!(
+            "- kind: set_frontmatter\n  fields:\n    path: a.md\n    field: f\n    value: {value}\n"
+        ))
+    }
+
+    fn json_set_value(value: &str) -> String {
+        serde_json::to_string(&json_plan(&format!(
+            r#"{{"kind":"set_frontmatter","fields":{{"path":"a.md","field":"f","value":{value}}}}}"#
+        )))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_value_written_in_yaml_is_the_value_json_spells() {
+        for (yaml, json) in [
+            ("null", "null"),
+            ("~", "null"),
+            ("Null", "null"),
+            ("", "null"),
+            ("true", "true"),
+            ("FALSE", "false"),
+            ("yes", r#""yes""#),
+            ("no", r#""no""#),
+            ("on", r#""on""#),
+            ("off", r#""off""#),
+            ("2026-12-25", r#""2026-12-25""#),
+            ("2026-12-25T10:00:00Z", r#""2026-12-25T10:00:00Z""#),
+            ("12:30", r#""12:30""#),
+            ("007", r#""007""#),
+            ("1_000", r#""1_000""#),
+            ("nan", r#""nan""#),
+            ("'null'", r#""null""#),
+            (r#""true""#, r#""true""#),
+            ("9223372036854775807", "9223372036854775807"),
+            ("-9223372036854775808", "-9223372036854775808"),
+            ("-0", "-0"),
+            ("+5", "5"),
+            ("0x1F", "31"),
+            ("-0.0", "-0.0"),
+            ("1.0", "1.0"),
+            ("1e3", "1e3"),
+            ("2.5e-7", "2.5e-7"),
+            ("0.1000000000000000055511151231257827", "0.1"),
+            ("18446744073709551616.0", "18446744073709551616.0"),
+            ("1.5e300", "1.5e300"),
+            ("'18446744073709551617'", r#""18446744073709551617""#),
+            ("'1e400'", r#""1e400""#),
+            (r#""1e400""#, r#""1e400""#),
+            (
+                "'999999999999999999999999999999999999999999'",
+                r#""999999999999999999999999999999999999999999""#,
+            ),
+            ("[]", "[]"),
+            ("{}", "{}"),
+            ("[1, [2.0, three, null]]", r#"[1,[2.0,"three",null]]"#),
+            (
+                "{z: 1, a: {y: [], b: '2'}, m: null}",
+                r#"{"z":1,"a":{"y":[],"b":"2"},"m":null}"#,
+            ),
+            (r#""a\tb\nc é \u0001""#, r#""a\tb\nc é \u0001""#),
+            (
+                "'[[Note]] # not a comment'",
+                r##""[[Note]] # not a comment""##,
+            ),
+            ("plain # a comment", r#""plain""#),
+            // A mark that starts no value is text.
+            ("R&D * 2!", r#""R&D * 2!""#),
+            ("'&a *b !c'", r#""&a *b !c""#),
+            (r#""!a &b *c""#, r#""!a &b *c""#),
+            ("a # &b *c !d", r#""a""#),
+            ("a\n      &b *c\n      !d", r#""a &b *c !d""#),
+            ("|\n      &a\n      *b\n      !!c", r#""&a\n*b\n!!c\n""#),
+            (">\n      &a\n      !b *c", r#""&a !b *c\n""#),
+            (r#"{a&b!: [c!, "*d"]}"#, r#"{"a&b!":["c!","*d"]}"#),
+            // Escaped, a separator YAML would break a line at is kept.
+            (
+                r#""a \u0085 b \u2028 c \u2029 d""#,
+                r#""a \u0085 b \u2028 c \u2029 d""#,
+            ),
+        ] {
+            assert_eq!(read(&set_value(yaml)), Ok(json_set_value(json)), "`{yaml}`");
+        }
+    }
+
+    #[test]
+    fn a_yaml_plan_is_the_plan_json_spells() {
+        let yaml = yaml_plan(concat!(
+            "# A comment before an operation.\n",
+            "- kind: create_document\n",
+            "  id: first\n",
+            "  footnote: >-\n",
+            "    folded\n",
+            "    words\n",
+            "  fields:\n",
+            "    path: a.md\n",
+            "    content: |\n",
+            "      # A heading\n",
+            "\n",
+            "      \tkept: [[literally]]\n",
+            "- kind: str_replace\n",
+            "  requires: [first]\n",
+            "  fields: {path: b.md, old_str: 'yes', new_str: ''}\n",
+            "- kind: set_frontmatter\n",
+            "  fields:\n",
+            "    where: [{op: eq, key: status, value: draft}]\n",
+            "    field: status\n",
+            "    value: done\n",
+            "  conditions:\n",
+            "  - {condition: expected_value, path: c.md, field: a, expect: {state: absent}}\n",
+            "  - {condition: expected_value, path: c.md, field: b, expect: {state: present, value: null}}\n",
+            "  - condition: match_set\n",
+            "    match: {by: stem, stem: c}\n",
+            "    expected: [c.md]\n",
+        ));
+        let json = json_plan(concat!(
+            r##"{"kind":"create_document","id":"first","footnote":"folded words","##,
+            r##""fields":{"path":"a.md","content":"# A heading\n\n\tkept: [[literally]]\n"}},"##,
+            r#"{"kind":"str_replace","requires":["first"],"#,
+            r#""fields":{"path":"b.md","old_str":"yes","new_str":""}},"#,
+            r#"{"kind":"set_frontmatter","fields":{"where":[{"op":"eq","key":"status","value":"draft"}],"#,
+            r#""field":"status","value":"done"},"conditions":["#,
+            r#"{"condition":"expected_value","path":"c.md","field":"a","expect":{"state":"absent"}},"#,
+            r#"{"condition":"expected_value","path":"c.md","field":"b","expect":{"state":"present","value":null}},"#,
+            r#"{"condition":"match_set","match":{"by":"stem","stem":"c"},"expected":["c.md"]}]}"#,
+        ));
+        for written in [
+            yaml.clone(),
+            format!("\u{feff}---\n{yaml}...\n"),
+            yaml.replace('\n', "\r\n"),
+        ] {
+            let plan = read_yaml_plan(written.as_bytes()).unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(PlanDocument::operations(plan), json, "{written:?}");
+        }
+    }
+
+    /// **Input that is already a JSON plan is read as JSON**, so what YAML
+    /// spells otherwise or not at all is kept.
+    #[test]
+    fn a_json_plan_is_read_as_json() {
+        let deep = format!("{}1{}", "[".repeat(110), "]".repeat(110));
+        for value in [
+            r#""plain""#,
+            r#""\ud83d\ude00""#,
+            "\"one\u{2028}  two \u{2029} three\u{85}four\"",
+            "\"a\u{7f}b\"",
+            r#"{"<<":{"a":1}}"#,
+            &deep,
+        ] {
+            let written = format!(
+                r#"{{{JSON_HEAD},"operations":[{{"kind":"set_frontmatter","fields":{{"path":"a.md","field":"f","value":{value}}}}}]}}"#
+            );
+            for written in [format!("\u{feff}{written}"), format!("\n{written}\n")] {
+                assert_eq!(read(&written), Ok(json_set_value(value)), "{written:?}");
+            }
+        }
+    }
+
+    /// **An anchor, an alias or a tag is refused wherever it stands**, a
+    /// standard tag and an anchor nothing uses included: the YAML library can
+    /// follow a reused anchor to the wrong value and drops some tags.
+    #[test]
+    fn an_anchor_an_alias_or_a_tag_is_refused_anywhere() {
+        let fine = yaml_plan("- {kind: delete_document, fields: {path: a.md}}\n");
+        let mut written = vec![
+            format!("%TAG !e! tag:example.com,2000:\n---\n{fine}"),
+            // The alias names `two.md`, and the library answers `three.md`.
+            yaml_plan(concat!(
+                "- kind: str_replace\n",
+                "  fields: {path: a.md, old_str: &old a, new_str: &note one.md}\n",
+                "- {kind: set_frontmatter, fields: {path: a.md, field: f, value: &note two.md}}\n",
+                "- {kind: delete_document, fields: {path: *note}}\n",
+                "- {kind: set_frontmatter, fields: {path: a.md, field: g, value: &next three.md}}\n",
+            )),
+            set_value("[&a {k: 1}, *a]"),
+            set_value("{&a k: 1, *a : 2}"),
+            set_value("&a [*a]"),
+        ];
+        for mark in [
+            "&a",
+            "!",
+            "!x",
+            "!!str",
+            "!!binary",
+            "!!python/tuple",
+            "!<tag:example.com,2000:x>",
+        ] {
+            written.extend([
+                format!("--- {mark}\n{fine}"),
+                format!("{mark} {fine}"),
+                yaml_plan(&format!(
+                    "- {mark}\n  kind: delete_document\n  fields: {{path: a.md}}\n"
+                )),
+                yaml_plan(&format!(
+                    "- kind: delete_document\n  {mark} fields: {{path: a.md}}\n"
+                )),
+                set_value(&format!("{mark} 5")),
+                set_value(mark),
+                set_value(&format!("{mark} |\n      text")),
+                set_value(&format!("{mark}\n      'text'")),
+                set_value(&format!("[1, {mark} 5]")),
+                set_value(&format!("[{mark} [1]]")),
+                set_value(&format!("{{k: {mark} {{a: 1}}}}")),
+                set_value(&format!("{{{mark} k: 1}}")),
+            ]);
+        }
+        for yaml in written {
+            match read(&yaml) {
+                Err(YamlPlanRefusal::Unreadable(reason)) => {
+                    assert!(reason.contains("an anchor (`&name`)"), "{yaml}: {reason}");
+                }
+                other => panic!("{yaml}: {other:?}"),
+            }
+        }
+        let refusal = read(&set_value("[1, !x 5]")).unwrap_err().to_string();
+        assert!(refusal.contains("Line 8 holds"), "{refusal}");
+    }
+
+    /// **A raw separator YAML breaks a line at is refused anywhere**, since
+    /// the text around one would change, and a comment would end at it.
+    #[test]
+    fn a_raw_line_separator_is_refused_anywhere() {
+        for (separator, named) in [
+            ('\u{85}', "U+0085"),
+            ('\u{2028}', "U+2028"),
+            ('\u{2029}', "U+2029"),
+        ] {
+            for value in [
+                format!("one{separator}  two"),
+                format!("'one{separator}two'"),
+                format!("\"one{separator}two\""),
+                format!("|\n      # One{separator}# Two"),
+                format!("{{a{separator}b: 1}}"),
+                format!("1 # was: x{separator}    path: b.md"),
+            ] {
+                let refusal = read(&set_value(&value)).expect_err(&value).to_string();
+                assert!(refusal.contains(named), "{value:?}: {refusal}");
+                assert!(refusal.contains("line "), "{value:?}: {refusal}");
+            }
+        }
+    }
+
+    #[test]
+    fn input_that_is_not_one_plan_is_refused() {
+        let fine = yaml_plan("- {kind: delete_document, fields: {path: a.md}}\n");
+        assert!(read(&fine).is_ok());
+        let bomb = (1..30).fold(
+            "a0: &a0 [x, x, x, x, x, x, x, x, x, x]\n".to_string(),
+            |s, n| {
+                let alias = format!("*a{}", n - 1);
+                s + &format!("a{n}: &a{n} [{}]\n", [alias.as_str(); 10].join(", "))
+            },
+        );
+        for (yaml, said) in [
+            (String::new(), "no document"),
+            ("# only a comment\n".to_string(), "no document"),
+            ("- kind: delete_document\n".to_string(), "mapping"),
+            (format!("{fine}---\n"), "more than one document"),
+            (format!("{fine}---\n{fine}"), "more than one document"),
+            (format!("{fine}footnote: [\n"), "did not find"),
+            (
+                format!("{YAML_HEAD}operations:\n\t- x\n"),
+                "cannot start any token",
+            ),
+            (
+                format!("{fine}footnote: a\nfootnote: b\n"),
+                "`footnote` is written twice",
+            ),
+            (set_value("{a: 1, b: {c: 1, c: 2}}"), "`c` is written twice"),
+            (set_value("[{a: 1, 'a': 2}]"), "`a` is written twice"),
+            (set_value("{1: a}"), "a key that is text"),
+            (set_value("{true: a}"), "a key that is text"),
+            (set_value("{null: a}"), "a key that is text"),
+            (set_value("{[a]: 1}"), "a key that is text"),
+            (set_value("{<<: {a: 1}}"), "merge key"),
+            (set_value(".nan"), "finite"),
+            (set_value("[.inf]"), "finite"),
+            (set_value("-.Inf"), "finite"),
+            (set_value("1e400"), "past every number"),
+            (set_value(&"9".repeat(400)), "past every number"),
+            (set_value("*missing"), "unknown anchor"),
+            (bomb, "an anchor"),
+            (format!("{fine}extra: 1\n"), "unknown field `extra`"),
+            (
+                yaml_plan("- {kind: create_document, fields: {path: a.md, content: 123}}\n"),
+                "operations[0]: invalid type: integer `123`, expected a string",
+            ),
+            (
+                yaml_plan(concat!(
+                    "- {kind: delete_document, fields: {path: a.md}}\n",
+                    "- kind: str_replace\n  fields:\n    path: a.md\n    old_str: a\n    new_str:\n",
+                )),
+                "operations[1]: invalid type: null, expected a string",
+            ),
+            (
+                yaml_plan("- {kind: set_frontmatter, fields: {path: a.md, field: f}}\n"),
+                "operations[0]: a `set_frontmatter` operation's fields name `value`",
+            ),
+        ] {
+            match read(&yaml) {
+                Err(YamlPlanRefusal::Unreadable(reason)) => {
+                    assert!(reason.contains(said), "{said}: {reason}");
+                    // A position in the JSON the reader made is never shown.
+                    if said.starts_with("operations[") {
+                        assert!(reason.ends_with(said), "{reason}");
+                    }
+                }
+                other => panic!("{said}: {other:?}"),
+            }
+        }
+    }
+
+    /// An integer that would lose a digit is refused at every size, as its
+    /// JSON spelling is.
+    #[test]
+    fn a_yaml_integer_past_64_bits_is_refused() {
+        for digits in [
+            "9223372036854775808",
+            "-9223372036854775809",
+            "18446744073709551616",
+            "340282366920938463463374607431768211456",
+            "+340282366920938463463374607431768211456",
+            "-170141183460469231731687303715884105729",
+            "1000000000000000000000000000000000000000000000",
+        ] {
+            for value in [digits.to_string(), format!("{{k: [0, {digits}]}}")] {
+                for yaml in [
+                    set_value(&value),
+                    set_value(&format!("[1.5e300, {value}, {value}]")),
+                ] {
+                    let refusal = read(&yaml).expect_err(&yaml).to_string();
+                    assert!(refusal.contains("signed 64-bit"), "{yaml}: {refusal}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_resolved_plan_is_not_read_as_yaml() {
+        let resolved = serde_json::to_string(&crate::round_trip::a_bare_resolved_plan()).unwrap();
+        for written in [
+            resolved.clone(),
+            serde_yaml::to_string(&crate::round_trip::a_bare_resolved_plan()).unwrap(),
+            "plan: resolved\n".to_string(),
+        ] {
+            assert_eq!(
+                read_yaml_plan(written.as_bytes()),
+                Err(YamlPlanRefusal::Resolved),
+                "{written}"
+            );
+        }
+        // Its JSON bytes read back as they were written, each field value
+        // keeping its kind, its digits and its map order.
+        let valued = crate::round_trip::spliced(
+            &resolved,
+            r#""operations":["#,
+            concat!(
+                r#""operations":[{"kind":"set_frontmatter","fields":{"path":"a.md","field":"f","#,
+                r#""value":{"z":[9223372036854775807,-9223372036854775808,-0.0,1.0,null],"#,
+                r#""a":"18446744073709551617"}}},"#,
+            ),
+        );
+        let read: PlanDocument = serde_json::from_str(&valued).unwrap();
+        assert_eq!(serde_json::to_string(&read).unwrap(), valued);
+    }
+
+    /// A YAML plan nests at most 100 lists and mappings, four of them down to
+    /// an operation's fields.
+    #[test]
+    fn a_yaml_value_nests_to_a_fixed_depth() {
+        let nested = |depth: usize| format!("{}1{}", "[".repeat(depth), "]".repeat(depth));
+        assert_eq!(
+            read(&set_value(&nested(96))),
+            Ok(json_set_value(&nested(96)))
+        );
+        for depth in [97, 125, 5_000] {
+            let refusal = read(&set_value(&nested(depth))).expect_err("too deep");
+            let refusal = refusal.to_string();
+            assert!(refusal.contains("nest more than 100 deep"), "{refusal}");
+        }
     }
 }

@@ -940,8 +940,9 @@ and `vault migrate`. Neither command accepts `--force` or `--condition`.
 For `new`, `set`, `--condition` and `apply`, a JSON number without a fraction
 or exponent must be between `-9223372036854775808` and `9223372036854775807`
 inclusive. This applies inside lists and maps and to both authored and
-resolved plans. Bare `-0` means integer zero. A fraction or exponent makes
-a finite floating-point value, so `-0.0` stays a float and `1e0` writes `1.0`.
+resolved plans, and to plans written in YAML. Bare `-0` means integer zero. A
+fraction or exponent makes a finite floating-point value, so `-0.0` stays a
+float and `1e0` writes `1.0`.
 
 Earlier versions read bare `-0` as the float `-0.0` and could round an
 oversized integer to a float. Norn now refuses oversized integers before
@@ -1185,7 +1186,7 @@ content. Apply a saved plan with the norn version that made it or a newer one. A
 older version refuses a plan with a key or an operation it does not know. A newer
 version can refuse a plan too, when the vault holds links it reads differently,
 such as `[[note\|text]]`. Nothing is written. Run the preview again.
-`apply` accepts one native JSON plan from a file or piped stdin. With `-C DIR`,
+`apply` accepts one native plan from a file or piped stdin. With `-C DIR`,
 relative plan paths start at `DIR`. The plan names its vault even when the file
 lives elsewhere. An optional `--vault` must match.
 
@@ -1193,7 +1194,57 @@ lives elsewhere. An optional `--vault` must match.
 norn apply plan.json --dry-run
 norn apply - --dry-run < plan.json
 norn apply plan.json --yes
+norn apply operations.yaml --dry-run
+norn apply - --input-format yaml --dry-run < operations.yaml
 ```
+
+### Write operations in JSON or YAML
+
+A file ending in `.yaml` or `.yml` is read as YAML. Every other file is read
+as JSON, and so is piped input. `--input-format json` or `--input-format yaml`
+overrides both.
+
+```yaml
+plan: operations
+vault: {by: name, name: notes}
+operations:
+  # Comments are allowed.
+  - kind: create_document
+    fields:
+      path: projects/handoff.md
+      content: |
+        # Handoff
+
+        Call Sam about [[projects/plan]].
+```
+
+Both formats take the same operations. In YAML, `yes`, `on` and dates are
+text, while an empty value is `null`. Quote a number that must stay text.
+`|` keeps the line breaks inside the text and one at the end. `|+` keeps them
+all.
+
+A file that already holds a JSON operations plan is read as JSON, even when
+its name ends in `.yaml`. Any other YAML input is refused before its values
+are read if it holds one of these:
+
+- An anchor (`&name`), an alias (`*name`) or any tag (`!name`, `!!name` or
+  `!<uri>`), standard tags included. Write the value out, and quote text that
+  starts with `&`, `*` or `!`.
+- A raw U+0085, U+2028 or U+2029 character, even in a comment. YAML can read
+  each as a line break. Remove it, or write it as `\u0085`, `\u2028` or
+  `\u2029` inside double quotes.
+
+Norn also refuses a `<<` key, a key that is not text or is written twice,
+`.nan`, `.inf`, a second document, and lists or mappings nested more than 100
+deep. Nothing is written when an input is refused.
+
+A resolved plan is read from JSON only, and one written as YAML is refused.
+Apply the original JSON preview.
+
+Plans written for Norn 0.48.3 are not read. Write them again as operations.
+Norn 0.48.3 also read a file with an uppercase ending, such as `.YAML`. Norn now
+matches the lowercase endings only, so rename the file or pass
+`--input-format yaml`.
 
 If a check fails, the host publishes nothing. A fresh plan in a refusal
 needs separate review. Exit 6 means publication was interrupted after some
