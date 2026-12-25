@@ -32,6 +32,7 @@ use serde::{Deserialize, Serialize};
 use crate::ResolvedPlan;
 use crate::address::{SchemaSource, VaultAddress};
 use crate::apply::{ApplyMode, ApplyReport};
+use crate::audit::ChangeRecord;
 use crate::document::DocumentPath;
 use crate::error::ErrorEnvelope;
 
@@ -114,6 +115,10 @@ pub enum InitReport {
     AlreadySetUp {
         /// Where the schema stands, vault-relative.
         schema: DocumentPath,
+        /// What the audit history holds of an init refused because the schema
+        /// was written while it ran. Absent where nothing was tried.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        record: Option<ChangeRecord>,
     },
     /// The registration reads its schema from a `schema_source`, which init
     /// does not write: nothing was planned and nothing written.
@@ -144,7 +149,16 @@ impl InitReport {
 
     /// A schema already stands at `schema`.
     pub const fn already_set_up(schema: DocumentPath) -> Self {
-        InitReport::AlreadySetUp { schema }
+        InitReport::AlreadySetUp {
+            schema,
+            record: None,
+        }
+    }
+
+    /// A schema was written at `schema` while init ran, so its own was
+    /// refused, which `record` says of it.
+    pub fn set_up_meanwhile(schema: DocumentPath, record: Option<ChangeRecord>) -> Self {
+        InitReport::AlreadySetUp { schema, record }
     }
 
     /// The vault's schema is read from `source`.

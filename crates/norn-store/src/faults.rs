@@ -486,6 +486,22 @@ pub mod induced_failure {
             .emitted_plan(sql, rusqlite::params_from_iter(unbound))?)
     }
 
+    /// [`explain_out_of_band`] for a statement an audit history runs, on that
+    /// history's own connection.
+    pub fn explain_in_audit_history(
+        history: &crate::audit::History,
+        sql: &str,
+    ) -> Result<EmittedPlan, StoreError> {
+        let database = history.database_out_of_band();
+        let parameters = database
+            .connection()
+            .prepare(sql)
+            .map_err(|error| error::sql("preparing a recorded statement", error))?
+            .parameter_count();
+        let unbound = std::iter::repeat_n(rusqlite::types::Null, parameters);
+        Ok(database.emitted_plan(sql, rusqlite::params_from_iter(unbound))?)
+    }
+
     fn arm_the_store_schema(database: &std::path::Path, code: i32) {
         *super::ARMED_STORE_SCHEMA
             .lock()

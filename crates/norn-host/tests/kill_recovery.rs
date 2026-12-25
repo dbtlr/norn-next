@@ -689,8 +689,9 @@ fn production_host(
     shape: impl FnOnce(ProductionEntryOps) -> ProductionEntryOps,
 ) -> Host<ProductionEntryOps> {
     let entry = Entry::new(name.clone(), VaultRoot::new(vault).expect("vault root"));
-    let registry = RegistryRead::from_entries([entry]);
     let dirs = ConfigDirs::new(root.join("config"), root.join("data")).expect("config directories");
+    attach::register(&dirs, std::slice::from_ref(&entry));
+    let registry = RegistryRead::from_entries([entry]);
     Host::new(
         registry,
         shape(ProductionEntryOps::new(dirs, policy)),

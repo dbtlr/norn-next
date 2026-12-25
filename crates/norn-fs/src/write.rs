@@ -201,7 +201,8 @@ use rustix::io::Errno;
 
 use crate::faults::{Faults, Stage, Window};
 use crate::hash::{
-    ContentHash, CopyFailed, copied_and_hashed, shadow_hashed_from, target_hashed_from,
+    ContentHash, CopyFailed, copied_and_hashed, shadow_hashed_from, shadow_read_whole,
+    target_hashed_from,
 };
 use crate::identity::{Identity, PostState, identity_of, identity_of_stat, post_state};
 use crate::open::{Step, Stopped, anchor_flags, contained_names, regular_flags, step_into};
@@ -752,6 +753,28 @@ pub fn confirm_staged(anchor: &Path, staged: &Staged) -> Result<Confirmed, Refus
     )
 }
 
+/// The whole content `staged` publishes, read from its shadow, or `None`
+/// where it publishes no content of its own: a removal, or a respell that
+/// leaves the bytes as they are.
+///
+/// The shadow is held to the file staging made, as publication holds it. Its
+/// bytes are not hashed here: another process can have rewritten them in place,
+/// so a caller that keeps them holds them to the hash it staged.
+pub fn staged_content(
+    anchor: &Path,
+    staged: &Staged,
+    shadows: &ShadowHome,
+) -> Result<Option<Vec<u8>>, Refusal> {
+    let Some(shadow) = staged.pending.shadow() else {
+        return Ok(None);
+    };
+    let root = open_staged_root(anchor, staged.root)?;
+    let OpenShadow { mut file, path, .. } = open_shadow(shadows, (root.as_fd(), anchor), shadow)?;
+    shadow_read_whole(&mut file, &path)
+        .map(Some)
+        .map_err(|error| environment(CONFIRMING, &path, &error))
+}
+
 /// Remove a staged target's shadow without publishing it.
 ///
 /// For a plan torn down between the phases: a refusal while staging a later
@@ -792,8 +815,9 @@ pub fn discard(anchor: &Path, staged: Staged, shadows: &ShadowHome) {
 /// removal's holder is synced, and the durability of all of them is reported.
 ///
 /// A removal the filesystem refuses for a reason other than a folder that is
-/// not empty ends the call as that refusal; the folders removed before it are
-/// removed, and their holders were synced.
+/// not empty ends the emptying. It is the call's refusal only where nothing was
+/// removed before it: otherwise the answer names the folders that are gone, so
+/// a caller never takes them to be standing.
 ///
 /// **Its caller is the one applier** (`norn-host`'s `applier`, Layer 4
 /// plan-apply).
@@ -2073,7 +2097,42 @@ fn confirm_shadow(
     shadow: &StagedShadow,
     after: ContentHash,
 ) -> Result<(OwnedFd, PostState), Refusal> {
-    const OPERATION: &str = "confirming the shadow";
+    let OpenShadow {
+        home,
+        mut file,
+        metadata,
+        path,
+    } = open_shadow(shadows, reach, shadow)?;
+    let (hash, len) = shadow_hashed_from(&mut file, &path)
+        .map_err(|error| environment(CONFIRMING, &path, &error))?;
+    if hash != after {
+        return Err(environment(
+            CONFIRMING,
+            &path,
+            &invalid_data("the shadow no longer holds the content staging wrote"),
+        ));
+    }
+    Ok((home, post_state(hash, len, &metadata)))
+}
+
+/// What a refusal met while a staged shadow is read names.
+const CONFIRMING: &str = "confirming the shadow";
+
+/// A staged shadow open for reading, proven to be the file staging made.
+#[allow(clippy::disallowed_types)] // The vault filesystem seam: this crate owns the shadow's handle.
+struct OpenShadow {
+    home: OwnedFd,
+    file: std::fs::File,
+    metadata: std::fs::Metadata,
+    path: PathBuf,
+}
+
+#[allow(clippy::disallowed_types)] // The vault filesystem seam: this crate owns the shadow's handle.
+fn open_shadow(
+    shadows: &ShadowHome,
+    reach: (BorrowedFd<'_>, &Path),
+    shadow: &StagedShadow,
+) -> Result<OpenShadow, Refusal> {
     let home = open_home(shadows, Some(reach))?;
     let path = shadows.directory().join(&shadow.name);
     let opened = openat(
@@ -2082,28 +2141,24 @@ fn confirm_shadow(
         regular_flags(),
         Mode::empty(),
     )
-    .map_err(|errno| errno_refusal(OPERATION, &path, errno))?;
-    let mut file = std::fs::File::from(opened);
+    .map_err(|errno| errno_refusal(CONFIRMING, &path, errno))?;
+    let file = std::fs::File::from(opened);
     let metadata = file
         .metadata()
-        .map_err(|error| environment(OPERATION, &path, &error))?;
+        .map_err(|error| environment(CONFIRMING, &path, &error))?;
     if identity_of(&metadata) != shadow.identity || !metadata.file_type().is_file() {
         return Err(environment(
-            OPERATION,
+            CONFIRMING,
             &path,
             &invalid_data("the shadow is not the file staging made"),
         ));
     }
-    let (hash, len) = shadow_hashed_from(&mut file, &path)
-        .map_err(|error| environment(OPERATION, &path, &error))?;
-    if hash != after {
-        return Err(environment(
-            OPERATION,
-            &path,
-            &invalid_data("the shadow no longer holds the content staging wrote"),
-        ));
-    }
-    Ok((home, post_state(hash, len, &metadata)))
+    Ok(OpenShadow {
+        home,
+        file,
+        metadata,
+        path,
+    })
 }
 
 /// Remove a staged shadow while its name still means the file staging made,
@@ -2239,21 +2294,26 @@ fn remove_empty_folders_where(
             faults,
             path: &relative,
         };
-        faults
-            .check(Stage::Rmdir)
-            .map_err(|error| environment_at("removing the folder", &full, name, &error))?;
         let holder = chain.at(depth - 1);
-        match unlinkat(holder, name, AtFlags::REMOVEDIR) {
-            Ok(()) => {
-                durability = durability.and(sync_folder(holder, faults));
-                removed.push(relative);
-            }
-            // Another writer removed it first.
-            Err(Errno::NOENT) => {}
-            // Not empty, or no longer a folder: the emptying ends here.
-            Err(Errno::NOTEMPTY | Errno::EXIST | Errno::NOTDIR) => break,
-            Err(errno) => return Err(errno_refusal_at("removing the folder", &full, name, errno)),
+        let refusal = match faults.check(Stage::Rmdir) {
+            Err(error) => environment_at("removing the folder", &full, name, &error),
+            Ok(()) => match unlinkat(holder, name, AtFlags::REMOVEDIR) {
+                Ok(()) => {
+                    durability = durability.and(sync_folder(holder, faults));
+                    removed.push(relative);
+                    continue;
+                }
+                // Another writer removed it first.
+                Err(Errno::NOENT) => continue,
+                // Not empty, or no longer a folder: the emptying ends here.
+                Err(Errno::NOTEMPTY | Errno::EXIST | Errno::NOTDIR) => break,
+                Err(errno) => errno_refusal_at("removing the folder", &full, name, errno),
+            },
+        };
+        if removed.is_empty() {
+            return Err(refusal);
         }
+        break;
     }
     Ok(RemovedFolders {
         removed,

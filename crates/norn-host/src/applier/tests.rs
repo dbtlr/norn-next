@@ -29,7 +29,9 @@ mod delete;
 mod differential;
 mod folder;
 mod gate;
+mod history;
 mod match_set;
+mod record;
 mod rewrite;
 
 pub(super) fn path(text: &str) -> DocumentPath {
@@ -76,6 +78,85 @@ impl OwnWriteLedger for Recorded {
     }
 }
 
+/// An audit history that keeps what it is told instead of storing it.
+#[derive(Default)]
+pub(super) struct Tape {
+    /// What each apply told it, in order.
+    pub(super) told: RefCell<Vec<Told>>,
+    /// Whether a change was begun, for a case to ask while one is applied.
+    pub(super) begun: std::rc::Rc<std::cell::Cell<bool>>,
+    /// Whether it stores text.
+    pub(super) full: std::cell::Cell<bool>,
+    /// Whether it refuses to save a pending record.
+    pub(super) refuses: std::cell::Cell<bool>,
+}
+
+/// One thing an applier told its recorder.
+pub(super) enum Told {
+    Began {
+        change: Vec<norn_store::audit::Target>,
+        texts: Vec<norn_store::audit::TargetText>,
+    },
+    Ended(super::ChangeEnding),
+    Stopped {
+        why: norn_store::audit::Unwritten,
+        cause: norn_store::audit::Cause,
+    },
+}
+
+impl super::ChangeRecorder for Tape {
+    fn detail(&self) -> norn_wire::AuditDetail {
+        if self.full.get() {
+            norn_wire::AuditDetail::Full
+        } else {
+            norn_wire::AuditDetail::Metadata
+        }
+    }
+
+    fn begin(
+        &self,
+        change: &super::PlannedChange,
+        text: Option<super::TextOf<'_>>,
+    ) -> Result<(), norn_store::audit::DurableRefusal> {
+        if self.refuses.get() {
+            return Err(norn_store::audit::DurableRefusal::Environment {
+                cause: norn_store::audit::EnvironmentCause::NoSpace,
+                detail: "saving a change record failed: disk full".to_owned(),
+            });
+        }
+        assert_eq!(text.is_some(), self.full.get(), "text at the wrong level");
+        self.begun.set(true);
+        let texts = text.map_or_else(Vec::new, |text| {
+            (0..change.targets.len()).map(text).collect()
+        });
+        self.told.borrow_mut().push(Told::Began {
+            change: change.targets.clone(),
+            texts,
+        });
+        Ok(())
+    }
+
+    fn finish(&self, ending: super::ChangeEnding) {
+        assert!(
+            matches!(self.told.borrow().last(), Some(Told::Began { .. })),
+            "a change ended that was not begun"
+        );
+        self.told.borrow_mut().push(Told::Ended(ending));
+    }
+
+    fn stopped(
+        &self,
+        _: &super::PlannedChange,
+        why: norn_store::audit::Unwritten,
+        cause: &norn_store::audit::Cause,
+    ) {
+        self.told.borrow_mut().push(Told::Stopped {
+            why,
+            cause: cause.clone(),
+        });
+    }
+}
+
 /// A vault on disk, its shadow home and a store derived from it.
 pub(super) struct Fixture {
     _scratch: Option<Scratch>,
@@ -89,6 +170,7 @@ pub(super) struct Fixture {
     pub(super) schema: SchemaPlace,
     pub(super) store: Store,
     pub(super) recorded: Recorded,
+    pub(super) tape: Tape,
     /// The content model the store pins, which its links are judged under.
     pub(super) declared: norn_store::ContentModel,
 }
@@ -148,6 +230,7 @@ impl Fixture {
                 calls: RefCell::default(),
                 anchor: vault.clone(),
             },
+            tape: Tape::default(),
             vault,
             data,
             shadows,
@@ -223,11 +306,14 @@ impl Fixture {
             schema: &self.schema,
             shadows: &self.shadows,
             own_writes: &self.recorded,
+            recorder: &self.tape,
             publishing: &|| true,
             overtaken: &|| false,
             links: &links.index(),
         };
-        applier.apply(plan, &std::cell::RefCell::new(&mut self.store))
+        let outcome = applier.apply(plan, &std::cell::RefCell::new(&mut self.store));
+        self.assert_the_record_is_true(&outcome);
+        outcome
     }
 
     /// Every document row and finding the store holds, with the generations
@@ -885,13 +971,13 @@ fn between_staging_and_publication_the_applier_holds_no_handle_and_no_content() 
         schema: &fixture.schema,
     };
     let staged = super::stage::check_and_stage(
-        &ground,
-        &fixture.shadows,
+        (&ground, &fixture.shadows),
         &plan,
         &view,
         &declared,
         &links.index(),
         &mut super::schema::Citations::default(),
+        false,
     )
     .expect("the plan stages");
     let between = norn_testkit::process::open_fd_count().expect("a count");
@@ -956,6 +1042,7 @@ fn a_changeset_that_cannot_commit_answers_healing_for_applied_and_refused_progre
         schema: &fixture.schema,
         shadows: &fixture.shadows,
         own_writes: &fixture.recorded,
+        recorder: &fixture.tape,
         publishing: &publishing,
         overtaken: &|| false,
         links: &links.index(),
@@ -1008,6 +1095,7 @@ fn an_interruption_finds_completed_suffix_and_excludes_drifted_or_unlanded_sourc
         schema: &fixture.schema,
         shadows: &fixture.shadows,
         own_writes: &fixture.recorded,
+        recorder: &fixture.tape,
         publishing: &publishing,
         overtaken: &|| false,
         links: &links.index(),
@@ -1061,6 +1149,7 @@ fn an_interruption_finds_completed_suffix_and_excludes_drifted_or_unlanded_sourc
             schema: &fixture.schema,
             shadows: &fixture.shadows,
             own_writes: &fixture.recorded,
+            recorder: &fixture.tape,
             publishing: &publishing,
             overtaken: &|| false,
             links: &links.index(),
@@ -1104,6 +1193,7 @@ fn an_interruption_finds_completed_suffix_and_excludes_drifted_or_unlanded_sourc
         schema: &fixture.schema,
         shadows: &fixture.shadows,
         own_writes: &fixture.recorded,
+        recorder: &fixture.tape,
         publishing: &publishing,
         overtaken: &|| false,
         links: &links.index(),
@@ -1141,6 +1231,7 @@ fn an_interruption_finds_completed_suffix_and_excludes_drifted_or_unlanded_sourc
         schema: &fixture.schema,
         shadows: &fixture.shadows,
         own_writes: &fixture.recorded,
+        recorder: &fixture.tape,
         publishing: &publishing,
         overtaken: &|| false,
         links: &links.index(),
@@ -1711,6 +1802,7 @@ impl Fixture {
             schema: &self.schema,
             shadows: &self.shadows,
             own_writes: &meddling,
+            recorder: &self.tape,
             publishing: &|| true,
             overtaken: &|| false,
             links: &links.index(),
@@ -2115,6 +2207,7 @@ fn an_apply_stood_down_before_publication_removes_its_shadows_and_publishes_noth
         schema: &fixture.schema,
         shadows: &fixture.shadows,
         own_writes: &fixture.recorded,
+        recorder: &fixture.tape,
         publishing: &|| false,
         overtaken: &|| false,
         links: &links.index(),
@@ -2597,6 +2690,7 @@ fn no_op_edits_and_absent_no_op_targets_honor_landed_and_occupation_guards() {
         schema: &fixture.schema,
         shadows: &fixture.shadows,
         own_writes: &fixture.recorded,
+        recorder: &fixture.tape,
         publishing: &publishing,
         overtaken: &|| false,
         links: &links.index(),
@@ -2628,6 +2722,7 @@ fn no_op_edits_and_absent_no_op_targets_honor_landed_and_occupation_guards() {
         schema: &fixture.schema,
         shadows: &fixture.shadows,
         own_writes: &fixture.recorded,
+        recorder: &fixture.tape,
         publishing: &publishing,
         overtaken: &|| false,
         links: &links.index(),
@@ -2757,6 +2852,7 @@ fn refresh_read_failures_preserve_observed_and_confirmed_progress() {
         schema: &fixture.schema,
         shadows: &fixture.shadows,
         own_writes: &fixture.recorded,
+        recorder: &fixture.tape,
         publishing: &publishing,
         overtaken: &|| false,
         links: &index,

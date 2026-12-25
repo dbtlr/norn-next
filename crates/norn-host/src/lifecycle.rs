@@ -16,10 +16,10 @@ use norn_config::registry::Entry as Registration;
 use norn_fs::{Batch, Identity, RescanScope, WatchError};
 use norn_store::{ContentModel, StoreReading};
 use norn_wire::{
-    AnswerReading, AuditSettings, BuildStep, ErrorDetail, ErrorEnvelope, MaintainerIdentity,
-    NotReady, PlanDocument, RegistrationTarget, TrustState, UnsavedMark, UntrustedReason,
-    VaultAddress, VaultAnswer, VaultName, VaultSetAuditParams, VaultSetAuditReport, VaultSetParams,
-    WarmingPhase, WatcherLossCause,
+    AnswerReading, AuditSettings, AuditTrouble, BuildStep, ErrorDetail, ErrorEnvelope,
+    MaintainerIdentity, NotReady, PlanDocument, RegistrationTarget, TrustState, UnsavedMark,
+    UntrustedReason, VaultAddress, VaultAnswer, VaultName, VaultSetAuditParams,
+    VaultSetAuditReport, VaultSetParams, Verb, WarmingPhase, WatcherLossCause,
 };
 
 use crate::apply::PlanGround;
@@ -444,7 +444,8 @@ pub trait EntryOps: Send + Sync + 'static {
     fn plan_ground(&self, _: &Self::Attachment) -> Option<PlanGround> {
         None
     }
-    /// Apply one admitted plan over this attachment, inside the entry's
+    /// Apply one admitted plan over this attachment, asked for by the verb
+    /// given and inside the entry's
     /// claim, after the job has taken in every fact the watcher delivered
     /// before it: take the one snapshot, plan the operations where the plan
     /// carries operations, record the resolved plan and the publishing mark
@@ -465,6 +466,7 @@ pub trait EntryOps: Send + Sync + 'static {
         &self,
         _: &VaultName,
         _: &mut Self::Attachment,
+        _: Verb,
         _: PlanDocument,
         _: &ApplyProgress,
         _: &ProgressReporter<Self::Attachment>,
@@ -960,11 +962,35 @@ pub trait EntryOps: Send + Sync + 'static {
             "this host keeps no registry file to write",
         )))
     }
-    /// The audit settings the registry file holds for `name`, for a status.
-    /// The default keeps no registry file, and knows none.
-    fn audit_settings(&self, name: &VaultName) -> Option<AuditSettings> {
-        let _ = name;
-        None
+    /// What the registry file holds of audit settings, and why any vault's
+    /// history cannot take a record, for a status. The default keeps no
+    /// registry file, and knows nothing.
+    fn audit_standing(&self) -> AuditStanding<'_> {
+        AuditStanding::default()
+    }
+}
+
+/// What a status says of each vault's audit history, over one reading of the
+/// registry file.
+#[derive(Default)]
+pub struct AuditStanding<'a> {
+    #[allow(clippy::type_complexity)] // One question, asked by name.
+    asks: Option<Box<dyn Fn(&VaultName) -> (Option<AuditSettings>, Option<AuditTrouble>) + 'a>>,
+}
+
+impl<'a> AuditStanding<'a> {
+    /// A standing `asks` answers for each vault.
+    pub fn of(
+        asks: impl Fn(&VaultName) -> (Option<AuditSettings>, Option<AuditTrouble>) + 'a,
+    ) -> Self {
+        AuditStanding {
+            asks: Some(Box::new(asks)),
+        }
+    }
+
+    /// The vault `name`'s settings, and why its writes are refused.
+    pub fn of_vault(&self, name: &VaultName) -> (Option<AuditSettings>, Option<AuditTrouble>) {
+        self.asks.as_ref().map_or((None, None), |asks| asks(name))
     }
 }
 
@@ -7136,6 +7162,7 @@ impl<O: EntryOps> Host<O> {
     pub(crate) fn admit_apply(
         &self,
         name: &VaultName,
+        command: Verb,
         plan: PlanDocument,
     ) -> Result<PendingApply, ErrorEnvelope> {
         let entry = self.selected_entry(plan.vault())?;
@@ -7190,6 +7217,7 @@ impl<O: EntryOps> Host<O> {
                 return Err(refusal);
             }
             state.applies.push(QueuedApply {
+                command,
                 plan,
                 reply,
                 progress: progress.clone(),
@@ -10492,6 +10520,7 @@ fn run_apply_job<O: EntryOps>(
         (attachment, apply, work)
     };
     let QueuedApply {
+        command,
         plan,
         reply,
         progress,
@@ -10551,7 +10580,7 @@ fn run_apply_job<O: EntryOps>(
     let ApplyEnd { answer, heal } =
         match shared
             .ops
-            .apply(&name, &mut attachment, plan, &progress, &reporter)
+            .apply(&name, &mut attachment, command, plan, &progress, &reporter)
         {
             Ok(ended) => ended,
             // The leg failed before its snapshot, so nothing was planned,
@@ -13116,6 +13145,7 @@ mod tests {
             &self,
             _: &VaultName,
             _: &mut FakeCoverage,
+            _: Verb,
             plan: PlanDocument,
             progress: &ApplyProgress,
             reporter: &ProgressReporter<FakeCoverage>,

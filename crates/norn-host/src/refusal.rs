@@ -828,7 +828,7 @@ pub(crate) fn engine_refusal_told(error: &EngineError) -> String {
 
 /// `host/audit-unavailable` for the vault `name`: its audit history could not
 /// save what the change needs saved first, so the change was not made.
-fn audit_unavailable(
+pub(crate) fn audit_unavailable(
     name: &VaultName,
     refusal: &norn_store::audit::DurableRefusal,
 ) -> ErrorEnvelope {

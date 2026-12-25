@@ -468,3 +468,114 @@ fn a_damaged_history_withholds_no_vault_at_first_use() {
     settled(&host, &engines, &case.name());
     assert_eq!(answers(&host, &case.name()).0.len(), 3);
 }
+
+/// Give the vault's history `count` finished records, as a long use of it
+/// would.
+fn long_history(host: &crate::Host<ProductionEntryOps>, case: &Case, count: usize) {
+    host.ops()
+        .audit
+        .record(&registered(case), |history, _| {
+            norn_store::induced_failure::execute_in_audit_history(
+                history,
+                &format!(
+                    "BEGIN;
+                     WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {count})
+                     INSERT INTO entries (at_ms) SELECT 1800000000000 + i FROM n;
+                     INSERT INTO records (position, id, ended_ms, command, forced, root, build,
+                                          detail, outcome)
+                       SELECT position, randomblob(16), at_ms, 'set', 0, '00', 'b', 'metadata',
+                              'complete' FROM entries WHERE mark IS NULL;
+                     INSERT INTO targets (position, ordinal, path, change, result)
+                       SELECT position, 0, 'n/' || position || '.md', 'edit', 'wrote' FROM records;
+                     COMMIT;"
+                ),
+            )
+            .unwrap();
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// **What a write adds follows its targets and not the history's length**:
+/// two commits, or one when it is refused, and the same rows over ten records
+/// and over a hundred thousand.
+#[test]
+fn a_write_costs_the_same_on_a_long_history() {
+    let measured = |records: usize| {
+        let case = Case::new(&format!("audit-cost-{records}"));
+        for index in 0..4 {
+            fs::write(case.f.vault().join(format!("n{index}.md")), "one\n").unwrap();
+        }
+        let (host, engines) = audited(&case);
+        settled(&host, &engines, &case.name());
+        recorded(&host, &case);
+        long_history(&host, &case, records);
+        let spent = || {
+            host.ops()
+                .audit
+                .record(&registered(&case), |history, _| {
+                    Ok((history.commits(), history.rows_changed()))
+                })
+                .unwrap()
+        };
+        let change = |paths: &[usize], from: &str, to: &str| {
+            let (commits, rows) = spent();
+            let operations = paths
+                .iter()
+                .map(|index| {
+                    norn_wire::Operation::new(norn_wire::OperationKind::str_replace(
+                        norn_wire::DocumentPath::new(format!("n{index}.md")).unwrap(),
+                        from,
+                        to,
+                    ))
+                })
+                .collect();
+            let plan = norn_wire::AuthoredPlan::new(
+                norn_wire::VaultAddress::name(case.name()),
+                operations,
+            );
+            let preview = host
+                .preview(&case.name(), PlanDocument::operations(plan))
+                .unwrap();
+            let norn_wire::ApplyReport::Previewed { plan, .. } = preview.report else {
+                panic!("a preview");
+            };
+            assert_eq!(spent(), (commits, rows), "a preview reached the history");
+            let apply = |plan: &norn_wire::ResolvedPlan| {
+                host.apply(norn_wire::ApplyParams::new(
+                    norn_wire::ApplyMode::Apply,
+                    PlanDocument::resolved(plan.clone()),
+                ))
+                .unwrap()
+                .wait()
+            };
+            apply(&plan).unwrap();
+            let (after, changed) = spent();
+            // Sent again over a file someone else changed, it is refused.
+            for index in paths {
+                fs::write(case.f.vault().join(format!("n{index}.md")), "else\n").unwrap();
+            }
+            apply(&plan).unwrap_err();
+            let (refused, refused_rows) = spent();
+            for index in paths {
+                fs::write(case.f.vault().join(format!("n{index}.md")), "one\n").unwrap();
+            }
+            [
+                after - commits,
+                changed - rows,
+                refused - after,
+                refused_rows - changed,
+            ]
+        };
+        [change(&[0], "one", "two"), change(&[0, 1, 2, 3], "one", "two")]
+    };
+    let short = measured(10);
+    assert_eq!(measured(100_000), short);
+    let [one, four] = short;
+    assert_eq!([one[0], one[2]], [2, 1], "commits");
+    assert_eq!([four[0], four[2]], [2, 1], "commits");
+    // An entry, a record and its targets, and then the record and its targets
+    // again: linear in the targets.
+    assert_eq!([one[1], one[3]], [5, 3], "rows for one target");
+    assert_eq!([four[1], four[3]], [11, 6], "rows for four targets");
+}

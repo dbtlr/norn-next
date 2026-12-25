@@ -5,7 +5,7 @@
 //! **What the applier owns.** Invariant 4 names one plan vocabulary and one
 //! applier; this is that applier, and every write — a verb's one operation, a
 //! caller's plan, a repair — reaches the vault through it once it is resolved.
-//! The flow is four phases, one module each:
+//! The flow is five phases, one module each:
 //!
 //! - [`observe`] — what each target holds now, at the exact spelling the plan
 //!   writes: its before-state, its after-state (landed, whichever writer put
@@ -23,6 +23,12 @@
 //!   plan's recorded order, which also refuses a content cycle), and a shadow
 //!   for every written target, a create included.
 //!   A refusal here discards every shadow and publishes nothing.
+//! - [`record`] — what the vault's audit history is told: the change, saved
+//!   before anything is published, and its ending, saved after the last write
+//!   and before the changeset. A change the history cannot take is not made,
+//!   whatever force the plan carries. The change is on the disk before the last
+//!   look at the vault, so no wait for the disk falls between that look and the
+//!   first write.
 //! - [`publish`] — creates, then replaces, then removals, each verified again
 //!   by the kernel, with every folder a removal left empty removed after
 //!   them; a source is never replaced or removed until every target drawing
@@ -87,6 +93,7 @@ mod outcome;
 mod place;
 mod publish;
 mod recompose;
+mod record;
 mod refresh;
 mod schema;
 mod shape;
@@ -98,13 +105,15 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use norn_fs::{Act, OwnWrites, ShadowHome};
+use norn_store::audit::DurableRefusal;
 use norn_store::{IncrementProvenance, Store};
 use norn_wire::{
-    AppliedTarget, ChangesetOutcome, DocumentPath, FolderPath, Forecast, InterruptionCause,
-    RefusedCheck, ResolvedPlan, RootIdentity, SchemaViolation, TargetResult,
+    AppliedTarget, AuditDetail, ChangesetOutcome, DocumentPath, FolderPath, Forecast,
+    InterruptionCause, RefusedCheck, ResolvedPlan, RootIdentity, SchemaViolation, TargetResult,
 };
 
 pub(crate) use outcome::{Applied, ApplyOutcome, Interrupted};
+pub(crate) use record::{ChangeEnding, ChangeRecorder, PlannedChange, TextOf, observed};
 
 use crate::derivation::Declared;
 use crate::planner::control::{SchemaPlace, role_at};
@@ -164,6 +173,9 @@ pub(crate) struct Applier<'a> {
     pub(crate) shadows: &'a ShadowHome,
     /// Where each publication is recorded.
     pub(crate) own_writes: &'a dyn OwnWriteLedger,
+    /// Where the change is saved before anything is published, and its
+    /// outcome after.
+    pub(crate) recorder: &'a dyn ChangeRecorder,
     /// Asked once, after every target is staged and just before the first
     /// is published, whether publication may begin: the apply job's check
     /// that its leg still stands, which records the progress mark — from
@@ -210,16 +222,25 @@ impl Applier<'_> {
     ) -> ApplyOutcome {
         let found = self.root_identity();
         if plan.root != found {
-            return ApplyOutcome::RootChanged {
-                expected: plan.root,
-                found,
-                healing: Vec::new(),
-            };
+            let change = PlannedChange::of(&plan, None, found.clone(), self.schema);
+            return self.stopped(
+                &change,
+                ApplyOutcome::RootChanged {
+                    expected: plan.root,
+                    found,
+                    healing: Vec::new(),
+                },
+            );
         }
         let view = match TreeView::open(self.anchor, self.exclusions, self.schema) {
             Ok(view) => view,
-            Err(error) => return write_failed(plan, error.to_string(), Vec::new()),
+            Err(error) => {
+                let change = PlannedChange::of(&plan, None, found, self.schema);
+                let failed = write_failed(plan, error.to_string(), Vec::new());
+                return self.stopped(&change, failed);
+            }
         };
+        let mut change = PlannedChange::of(&plan, Some(view.normalizer()), found, self.schema);
         let owned_declared;
         let declared = match declared {
             Some(declared) => declared,
@@ -228,45 +249,72 @@ impl Applier<'_> {
                     owned_declared = loaded;
                     &owned_declared
                 }
-                Err(failure) => return write_failed(plan, format!("{failure:?}"), Vec::new()),
+                Err(failure) => {
+                    let failed = write_failed(plan, format!("{failure:?}"), Vec::new());
+                    return self.stopped(&change, failed);
+                }
             },
         };
+        let stores_text = self.recorder.detail() == AuditDetail::Full;
         let mut citations = Citations::default();
         let mut staged = match stage::check_and_stage(
-            &self.ground(),
-            self.shadows,
+            (&self.ground(), self.shadows),
             &plan,
             &view,
             declared,
             self.links,
             &mut citations,
+            stores_text,
         ) {
             Ok(staged) => staged,
-            Err(Stop::Refused(checks)) => return self.refuse(plan, declared, checks, citations),
-            Err(Stop::Invalid(fault)) => return ApplyOutcome::Invalid(fault),
-            Err(Stop::RootReplaced) => return self.root_replaced(plan),
-            Err(Stop::Failed(detail)) => return write_failed(plan, detail, Vec::new()),
-            Err(Stop::Unread(refusal)) => {
-                return ApplyOutcome::Unread {
-                    refusal,
-                    healing: Vec::new(),
+            Err(stop) => {
+                let outcome = match stop {
+                    Stop::Refused(checks) => self.refuse(plan, declared, checks, citations),
+                    Stop::Invalid(fault) => ApplyOutcome::Invalid(fault),
+                    Stop::RootReplaced => self.root_replaced(plan),
+                    Stop::Failed(detail) => write_failed(plan, detail, Vec::new()),
+                    Stop::Unread(refusal) => ApplyOutcome::Unread {
+                        refusal,
+                        healing: Vec::new(),
+                    },
                 };
+                return self.stopped(&change, outcome);
             }
         };
         let vault = view.into_vault();
         let forced = std::mem::take(&mut staged.forced);
         let links = std::mem::take(&mut staged.links);
         let pre_derived = std::mem::take(&mut staged.pre_derived);
+        // The change is on the disk before the last look at the files, so no
+        // wait for the disk falls between that look and the first write.
+        if let Err(stopped) = self.begin(&plan, &mut change, &mut staged) {
+            drop(pre_derived);
+            stage::discard_all(&self.ground(), self.shadows, &plan, staged.targets);
+            return match stopped {
+                Unbegun::Unrecorded(refusal) => ApplyOutcome::Unrecorded {
+                    vault: plan.vault.registered_name().clone(),
+                    refusal,
+                },
+                Unbegun::Unread(path) => {
+                    let detail = format!(
+                        "`{path}` could not be read as the plan has it while its text was being \
+                         saved in the audit history"
+                    );
+                    self.ended_unwritten(&change, write_failed(plan, detail, Vec::new()))
+                }
+            };
+        }
         if plan.conditions.iter().any(is_match_set) && (self.overtaken)() {
             drop(pre_derived);
             stage::discard_all(&self.ground(), self.shadows, &plan, staged.targets);
             let checks = match_set::overtaken(&plan);
-            return self.refuse(plan, declared, checks, citations);
+            let refused = self.refuse(plan, declared, checks, citations);
+            return self.ended_unwritten(&change, refused);
         }
         if !(self.publishing)() {
             drop(pre_derived);
             stage::discard_all(&self.ground(), self.shadows, &plan, staged.targets);
-            return ApplyOutcome::StoodDown;
+            return self.ended_unwritten(&change, ApplyOutcome::StoodDown);
         }
         let publisher = Publisher {
             ground: self.ground(),
@@ -278,6 +326,10 @@ impl Applier<'_> {
             let _timing = norn_store::profiling::span("write.apply.publish");
             publisher.publish(&plan, staged)
         };
+        // Saved ahead of the changeset, so a host that dies while its index
+        // commits has said what became of the files.
+        self.recorder
+            .finish(record::published(&change, &progress, stopped.as_ref()));
         self.answer(
             plan,
             progress,
@@ -289,6 +341,55 @@ impl Applier<'_> {
             pre_derived,
             store,
         )
+    }
+
+    /// `outcome` of `change`, which stopped before it was begun, recorded
+    /// where it can be.
+    fn stopped(&self, change: &PlannedChange, outcome: ApplyOutcome) -> ApplyOutcome {
+        if let Some((why, cause)) = record::unpublished(&outcome) {
+            self.recorder.stopped(change, why, &cause);
+        }
+        outcome
+    }
+
+    /// `outcome` of `change`, which was begun and wrote nothing, recorded.
+    fn ended_unwritten(&self, change: &PlannedChange, outcome: ApplyOutcome) -> ApplyOutcome {
+        if let Some((why, cause)) = record::unpublished(&outcome) {
+            self.recorder.finish(change.unwritten(why, cause));
+        }
+        outcome
+    }
+
+    /// Save `change` as pending, with what the check saw of its targets and,
+    /// where the history stores it, their text.
+    fn begin(
+        &self,
+        plan: &ResolvedPlan,
+        change: &mut PlannedChange,
+        staged: &mut stage::StagedPlan,
+    ) -> Result<(), Unbegun> {
+        let seen = std::mem::take(&mut staged.seen);
+        change.changing(&seen.fields);
+        if self.recorder.detail() == AuditDetail::Metadata {
+            return self
+                .recorder
+                .begin(change, None)
+                .map_err(Unbegun::Unrecorded);
+        }
+        let texts = record::Texts::new(
+            (self.ground(), self.shadows),
+            plan,
+            change,
+            &seen,
+            &staged.targets,
+        );
+        self.recorder
+            .begin(change, Some(&mut |entry| texts.of(entry)))
+            .map_err(Unbegun::Unrecorded)?;
+        match texts.unread() {
+            None => Ok(()),
+            Some(path) => Err(Unbegun::Unread(path.clone())),
+        }
     }
 
     /// The outcome of a publication that ran as far as `progress`, whose
@@ -465,6 +566,15 @@ impl Applier<'_> {
     }
 }
 
+/// Why a staged change was not begun, so nothing of it is published.
+enum Unbegun {
+    /// The audit history could not take its record.
+    Unrecorded(DurableRefusal),
+    /// The history stores text, and this target's could not be read. The
+    /// change is recorded as pending.
+    Unread(DocumentPath),
+}
+
 /// Preview the resolved `plan` over the vault at `anchor`: judge it as an
 /// apply would, reading the vault and writing nothing.
 ///
@@ -598,7 +708,7 @@ fn previewing(
         links,
         &mut citations,
         whole.is_some().then_some(&mut judged),
-        false,
+        stage::Keeping::default(),
     );
     let stop = match checked {
         Ok(checked) => match stage::judge(&ground, &plan, view.normalizer(), &checked) {

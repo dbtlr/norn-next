@@ -342,6 +342,93 @@ impl UnsavedMark {
     }
 }
 
+/// What the audit history holds of one change, as its answer says.
+///
+/// | `id` | `unsaved` | Meaning |
+/// |---|---|---|
+/// | given | absent | The change is recorded, and the record is named. |
+/// | given | given | The record stands without its outcome. |
+/// | absent | given | A refusal or a failure that no record holds. |
+///
+/// Beside `host/apply-outcome-unknown` the change may still be running, so the
+/// record named may not have its outcome yet.
+#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct ChangeRecord {
+    /// The change's record. Absent where none could be saved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<RecordId>,
+    /// Why the change's outcome is not recorded. Absent where it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unsaved: Option<UnsavedOutcome>,
+}
+
+impl ChangeRecord {
+    /// The change is recorded as `id`.
+    pub const fn saved(id: RecordId) -> Self {
+        ChangeRecord {
+            id: Some(id),
+            unsaved: None,
+        }
+    }
+
+    /// The history could not take the change's outcome. `id` names the record
+    /// that stands without one, where there is one.
+    pub const fn unsaved(id: Option<RecordId>, why: UnsavedOutcome) -> Self {
+        ChangeRecord {
+            id,
+            unsaved: Some(why),
+        }
+    }
+}
+
+/// Why an audit history could not take a change's outcome.
+#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct UnsavedOutcome {
+    /// Why the history could not take it.
+    pub cause: AuditFault,
+    /// What the host met, in words, for a person reading a message or a log.
+    /// Clients never match on it.
+    pub detail: String,
+}
+
+impl UnsavedOutcome {
+    /// An outcome not saved for `cause`, described by `detail`.
+    pub fn new(cause: AuditFault, detail: impl Into<String>) -> Self {
+        UnsavedOutcome {
+            cause,
+            detail: detail.into(),
+        }
+    }
+}
+
+/// Why a vault's writes are refused, or were when it was last written to: its
+/// audit history cannot take a record. Its reads are not affected.
+#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct AuditTrouble {
+    /// Why the history cannot take a record.
+    pub cause: AuditFault,
+    /// What the host met, in words, for a person reading a message or a log.
+    /// Clients never match on it.
+    pub detail: String,
+    /// What makes the history usable again, in words.
+    pub remedy: String,
+}
+
+impl AuditTrouble {
+    /// A history that refuses for `cause`, described by `detail` and
+    /// corrected by `remedy`.
+    pub fn new(cause: AuditFault, detail: impl Into<String>, remedy: impl Into<String>) -> Self {
+        AuditTrouble {
+            cause,
+            detail: detail.into(),
+            remedy: remedy.into(),
+        }
+    }
+}
+
 /// What a `vault set` request for audit settings carries.
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[non_exhaustive]

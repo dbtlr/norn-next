@@ -72,7 +72,7 @@ impl EntryOps for PreHeld {
         fn active_content_model(&self, attachment: &Self::Attachment) -> Arc<ContentModel>;
         fn control_root(&self, attachment: &Self::Attachment) -> Option<std::path::PathBuf>;
         fn plan_ground(&self, attachment: &Self::Attachment) -> Option<PlanGround>;
-        fn apply(&self, name: &VaultName, attachment: &mut Self::Attachment, plan: PlanDocument, apply: &ApplyProgress, progress: &ProgressReporter<Self::Attachment>) -> Result<ApplyEnd, JobFailure>;
+        fn apply(&self, name: &VaultName, attachment: &mut Self::Attachment, command: norn_wire::Verb, plan: PlanDocument, apply: &ApplyProgress, progress: &ProgressReporter<Self::Attachment>) -> Result<ApplyEnd, JobFailure>;
         fn withheld_trust(&self, attachment: &Self::Attachment) -> Option<UntrustedReason>;
         fn advisories(&self, attachment: &Self::Attachment) -> Vec<AttachmentAdvisory>;
         fn count_leg_mint(&self, statements: u64);
@@ -91,7 +91,7 @@ impl EntryOps for PreHeld {
         fn retire(&self, registration: &Registration, keep_state: bool, standing: &[Registration]) -> Result<(), RetireRefusal>;
         fn amend(&self, current: &Registration, amended: &Registration, standing: &[Registration]) -> Result<Option<norn_wire::UnsavedMark>, RetireRefusal>;
         fn set_audit(&self, name: &VaultName, change: &dyn Fn(&mut norn_wire::AuditSettings)) -> Result<(norn_wire::AuditSettings, Option<norn_wire::UnsavedMark>), RetireRefusal>;
-        fn audit_settings(&self, name: &VaultName) -> Option<norn_wire::AuditSettings>;
+        fn audit_standing(&self) -> norn_host::AuditStanding<'_>;
     }
 }
 

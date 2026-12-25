@@ -59,6 +59,32 @@ pub(super) struct StagedPlan {
     /// Pre-derived post-state plans retained from schema judgment for
     /// changeset commit reuse after disk read-back confirms each hash.
     pub(super) pre_derived: BTreeMap<norn_store::DocumentPath, schema::PreDerived>,
+    /// What the check saw that the change's record says.
+    pub(super) seen: Seen,
+}
+
+/// What a check saw of a plan's targets that the change's audit record says
+/// and nothing after the check can tell.
+#[derive(Debug, Default)]
+pub(super) struct Seen {
+    /// The names of the fields each written document's bytes change, by its
+    /// transition.
+    pub(super) fields: BTreeMap<usize, Vec<String>>,
+    /// The transitions whose before-state was already gone.
+    pub(super) unseen: BTreeSet<usize>,
+    /// Every text the check held, by its hash. Empty unless the audit history
+    /// stores text.
+    pub(super) texts: BTreeMap<norn_wire::ContentHash, Arc<[u8]>>,
+}
+
+/// What an apply asks of the check beyond its judgment. A preview asks
+/// nothing.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Keeping {
+    /// Keep the pre-derived plans and what the change's record says.
+    pub(super) for_apply: bool,
+    /// Keep the texts too, for an audit history that stores them.
+    pub(super) texts: bool,
 }
 
 /// One publication waiting for its turn.
@@ -187,17 +213,23 @@ pub(super) fn classify(refusal: &Refusal) -> Classified {
 
 /// Check every target of `plan` and stage every written one: [`check`], then
 /// [`stage`].
+///
+/// `texts` keeps what the check read, for an audit history that stores it.
 pub(super) fn check_and_stage(
-    ground: &Ground<'_>,
-    shadows: &ShadowHome,
+    (ground, shadows): (&Ground<'_>, &ShadowHome),
     plan: &ResolvedPlan,
     view: &TreeView,
     declared: &Declared,
     links: Links<'_>,
     citations: &mut Citations,
+    texts: bool,
 ) -> Result<StagedPlan, Stop> {
+    let keeping = Keeping {
+        for_apply: true,
+        texts,
+    };
     let checked =
-        check_judging(plan, view, declared, links, citations, None, true).map_err(Stop::from)?;
+        check_judging(plan, view, declared, links, citations, None, keeping).map_err(Stop::from)?;
     stage(ground, shadows, plan, view.normalizer(), checked)
 }
 
@@ -220,6 +252,7 @@ pub(super) struct Checked {
     lineage: Lineage,
     stored: Vec<norn_store::DocumentPath>,
     pre_derived: BTreeMap<norn_store::DocumentPath, schema::PreDerived>,
+    seen: Seen,
 }
 
 /// What a written target publishes.
@@ -292,7 +325,15 @@ pub(super) fn check<V: VaultView>(
 where
     V::Error: std::fmt::Display,
 {
-    check_judging(plan, view, declared, links, citations, None, false)
+    check_judging(
+        plan,
+        view,
+        declared,
+        links,
+        citations,
+        None,
+        Keeping::default(),
+    )
 }
 
 /// [`check`] `plan`, setting `judged` to what its schema judgment concludes
@@ -310,7 +351,7 @@ pub(super) fn check_judging<V: VaultView>(
     links: Links<'_>,
     citations: &mut Citations,
     judged: Option<&mut Option<super::Whole>>,
-    retain_plans: bool,
+    keeping: Keeping,
 ) -> Result<Checked, Unfit>
 where
     V::Error: std::fmt::Display,
@@ -488,7 +529,7 @@ where
             &carried,
             citations,
             &mut holdings,
-            retain_plans.then_some(&mut pre_derived),
+            keeping.for_apply.then_some(&mut pre_derived),
         )
     };
     if let (Some(judged), true) = (judged, checks.is_empty()) {
@@ -508,6 +549,11 @@ where
         return Err(Unfit::Refused(checks));
     }
     let phases: Vec<Phase> = units.iter().map(|unit| phase(plan, *unit)).collect();
+    let seen = if keeping.for_apply {
+        schema.seen(&units, &contents, keeping.texts)
+    } else {
+        Seen::default()
+    };
     Ok(Checked {
         landed: states
             .iter()
@@ -522,6 +568,7 @@ where
         lineage,
         stored,
         pre_derived,
+        seen,
     })
 }
 
@@ -607,8 +654,9 @@ impl CheckedLinks {
 ///
 /// Nothing is published here, and a refusal discards every shadow staged
 /// before it, so a plan stopped in this phase leaves the vault as it found
-/// it. What is returned holds no bytes: the checked contents are dropped when
-/// this returns.
+/// it. What is returned holds no bytes, since the checked contents are dropped
+/// when this returns, unless the audit history stores text: then it holds the
+/// texts of the targets the check read, until the change is saved.
 pub(super) fn stage(
     ground: &Ground<'_>,
     shadows: &ShadowHome,
@@ -628,6 +676,7 @@ pub(super) fn stage(
         lineage,
         stored,
         pre_derived,
+        seen,
     } = checked;
     let order = publication_order(plan, &units, &phases, &lineage, normalizer);
     let mut staged: Vec<StagedTarget> = Vec::with_capacity(units.len());
@@ -654,6 +703,7 @@ pub(super) fn stage(
         stored,
         content_dependencies: super::observe::content_dependencies(plan, &lineage, normalizer),
         pre_derived,
+        seen,
     })
 }
 
@@ -986,6 +1036,107 @@ struct Judging<'a> {
 }
 
 impl Judging<'_> {
+    /// What the change's record says of the targets as they were checked,
+    /// their texts among it where `texts` asks.
+    ///
+    /// A written document's fields are compared with the document its content
+    /// came from. One whose fields cannot be read on either side is left out.
+    fn seen(&self, units: &[Unit], contents: &[Option<Written>], texts: bool) -> Seen {
+        let index_of = transition_index(self.plan, self.normalizer);
+        let mut seen = Seen::default();
+        for (index, (state, transition)) in
+            self.states.iter().zip(&self.plan.transitions).enumerate()
+        {
+            if state.before_unseen(transition) {
+                seen.unseen.insert(index);
+            }
+            if texts
+                && let TargetState::AtBefore(Some(Body::Held(bytes))) = state
+                && let Some(hash) = transition.before.hash()
+            {
+                seen.texts.insert(hash.clone(), Arc::clone(bytes));
+            }
+        }
+        for (unit, content) in units.iter().zip(contents) {
+            let (from, written) = match *unit {
+                Unit::One(index) => (index, index),
+                Unit::Respell { old, new } => (old, new),
+            };
+            let transition = &self.plan.transitions[written];
+            let changed = match content {
+                None => continue,
+                // The bytes are the moved document's own.
+                Some(Written::Copy { .. }) => Some(Vec::new()),
+                Some(Written::Bytes(bytes)) => {
+                    if texts && let Some(hash) = transition.after.hash() {
+                        seen.texts.insert(hash.clone(), Arc::clone(bytes));
+                    }
+                    // A control file holds settings, and no field of a note.
+                    if role_at(transition.path.as_str()).is_some() || seen.unseen.contains(&from) {
+                        continue;
+                    }
+                    self.fields_changed(written, bytes, &index_of)
+                }
+            };
+            if let Some(changed) = changed {
+                seen.fields.insert(written, changed);
+            }
+        }
+        seen
+    }
+
+    /// The names of the fields that differ between `after`, written by the
+    /// transition at `written`, and the document its content came from, or the
+    /// one it takes the place of where an operation wrote it.
+    fn fields_changed(
+        &self,
+        written: usize,
+        after: &[u8],
+        index_of: &BTreeMap<norn_fs::NormalizedPath, usize>,
+    ) -> Option<Vec<String>> {
+        let file = identity_of(self.normalizer, &self.plan.transitions[written].path);
+        let came_from = match self.lineage.source(&file) {
+            Some(source) => Some(*index_of.get(&source.from)?),
+            // An operation wrote it, over what stood here where no move took
+            // that away.
+            None => (self.lineage.carried_to(&file).is_none()
+                && self.plan.transitions[written].before.hash().is_some())
+            .then_some(written),
+        };
+        let before = match came_from {
+            None => norn_wire::ValueMap::default(),
+            Some(from) => {
+                let transition = &self.plan.transitions[from];
+                match &self.states[from] {
+                    TargetState::AtBefore(Some(Body::Held(bytes))) => {
+                        crate::derivation::written_fields(bytes)?
+                    }
+                    TargetState::AtBefore(None) => norn_wire::ValueMap::default(),
+                    // It is written as it stands.
+                    TargetState::Landed(Some(Body::Held(bytes)))
+                        if transition.before.same_content(&transition.after) =>
+                    {
+                        crate::derivation::written_fields(bytes)?
+                    }
+                    _ => return None,
+                }
+            }
+        };
+        let after = crate::derivation::written_fields(after)?;
+        let one_sided = |these: &norn_wire::ValueMap, those: &norn_wire::ValueMap| {
+            let others: BTreeMap<_, _> = those.entries().iter().map(|(k, v)| (k, v)).collect();
+            these
+                .entries()
+                .iter()
+                .filter(|(key, value)| others.get(key) != Some(&value))
+                .map(|(key, _)| key.clone())
+                .collect::<BTreeSet<String>>()
+        };
+        let mut changed = one_sided(&before, &after);
+        changed.extend(one_sided(&after, &before));
+        Some(changed.into_iter().collect())
+    }
+
     /// The schema violations any composed result a target at its
     /// before-state would publish introduces.
     ///

@@ -435,6 +435,7 @@ impl Fixture {
         let registry = RegistryRead::from_entries([entry.clone()]);
         let dirs = ConfigDirs::new(self.root.join("config"), self.root.join("data"))
             .expect("config directories");
+        crate::attach::register(&dirs, std::slice::from_ref(&entry));
         let ops = ProductionEntryOps::new(dirs, ProductionPolicy::new(64, 64).unwrap());
         Host::new(
             registry,

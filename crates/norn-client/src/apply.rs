@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use loomcli_core::{Command, Content, Context, Inputs};
 use loomcli_validators::one_of;
 use norn_console::{CommandExample, HELP_COMMAND, HelpCommandFacts, literal};
-use norn_wire::{PlanDocument, read_yaml_plan};
+use norn_wire::{ApplyParams, PlanDocument, Verb, read_yaml_plan};
 
 use super::dispatch::Client;
 use super::plan::{self, Approval, Output};
@@ -132,8 +132,9 @@ pub(super) fn command(client: Client) -> Command<Apply, Output> {
                     )));
                 }
                 let mut link = client.connect(&ctx, &globals).await?;
-                let answer = plan::apply(&mut link, plan, mode).await?;
-                plan::finish(&client, &ctx, &mut link, &ctx.inputs.approval, answer).await
+                let answer = plan::apply(&mut link, ApplyParams::new(mode, plan)).await?;
+                let approval = &ctx.inputs.approval;
+                plan::finish(&client, &ctx, &mut link, approval, Verb::Apply, answer).await
             }
         })
 }

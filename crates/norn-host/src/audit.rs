@@ -34,20 +34,40 @@
 //! Only a recovery takes that away ([`AuditHistories::forget_refusal`]). A
 //! history whose whole surroundings are gone, as on a volume that is not
 //! mounted, is refused as lost and not remembered.
+//!
+//! # What a host still knows
+//!
+//! A change is saved in two commits, and either can be refused. What the
+//! history then lacks is kept here, beside its handle, for as long as the host
+//! runs ([`Changes`]): a detach of the vault closes nothing of it. Each new
+//! record first saves what is owed and settles what a stopped host left
+//! ([`AuditHistories::catch_up`]), so a history that cannot take the old
+//! outcome takes no new change either.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::SystemTime;
 
 use norn_config::ConfigDirs;
 use norn_config::registry::{AuditSettings, HistoryId, Registry};
 use norn_store::audit::{
-    AuditError, DurableRefusal, DurableStanding, EnvironmentCause, History, Mark, mint_history_id,
+    AuditError, Capture, Cause, CauseKind, Change, DurableRefusal, DurableStanding, Ending,
+    EnvironmentCause, History, Mark, Observed, Outcome, PendingRecord, TargetResult, Unwritten,
+    mint_history_id,
 };
-use norn_wire::{AuditDetail, AuditFault, UnsavedMark, VaultName};
+use norn_wire::{AuditDetail, AuditFault, AuditTrouble, RecordId, UnsavedMark, VaultName};
 
 use crate::Registration;
+use crate::applier::{ChangeEnding, TextOf};
+
+mod recorder;
+
+pub(crate) use recorder::JobRecorder;
+
+/// What looks at the vault's files for a record left pending
+/// ([`crate::applier::observed`]).
+pub(crate) type Look<'a> = &'a dyn Fn(&PendingRecord) -> Vec<Observed>;
 
 /// The database's file, inside its history's directory.
 const HISTORY_FILE: &str = "history.sqlite3";
@@ -62,6 +82,9 @@ pub(crate) struct AuditHistories {
     /// last vault whose registry change failed: vaults that take turns failing
     /// each leave one at every attempt.
     unnamed: Mutex<Option<(Registration, HistoryId)>>,
+    /// The last refusal each vault's history met, until it takes something
+    /// again: what a status shows.
+    refusing: Mutex<BTreeMap<VaultName, DurableRefusal>>,
 }
 
 /// One history as this host holds it. Its lock is what orders the writes to
@@ -76,6 +99,51 @@ struct Held {
     /// history to the disk. A host that stopped between the two leaves a name
     /// a power cut could still take back.
     named_durably: bool,
+    /// The vault whose changes it holds, once one was recorded.
+    vault: Option<VaultName>,
+    changes: Changes,
+}
+
+/// The changes of one history that this host has not finished with.
+#[derive(Default)]
+struct Changes {
+    /// The records whose write is running now. None of them is settled.
+    running: BTreeSet<RecordId>,
+    /// The outcomes the history could not take, oldest first. A new change is
+    /// begun only once this is empty, so it never holds more than a few.
+    owed: VecDeque<Owed>,
+}
+
+impl Changes {
+    /// Whether the record `id` is this host's to finish.
+    fn knows(&self, id: &RecordId) -> bool {
+        self.running.contains(id) || self.owed.iter().any(|owed| owed.id == *id)
+    }
+}
+
+/// An outcome this host knows and the history does not hold.
+struct Owed {
+    id: RecordId,
+    ended: SystemTime,
+    ending: ChangeEnding,
+}
+
+/// A change saved as pending whose write is running in this process.
+///
+/// Dropping it without an outcome, as a write that unwinds does, leaves the
+/// record to be settled like one a stopped host left.
+pub(crate) struct Running<'h> {
+    histories: &'h AuditHistories,
+    vault: VaultName,
+    history: HistoryId,
+    id: RecordId,
+}
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        let slot = self.histories.slot(&self.history);
+        lock(&slot).changes.running.remove(&self.id);
+    }
 }
 
 impl AuditHistories {
@@ -84,34 +152,277 @@ impl AuditHistories {
             dirs,
             held: Mutex::default(),
             unnamed: Mutex::default(),
+            refusing: Mutex::default(),
         }
     }
 
-    /// Run `act` on the history `registration` names, creating it where the
-    /// registration names none yet, and hand it the detail level in force.
+    /// The history `registration` names, created where it names none yet, and
+    /// the detail level in force.
     ///
     /// A new history is made in the order that never leaves a registration
     /// naming nothing: the database, on the disk; then the registry entry;
-    /// then, before `act`, that entry on the disk.
-    ///
-    /// **A dormant carrier.** Its consumer is the applier's recording step,
-    /// which saves a change before it publishes one and its outcome after. No
-    /// write records yet, so nothing calls this outside its own cases.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the applier's recording step is its consumer")
-    )]
+    /// then, before the history is used, that entry on the disk.
+    pub(crate) fn named(
+        &self,
+        registration: &Registration,
+    ) -> Result<(HistoryId, AuditDetail), AuditError> {
+        let settings = self.settings(registration)?;
+        let history = match settings.history {
+            Some(history) => history,
+            None => self.create(registration)?,
+        };
+        Ok((history, settings.detail))
+    }
+
+    /// Run `act` on the history `registration` names, as a recorded change
+    /// reaches it.
+    #[cfg(test)]
     pub(crate) fn record<T>(
         &self,
         registration: &Registration,
         act: impl FnOnce(&mut History, AuditDetail) -> Result<T, AuditError>,
     ) -> Result<T, AuditError> {
-        let settings = self.settings(&registration.name)?;
-        let history = match settings.history {
-            Some(history) => history,
-            None => self.create(registration)?,
-        };
-        self.with(&history, |open| act(open, settings.detail))
+        let (history, detail) = self.named(registration)?;
+        self.with(&history, |open| act(open, detail))
+    }
+
+    /// Save `change` as pending in `history`, the history of `vault`, once
+    /// everything owed to it is saved. Until this answers, nothing of the
+    /// change may be published.
+    pub(crate) fn begin(
+        &self,
+        vault: &VaultName,
+        history: &HistoryId,
+        change: &Change<'_>,
+        text: Option<TextOf<'_>>,
+        look: Look<'_>,
+    ) -> Result<Running<'_>, AuditError> {
+        self.noting(vault, || {
+            self.catch_up(history, look)?;
+            // Named as running first, so that no settling meets the record
+            // and takes it for one a stopped host left.
+            let running = Running {
+                histories: self,
+                vault: vault.clone(),
+                history: history.clone(),
+                id: change.id.clone(),
+            };
+            let slot = self.slot(history);
+            {
+                let mut held = lock(&slot);
+                held.vault = Some(vault.clone());
+                held.changes.running.insert(change.id.clone());
+            }
+            let saved = self.with(history, |open| open.begin(change, capture(text)));
+            if saved.is_err() {
+                // A refused commit can have landed all the same. Nothing of
+                // the change is written now, and the history is told so
+                // before its next record, or finds it has no such record.
+                lock(&slot)
+                    .changes
+                    .owed
+                    .push_back(Owed::of(change.id, nothing_written(change.targets.len())));
+            }
+            saved.map(|()| running)
+        })
+    }
+
+    /// Make `begin` land in `history` and be refused all the same, as a disk
+    /// that failed the last flush can, and keep what [`AuditHistories::begin`]
+    /// keeps then.
+    #[cfg(test)]
+    pub(crate) fn begin_that_lands_and_is_refused(
+        &self,
+        history: &HistoryId,
+        id: &RecordId,
+        begin: impl FnOnce(&mut History) -> Result<(), AuditError>,
+    ) {
+        self.with(history, begin).expect("the beginning lands");
+        lock(&self.slot(history))
+            .changes
+            .owed
+            .push_back(Owed::of(id, nothing_written(0)));
+    }
+
+    /// Save how the change `running` ended. An outcome its history cannot
+    /// take is kept, and saved before the vault's next change.
+    pub(crate) fn finish(
+        &self,
+        running: Running<'_>,
+        ending: ChangeEnding,
+    ) -> Result<(), AuditError> {
+        let owed = Owed::of(&running.id, ending);
+        self.noting(&running.vault, || {
+            let saved = self.with(&running.history, |open| owed.save(open));
+            if let Err(AuditError::Refused(_)) = &saved {
+                lock(&self.slot(&running.history))
+                    .changes
+                    .owed
+                    .push_back(owed);
+            }
+            saved
+        })
+    }
+
+    /// Save a change that was never begun, once everything owed to its
+    /// history is saved.
+    pub(crate) fn save_unwritten(
+        &self,
+        vault: &VaultName,
+        history: &HistoryId,
+        change: &Change<'_>,
+        detail: AuditDetail,
+        (why, cause): (Unwritten, &Cause),
+        look: Look<'_>,
+    ) -> Result<(), AuditError> {
+        self.noting(vault, || {
+            self.catch_up(history, look)?;
+            lock(&self.slot(history)).vault = Some(vault.clone());
+            // Nothing was staged, so there is no text to store.
+            let mut no_text = |_| norn_store::audit::TargetText::default();
+            let capture = match detail {
+                AuditDetail::Metadata => Capture::Metadata,
+                AuditDetail::Full => Capture::Full(&mut no_text),
+            };
+            self.with(history, |open| {
+                open.save_unwritten(change, capture, SystemTime::now(), why, cause)
+            })
+        })
+    }
+
+    /// Save every outcome this host still knows in `history`, and settle each
+    /// record a stopped host left pending with what `look` sees of its
+    /// targets now.
+    ///
+    /// A record whose write is running in this process is left alone, and so is
+    /// one whose outcome that write could not save meanwhile. A refusal leaves
+    /// what was not saved to the next call.
+    pub(crate) fn catch_up(&self, history: &HistoryId, look: Look<'_>) -> Result<(), AuditError> {
+        let slot = self.slot(history);
+        // Each is taken under a lock given back before it is saved, which
+        // takes the same lock again.
+        let next = || lock(&slot).changes.owed.pop_front();
+        while let Some(owed) = next() {
+            match self.with(history, |open| owed.save(open)) {
+                Err(refused @ AuditError::Refused(_)) => {
+                    lock(&slot).changes.owed.push_front(owed);
+                    return Err(refused);
+                }
+                // The history has no such record to finish: its change was
+                // refused and had not landed.
+                Ok(()) | Err(AuditError::NotPending | AuditError::TargetCount { .. }) => {}
+            }
+        }
+        let pending = self.with(history, |open| open.pending())?;
+        for record in pending {
+            if lock(&slot).changes.knows(&record.id) {
+                continue;
+            }
+            let seen = look(&record);
+            let settled = self.with(history, |open| {
+                open.settle(&record.id, SystemTime::now(), &seen)
+            });
+            match settled {
+                // It has its outcome by now.
+                Ok(()) | Err(AuditError::NotPending) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
+    /// Run `act`, which saves something for `vault`, and keep its refusal for
+    /// a status until something is saved again.
+    pub(crate) fn noting<T>(
+        &self,
+        vault: &VaultName,
+        act: impl FnOnce() -> Result<T, AuditError>,
+    ) -> Result<T, AuditError> {
+        let answer = act();
+        let mut refusing = lock(&self.refusing);
+        match &answer {
+            Ok(_) => {
+                refusing.remove(vault);
+            }
+            Err(error) => {
+                refusing.insert(vault.clone(), refusal_of(error));
+            }
+        }
+        drop(refusing);
+        answer
+    }
+
+    /// Why the writes of the vault `name` are refused, or `None` where nothing
+    /// is known to be wrong with its history.
+    ///
+    /// The last refusal this host met stands until something is saved. A
+    /// history this host has not reached for is looked at, and nothing of it
+    /// is changed.
+    pub(crate) fn trouble(&self, registry: &Registry, name: &VaultName) -> Option<AuditTrouble> {
+        let met = lock(&self.refusing).get(name).cloned();
+        let refusal = met
+            .or_else(|| refuse_shared(registry, name).err())
+            .or_else(|| {
+                let history = registry.audit(name)?.history?;
+                let slot = self.slot(&history);
+                // A history busy with a write is one that takes records.
+                let held = slot.try_lock().ok()?;
+                match &held.open {
+                    Some(open) => open.stands().err(),
+                    // A look that could not read it says nothing certain of it.
+                    None => judge_at_rest(&self.dirs, &history).err().filter(|refusal| {
+                        !matches!(
+                            fault(refusal),
+                            AuditFault::Io | AuditFault::Busy | AuditFault::NoSpace
+                        )
+                    }),
+                }
+            })?;
+        let cause = fault(&refusal);
+        Some(AuditTrouble::new(
+            cause,
+            refusal.to_string(),
+            crate::refusal::audit_remedy(cause),
+        ))
+    }
+
+    /// The trouble of every vault while the registry file gives `error`: each
+    /// write reads the file first, to learn which history its vault has.
+    pub(crate) fn registry_trouble(error: &norn_config::ConfigError) -> AuditTrouble {
+        let refusal = registry_refusal(error);
+        let cause = fault(&refusal);
+        AuditTrouble::new(
+            cause,
+            refusal.to_string(),
+            crate::refusal::audit_remedy(cause),
+        )
+    }
+
+    /// Close the history of the vault `name`, which no longer holds its files
+    /// open either. What this host still knows of its changes stays, and the
+    /// next one opens it again.
+    ///
+    /// A history in use is passed over, since waiting for it would hold this
+    /// vault back for another's. Where it is this vault's own, it stays open
+    /// until the vault next rests or is unregistered.
+    pub(crate) fn rest(&self, name: &VaultName) {
+        let slots: Vec<_> = lock(&self.held).values().cloned().collect();
+        for slot in slots {
+            let mut held = match slot.try_lock() {
+                Ok(held) => held,
+                Err(TryLockError::Poisoned(held)) => held.into_inner(),
+                Err(TryLockError::WouldBlock) => continue,
+            };
+            if held.vault.as_ref() == Some(name) {
+                held.open = None;
+            }
+        }
+    }
+
+    /// Forget what a status shows of the vault `name`, which is no longer
+    /// registered.
+    pub(crate) fn forget_vault(&self, name: &VaultName) {
+        lock(&self.refusing).remove(name);
     }
 
     /// Save `mark` in the history `registry`'s entry for `name` names, before
@@ -171,14 +482,13 @@ impl AuditHistories {
         Ok(())
     }
 
-    /// The settings of the registration `name`, as the registry file holds
-    /// them now, unless another registration names the same history.
+    /// The settings of `registration`, as the registry file holds them now
+    /// ([`settings_in`]).
     #[allow(clippy::disallowed_methods)] // The registry surface is this crate's.
-    fn settings(&self, name: &VaultName) -> Result<AuditSettings, DurableRefusal> {
+    fn settings(&self, registration: &Registration) -> Result<AuditSettings, DurableRefusal> {
         let registry =
             norn_config::registry::read(&self.dirs).map_err(|error| registry_refusal(&error))?;
-        refuse_shared(&registry, name)?;
-        registry.audit(name).ok_or_else(|| not_recorded(name))
+        settings_in(&registry, registration)
     }
 
     /// Make a history for `registration` and name it in the registry entry.
@@ -196,12 +506,10 @@ impl AuditHistories {
         };
         *unnamed = Some((registration.clone(), history.clone()));
         let named = norn_config::registry::mutate(&self.dirs, |registry| {
-            let Some(mut settings) = registry.audit(&registration.name) else {
-                return Ok(Err(not_recorded(&registration.name)));
+            let mut settings = match settings_in(registry, registration) {
+                Ok(settings) => settings,
+                Err(refusal) => return Ok(Err(refusal)),
             };
-            if let Err(refusal) = refuse_shared(registry, &registration.name) {
-                return Ok(Err(refusal));
-            }
             // One another call named meanwhile is the registration's.
             let named = settings.history.get_or_insert(history.clone()).clone();
             registry.set_audit(&registration.name, settings);
@@ -291,6 +599,59 @@ impl AuditHistories {
     }
 }
 
+impl Owed {
+    fn of(id: &RecordId, ending: ChangeEnding) -> Self {
+        Owed {
+            id: id.clone(),
+            ended: SystemTime::now(),
+            ending,
+        }
+    }
+
+    fn save(&self, history: &mut History) -> Result<(), AuditError> {
+        history.finish(
+            &self.id,
+            &Ending {
+                ended: self.ended,
+                outcome: self.ending.outcome,
+                cause: self.ending.cause.as_ref(),
+                results: &self.ending.results,
+                folders_made: &self.ending.folders_made,
+                folders_removed: &self.ending.folders_removed,
+            },
+        )
+    }
+}
+
+/// The ending of a change of `targets` entries whose record was refused.
+fn nothing_written(targets: usize) -> ChangeEnding {
+    ChangeEnding {
+        outcome: Outcome::Failed,
+        cause: Some(Cause::of(CauseKind::Io)),
+        results: vec![TargetResult::NotWritten; targets],
+        folders_made: Vec::new(),
+        folders_removed: Vec::new(),
+    }
+}
+
+fn capture<'a>(text: Option<TextOf<'a>>) -> Capture<'a> {
+    match text {
+        None => Capture::Metadata,
+        Some(text) => Capture::Full(text),
+    }
+}
+
+/// `error` as the refusal a client is told of.
+pub(crate) fn refusal_of(error: &AuditError) -> DurableRefusal {
+    match error {
+        AuditError::Refused(refusal) => refusal.clone(),
+        AuditError::NotPending | AuditError::TargetCount { .. } => DurableRefusal::Environment {
+            cause: EnvironmentCause::Io,
+            detail: format!("the history no longer holds this change as it was saved: {error}"),
+        },
+    }
+}
+
 /// Judge the history `history` under `dirs` and change no file: the
 /// installation check's reading. One it cannot read may still open.
 pub(crate) fn judge_at_rest(
@@ -369,6 +730,32 @@ pub(crate) fn shared_told(name: &VaultName, others: &[VaultName]) -> String {
          is not known: remove `audit_history` from the entry of each vault it does not belong to, \
          and that vault gets a new history at its next change"
     )
+}
+
+/// The settings `registry` holds for `registration`.
+///
+/// Refused where the file gives the name to another root than the one this
+/// host serves, as a file edited behind it can: the history named there is
+/// then another vault's, for all that is known. Refused too where another
+/// registration names the same history. Neither says anything of a history,
+/// so neither is remembered against one.
+fn settings_in(
+    registry: &Registry,
+    registration: &Registration,
+) -> Result<AuditSettings, DurableRefusal> {
+    let name = &registration.name;
+    let entry = registry.get(name).ok_or_else(|| not_recorded(name))?;
+    if entry.root != registration.root {
+        return Err(DurableRefusal::Environment {
+            cause: EnvironmentCause::Io,
+            detail: format!(
+                "which history `{name}` has is not known: the registry file now gives it another \
+                 root than the one this host serves, so correct the file or restart the host"
+            ),
+        });
+    }
+    refuse_shared(registry, name)?;
+    registry.audit(name).ok_or_else(|| not_recorded(name))
 }
 
 fn not_recorded(name: &VaultName) -> DurableRefusal {

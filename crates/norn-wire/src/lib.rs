@@ -682,8 +682,9 @@ pub use apply::{
     AppliedTarget, ApplyMode, ApplyParams, ApplyReport, ChangesetOutcome, TargetResult,
 };
 pub use audit::{
-    AuditDetail, AuditFault, AuditMaxAge, AuditSettings, HistoryId, IllegalAuditId,
-    IllegalAuditMaxAge, RecordId, UnsavedMark, VaultSetAuditParams, VaultSetAuditReport,
+    AuditDetail, AuditFault, AuditMaxAge, AuditSettings, AuditTrouble, ChangeRecord, HistoryId,
+    IllegalAuditId, IllegalAuditMaxAge, RecordId, UnsavedMark, UnsavedOutcome, VaultSetAuditParams,
+    VaultSetAuditReport,
 };
 pub use build::BuildIdentity;
 pub use calendar::{CalendarDay, IllegalDay, OnDay, WrittenDate};

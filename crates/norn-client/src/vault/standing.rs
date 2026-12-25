@@ -14,9 +14,9 @@ use norn_console::literal;
 
 use crate::check::work_words;
 use norn_wire::{
-    Advisory, Attention, ControlFile, ControlFileFailure, Drift, ErrorDetail, ErrorEnvelope,
-    Published, ReloadStage, RollUp, TransitionDirection, TrustState, UntrustedReason, VaultName,
-    VaultTransition,
+    Advisory, Attention, AuditTrouble, ControlFile, ControlFileFailure, Drift, ErrorDetail,
+    ErrorEnvelope, Published, ReloadStage, RollUp, TransitionDirection, TrustState,
+    UntrustedReason, VaultName, VaultTransition,
 };
 use serde::Serialize;
 
@@ -59,6 +59,10 @@ fn attention_line(attention: &Attention, command: Option<&str>) -> String {
                 "reads refusing: {}. {READS_REFUSING_NEXT}",
                 sentence(&literal(detail))
             ),
+        ),
+        Attention::AuditUnavailable { name, trouble, .. } => (
+            name,
+            format!("writes refused. {}", audit_trouble_text(trouble)),
         ),
         Attention::ReloadFailed { name, failure, .. } => (
             name,
@@ -103,6 +107,16 @@ fn attention_line(attention: &Attention, command: Option<&str>) -> String {
         other => return format!("Attention: {}\n", data(other)),
     };
     format!("Attention: {}: {text}\n", literal(name.as_str()))
+}
+
+/// Why a vault's audit history cannot take a record, and what corrects it.
+pub(super) fn audit_trouble_text(trouble: &AuditTrouble) -> String {
+    format!(
+        "The audit history cannot record a change: {}. To correct it, {}. Reads are not \
+         affected.",
+        sentence(&literal(&trouble.detail)),
+        trouble.remedy.trim_end_matches('.')
+    )
 }
 
 /// What returns a vault whose root moved or was removed to service: no
@@ -499,6 +513,11 @@ mod tests {
             (
                 json!({"attention": "reads_refusing", "name": "notes", "detail": "no handle"}),
                 "reads refusing: no handle. Other commands",
+            ),
+            (
+                json!({"attention": "audit_unavailable", "name": "notes", "trouble": {
+                    "cause": "no_space", "detail": "disk full", "remedy": "free space"}}),
+                "writes refused. The audit history cannot record a change: disk full. To",
             ),
             (
                 json!({"attention": "reload_failed", "name": "notes", "failure": failure}),
