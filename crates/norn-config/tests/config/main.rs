@@ -19,6 +19,7 @@ mod link;
 mod migration;
 mod names;
 mod registry;
+mod routes;
 mod rules;
 mod schema;
 mod serving;

@@ -1,5 +1,5 @@
-//! Routes: the folder a placement rule's `allowed_paths` sends a misplaced
-//! document to.
+//! Routes: where a placement rule's `allowed_paths` sends a misplaced
+//! document.
 //!
 //! **The candidates** for a selected `document/misplaced` finding are the
 //! destinations the placement rules it cites — read where the document stands
@@ -7,18 +7,36 @@
 //! ([`Rule::fill_route`](norn_config::schema::Rule::fill_route), the one way a
 //! route is bound to its path and filled) — a `{{path.<name>}}` from what the
 //! rule's own `match.path` binds where the document stands, a clock token from
-//! the plan's one reading — with the document's own file name after it. A rule
-//! declaring no route proposes nothing. The candidates agree as one place,
+//! the plan's one reading, `{{frontmatter.<name>}}` and `{{stem}}` from the
+//! document as it stands — with the document's own file name after it where the
+//! route names a folder. A rule declaring no route proposes nothing. The candidates agree as one place,
 //! compared as the root reads case, so on a root folding case `Tasks/a.md` and
 //! `tasks/a.md` agree, written as the first rule in name order spells it. No
 //! candidate is [`SkipReason::NoDeclaredFix`]; candidates naming different
 //! places are [`SkipReason::Tie`], with each destination and the rule
 //! proposing it; a route reading a capture its rule's `match.path` binds
 //! several ways is [`SkipReason::AmbiguousCapture`], noting two of the
-//! bindings; a route filling to no folder — a capture holding `:` or filtered
-//! to nothing — or to no document path is [`SkipReason::JudgeWouldRefuse`],
-//! noting why; and a route reading a clock that gives no reading is no skip:
+//! bindings; a route reading a field that is missing or gives no one plain
+//! value a path can hold is [`SkipReason::RouteFieldUnusable`], naming the
+//! field; a route filling to no place for another cause — a capture holding
+//! `:` or filtered to nothing, no document path, or a place outside its rule's
+//! own allowed paths — is [`SkipReason::JudgeWouldRefuse`], noting why; and a
+//! route reading a clock that gives no reading is no skip:
 //! its move is left unresolved, naming the clock, as a default's set is.
+//!
+//! **A route reads the document before any fix of the plan.** It is the first
+//! change made, so its destination is filled from the fields the document was
+//! found with, and the fixes that compose where it lands may still change one.
+//! Where one does so that any agreeing rule would fill to another place
+//! ([`Passed::outdated`]) the route is skipped as
+//! [`SkipReason::RouteFieldUnusable`] and the fix is made in place: a move
+//! would file the document under the value the plan itself replaces. A fix the
+//! document admits only where it lands is not made, and the note says that the
+//! field is the author's to correct. A field a
+//! fix removes, or only wraps in a list, still said where the document
+//! belongs, so its route stands. The move records the document's bytes, so an
+//! edit of a field after the preview refuses the plan rather than redirecting
+//! it.
 //!
 //! **The destination is the document path a document made there takes**:
 //! each folder above it that stands spelled as its parent lists it, as the
@@ -52,13 +70,15 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use norn_config::schema::Route;
 use norn_fs::NormalizedPath;
 use norn_wire::{
-    CitedFinding, Confidence, DocumentPath, FindingRow, OperationKind, SkipReason,
-    SkippedCandidates, SkippedFinding, UnresolvedReason,
+    AuthoredValue, CitedFinding, Confidence, DocumentPath, FindingRow, OperationKind, SkipReason,
+    SkippedCandidates, SkippedFinding, UnresolvedReason, ValueMap,
 };
 
 use super::{Draft, Fixing, Made, Proposal, Reckoned, State, skip, spelled, spelled_candidates};
+use crate::derivation::written_fields;
 use crate::planner::repair::{Destination, Reading};
 
 /// What became of a document's route, judged alone.
@@ -90,9 +110,67 @@ pub(super) struct Passed {
     /// candidates a skip of it carries.
     pub(super) row: FindingRow,
     pub(super) candidates: SkippedCandidates,
+    /// The rules proposing the destination, the destination as each of them
+    /// fills it, in name order, and the fields of the document their routes
+    /// read.
+    rules: BTreeSet<String>,
+    filled: Vec<DocumentPath>,
+    reads: BTreeSet<String>,
 }
 
 impl Passed {
+    /// The skip of the route where the fixes composed after it, leaving the
+    /// document `reckoned` holds at `lands`, change a field the route reads so
+    /// that any of its rules would fill to another place; `None` where none
+    /// would, and where such a field is gone. The note says to repair again
+    /// only where the fixes composed in place, leaving it at `stays`, change
+    /// the field too.
+    pub(super) fn outdated(
+        &self,
+        reckoned: &Reckoned<'_>,
+        lands: &State,
+        stays: &State,
+    ) -> Option<SkippedFinding> {
+        let stood = &reckoned.start.bytes;
+        if self.reads.is_empty() || std::sync::Arc::ptr_eq(stood, &lands.bytes) {
+            return None;
+        }
+        let stood = written_fields(stood)?;
+        let changed_at = |state: &State| -> Vec<&String> {
+            let left = written_fields(&state.bytes).unwrap_or_default();
+            let changed = |field: &&String| match (value_in(&stood, field), value_in(&left, field))
+            {
+                (Some(read), Some(left)) => plain(read) != plain(left),
+                _ => false,
+            };
+            self.reads.iter().filter(changed).collect()
+        };
+        let changed = changed_at(lands);
+        let first = changed.first()?;
+        let refilled = proposed(reckoned, &self.row, &self.rules, &lands.bytes);
+        if refilled.is_ok_and(|refilled| {
+            let refilled = refilled.iter().map(|proposal| &proposal.value);
+            refilled.eq(&self.filled)
+        }) {
+            return None;
+        }
+        let in_place = changed_at(stays);
+        let note = match changed.iter().find(|field| in_place.contains(field)) {
+            Some(field) => format!(
+                "the route to `{}` reads the field `{field}`, which another fix of this plan \
+                 changes; repair the note again to move it by the new value",
+                self.to
+            ),
+            None => format!(
+                "the route to `{}` reads the field `{first}`, which another fix would change only \
+                 once the note is there, so this plan leaves it as it is; correct the field \
+                 before you repair the note again",
+                self.to
+            ),
+        };
+        Some(self.skipped(SkipReason::RouteFieldUnusable, note))
+    }
+
     /// The skip of the misplaced finding the route answers, for `reason`,
     /// with its destination and `note`.
     pub(super) fn skipped(&self, reason: SkipReason, note: String) -> SkippedFinding {
@@ -102,12 +180,35 @@ impl Passed {
     }
 }
 
+/// The value `fields` hold under `name`.
+fn value_in<'v>(fields: &'v ValueMap, name: &str) -> Option<&'v AuthoredValue> {
+    fields
+        .entries()
+        .iter()
+        .find(|(held, _)| held == name)
+        .map(|(_, value)| value)
+}
+
+/// The one text `value` holds: a scalar's, or that of a list of one.
+fn plain(value: &AuthoredValue) -> Option<String> {
+    match value {
+        AuthoredValue::List(items) => match items.as_slice() {
+            [item] => item.scalar_text(),
+            _ => None,
+        },
+        value => value.scalar_text(),
+    }
+}
+
 /// The route of the misplaced finding at `at` among `reckoned`'s rows, which
 /// its document holds where it stands, judged alone against what `vault`
-/// holds at its destination.
+/// holds at its destination. A route skipped for a field says to repair again
+/// where the fixes composed in place, leaving the document at `stays`, change
+/// that field and it no longer stands in the way.
 pub(super) fn route<R: Reading>(
     reckoned: &Reckoned<'_>,
     at: usize,
+    stays: &State,
     vault: &R,
 ) -> Result<Routed, R::Error> {
     let row = &reckoned.rows[at];
@@ -121,9 +222,29 @@ pub(super) fn route<R: Reading>(
         .rules
         .clone();
     let skipped = |finding| Ok(Routed::Skipped(Box::new(finding)));
-    let proposals = match proposed(reckoned, row, &rules) {
+    let proposals = match proposed(reckoned, row, &rules, &state.bytes) {
         Ok(proposals) => proposals,
         Err(Unproposed::Skipped(finding)) => return Ok(Routed::Skipped(finding)),
+        Err(Unproposed::Field { mut finding, field }) => {
+            let changed = |field: &str| {
+                let held = |state: &State| {
+                    let fields = written_fields(&state.bytes)?;
+                    value_in(&fields, field).cloned()
+                };
+                held(state) != held(stays)
+            };
+            let mended = changed(&field)
+                && !matches!(
+                    proposed(reckoned, row, &rules, &stays.bytes),
+                    Err(Unproposed::Field { field: still, .. }) if still == field
+                );
+            if mended && let Some(note) = &mut finding.note {
+                note.push_str(
+                    "; another fix of this plan changes that field, so repair the note again",
+                );
+            }
+            return Ok(Routed::Skipped(finding));
+        }
         Err(Unproposed::NoClockReading { written }) => {
             return Ok(Routed::Unresolved(Box::new(Made::Unresolved {
                 operation: OperationKind::move_document(state.at.clone(), written),
@@ -207,6 +328,12 @@ pub(super) fn route<R: Reading>(
         Err(skipped) => return Ok(Routed::Skipped(skipped)),
     };
     let clocked = proposals.iter().any(|proposal| proposal.clocked);
+    let reads = proposals
+        .iter()
+        .filter_map(|proposal| declared_route(reckoned, &proposal.rule))
+        .flat_map(|route| route.template().note_fields())
+        .map(str::to_string)
+        .collect();
     Ok(Routed::Passed(Box::new(Passed {
         from: state.at.clone(),
         moved: Made::Fixed {
@@ -221,6 +348,12 @@ pub(super) fn route<R: Reading>(
         state: landed,
         row: row.clone(),
         candidates,
+        filled: proposals
+            .iter()
+            .map(|proposal| proposal.value.clone())
+            .collect(),
+        rules,
+        reads,
     })))
 }
 
@@ -228,118 +361,92 @@ pub(super) fn route<R: Reading>(
 enum Unproposed {
     /// The finding is left alone, for the reason and with the data it names.
     Skipped(Box<SkippedFinding>),
+    /// The finding is left alone because `field` of the document gives the
+    /// route no name.
+    Field {
+        finding: Box<SkippedFinding>,
+        field: String,
+    },
     /// A route reading the clock, which gives no reading a route can fill:
     /// the destination as the route writes it.
     NoClockReading { written: DocumentPath },
 }
 
+/// The route the rule called `rule` declares.
+fn declared_route<'r>(reckoned: &'r Reckoned<'_>, rule: &str) -> Option<&'r Route> {
+    reckoned
+        .document
+        .schema()
+        .rule(rule)?
+        .allowed_paths()?
+        .route()
+}
+
 /// The destination each of `rules` routes the document `reckoned` holds to,
 /// standing where it stands, in rule name order, proposed as every declared
-/// fix is ([`super::proposed`]): each rule's route filled, and the
-/// document's file name after the folder it fills.
+/// fix is ([`super::proposed`]): each rule's route filled for the document
+/// holding `bytes`, whose fields it reads.
 fn proposed(
     reckoned: &Reckoned<'_>,
     row: &FindingRow,
     rules: &BTreeSet<String>,
+    bytes: &[u8],
 ) -> Result<Vec<Proposal<DocumentPath>>, Unproposed> {
     let repairing = reckoned.document.repairing;
     let at = &reckoned.start.at;
-    let name = at
-        .as_str()
-        .rsplit('/')
-        .next()
-        .expect("a path has a last segment");
-    let unfillable = |rule: &str, why: String| {
-        let route = reckoned
-            .document
-            .schema()
-            .rule(rule)
-            .and_then(|rule| rule.allowed_paths()?.route())
-            .expect("a rule routing the document declares a route");
-        Unproposed::Skipped(Box::new(skip(row, SkipReason::JudgeWouldRefuse).with_note(
-            format!(
-                "the rule `{rule}` routes `{at}` by `{}` to no folder a document can be moved \
-                 into: {why}",
-                route.as_str(),
-            ),
-        )))
+    let written = |rule: &str| {
+        declared_route(reckoned, rule)
+            .expect("a rule routing the document declares a route")
+            .as_str()
     };
-    let folders = super::proposed(
+    super::proposed(
         reckoned.document.schema(),
         rules,
         repairing,
         |rule, clock, locale, bindings, work| {
-            rule.fill_route(at.as_str(), repairing.case, clock, locale, bindings, work)
+            rule.fill_route(
+                at.as_str(),
+                &mut || written_fields(bytes),
+                repairing.case,
+                clock,
+                locale,
+                bindings,
+                work,
+            )
         },
     )
     .map_err(|unproposed| match unproposed {
-        super::Unproposed::AmbiguousCapture { rule, bindings } => {
-            let route = reckoned
-                .document
-                .schema()
-                .rule(&rule)
-                .and_then(|rule| rule.allowed_paths()?.route())
-                .expect("a rule routing the document declares a route");
-            Unproposed::Skipped(Box::new(skip(row, SkipReason::AmbiguousCapture).with_note(
-                format!(
-                    "the rule `{rule}` routes to `{}` from a capture its `match.path` binds \
+        super::Unproposed::AmbiguousCapture { rule, bindings } => Unproposed::Skipped(Box::new(
+            skip(row, SkipReason::AmbiguousCapture).with_note(format!(
+                "the rule `{rule}` routes to `{}` from a capture its `match.path` binds \
                      several ways in `{at}`: {} and {}",
-                    route.as_str(),
-                    spelled(&bindings[0]),
-                    spelled(&bindings[1]),
-                ),
-            )))
-        }
+                written(&rule),
+                spelled(&bindings[0]),
+                spelled(&bindings[1]),
+            )),
+        )),
         super::Unproposed::NoClockReading { rule } => Unproposed::NoClockReading {
-            written: in_folder(
-                rule.allowed_paths()
-                    .and_then(|allowed| allowed.route())
-                    .expect("a route reading the clock is declared")
-                    .as_str(),
-                name,
-            )
-            .expect(
-                "schema read refuses a route whose text, each token standing as plain text, is \
-                 no folder path",
-            ),
+            written: declared_route(reckoned, rule.name())
+                .expect("a route reading the clock is declared")
+                .unfilled(at.as_str()),
         },
-        super::Unproposed::Unfillable { rule, error } => unfillable(&rule, error.to_string()),
-    })?;
-    // Each filled folder is judged whole as a document path with the file
-    // name after it, since a value stands beside literal text.
-    folders
-        .into_iter()
-        .map(|proposal| {
-            let folder = proposal.value;
-            let to = in_folder(&folder, name).map_err(|problem| {
-                unfillable(
-                    &proposal.rule,
-                    format!("`{folder}{name}` is no document path: {problem}"),
-                )
-            })?;
-            Ok(Proposal {
-                value: to,
-                rule: proposal.rule,
-                clocked: proposal.clocked,
-            })
-        })
-        .collect()
-}
-
-/// The document named `name` in `folder`, a route's folder ending in `/`;
-/// or why that is no document path.
-///
-/// Schema read refuses a route whose text, each token standing as plain
-/// text, is no folder path, and a route's fill refuses a value that would
-/// break its segment
-/// ([`Rule::fill_route`](norn_config::schema::Rule::fill_route)); the whole
-/// path is judged here as well, since a value stands beside literal text.
-fn in_folder(folder: &str, name: &str) -> Result<DocumentPath, norn_wire::PathProblem> {
-    let path = format!("{folder}{name}");
-    match norn_wire::PathProblem::of_document(&path) {
-        Some(problem) => Err(problem),
-        None => Ok(DocumentPath::new(path).expect("a path the document grammar admits")),
-    }
+        super::Unproposed::Unfillable { rule, why, field } => {
+            let skipped = |reason| {
+                Box::new(skip(row, reason).with_note(format!(
+                    "the rule `{rule}` routes `{at}` by `{}` to no place a document can be moved \
+                     to: {why}",
+                    written(&rule),
+                )))
+            };
+            match field {
+                Some(field) => Unproposed::Field {
+                    finding: skipped(SkipReason::RouteFieldUnusable),
+                    field,
+                },
+                None => Unproposed::Skipped(skipped(SkipReason::JudgeWouldRefuse)),
+            }
+        }
+    })
 }
 
 /// The citation of the misplaced finding `row` fixed by moving it to `to`,

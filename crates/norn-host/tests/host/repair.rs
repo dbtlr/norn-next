@@ -2867,6 +2867,169 @@ fn a_route_leaving_a_link_it_cannot_respell_answers_beside_the_holders_own_findi
     assert!(stands(&vault, "tmpl/a.md") && !stands(&vault, "people/a.md"));
 }
 
+/// **A misplaced note whose own field holds a relative link the move would
+/// respell answers a plan at every threshold**: where a finding or a rule reads
+/// that field by value the route is skipped as respelling a judged link, naming
+/// the note and the field, and the batch's other route still lands.
+#[test]
+fn a_route_that_would_respell_the_notes_own_judged_relative_link_answers_a_plan() {
+    let placing = "  inbox:\n    match: {path: 'zz-repair/x/**'}\n    allowed_paths: {paths: ['zz-repair/a/**'], route: 'zz-repair/a/'}\n";
+    let closed = format!(
+        "version: 1\nrules:\n{placing}  every:\n    one_of: {{status: {{values: [todo, done]}}}}\n"
+    );
+    let shaped =
+        format!("version: 1\nfields: {{up: {{type: link, shape: list}}}}\nrules:\n{placing}");
+    let all = [
+        Confidence::Declared,
+        Confidence::Derived,
+        Confidence::Suggested,
+    ];
+    for (label, schema, field, beside, thresholds) in [
+        ("own-link-closed", &closed, "status", "b/n1.md", &all[..]),
+        ("own-link-shape", &shaped, "up", "b/n1.md", &all[..1]),
+    ] {
+        let holder = format!("---\n{field}: \"[[./n1]]\"\n---\n");
+        let (_sandbox, vault, host) = a_vault_under(
+            label,
+            schema,
+            &[
+                ("x/n2.md", holder.as_bytes()),
+                ("x/other.md", b"plain\n"),
+                (beside, b"x\n"),
+            ],
+        );
+        let _lease = attach::attach_and_wait(&host, vault.name());
+        for threshold in thresholds {
+            let plan =
+                previewed(host.repair(
+                    repairing_beneath(&vault, ApplyMode::Preview).with_threshold(*threshold),
+                ));
+            let skipped = provenance(&plan)
+                .skipped
+                .iter()
+                .find(|skip| skip.kind == Some(FindingKind::Misplaced))
+                .unwrap_or_else(|| panic!("{label} {threshold:?}: the route is skipped: {plan:?}"));
+            assert_eq!(skipped.path, Some(at("x/n2.md")), "{label}");
+            assert_eq!(skipped.reason, SkipReason::RespellsAJudgedLink, "{label}");
+            let note = skipped.note.as_deref().unwrap_or_default();
+            assert!(
+                note.contains(&format!("`{field}`")) && note.contains("`zz-repair/x/n2.md`"),
+                "{label}: {note}"
+            );
+        }
+        let plan = answered_alike(&host, &vault, Confidence::Declared);
+        assert_eq!(
+            kinds(&plan),
+            [OperationKind::move_document(
+                at("x/other.md"),
+                at("a/other.md")
+            )],
+            "{label}"
+        );
+        assert_eq!(written(&vault, "x/n2.md"), holder, "{label}");
+    }
+
+    // The shape case as filed: the note its link names stands beside it and
+    // is routed too.
+    let (_sandbox, vault, host) = a_vault_under(
+        "own-link-beside",
+        &shaped,
+        &[
+            ("x/n1.md", b"x\n"),
+            ("x/n2.md", b"---\nup: \"[[./n1]]\"\n---\n"),
+        ],
+    );
+    let _lease = attach::attach_and_wait(&host, vault.name());
+    let whole = |mode| repairing_beneath(&vault, mode).with_threshold(Confidence::Declared);
+    let placed = |mode| whole(mode).with_kinds([FindingKind::Misplaced]);
+    let narrowed = previewed(host.repair(placed(ApplyMode::Preview)));
+    let plan = answered_alike(&host, &vault, Confidence::Declared);
+    // The shape finding stands below the threshold, and moving either note
+    // alone would respell the link it is about, so both wait.
+    for plan in [&narrowed, &plan] {
+        assert!(kinds(plan).is_empty(), "{plan:?}");
+        for note in ["x/n1.md", "x/n2.md"] {
+            assert!(skips(plan).contains(&(
+                at(note),
+                FindingKind::Misplaced,
+                SkipReason::RespellsAJudgedLink
+            )));
+        }
+    }
+    // The default threshold fixes the shape, and the next repair moves both.
+    for _ in 0..2 {
+        answered_alike(&host, &vault, Confidence::Derived);
+    }
+    assert!(stands(&vault, "a/n1.md") && stands(&vault, "a/n2.md"));
+    assert!(findings_beneath(&host, &vault).is_empty());
+}
+
+/// **A route whose note holds a relative link in a judged field moves unless
+/// the new spelling breaks a rule, and a heading fix made after it is held to
+/// the same**: the fix is skipped, never the whole repair refused.
+#[test]
+fn a_routes_own_relative_link_moves_within_its_limit_and_holds_back_a_heading_fix_past_it() {
+    let note = b"---\nup: \"[[./n#Quarterly Goal]]\"\n---\n";
+    for (label, limit, up, skipped) in [
+        ("own-link-within", 80, "[[../x/n#Quarterly Goals]]", None),
+        (
+            "own-link-heading",
+            25,
+            "[[../x/n#Quarterly Goal]]",
+            Some(SkipReason::JudgeWouldRefuse),
+        ),
+    ] {
+        let schema = format!(
+            "version: 1\nrules:\n  inbox:\n    match: {{path: 'zz-repair/x/a.md'}}\n    allowed_paths: {{paths: ['zz-repair/p/**'], route: 'zz-repair/p/'}}\n  len:\n    max_length: {{up: {limit}}}\n"
+        );
+        let (_sandbox, vault, host) = a_vault_under(
+            label,
+            &schema,
+            &[("x/a.md", &note[..]), ("x/n.md", b"# Quarterly Goals\n")],
+        );
+        let _lease = attach::attach_and_wait(&host, vault.name());
+        let plan = answered_alike(&host, &vault, Confidence::Suggested);
+        assert_eq!(
+            written(&vault, "p/a.md"),
+            format!("---\nup: \"{up}\"\n---\n"),
+            "{label}"
+        );
+        let heading: Vec<_> = skips(&plan)
+            .into_iter()
+            .filter(|(_, kind, _)| *kind == FindingKind::MissingHeading)
+            .map(|(_, _, reason)| reason)
+            .collect();
+        assert_eq!(heading, Vec::from_iter(skipped), "{label}");
+    }
+}
+
+/// **A relative link several files answer holds no route back**, since the move
+/// leaves it as written: only a link the move would respell past a rule does.
+#[test]
+fn a_routes_own_ambiguous_link_holds_it_back_no_more_than_the_move_respells_it() {
+    let schema = "version: 1\nrules:\n  inbox:\n    match: {path: 'zz-repair/x/a.md'}\n    allowed_paths: {paths: ['zz-repair/p/**'], route: 'zz-repair/p/'}\n  len:\n    max_length: {up: 10}\n";
+    let note = b"---\nup: '[[./n.md]]'\n---\n";
+    let files: [(&str, &[u8]); 3] = [("x/a.md", note), ("x/n.md", b"n\n"), ("x/n.md.md", b"m\n")];
+    for (label, files, moves) in [
+        ("own-link-ambiguous", &files[..], true),
+        ("own-link-unique", &files[..2], false),
+    ] {
+        let (_sandbox, vault, host) = a_vault_under(label, schema, files);
+        let _lease = attach::attach_and_wait(&host, vault.name());
+        let plan = answered_alike(&host, &vault, Confidence::Declared);
+        let (stands, reason) = match moves {
+            true => ("p/a.md", None),
+            false => ("x/a.md", Some(SkipReason::RespellsAJudgedLink)),
+        };
+        assert_eq!(written(&vault, stands).as_bytes(), note, "{label}");
+        let misplaced = skips(&plan)
+            .into_iter()
+            .find(|(_, kind, _)| *kind == FindingKind::Misplaced)
+            .map(|(_, _, reason)| reason);
+        assert_eq!(misplaced, reason, "{label}");
+    }
+}
+
 /// **A misplaced note no route moves stays reported beside a fix below the
 /// threshold**: what lowering the threshold would write is composed with the
 /// note's route already decided.
@@ -3121,4 +3284,232 @@ fn a_plan_resolved_when_lists_were_written_whole_lands_what_it_recorded() {
         PlanDocument::resolved(plan),
     )));
     assert_eq!(written(&vault, "a.md"), after);
+}
+
+/// The schema routing a note out of `inbox/` by its fields, `route` beneath
+/// `p/`.
+fn by_fields(route: &str) -> String {
+    format!(
+        "version: 1\npaths: {{exclude: ['zz-repair/p/Secret/**']}}\nrules:\n  inbox:\n    match: {{path: 'zz-repair/inbox/**'}}\n    allowed_paths: {{paths: ['zz-repair/p/**'], route: 'zz-repair/p/{route}'}}\n"
+    )
+}
+
+/// The folder and file templates the cases compare.
+const BY_FOLDER: &str = "{{frontmatter.project}}/";
+const BY_FILE: &str = "{{frontmatter.project}}/{{frontmatter.title | slug}}.md";
+
+/// The note the cases route, holding a relative link of its own.
+const UNTITLED: &str = "---\nproject: Rail\ntitle: Spring Launch\n---\n# Plan\n\n[k](../keep.md)\n";
+
+/// **A folder template keeps the file name and a file template names it, over
+/// one vault**: the preview is the plan applied, links in both syntaxes follow
+/// with their anchors and display text, no finding is left, and the store holds
+/// what a rebuild derives.
+#[test]
+fn routes_by_fields_move_and_rename_with_every_link_following() {
+    let holder = "[[Untitled]] [[Untitled#Plan|the plan]] ![[zz-repair/inbox/Untitled]]\n[a](inbox/Untitled.md#plan \"t\") [b](./inbox/Untitled.md)\n";
+    for (label, route, to, links) in [
+        (
+            "by-folder",
+            BY_FOLDER,
+            "p/Rail/Untitled.md",
+            "[[Untitled]] [[Untitled#Plan|the plan]] ![[p/Rail/Untitled]]\n[a](Rail/Untitled.md#plan \"t\") [b](./p/Rail/Untitled.md)\n",
+        ),
+        (
+            "by-file",
+            BY_FILE,
+            "p/Rail/spring-launch.md",
+            "[[spring-launch]] [[spring-launch#Plan|the plan]] ![[p/Rail/spring-launch]]\n[a](Rail/spring-launch.md#plan \"t\") [b](./p/Rail/spring-launch.md)\n",
+        ),
+    ] {
+        let (sandbox, vault, host) = a_vault_under(
+            label,
+            &by_fields(route),
+            &[
+                ("inbox/Untitled.md", UNTITLED.as_bytes()),
+                ("keep.md", b"k\n"),
+                ("h.md", holder.as_bytes()),
+            ],
+        );
+        let lease = attach::attach_and_wait(&host, vault.name());
+        let plan = answered_alike(&host, &vault, Confidence::Declared);
+        assert_eq!(
+            kinds(&plan),
+            [OperationKind::move_document(
+                at("inbox/Untitled.md"),
+                at(to)
+            )]
+        );
+        assert!(provenance(&plan).skipped.is_empty(), "{plan:?}");
+        assert_eq!(
+            written(&vault, to),
+            UNTITLED.replace("(../keep.md)", "(../../keep.md)"),
+            "{label}"
+        );
+        assert_eq!(written(&vault, "h.md"), links, "{label}");
+        assert!(!stands(&vault, "inbox/Untitled.md"));
+        assert!(findings_beneath(&host, &vault).is_empty(), "{label}");
+        drop(lease);
+        drop(host);
+        let second = vault.beside(&sandbox.work_dir().join("rebuilt"));
+        {
+            let host = second.host();
+            drop(attach::attach_and_wait(&host, second.name()));
+        }
+        norn_testkit::equivalence::StoreProjection::read(&mut vault.store())
+            .expect("projecting the served store")
+            .assert_equivalent(
+                &norn_testkit::equivalence::StoreProjection::read(&mut second.store())
+                    .expect("projecting the rebuild"),
+                label,
+            );
+    }
+}
+
+/// **A note that cannot be routed stays, says why, and holds back no other**:
+/// a value that gives no name, a frontmatter that does not read, a name too
+/// long for a file, an excluded place, an occupied one, and the later of two
+/// notes sent to one.
+#[test]
+fn notes_a_route_by_fields_cannot_place_stay_with_their_reason() {
+    let note =
+        |project: &str, title: &str| format!("---\nproject: {project}\ntitle: {title}\n---\n");
+    let long = note("Rail", &"x".repeat(300));
+    let held = [
+        ("inbox/a.md", note("Rail", "Same")),
+        ("inbox/b.md", note("Rail", "Same")),
+        ("inbox/c.md", note("Rail", "Taken")),
+        ("inbox/d.md", note("Secret", "d")),
+        ("inbox/e.md", note("\"[[Rail]]\"", "e")),
+        ("inbox/f.md", note("a/b", "f")),
+        ("inbox/g.md", "---\ntitle: g\n---\n".to_string()),
+        (
+            "inbox/h.md",
+            "---\nproject: Rail\nproject: Sea\ntitle: h\n---\n".to_string(),
+        ),
+        ("inbox/i.md", long),
+        ("p/Rail/taken.md", "mine\n".to_string()),
+    ];
+    let documents: Vec<(&str, &[u8])> = held
+        .iter()
+        .map(|(path, text)| (*path, text.as_bytes()))
+        .collect();
+    let (_sandbox, vault, host) = a_vault_under("by-fields-stay", &by_fields(BY_FILE), &documents);
+    let _lease = attach::attach_and_wait(&host, vault.name());
+    let plan = answered_alike(&host, &vault, Confidence::Declared);
+    assert_eq!(
+        kinds(&plan),
+        [OperationKind::move_document(
+            at("inbox/a.md"),
+            at("p/Rail/same.md")
+        )]
+    );
+    let reasons: Vec<(String, SkipReason)> = provenance(&plan)
+        .skipped
+        .iter()
+        .filter(|skip| skip.kind == Some(FindingKind::Misplaced))
+        .map(|skip| {
+            let path = skip.path.as_ref().expect("a note").as_str();
+            (path.trim_start_matches(FOLDER).to_string(), skip.reason)
+        })
+        .collect();
+    let expected = [
+        ("inbox/b.md", SkipReason::DestinationTaken),
+        ("inbox/c.md", SkipReason::DestinationTaken),
+        ("inbox/d.md", SkipReason::JudgeWouldRefuse),
+        ("inbox/e.md", SkipReason::RouteFieldUnusable),
+        ("inbox/f.md", SkipReason::RouteFieldUnusable),
+        ("inbox/g.md", SkipReason::RouteFieldUnusable),
+        ("inbox/i.md", SkipReason::JudgeWouldRefuse),
+    ]
+    .map(|(path, reason)| (path.to_string(), reason));
+    assert_eq!(reasons, expected);
+    // No rule judges a frontmatter that does not read, so none calls the note
+    // misplaced.
+    assert!(skips(&plan).contains(&(
+        at("inbox/h.md"),
+        FindingKind::FrontmatterUnreadable,
+        SkipReason::Unreadable
+    )));
+    for (path, text) in &held[1..] {
+        assert_eq!(&written(&vault, path), text, "{path}");
+    }
+}
+
+/// **A field naming the file never gives a name a wikilink may not reach**: the
+/// note stays, naming the field, and every link still names what it named.
+#[test]
+fn a_route_by_fields_never_names_a_file_a_wikilink_may_not_reach() {
+    let held = [
+        ("inbox/h.md", "---\ntitle: H\n---\n[[./n]]\n"),
+        ("inbox/n.md", "---\ntitle: \"C# notes\"\n---\n"),
+        ("k.md", "[[inbox/n]] ![[inbox/n]]\n"),
+        ("p/n.md", "unrelated\n"),
+    ];
+    let (_sandbox, vault, host) = a_vault_under(
+        "by-fields-unlinkable",
+        &by_fields("{{frontmatter.title}}.md"),
+        &held.map(|(path, text)| (path, text.as_bytes())),
+    );
+    let _lease = attach::attach_and_wait(&host, vault.name());
+    let plan = answered_alike(&host, &vault, Confidence::Declared);
+    assert_eq!(
+        kinds(&plan),
+        [OperationKind::move_document(at("inbox/h.md"), at("p/H.md"))]
+    );
+    assert_eq!(
+        skips(&plan),
+        [(
+            at("inbox/n.md"),
+            FindingKind::Misplaced,
+            SkipReason::RouteFieldUnusable
+        )]
+    );
+    assert!(written(&vault, "p/H.md").contains("[[../inbox/n]]"));
+    assert_eq!(written(&vault, "k.md"), held[2].1);
+}
+
+/// **What changes after the preview refuses the reviewed plan**: a field the
+/// route read, or a file made at the destination; neither redirects the move
+/// nor writes anything.
+#[test]
+fn a_reviewed_route_by_fields_refuses_a_changed_field_or_a_taken_place() {
+    for (label, edited, text) in [
+        (
+            "by-fields-stale",
+            "inbox/Untitled.md",
+            UNTITLED.replace("Spring", "Autumn"),
+        ),
+        (
+            "by-fields-occupied",
+            "p/Rail/spring-launch.md",
+            "mine\n".to_string(),
+        ),
+    ] {
+        let (_sandbox, vault, host) = a_vault_under(
+            label,
+            &by_fields(BY_FILE),
+            &[("inbox/Untitled.md", UNTITLED.as_bytes())],
+        );
+        let _lease = attach::attach_and_wait(&host, vault.name());
+        let preview = previewed(host.repair(repairing_beneath(&vault, ApplyMode::Preview)));
+        assert_eq!(preview.operations.len(), 1);
+        let changed = vault.path().join(FOLDER).join(edited);
+        std::fs::create_dir_all(changed.parent().unwrap()).unwrap();
+        std::fs::write(&changed, &text).unwrap();
+        let before = tree_bytes(vault.path());
+        let refusal = refused(host.apply(ApplyParams::new(
+            ApplyMode::Apply,
+            PlanDocument::resolved(preview),
+        )));
+        assert_eq!(refusal.code(), &ReasonCode::VaultPlanRefused, "{label}");
+        let ErrorDetail::PlanRefused { forecast, .. } = refusal.detail() else {
+            panic!("{label}: {:?}", refusal.detail());
+        };
+        assert!(
+            forecast.drifted.contains(&at(edited)),
+            "{label}: {forecast:?}"
+        );
+        assert_eq!(tree_bytes(vault.path()), before, "{label}");
+    }
 }

@@ -8,7 +8,7 @@ use norn_config::schema::{
     GlobProblem, PLACEMENT_CEILING, PathBindings, RuleProblem, RuleWork, RulesConflict, Shape,
     TemplateError, TypedValue, UnsafeValue, VaultSchema, VaultSchemaError,
 };
-use norn_wire::{AuthoredValue, PathProblem, Severity, ValueMap};
+use norn_wire::{AuthoredValue, DocumentPath, PathProblem, Severity, ValueMap};
 
 const TASK: &[u8] = b"version: 1
 fields:
@@ -657,7 +657,7 @@ fn rule_template_tokens_captures_and_creation_path_capture_refusal() {
             rule_problem(route.as_bytes()),
             (
                 "rules.t.allowed_paths.route".to_string(),
-                RuleProblem::InadmissibleToken {
+                RuleProblem::InadmissibleRouteToken {
                     token: spelled.to_string()
                 }
             )
@@ -820,8 +820,8 @@ fn route_validation_case_weight_and_capture_filling() {
 
     // Folder/character/clock-colon route refusals + slugged control.
     for (route, expected) in [
-        ("tasks", RuleProblem::RouteNotFolder),
-        ("tasks/a.md", RuleProblem::RouteNotFolder),
+        ("tasks", RuleProblem::RouteNamesNoPlace),
+        ("tasks/a.txt", RuleProblem::RouteNamesNoPlace),
         ("/tasks/", RuleProblem::RoutePath(PathProblem::Absolute)),
         ("a/../b/", RuleProblem::RoutePath(PathProblem::DotSegment)),
         ("a//b/", RuleProblem::RoutePath(PathProblem::EmptySegment)),
@@ -856,6 +856,7 @@ fn route_validation_case_weight_and_capture_filling() {
             .unwrap()
             .fill_route(
                 path,
+                &mut || panic!("no field"),
                 CaseFold::Exact,
                 &mut || panic!("no clock"),
                 &mut || panic!("no format"),
@@ -868,7 +869,10 @@ fn route_validation_case_weight_and_capture_filling() {
                 other => panic!("{other}"),
             })
     };
-    assert_eq!(filled("s", "work/a.md"), Ok("work/tasks/".to_string()));
+    assert_eq!(
+        filled("s", "work/a.md"),
+        Ok(DocumentPath::new("work/tasks/a.md").unwrap())
+    );
     assert!(matches!(
         filled("s", "a:b/a.md"),
         Err(FillError::UnsafeValue {
@@ -1544,17 +1548,19 @@ fn rule_defaults_and_routes_read_filter_chains() {
     assert!(matches!(
         rule.fill_route(
             path,
+            &mut || panic!("no field"),
             CaseFold::Exact,
             &mut clock,
             &mut || panic!("no format"),
             &mut bindings,
             &mut work
         ),
-        Some(Ok(folder)) if folder == "my_area/tasks/"
+        Some(Ok(to)) if to.as_str() == "my_area/tasks/a.md"
     ));
     assert!(matches!(
         rule.fill_route(
             "2026-05-17-/a.md",
+            &mut || panic!("no field"),
             CaseFold::Exact,
             &mut clock,
             &mut || panic!("no format"),
@@ -1570,15 +1576,14 @@ fn rule_defaults_and_routes_read_filter_chains() {
 
 #[test]
 fn the_refusal_of_a_title_in_a_rule_lists_what_is_allowed() {
-    for schema in [
-        "version: 1\nrules:\n  t: { required: { status: { default: '{{title}}' } } }\n",
-        "version: 1\nrules:\n  t: { allowed_paths: { paths: ['**'], route: 'a/{{title}}/' } }\n",
-    ] {
+    // A route's own refusal is held in `routes`.
+    let schema = "version: 1\nrules:\n  t: { required: { status: { default: '{{title}}' } } }\n";
+    {
         let error = VaultSchema::parse(schema.as_bytes()).expect_err("title is refused");
         let message = error.to_string();
         assert!(
             message.ends_with(
-                "holds `{{title}}`, and a rule's default or route admits only `{{now}}`, `{{date}}`, `{{time}}` and `{{path.NAME}}`"
+                "holds `{{title}}`, and a rule's default admits only `{{now}}`, `{{date}}`, `{{time}}` and `{{path.NAME}}`"
             ),
             "{message}"
         );

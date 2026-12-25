@@ -25,6 +25,8 @@
 //! variable, since untyped capture is supplied nothing. No template of a
 //! creation rule or the inbox reads a path capture: `{{path.NAME}}` reads what
 //! a schema rule's `match.path` bound, and a creation rule matches no path.
+//! None reads `{{stem}}` or `{{frontmatter.NAME}}` either: they read the note
+//! a repair route moves, and a creation moves none.
 //!
 //! **What a token's value may be is judged when the rule is filled.** A value
 //! filled into a target that is empty, holds `/`, `\` or `:`, or is `.` or
@@ -45,7 +47,9 @@ use std::fmt;
 
 use serde_yaml::{Mapping, Value};
 
-use norn_wire::{AuthoredValue, DocumentPath, FiniteFloat, PathProblem, ValueMap};
+use norn_wire::{
+    AuthoredValue, DocumentPath, FiniteFloat, PathProblem, ValueMap, is_refused_character,
+};
 
 use super::template::{
     FillError, Part, Slot, Template, TemplateError, TemplateValues, Token, UnsafeValue,
@@ -202,15 +206,12 @@ impl Target {
                 holds,
             });
         }
+        match markdown_name(&template) {
+            MarkdownName::Named => {}
+            MarkdownName::NotMarkdown => return Err(CreationProblem::NotMarkdown),
+            MarkdownName::Empty => return Err(CreationProblem::FileNameEmpty),
+        }
         let segments = segments(&template);
-        let file_name = segments.last().expect("splitting yields a segment");
-        match file_name.last() {
-            Some(Piece::Literal(text)) if text.ends_with(".md") => {}
-            _ => return Err(CreationProblem::NotMarkdown),
-        }
-        if literal(file_name).as_deref() == Some(".md") {
-            return Err(CreationProblem::FileNameEmpty);
-        }
         if template.seq_count() > 1 {
             return Err(CreationProblem::SeqTwice);
         }
@@ -361,6 +362,10 @@ fn path_safe(token: &Token, value: String) -> Result<String, FillError> {
         UnsafeValue::Colon
     } else if value == "." || value == ".." {
         UnsafeValue::DotSegment
+    } else if token.reads_moved_note() && value.contains(is_refused_character) {
+        // Any other token's is refused with the whole path, which its caller
+        // wrote; a note's field is named, since its author has to find it.
+        UnsafeValue::ControlCharacter
     } else {
         return Ok(value);
     };
@@ -374,10 +379,10 @@ fn path_safe(token: &Token, value: String) -> Result<String, FillError> {
 /// What a token stands as when a target's literal text is judged: a value
 /// that is not empty and holds no `/`, `\`, `:`, `.` or control character,
 /// so the problems the stand-in has are ones every fill of the target has.
-const STAND_IN: &str = "0";
+pub(super) const STAND_IN: &str = "0";
 
 /// The target's text with every token standing as [`STAND_IN`].
-fn standing_in(template: &Template) -> String {
+pub(super) fn standing_in(template: &Template) -> String {
     template
         .parts()
         .iter()
@@ -422,6 +427,32 @@ fn segments(template: &Template) -> Vec<Vec<Piece<'_>>> {
         }
     }
     segments
+}
+
+/// Whether a path template's last segment names a Markdown file.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum MarkdownName {
+    Named,
+    /// It does not end in the literal text `.md`.
+    NotMarkdown,
+    /// It is `.md` alone.
+    Empty,
+}
+
+/// How `template`'s last segment names a Markdown file: what a target and a
+/// route naming a file are both held to.
+pub(super) fn markdown_name(template: &Template) -> MarkdownName {
+    let segments = segments(template);
+    let file_name = segments.last().expect("splitting yields a segment");
+    match file_name.last() {
+        Some(Piece::Literal(text)) if text.ends_with(".md") => {}
+        _ => return MarkdownName::NotMarkdown,
+    }
+    if literal(file_name).as_deref() == Some(".md") {
+        MarkdownName::Empty
+    } else {
+        MarkdownName::Named
+    }
 }
 
 /// The segment's text, where it holds no token.
@@ -589,6 +620,12 @@ pub enum CreationProblem {
         /// The capture read.
         name: String,
     },
+    /// A template reads the note a repair route moves, and a creation moves
+    /// none.
+    ReadsMovedNote {
+        /// The token between its braces, with its filters: `stem|slug`.
+        token: String,
+    },
 }
 
 impl fmt::Display for CreationProblem {
@@ -670,6 +707,10 @@ impl fmt::Display for CreationProblem {
             CreationProblem::PathCapture { name } => write!(
                 formatter,
                 "reads the path capture `{name}`, and only a schema rule's default or route reads a path capture"
+            ),
+            CreationProblem::ReadsMovedNote { token } => write!(
+                formatter,
+                "holds `{{{{{token}}}}}`, which reads the note a repair moves, and only a rule's `allowed_paths.route` reads one; a creation rule takes a value from the caller as `{{{{var.NAME}}}}`"
             ),
         }
     }
@@ -838,17 +879,26 @@ fn read_target(at_path: &str, mapping: &Mapping) -> Result<Target, VaultSchemaEr
         .ok_or_else(|| section_error(at_path, "a target path", value))?;
     let template = Template::parse(source)
         .map_err(|error| refusal(at_path, CreationProblem::Template(error)))?;
-    reads_no_capture(at_path, &template)?;
+    reads_no_document(at_path, &template)?;
     Target::read(template).map_err(|problem| refusal(at_path, problem))
 }
 
-/// Refuses a creation template that reads a path capture.
-fn reads_no_capture(at_path: &str, template: &Template) -> Result<(), VaultSchemaError> {
-    match template.path_captures().next() {
-        Some(name) => Err(refusal(
+/// Refuses a creation template that reads a document that already stands: a
+/// path capture, or the note a repair route moves.
+fn reads_no_document(at_path: &str, template: &Template) -> Result<(), VaultSchemaError> {
+    if let Some(name) = template.path_captures().next() {
+        return Err(refusal(
             at_path,
             CreationProblem::PathCapture {
                 name: name.to_string(),
+            },
+        ));
+    }
+    match template.tokens().find(|token| token.reads_moved_note()) {
+        Some(token) => Err(refusal(
+            at_path,
+            CreationProblem::ReadsMovedNote {
+                token: token.to_string(),
             },
         )),
         None => Ok(()),
@@ -863,7 +913,7 @@ fn templated(at_path: &str, source: &str) -> Result<Template, VaultSchemaError> 
     if template.seq_count() > 0 {
         return Err(refusal(at_path, CreationProblem::SeqOutsideTarget));
     }
-    reads_no_capture(at_path, &template)?;
+    reads_no_document(at_path, &template)?;
     Ok(template)
 }
 

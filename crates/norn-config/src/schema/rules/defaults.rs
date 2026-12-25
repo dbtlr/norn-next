@@ -328,6 +328,9 @@ fn fill<'s>(
             FillRefusal::Unfillable(error) => {
                 unreachable!("a rule default's tokens are judged at read: {error}")
             }
+            FillRefusal::OutsideAllowedPaths { path } => {
+                unreachable!("a rule default names no place, so none is outside: {path}")
+            }
         })
 }
 

@@ -203,15 +203,16 @@ fn a_route_refuses_the_same_formats_and_fills_the_rest() {
         }
     );
     let schema = routed("log/{{date:MMMM|lower}}/").expect("a route");
-    let folder = schema.rule("t").unwrap().fill_route(
+    let to = schema.rule("t").unwrap().fill_route(
         "a.md",
+        &mut || panic!("no field"),
         CaseFold::Exact,
         &mut || Ok(evening()),
         &mut Locale::english,
         &mut PathBindings::default(),
         &mut RuleWork::default(),
     );
-    assert_eq!(folder, Some(Ok("log/october/".to_string())));
+    assert_eq!(to.unwrap().unwrap().as_str(), "log/october/a.md");
 }
 
 #[test]

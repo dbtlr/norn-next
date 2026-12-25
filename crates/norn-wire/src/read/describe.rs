@@ -326,7 +326,8 @@ impl RuleClosedSet {
 pub struct RuleAllowedPaths {
     /// The globs a document may stand at, in the order written.
     pub paths: Vec<String>,
-    /// The folder a misplaced document is routed to, as a template.
+    /// Where a misplaced document is routed to, as a template: a folder where
+    /// it ends in `/`, else the file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub route: Option<String>,
 }

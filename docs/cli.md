@@ -1114,6 +1114,11 @@ the report says so:
 - A field fix that would make another field required is skipped, and the skipped
   finding names that field.
 
+A misplaced note moves where its rule's
+[`route`](templates.md#route-misplaced-notes) sends it, which can use the note's
+own fields. A note skipped as `route_field_unusable` stays where it is. Its row
+names the field, and says whether to correct it or to run the repair again.
+
 The default threshold, `derived`, includes fixes declared in the schema
 and fixes with a unique answer. Use `declared` for schema fixes alone.
 Review guesses carefully before approving a batch with `suggested`.

@@ -238,11 +238,11 @@ impl Reckoned<'_> {
     /// composed with their exposed link answers, each address resolved as
     /// `namings` answers, where the batch's settled routes leave it.
     ///
-    /// **A link fix never brings its holder under a rule reading by value a
-    /// link a settled route may respell** (`respellable`): the respell check
+    /// **A link fix never brings its holder under a rule a link a settled
+    /// route may respell** (`respellable`) **would break**: the respell check
     /// judged the holder's states without its link fixes, which compose after
-    /// it, so such a fix is skipped as one the judge would refuse — the plan
-    /// it would make is one the applier refuses — and never the route.
+    /// it, so such a fix is skipped as one the judge would refuse
+    /// ([`respells::vetoed`]) and never the route.
     pub(super) fn link_fixes(
         &self,
         composing: &Document<'_>,
@@ -250,16 +250,7 @@ impl Reckoned<'_> {
         namings: &Namings,
         respellable: Option<&Respellable>,
     ) {
-        let repairing = composing.repairing;
-        let vetoed = |state: &State| {
-            let (field, (from, to)) =
-                respells::reads_a_respellable_link(state, respellable?, repairing)?;
-            Some(format!(
-                "the link brings `{}` under a rule reading `{field}` by value, whose link the \
-                 move of `{from}` to `{to}` would respell",
-                state.at
-            ))
-        };
+        let vetoed = |state: &State| respells::vetoed(self, composing, state, respellable);
         for &at in &composed.link_shapes.clone() {
             let row = &self.rows[at];
             let Some(finding) = self.found[at].as_ref() else {

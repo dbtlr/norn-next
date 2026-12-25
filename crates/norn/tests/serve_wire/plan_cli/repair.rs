@@ -442,3 +442,85 @@ fn a_repair_of_commented_fields_previews_and_applies_alike_on_every_surface() {
     ));
     assert_eq!(served.terminate().0.code(), Some(0));
 }
+
+/// **A route by a note's own fields moves and renames it alike on the CLI and
+/// MCP**, links in both syntaxes following; a note without the field stays, its
+/// row naming why, and a field edited after the preview refuses the reviewed
+/// plan.
+#[test]
+fn a_route_by_fields_previews_and_applies_alike_on_every_surface() {
+    use super::super::read_cli::{json_out, mcp};
+    const NOTE: &str = "---\nproject: Rail\ntitle: Spring Launch\n---\n# Plan\n";
+    const HOLDER: &str = "[[Untitled#Plan|plan]] [p](./inbox/Untitled.md#plan)\n";
+    let (fixture, served, port, bearer) = host("cli-repair-fields", "");
+    let root = fixture.sandbox.work_dir().join("notes");
+    for folder in [".norn", "inbox"] {
+        std::fs::create_dir_all(root.join(folder)).unwrap();
+    }
+    std::fs::write(root.join(".norn/schema.yaml"), "version: 1\nrules:\n  inbox:\n    match: {path: 'inbox/**'}\n    allowed_paths:\n      paths: ['projects/**']\n      route: 'projects/{{frontmatter.project}}/{{frontmatter.title | slug}}.md'\n").unwrap();
+    let from = root.join("inbox/Untitled.md");
+    let to = root.join("projects/Rail/spring-launch.md");
+    let holder = root.join("h.md");
+    std::fs::write(root.join("inbox/none.md"), "---\ntitle: x\n---\n").unwrap();
+    std::fs::write(&from, NOTE).unwrap();
+    std::fs::write(&holder, HOLDER).unwrap();
+    assert_eq!(register(port, &bearer, "notes", &root).status, 200);
+    let run = |args: &[&str]| cli(&fixture, port, &[&["--vault", "notes"], args].concat(), 0);
+    let asked = json!({"vault":address("notes")});
+    let previewed = || {
+        let _ = std::fs::remove_file(&to);
+        std::fs::write(&from, NOTE).unwrap();
+        std::fs::write(&holder, HOLDER).unwrap();
+        let mut answer = Value::Null;
+        support::eventually("the note as it was", || {
+            answer = json_out(&run(&["repair", "--dry-run", "--format", "json"]));
+            answer["report"]["plan"]["operations"][0]["cascade"]
+                .as_array()
+                .is_some_and(|links| links.len() == 2)
+        });
+        answer
+    };
+    let preview = previewed();
+    assert_eq!(mcp(port, &bearer, "repair_preview", &asked), preview);
+    let shown = run(&["repair", "--dry-run"]).stdout_text();
+    for said in [
+        "projects/Rail/spring-launch.md",
+        "route_field_unusable",
+        "reads the field `project`, which the note does not hold",
+    ] {
+        assert!(shown.contains(said), "{said}: {shown}");
+    }
+    let recorded = &preview["report"]["plan"]["transitions"];
+    let applied = |answer: &Value| {
+        assert_eq!(answer["report"]["outcome"], "applied", "{answer}");
+        assert_eq!(
+            &answer["report"]["plan"]["transitions"], recorded,
+            "{answer}"
+        );
+        assert_eq!(std::fs::read_to_string(&to).unwrap(), NOTE);
+        assert!(!from.exists() && root.join("inbox/none.md").exists());
+        assert_eq!(
+            std::fs::read_to_string(&holder).unwrap(),
+            "[[spring-launch#Plan|plan]] [p](./projects/Rail/spring-launch.md#plan)\n"
+        );
+    };
+    applied(&json_out(&run(&["repair", "--yes", "--format", "json"])));
+    previewed();
+    applied(&mcp(port, &bearer, "repair", &asked));
+    let preview = previewed();
+    let edited = NOTE.replace("Rail", "Sea");
+    std::fs::write(&from, &edited).unwrap();
+    let refused = mcp(
+        port,
+        &bearer,
+        "apply",
+        &json!({"plan":preview["report"]["plan"]}),
+    );
+    assert!(
+        refused.to_string().contains("vault/plan-refused"),
+        "{refused}"
+    );
+    assert_eq!(std::fs::read_to_string(&from).unwrap(), edited);
+    assert!(!to.exists());
+    assert_eq!(served.terminate().0.code(), Some(0));
+}

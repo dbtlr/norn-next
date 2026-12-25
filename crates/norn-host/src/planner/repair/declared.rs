@@ -24,9 +24,9 @@
 //!   agreeing as the field's typed equality reads them;
 //! - a forbidden field (`field/forbidden`) is removed or renamed as a rule
 //!   declares ([`forbidden`]);
-//! - a misplaced document (`document/misplaced`) is moved into the folder the
-//!   placement rules it cites route it to, keeping its file name
-//!   ([`routes`]). A misplaced finding no rule its row cites routes is
+//! - a misplaced document (`document/misplaced`) is moved to where the
+//!   placement rules it cites route it, keeping its file name unless the route
+//!   names the file ([`routes`]). A misplaced finding no rule its row cites routes is
 //!   decided from the batch's rule sets ([`has_fix`]), its document unread.
 //!
 //! **Four kinds have derived fixes, made at
@@ -78,8 +78,9 @@
 //! declared fix decides and the derived answer differs, the citation notes
 //! the derived answer. A derived or suggested fix below the threshold is judged
 //! all the same, then skipped as [`SkipReason::BelowThreshold`], carrying the
-//! operation lowering the threshold writes for it: the document composed
-//! again at its confidence level ([`Reckoned::propose_lowered`]), so each
+//! operation a lower threshold writes for it where this plan's routes leave the
+//! document: composed again at its confidence level
+//! ([`Reckoned::propose_lowered`]), so each
 //! element of a list proposes the one write of the field every admitted
 //! element composes into, and a fix that composition refuses skips with its
 //! reason.
@@ -110,7 +111,9 @@
 //! [`SkipReason::AmbiguousCapture`], noting two of the bindings; a route's
 //! destination something stands at, or another route of the batch claims, is
 //! [`SkipReason::DestinationTaken`]; a route whose cascade may respell a link
-//! a rule reads by value is [`SkipReason::RespellsAJudgedLink`]; a rename onto
+//! a rule reads by value is [`SkipReason::RespellsAJudgedLink`]; a route
+//! reading a field that gives it no name, or that another fix would
+//! change, is [`SkipReason::RouteFieldUnusable`]; a rename onto
 //! a field the composed document already
 //! holds is [`SkipReason::RenameOntoOccupiedField`]; a fix that brings in a
 //! required field the document lacks is [`SkipReason::BringsInRequiredFields`],
@@ -174,8 +177,8 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use norn_config::schema::{
-    FillError, FillRefusal, LocalTimestamp, Locale, NotALocalTimestamp, PathBindings, Rule,
-    RuleWork, VaultSchema,
+    FillRefusal, LocalTimestamp, Locale, NotALocalTimestamp, PathBindings, Rule, RuleWork,
+    VaultSchema,
 };
 use norn_wire::{
     AuthoredValue, Captures, Citation, CitedFinding, Confidence, DocumentPath, FindingKind,
@@ -337,19 +340,27 @@ pub(super) fn draft<'d, R: Reading>(
     let origin = reckoned.compose(&reckoned.document, reckoned.start.clone(), Vec::new());
     let misplaced = reckoned.misplaced();
     let route = match misplaced {
-        Some(at) if has_fix(&document[at], repairing) => Some(routes::route(&reckoned, at, vault)?),
+        Some(at) if has_fix(&document[at], repairing) => {
+            Some(routes::route(&reckoned, at, &origin.state, vault)?)
+        }
         Some(at) => Some(routes::Routed::Skipped(Box::new(super::skipped(
             &document[at],
         )))),
         None => None,
     };
-    let destination = match &route {
-        Some(routes::Routed::Passed(passed)) => Some(reckoned.compose(
-            &reckoned.document,
-            passed.state.clone(),
-            vec![passed.moved.clone()],
-        )),
-        _ => None,
+    let (route, destination) = match route {
+        Some(routes::Routed::Passed(passed)) => {
+            let composed = reckoned.compose(
+                &reckoned.document,
+                passed.state.clone(),
+                vec![passed.moved.clone()],
+            );
+            match passed.outdated(&reckoned, &composed.state, &origin.state) {
+                Some(skipped) => (Some(routes::Routed::Skipped(Box::new(skipped))), None),
+                None => (Some(routes::Routed::Passed(passed)), Some(composed)),
+            }
+        }
+        route => (route, None),
     };
     Ok(Draft {
         drafted: Drafted::Composed(Box::new(Compositions {
@@ -511,9 +522,9 @@ impl Decided<'_> {
     /// composition, numbered on from the plan's, each cited for the findings
     /// it fixes and recording what each link it writes resolves to; its
     /// skipped findings settled against the state the composition leaves;
-    /// and what the plan claims of each finding. A link fix bringing the
-    /// document under a rule reading by value a link of `respellable` — one
-    /// a settled route may respell — is skipped ([`respells`]).
+    /// and what the plan claims of each finding. A link or heading fix
+    /// bringing the document under a rule that a link of `respellable` — one
+    /// a settled route may respell — would break is skipped ([`respells`]).
     #[allow(clippy::too_many_arguments)] // The plan-wide answers each phase of the emission reads, named at its one call.
     pub(super) fn emit<R: Reading>(
         self,
@@ -540,7 +551,7 @@ impl Decided<'_> {
             Deciding::Composed(composed) => *composed,
         };
         reckoned.link_fixes(&reckoned.document, &mut composed, namings, respellable);
-        anchors::fixes(&reckoned, &mut composed, vault, tagged)?;
+        anchors::fixes(&reckoned, &mut composed, vault, tagged, respellable)?;
         reckoned.broken_link_fixes(
             &reckoned.document,
             &mut composed,
@@ -934,8 +945,11 @@ impl<'d> Reckoned<'d> {
     /// lowering the threshold writes: the document composed again from where
     /// `composed` began, at the threshold lowered to the fix's level
     /// ([`Document::lowered`]), its link fixes resolved as `namings` answers
-    /// and judged against `respellable` as the plan's are. **A proposal is
-    /// exactly the write lowering makes**: each element of a list proposes
+    /// and judged against `respellable` as the plan's are. **A proposal is the
+    /// write a lower threshold makes where this plan's routes leave the
+    /// document.** A fix admitted at that threshold can change a field the
+    /// route reads; the route then waits, and the fix is written where the
+    /// document stands. Each element of a list proposes
     /// the one write of the field every admitted element composes into, and
     /// a fix after an earlier below-threshold fix of the document proposes
     /// what it writes onto that one. Where the lowered composition skips the
@@ -1624,8 +1638,13 @@ enum Unproposed<'s> {
     /// A declaration reading the clock, which gives no reading a template can
     /// fill: the rule declaring it.
     NoClockReading { rule: &'s Rule },
-    /// A declaration that fills to no value, and why.
-    Unfillable { rule: String, error: FillError },
+    /// A declaration that fills to no value a fix can write: why, and the
+    /// field of the document at fault, where one is.
+    Unfillable {
+        rule: String,
+        why: String,
+        field: Option<String>,
+    },
 }
 
 /// What each of `rules`, in name order, declares for the fix, filled by
@@ -1692,10 +1711,16 @@ fn proposed<'s, T>(
             Some(Err(FillRefusal::NoClockReading(_))) => {
                 return Err(Unproposed::NoClockReading { rule });
             }
-            Some(Err(FillRefusal::Unfillable(error))) => {
+            Some(Err(
+                refusal @ (FillRefusal::Unfillable(_) | FillRefusal::OutsideAllowedPaths { .. }),
+            )) => {
                 return Err(Unproposed::Unfillable {
                     rule: name.clone(),
-                    error,
+                    why: refusal.to_string(),
+                    field: match &refusal {
+                        FillRefusal::Unfillable(error) => error.field().map(str::to_string),
+                        _ => None,
+                    },
                 });
             }
         }
@@ -1752,9 +1777,9 @@ impl Composing<'_> {
                     )),
                 })));
             }
-            Err(Unproposed::Unfillable { rule, error }) => {
+            Err(Unproposed::Unfillable { rule, why, .. }) => {
                 return skipped(skip(row, SkipReason::JudgeWouldRefuse).with_note(format!(
-                    "the rule `{rule}` defaults `{}` to no value in `{}`: {error}",
+                    "the rule `{rule}` defaults `{}` to no value in `{}`: {why}",
                     self.field, self.state.at,
                 )));
             }
@@ -3952,6 +3977,346 @@ mod tests {
             panic!("left out for {:?}", left.reason);
         };
         assert_eq!(detail, &crate::clock::cannot_fill("the route for `a.md`"));
+    }
+
+    /// **A route whose format's own text is no path is left unresolved the same
+    /// way**: what stands for its destination names each token alone.
+    #[test]
+    fn a_clockless_route_whose_format_holds_an_empty_segment_is_left_unresolved() {
+        let schema = "version: 1\nlocale: en\nrules:\n  tasks:\n    match: {frontmatter: {type: task}}\n    allowed_paths: {paths: ['days/**'], route: 'days/{{date:YYYY//MM | slug}}/'}\n";
+        let vault = Vault::of(schema, &[("a.md", "---\ntype: task\n---\n")]).citing(&["tasks"]);
+
+        let planned = vault.planned_unread(&[misplaced(1, "a.md")]);
+
+        let [left] = planned.unresolved.as_slice() else {
+            panic!("one unresolved: {:?}", planned.unresolved);
+        };
+        assert_eq!(left.operation, moving(1, "a.md", "days/{{date}}/a.md"));
+    }
+
+    /// A rule routing a task by its fields: the folder from `project`, the file
+    /// from `title`.
+    const FIELDED: &str = "version: 1\nrules:\n  tasks:\n    match: {frontmatter: {type: task}}\n    allowed_paths: {paths: ['p/**'], route: 'p/{{frontmatter.project}}/{{frontmatter.title | slug}}.md'}\n";
+
+    /// **A route reading a field moves the document by it, reading the document
+    /// once, and one whose field gives no name skips naming the rule and the
+    /// field**, whatever the field holds; a value unsafe for the whole path
+    /// skips as one the judge would refuse.
+    #[test]
+    fn a_route_by_fields_moves_or_names_the_field_it_cannot_use() {
+        let task = |rest: &str| format!("---\ntype: task\n{rest}---\n");
+        let sound = task("project: Rail\ntitle: Spring Launch\n");
+        let vault = Vault::of(FIELDED, &[("in/Untitled.md", &sound)]).citing(&["tasks"]);
+        let (planned, read) = vault.planned(&[misplaced(1, "in/Untitled.md")], &Cell::new(0));
+        assert_eq!(
+            planned.operations,
+            vec![moving(1, "in/Untitled.md", "p/Rail/spring-launch.md")]
+        );
+        assert_eq!(read, ["in/Untitled.md"]);
+
+        for (rest, field) in [
+            ("title: a\n", "project"),
+            ("project:\ntitle: a\n", "project"),
+            ("project: [Rail]\ntitle: a\n", "project"),
+            ("project: {a: b}\ntitle: a\n", "project"),
+            ("project: \"[[Rail]]\"\ntitle: a\n", "project"),
+            ("project: a/b\ntitle: a\n", "project"),
+            ("project: ..\ntitle: a\n", "project"),
+            ("project: |\n  Rail\ntitle: a\n", "project"),
+            ("project: Rail\ntitle: '!!!'\n", "title"),
+        ] {
+            let note = task(rest);
+            let vault = Vault::of(FIELDED, &[("in/a.md", &note)]).citing(&["tasks"]);
+            let rows = [misplaced(1, "in/a.md")];
+            let planned = vault.plan(&rows);
+            assert!(planned.operations.is_empty(), "{rest}: {planned:?}");
+            assert_eq!(
+                reasons(&planned),
+                [(1, SkipReason::RouteFieldUnusable)],
+                "{rest}"
+            );
+            assert_identified(&rows, &planned.skipped);
+            let said = note_of(&planned, 1);
+            assert!(
+                said.contains("the rule `tasks`") && said.contains(field),
+                "{rest}: {said}"
+            );
+        }
+    }
+
+    /// **Routes by fields that fill to two places tie, and a place outside the
+    /// rule's own allowed paths is refused** though the rule selects by path
+    /// and says nothing of the document where it lands.
+    #[test]
+    fn routes_by_fields_tie_and_stay_in_their_allowed_paths() {
+        let schema = "version: 1\nrules:\n  a-rule:\n    match: {path: 'in/**'}\n    allowed_paths: {paths: ['p/**', 'q/**'], route: '{{frontmatter.area}}/'}\n  b-rule:\n    match: {path: 'in/**'}\n    allowed_paths: {paths: ['p/**', 'q/**'], route: 'q/{{stem}}.md'}\n";
+        let planned = |area: &str| {
+            let note = format!("---\narea: {area}\n---\n");
+            Vault::of(schema, &[("in/a.md", &note)])
+                .citing(&["a-rule", "b-rule"])
+                .plan(&[misplaced(1, "in/a.md")])
+        };
+        assert_eq!(
+            planned("q").operations,
+            vec![moving(1, "in/a.md", "q/a.md")]
+        );
+        assert_eq!(
+            unidentified(&planned("p").skipped),
+            vec![
+                SkippedFinding::new(1, SkipReason::Tie)
+                    .with_candidates(values(&[("p/a.md", "a-rule"), ("q/a.md", "b-rule")]))
+            ]
+        );
+        let outside = planned("templates");
+        assert!(outside.operations.is_empty(), "{outside:?}");
+        assert_eq!(reasons(&outside), [(1, SkipReason::JudgeWouldRefuse)]);
+        assert!(note_of(&outside, 1).contains("`templates/a.md`"));
+    }
+
+    /// **A field another fix of the plan changes moves nothing by its old
+    /// value**: the fix is made in place and the route waits for the next
+    /// repair, unless it fills to the same place either way.
+    #[test]
+    fn a_route_waits_where_another_fix_changes_the_field_it_reads() {
+        let schema = |filter: &str| {
+            format!(
+                "version: 1\nrules:\n  tasks:\n    match: {{frontmatter: {{type: task}}}}\n    one_of:\n      project: {{values: [Rail, Sea], synonyms: {{train: Rail, rail: Rail}}}}\n    allowed_paths: {{paths: ['p/**'], route: 'p/{{{{frontmatter.project{filter}}}}}/'}}\n"
+            )
+        };
+        let planned = |filter: &str, project: &str| {
+            let note = format!("---\ntype: task\nproject: {project}\n---\n");
+            Vault::of(&schema(filter), &[("in/a.md", &note)])
+                .citing(&["tasks"])
+                .plan(&[
+                    offending(1, FindingKind::NotOneOf, "in/a.md", "project", project),
+                    misplaced(2, "in/a.md"),
+                ])
+        };
+        let waits = planned("", "train");
+        assert_eq!(waits.operations, vec![set(1, "in/a.md", "project", "Rail")]);
+        assert_eq!(reasons(&waits), [(2, SkipReason::RouteFieldUnusable)]);
+        assert!(note_of(&waits, 2).contains("`project`"));
+
+        assert_eq!(
+            planned(" | slug", "rail").operations,
+            vec![
+                moving(1, "in/a.md", "p/rail/a.md"),
+                set(2, "p/rail/a.md", "project", "Rail")
+            ]
+        );
+    }
+
+    /// **A route waits where any agreeing rule would now send the document
+    /// elsewhere**, whatever the rules are called, and says to repair again only
+    /// where this plan changes the field in place.
+    #[test]
+    fn a_route_waits_for_any_agreeing_rule_and_says_whether_repairing_again_helps() {
+        let synonym = "one_of: {project: {values: [Rail, Sea], synonyms: {train: Rail}}}";
+        let two = |fixed: &str, by_field: &str| {
+            format!(
+                "version: 1\nrules:\n  {fixed}:\n    match: {{frontmatter: {{type: task}}}}\n    {synonym}\n    allowed_paths: {{paths: ['p/**'], route: 'p/train/'}}\n  {by_field}:\n    match: {{frontmatter: {{type: task}}}}\n    allowed_paths: {{paths: ['p/**'], route: 'p/{{{{frontmatter.project}}}}/'}}\n"
+            )
+        };
+        let inbox = |inbox: &str, rest: &str| {
+            format!(
+                "version: 1\nrules:\n  inbox:\n    match: {{path: 'in/**'}}\n    allowed_paths: {{paths: ['p/**'], route: 'p/{{{{frontmatter.project}}}}/'}}\n{inbox}{rest}"
+            )
+        };
+        let owner = format!(
+            "  owner:\n    match: {{path: 'in/**', frontmatter: {{project: Rail}}}}\n    required: {{owner: }}\n  all:\n    match: {{path: '**'}}\n    {synonym}\n"
+        );
+        let tie = "  all:\n    match: {path: '**'}\n    one_of: {project: {values: [Rail, Sea], synonyms: {train: Sea}}}\n";
+        let (again, correct) = ("repair the note again", "correct the field");
+        for (case, schema, rules, other, note) in [
+            (
+                "the fixed route first",
+                two("a-fixed", "b-field"),
+                &["a-fixed", "b-field"][..],
+                None,
+                again,
+            ),
+            (
+                "the field's route first",
+                two("z-fixed", "a-field"),
+                &["a-field", "z-fixed"],
+                None,
+                again,
+            ),
+            (
+                "a fix requiring another field in place alone",
+                inbox("", &owner),
+                &["inbox"],
+                Some(SkipReason::BringsInRequiredFields),
+                correct,
+            ),
+            (
+                "synonyms tying in place alone",
+                inbox(&format!("    {synonym}\n"), tie),
+                &["inbox"],
+                Some(SkipReason::Tie),
+                correct,
+            ),
+        ] {
+            let vault = Vault::of(
+                &schema,
+                &[("in/a.md", "---\ntype: task\nproject: train\n---\n")],
+            )
+            .citing(rules);
+            let rows = [
+                offending(1, FindingKind::NotOneOf, "in/a.md", "project", "train"),
+                misplaced(2, "in/a.md"),
+            ];
+            let planned = vault.plan(&rows);
+            let expected = match other {
+                None => vec![set(1, "in/a.md", "project", "Rail")],
+                Some(_) => Vec::new(),
+            };
+            assert_eq!(planned.operations, expected, "{case}");
+            let skipped: Vec<_> = other
+                .map(|reason| (1, reason))
+                .into_iter()
+                .chain([(2, SkipReason::RouteFieldUnusable)])
+                .collect();
+            assert_eq!(reasons(&planned), skipped, "{case}");
+            assert_identified(&rows, &planned.skipped);
+            let said = note_of(&planned, 2);
+            assert!(
+                said.contains("`project`") && said.contains(note),
+                "{case}: {said}"
+            );
+        }
+
+        // Rules spelling one place in two letter cases each keep their own.
+        let folded = "version: 1\nrules:\n  a:\n    match: {frontmatter: {type: task}}\n    one_of: {project: {values: [Rail], synonyms: {rail: Rail}}}\n    allowed_paths: {paths: ['p/**'], route: 'p/{{frontmatter.project | lower}}/'}\n  b:\n    match: {frontmatter: {type: task}}\n    allowed_paths: {paths: ['p/**', 'P/**'], route: 'P/{{frontmatter.project | lower}}/'}\n";
+        let planned = Vault::of(
+            folded,
+            &[("in/a.md", "---\ntype: task\nproject: rail\n---\n")],
+        )
+        .folding_case()
+        .citing(&["a", "b"])
+        .plan(&[
+            offending(1, FindingKind::NotOneOf, "in/a.md", "project", "rail"),
+            misplaced(2, "in/a.md"),
+        ]);
+        assert_eq!(
+            planned.operations,
+            vec![
+                moving(1, "in/a.md", "p/rail/a.md"),
+                set(2, "p/rail/a.md", "project", "Rail")
+            ]
+        );
+    }
+
+    /// **A route skipped for a field this plan gives a usable value says to
+    /// repair again**, whichever fix gives it, beside why it could not be used
+    /// now; one still unusable afterwards does not.
+    #[test]
+    fn a_route_whose_field_this_plan_mends_says_to_repair_again() {
+        let schema = "version: 1\nfields:\n  project: {type: text, shape: single}\nrules:\n  tasks:\n    match: {frontmatter: {type: task}}\n    allowed_paths: {paths: ['p/**'], route: 'p/{{frontmatter.project}}/'}\n  z-fix:\n    match: {frontmatter: {type: task}}\n    MENDS\n";
+        let missing = || missing(1, "in/a.md", "project");
+        let forbidden = || offending(1, FindingKind::Forbidden, "in/a.md", "proj", "Rail");
+        let renames = "forbidden: {proj: {rename_to: project}}";
+        let synonym = "one_of: {project: {values: [Rail], synonyms: {r/l: Rail}}}";
+        let listed = AuthoredValue::List(vec![AuthoredValue::string("Rail")]);
+        for (case, mends, held, row, why, again) in [
+            (
+                "a rename",
+                renames,
+                "proj: Rail",
+                forbidden(),
+                "does not hold",
+                true,
+            ),
+            (
+                "a default",
+                "required: {project: {default: Rail}}",
+                "title: a",
+                missing(),
+                "does not hold",
+                true,
+            ),
+            (
+                "an unwrapped list",
+                "required: {title: }",
+                "title: a\nproject: [Rail]",
+                judging(1, SHAPE_MISMATCH, "in/a.md", "project", &listed),
+                "is a list",
+                true,
+            ),
+            (
+                "a synonym",
+                synonym,
+                "project: r/l",
+                offending(1, FindingKind::NotOneOf, "in/a.md", "project", "r/l"),
+                "another folder",
+                true,
+            ),
+            (
+                "a rename to a value no better",
+                renames,
+                "proj: r/l",
+                forbidden(),
+                "does not hold",
+                false,
+            ),
+            (
+                "a fix the plan does not make",
+                "required: {project: }",
+                "title: a",
+                missing(),
+                "does not hold",
+                false,
+            ),
+        ] {
+            let note = format!("---\ntype: task\n{held}\n---\n");
+            let vault = Vault::of(&schema.replace("MENDS", mends), &[("in/a.md", &note)])
+                .citing(&["tasks", "z-fix"]);
+            let planned = vault.plan(&[row, misplaced(2, "in/a.md")]);
+            assert_eq!(
+                reasons(&planned).last(),
+                Some(&(2, SkipReason::RouteFieldUnusable)),
+                "{case}: {planned:?}"
+            );
+            let said = note_of(&planned, 2);
+            assert!(
+                said.contains("`project`") || said.contains("frontmatter.project"),
+                "{case}: {said}"
+            );
+            assert!(said.contains(why), "{case}: {said}");
+            assert_eq!(
+                said.contains("repair the note again"),
+                again,
+                "{case}: {said}"
+            );
+        }
+    }
+
+    /// **Another field failing afterwards mends nothing**: a route says to
+    /// repair again only where the field it names was itself changed.
+    #[test]
+    fn a_route_says_to_repair_again_only_for_the_field_it_names() {
+        let schema = |supplies: &str| {
+            format!(
+                "version: 1\nrules:\n  a:\n    match: {{path: 'in/**'}}\n    allowed_paths: {{paths: ['p/**'], route: 'p/{{{{frontmatter.title}}}}/'}}\n  b:\n    match: {{path: 'in/**'}}\n    allowed_paths: {{paths: ['p/**'], route: 'p/{{{{frontmatter.project}}}}/'}}\n  z:\n    match: {{path: '**'}}\n    one_of: {{title: {{values: ['a/b'], synonyms: {{Rail: 'a/b'}}}}}}\n{supplies}"
+            )
+        };
+        for (supplies, again) in [
+            ("", false),
+            ("    required: {project: {default: Rail}}\n", true),
+        ] {
+            let vault = Vault::of(&schema(supplies), &[("in/a.md", "---\ntitle: Rail\n---\n")])
+                .citing(&["a", "b", "z"]);
+            let mut rows = vec![
+                offending(1, FindingKind::NotOneOf, "in/a.md", "title", "Rail"),
+                misplaced(2, "in/a.md"),
+            ];
+            if again {
+                rows.push(missing(3, "in/a.md", "project"));
+            }
+            let said = note_of(&vault.plan(&rows), 2);
+            assert!(said.contains("reads the field `project`"), "{said}");
+            assert_eq!(said.contains("repair the note again"), again, "{said}");
+        }
     }
 
     /// **A placement rule declaring no route has no fix for a misplaced

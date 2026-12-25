@@ -25,6 +25,7 @@ WORKFLOWS = {
     "inspect schema then create": ["discover.md", "create.md", "validate.md"],
     "check linked note types": ["link-types.md", "validate.md"],
     "write a creation rule": ["templates.md", "create.md"],
+    "route misplaced notes": ["templates.md", "repair.md"],
     "filter then validate": ["filters.md", "validate.md"],
     "validate and repair": ["validate.md", "repair.md"],
     "repair one field or link": ["subject.md", "repair.md", "validate.md"],

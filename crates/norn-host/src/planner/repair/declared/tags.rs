@@ -90,5 +90,5 @@ pub(super) fn fixes(
             Err(skip) => composed.decided[at] = Some(*skip),
         }
     }
-    names::compose(reckoned, document, composed, fixes);
+    names::compose(reckoned, document, composed, fixes, &|_| None);
 }

@@ -18,19 +18,21 @@
 //! ([`super::super::typed::holds_wikilink`]), each naming the rule and the
 //! field.
 //!
-//! **A route is judged as a folder some document could stand directly
-//! inside.** The route's text, with each token standing as a `*` — a capture
-//! takes one segment and a clock token fills text holding no `/` — and a file
-//! name `*.md` appended, is a glob; the route stands outside its rule's
-//! allowed paths where that glob shares no document path with them. An
-//! untemplated route is so judged exactly.
+//! **A route is judged as a place some document could stand at.** The
+//! route's text, with each token standing as a `*` — every value a route
+//! takes holds no `/` — is a glob, a file name `*.md` appended where the route
+//! names a folder; the route stands outside its rule's allowed paths where
+//! that glob shares no document path with them. An untemplated route is so
+//! judged exactly.
 //!
 //! **A templated route is refused only where no independent filling of its
 //! tokens is admitted — a declared limit.** Each token stands as its own `*`,
 //! so two tokens reading one capture are filled apart: the route
 //! `{{path.p}}/{{path.p}}/` passes against `red/blue/*.md`, though no real
 //! fill writes `red` and `blue` from one capture. The exact judgment is of a
-//! filled route, which repair makes per document when it moves one, judging
+//! filled route: one that reads the note or names the file is held to its
+//! rule's own allowed paths as it fills ([`Rule::fill_route`]), and every one
+//! to the judgment repair makes per document when it moves one, judging
 //! the document where the route lands (`norn-host`'s
 //! `planner::repair::declared`); schema read refuses only what no document
 //! could escape.
@@ -334,8 +336,8 @@ fn check_route(rule: &Rule, route: &Route, paths: &[Pattern]) -> Result<(), Rule
     }
 }
 
-/// The glob a route's folder stands for: its text with each token standing
-/// as `*`, and a document's file name, `*.md`, after it.
+/// The glob a route stands for: its text with each token standing as `*`,
+/// and a document's file name, `*.md`, after it where it names a folder.
 fn route_glob(route: &Route) -> Pattern {
     let mut glob: String = route
         .template
@@ -346,8 +348,10 @@ fn route_glob(route: &Route) -> Pattern {
             Part::Token(_) => "*",
         })
         .collect();
-    glob.push_str("*.");
-    glob.push_str(DOCUMENT_EXTENSION);
+    if !route.names_file() {
+        glob.push_str("*.");
+        glob.push_str(DOCUMENT_EXTENSION);
+    }
     Pattern::parse(&glob).expect("a route's glob is not empty")
 }
 

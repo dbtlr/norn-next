@@ -170,7 +170,7 @@ pub use heading::{Heading, slugify};
 pub use line_ending::LineEnding;
 pub use link::{
     BlockId, Link, LinkFamily, Resolution, RewriteSkip, decoded as decode_markdown_fragment,
-    markdown_destination, parse_wikilinks_in_text,
+    markdown_destination, parse_wikilinks_in_text, wikilink_target_is_representable,
 };
 pub use rewrite::{
     AddressRewrite, AnchorRewrite, REWRITE_PROOF_READS, RewriteUnproven, RewrittenLinks,

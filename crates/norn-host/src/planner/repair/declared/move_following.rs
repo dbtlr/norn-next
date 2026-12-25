@@ -171,14 +171,7 @@ impl Reckoned<'_> {
                 }
                 continue;
             }
-            if let Some((field, (from, to))) = respellable.and_then(|links| {
-                respells::reads_a_respellable_link(&state, links, composing.repairing)
-            }) {
-                let note = format!(
-                    "the link brings `{}` under a rule reading `{field}` by value, whose link the \
-                     move of `{from}` to `{to}` would respell",
-                    state.at
-                );
+            if let Some(note) = respells::vetoed(self, composing, &state, respellable) {
                 for (at, answer) in &group {
                     composed.decided[*at] = Some(answer.skipped(
                         skip(&self.rows[*at], SkipReason::JudgeWouldRefuse).with_note(note.clone()),

@@ -1,6 +1,6 @@
 //! Name fixes share one batched text proof and one ordinary judgment per attempt.
 
-use super::{Composed, Document, Made, Reckoned, cited, skip};
+use super::{Composed, Document, Made, Reckoned, State, cited, skip};
 use crate::planner::edit::{self, NameRefusal};
 use norn_wire::{
     AuthorCondition, Confidence, Operation, OperationKind, SkipReason, SkippedCandidates,
@@ -46,11 +46,14 @@ fn refused(reckoned: &Reckoned<'_>, fix: &NameFix, reason: NameRefusal) -> Skipp
 
 /// Compose a family's proposals together and isolate only refused fixes by halving.
 /// A below-threshold attempt proves the same writes without publishing its state.
+/// A fix whose state `vetoed` names a reason the plan would be refused for is
+/// skipped as one the judge would refuse, noting it.
 pub(super) fn compose(
     reckoned: &Reckoned<'_>,
     document: &Document<'_>,
     composed: &mut Composed,
     fixes: Vec<NameFix>,
+    vetoed: &dyn Fn(&State) -> Option<String>,
 ) {
     if fixes.is_empty() {
         return;
@@ -77,6 +80,13 @@ pub(super) fn compose(
         };
         let row = &reckoned.rows[fix.rows[0]];
         let next = document.judged_change(state, &state.at, bytes, row, &fix.candidates)?;
+        if let Some(note) = vetoed(&next) {
+            return Err(Box::new(
+                skip(row, SkipReason::JudgeWouldRefuse)
+                    .with_candidates(fix.candidates.clone())
+                    .with_note(note),
+            ));
+        }
         for (fix, outcome) in fixes.iter().zip(&outcomes) {
             if outcome.is_err() {
                 continue;
