@@ -75,15 +75,19 @@
 //! element's length in Unicode scalar values. `target_type` maps a field to
 //! the `type` a note reached by one of its wikilinks may have: one name or a
 //! non-empty list of them, compared exactly as written. `allowed_paths` lists
-//! the globs a selected document may stand at and, optionally, a `route`: the
-//! folder, ending in `/`, a misplaced document belongs in, its file name kept.
+//! the globs a selected document may stand at and, optionally, a `route`:
+//! where a misplaced document belongs. A route ending in `/` names a folder,
+//! the document's file name kept; any other ends in `.md` and names the file.
 //!
 //! **Templates.** A default and a route read the template grammar restricted
 //! to `{{now}}`, `{{date}}`, `{{time}}` and `{{path.<name>}}` for a capture
 //! the rule's own `match.path` defines, `{{date}}` and `{{time}}` formatted
 //! or not; a route holds no `:`, as a creation rule's target holds none, so
 //! `{{now}}`, `{{time}}` and a format writing `/`, `\` or `:` itself, or
-//! holding `Z`, stand in one only where their filter chain holds `slug`.
+//! holding `Z`, stand in one only where their filter chain holds `slug`. A
+//! route alone reads the document it moves too: `{{frontmatter.<field>}}`, a
+//! scalar its frontmatter holds, and `{{stem}}`, its file name without the
+//! extension.
 //!
 //! # Rules judge themselves at schema read
 //!
@@ -107,9 +111,9 @@
 //!   spells out, and a link is an address the vault's own moves respell, so a
 //!   set of them is drift; brackets the text layer reads as no wikilink, such
 //!   as `[x]` or `a]]b`, are plain text and load;
-//! - a route no document directly inside it could stand at under the rule's
-//!   own `allowed_paths`: the route's text, each token standing as a `*` and
-//!   a file name `*.md` after it, is a glob sharing no document path with
+//! - a route naming no file or folder a document could stand at under the
+//!   rule's own `allowed_paths`: the route's text, each token standing as a
+//!   `*` and a file name `*.md` after a folder, is a glob sharing no document path with
 //!   them under the route's own spelling, [`CaseFold::Exact`]; and a route
 //!   whose glob weighs past [`PLACEMENT_CEILING`] with those paths;
 //! - a template token a default or route does not admit, or a capture its
@@ -171,9 +175,9 @@
 //! selected missing field from the defaults its contributing rules declare
 //! (`norn-host`'s `planner::repair::declared`), replaces an offending value
 //! by the member a `one_of`'s synonym maps it to, and removes or renames a
-//! forbidden field as the rule declares, and moves a misplaced document into
-//! the folder its rule's `allowed_paths` route names, the route filled for
-//! the document's path ([`Rule::fill_route`]). A rule's declaration reaches
+//! forbidden field as the rule declares, and moves a misplaced document to
+//! where its rule's `allowed_paths` route names, the route filled for the
+//! document as it stands ([`Rule::fill_route`]). A rule's declaration reaches
 //! `norn-host` too: it reads each rule's accessors into
 //! the content model the store holds, which `describe`'s rule facet reports
 //! as the schema writes it and a `validate` naming a rule is checked against.
@@ -197,7 +201,9 @@ mod read;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use norn_wire::{AuthoredValue, Captures, CaseFold, Severity, ValueMap, fold_tag};
+use norn_wire::{
+    AuthoredValue, Captures, CaseFold, DocumentPath, Severity, ValueMap, fold_tag, leaf_stem,
+};
 
 pub use combined::{
     CombinedConstraint, FieldConstraint, OneOfIntersection, RulesConflict, TargetTypeIntersection,
@@ -211,9 +217,11 @@ pub(super) use checks::check_rules;
 pub(super) use placement::PlacementVerdicts;
 pub(super) use read::read_rules;
 
-use super::creation::DefaultValue;
+use super::creation::{DefaultValue, STAND_IN};
 use super::moment::Locale;
-use super::template::{FillError, LocalTimestamp, Part, Template, TemplateValues};
+use super::template::{
+    FillError, LONGEST_NAME, LocalTimestamp, Part, Slot, Template, TemplateValues, Token, file_name,
+};
 use super::{FieldType, Pattern, Shape, TypedValue, VaultSchema};
 
 /// One named schema rule: what it selects, what it requires of what it
@@ -472,7 +480,8 @@ impl RuleDefault {
     }
 }
 
-/// What a schema rule's default or route is filled from.
+/// What a schema rule's default or route is filled from, but for the note a
+/// route moves.
 fn rule_values(
     at: Option<LocalTimestamp>,
     locale: Option<Locale>,
@@ -551,8 +560,7 @@ impl AllowedPaths {
         &self.paths
     }
 
-    /// The folder a misplaced document is routed to, where the rule declares
-    /// one.
+    /// Where a misplaced document is routed to, where the rule declares it.
     pub fn route(&self) -> Option<&Route> {
         self.route.as_ref()
     }
@@ -567,11 +575,15 @@ impl AllowedPaths {
     }
 }
 
-/// The folder an `allowed_paths` route names, as a template ending in `/`.
-/// A document routed there keeps its file name.
+/// Where an `allowed_paths` route sends a misplaced document, as a template:
+/// a folder where it ends in `/`, the document keeping its file name, and
+/// otherwise the file itself.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Route {
     template: Template,
+    /// The fields the route reads that the schema declares `link`, which give
+    /// it no value.
+    link_fields: BTreeSet<String>,
 }
 
 impl Route {
@@ -585,27 +597,150 @@ impl Route {
         &self.template
     }
 
-    /// The folder the route fills to at `at`, each `{{path.<name>}}` from
-    /// `captures`: what the rule's match bound. `at` may be `None` for a
-    /// route reading no clock token; one reading the clock refuses it as
-    /// [`FillError::NoClock`].
+    /// Whether the route names the file, rather than a folder the document
+    /// keeps its file name in.
+    pub fn names_file(&self) -> bool {
+        !self.as_str().ends_with('/')
+    }
+
+    /// The route with the file name of the document at `path` after it where
+    /// it names a folder, each token as written: what stands for its
+    /// destination where the clock gives it no reading.
+    ///
+    /// Schema read judges a route's literal text, not the text inside its
+    /// tokens, so a format such as `YYYY//MM` spells no path. Each token then
+    /// stands as its kind alone, `{{date}}`, which breaks no segment.
+    pub fn unfilled(&self, path: &str) -> DocumentPath {
+        let name = if self.names_file() {
+            ""
+        } else {
+            file_name(path)
+        };
+        DocumentPath::new(format!("{}{name}", self.as_str())).unwrap_or_else(|_| {
+            let kinds: String = self
+                .template
+                .parts()
+                .iter()
+                .map(|part| match part {
+                    Part::Literal(text) => text.clone(),
+                    Part::Token(token) => format!("{{{{{}}}}}", token.kind()),
+                })
+                .collect();
+            DocumentPath::new(format!("{kinds}{name}"))
+                .expect("schema read refuses a route whose literal text spells no path")
+        })
+    }
+
+    /// Where the route sends the document at `path` holding `fields` (`None`
+    /// where its frontmatter does not read), filled at `at`, each
+    /// `{{path.<name>}}` from `captures`: what the rule's match bound. `at`
+    /// may be `None` for a route reading no clock token; one reading the clock
+    /// refuses it as [`FillError::NoClock`].
     ///
     /// **Each value is judged as a creation rule's target judges one**: a
     /// value empty after its filters, holding `/`, `\` or `:`, or that is `.`
     /// or `..`, is refused as [`FillError::UnsafeValue`], so a capture
     /// spelled with a `:`, which a document path admits, never writes one
-    /// into a route, whose own text holds none. The caller judges the whole
-    /// filled path as a document path too.
+    /// into a route, whose own text holds none. The whole filled path is
+    /// judged as a document path too, since a value stands beside literal
+    /// text, and each of its names is held to the length a file system takes.
+    ///
+    /// **A new file name is one a wikilink reaches** ([`linkable`]), since
+    /// every link to the document is left as written, and breaks, where none
+    /// can spell its name. A name the document already has is kept, and a
+    /// folder's is not held to this: a wikilink names a document by its stem.
     ///
     /// Read through [`Rule::fill_route`], which fills a misplaced document's
     /// destination as [`Rule::fill_default`] fills a rule default.
     fn fill(
         &self,
+        path: &str,
+        fields: Option<ValueMap>,
         at: Option<LocalTimestamp>,
         locale: Option<Locale>,
         captures: Captures,
-    ) -> Result<String, FillError> {
-        super::creation::fill_path(self.template.parts(), &rule_values(at, locale, captures))
+    ) -> Result<DocumentPath, FillError> {
+        let values = rule_values(at, locale, captures).moving(path, fields, &self.link_fields);
+        let mut to = super::creation::fill_path(self.template.parts(), &values)?;
+        if !self.names_file() {
+            to.push_str(file_name(path));
+        }
+        if let Some(name) = to.split('/').find(|name| name.len() > LONGEST_NAME) {
+            return Err(FillError::NameTooLong {
+                name: name.to_string(),
+            });
+        }
+        let stem = leaf_stem(file_name(&to));
+        if stem != leaf_stem(file_name(path)) && !linkable(stem) {
+            return Err(FillError::UnlinkableName {
+                name: stem.to_string(),
+                field: self.unlinkable_field(&values),
+            });
+        }
+        match norn_wire::PathProblem::of_document(&to) {
+            Some(problem) => Err(FillError::NotADocumentPath { path: to, problem }),
+            None => Ok(DocumentPath::new(to).expect("the document-path grammar admits it")),
+        }
+    }
+
+    /// The field at fault for a file name no wikilink reaches, filled under
+    /// `values`: one whose value replaced alone mends the name, else the first
+    /// whose own value, trimmed, breaks one; `None` where no field is at fault.
+    fn unlinkable_field(&self, values: &TemplateValues) -> Option<String> {
+        let parts = self.template.parts();
+        let folders = parts
+            .iter()
+            .rposition(|part| matches!(part, Part::Literal(text) if text.contains('/')))
+            .unwrap_or(0);
+        let filled: Vec<(Option<&str>, String)> = parts[folders..]
+            .iter()
+            .filter_map(|part| match part {
+                Part::Literal(text) => Some((None, text.clone())),
+                Part::Token(token) => {
+                    let field = match &token.slot {
+                        Slot::Field(name) => Some(name.as_str()),
+                        _ => None,
+                    };
+                    Some((field, token.fill(values).ok()?))
+                }
+            })
+            .collect();
+        let mended = |without: usize| {
+            let name: String = filled
+                .iter()
+                .enumerate()
+                .map(|(at, (_, text))| if at == without { STAND_IN } else { text })
+                .collect();
+            linkable(leaf_stem(file_name(&name)))
+        };
+        let fields = || {
+            filled
+                .iter()
+                .enumerate()
+                .filter_map(|(at, (field, text))| Some((at, (*field)?, text)))
+        };
+        fields()
+            .find(|(at, ..)| mended(*at))
+            .or_else(|| {
+                fields().find(|(_, _, text)| !text.trim().is_empty() && !linkable(text.trim()))
+            })
+            .map(|(_, field, _)| field.to_string())
+    }
+
+    /// Whether the route reads a field of the document, so filling it needs
+    /// the frontmatter.
+    fn reads_fields(&self) -> bool {
+        self.template.note_fields().next().is_some()
+    }
+
+    /// Whether the destination is held to the rule's own allowed paths as it
+    /// fills: a route that reads the document or names the file.
+    ///
+    /// A route of a fixed or captured folder is not. Schemas declaring one
+    /// were written before a route was held to this, and they keep the moves
+    /// they make.
+    fn held_to_allowed_paths(&self) -> bool {
+        self.names_file() || self.template.tokens().any(Token::reads_moved_note)
     }
 
     /// Whether the route reads a path capture, so filling it needs its
@@ -623,6 +758,14 @@ impl Route {
     fn needs_locale(&self) -> bool {
         self.template.needs_locale()
     }
+}
+
+/// Whether a wikilink reaches a document whose stem is `stem`: one the text
+/// layer writes and reads back, holding neither `^` nor `%%`, which Obsidian
+/// lists among the characters a link may not work with
+/// (<https://obsidian.md/help/links>).
+fn linkable(stem: &str) -> bool {
+    norn_text::wikilink_target_is_representable(stem) && !stem.contains('^') && !stem.contains("%%")
 }
 
 /// What is wrong with a schema rule.
@@ -680,8 +823,13 @@ pub enum RuleProblem {
     },
     /// A template breaks the template grammar.
     Template(super::TemplateError),
-    /// A default or route holds a token it does not admit.
+    /// A default holds a token it does not admit.
     InadmissibleToken {
+        /// The token between its braces, with its filters and no spaces.
+        token: String,
+    },
+    /// A route holds a token it does not admit.
+    InadmissibleRouteToken {
         /// The token between its braces, with its filters and no spaces.
         token: String,
     },
@@ -691,18 +839,21 @@ pub enum RuleProblem {
         /// The capture read.
         name: String,
     },
-    /// A route does not end in `/`, and a route names a folder.
-    RouteNotFolder,
-    /// A route names no folder path, judged on its literal text with each
+    /// A route ends in neither `/`, which names a folder, nor `.md`, which
+    /// names the file.
+    RouteNamesNoPlace,
+    /// A route's file name is `.md` alone.
+    RouteFileNameEmpty,
+    /// A route names no folder or document path, judged on its literal text with each
     /// token standing as a plain value.
     RoutePath(norn_wire::PathProblem),
     /// A route's literal text holds `:`, `*` or `?`.
     ///
-    /// `:` is not portable in a folder name, and a route is refused it as a
+    /// `:` is not portable in a file or folder name, and a route is refused it as a
     /// creation rule's target is. `*` and `?` are refused because a route is
     /// judged as a glob against its rule's allowed paths, and the glob
     /// grammar has no escape: a literal `*` there would read as a wildcard,
-    /// judging some other folder than the one the route names.
+    /// judging some other place than the one the route names.
     RouteCharacter {
         /// The character.
         character: char,
@@ -721,8 +872,9 @@ pub enum RuleProblem {
         /// `Z`, the offset token, or the character its literal text writes.
         holds: char,
     },
-    /// No document directly inside the route's folder could stand at any of
-    /// the rule's own allowed paths, under the route's own spelling.
+    /// No document the route could name, directly inside its folder or as its
+    /// file, could stand at any of the rule's own allowed paths, under the
+    /// route's own spelling.
     RouteOutsideAllowedPaths,
     /// The route's glob and the rule's allowed paths weigh more together than
     /// [`PLACEMENT_CEILING`], the bound on the walk that judges one against
@@ -817,35 +969,50 @@ impl fmt::Display for RuleProblem {
             RuleProblem::Template(error) => write!(formatter, "{error}"),
             RuleProblem::InadmissibleToken { token } => write!(
                 formatter,
-                "holds `{{{{{token}}}}}`, and a rule's default or route admits only `{{{{now}}}}`, `{{{{date}}}}`, `{{{{time}}}}` and `{{{{path.NAME}}}}`"
+                "holds `{{{{{token}}}}}`, and a rule's default admits only `{{{{now}}}}`, `{{{{date}}}}`, `{{{{time}}}}` and `{{{{path.NAME}}}}`"
             ),
+            RuleProblem::InadmissibleRouteToken { token } => {
+                write!(
+                    formatter,
+                    "holds `{{{{{token}}}}}`, and a route admits only `{{{{now}}}}`, `{{{{date}}}}`, `{{{{time}}}}`, `{{{{path.NAME}}}}`, `{{{{frontmatter.NAME}}}}` and `{{{{stem}}}}`"
+                )?;
+                if token.split('|').next() == Some("title") {
+                    formatter.write_str(
+                        "; `{{stem}}` is the note's current file name and `{{frontmatter.title}}` is its `title` field",
+                    )?;
+                }
+                Ok(())
+            }
             RuleProblem::UndefinedCapture { name } => write!(
                 formatter,
                 "reads the path capture `{name}`, which the rule's `match.path` does not capture"
             ),
-            RuleProblem::RouteNotFolder => formatter.write_str(
-                "does not end in `/`, and a route names the folder a document is moved into",
+            RuleProblem::RouteNamesNoPlace => formatter.write_str(
+                "names neither a folder nor a file; end it in `/` to name a folder and keep the file name, or in `.md` to name the file",
             ),
+            RuleProblem::RouteFileNameEmpty => {
+                formatter.write_str("names a file with nothing before its `.md`")
+            }
             RuleProblem::RoutePath(problem) => {
-                write!(formatter, "names no folder path: {problem}")
+                write!(formatter, "names no path in the vault: {problem}")
             }
             RuleProblem::RouteCharacter { character } => write!(
                 formatter,
-                "holds `{character}`, which is not portable in a folder name"
+                "holds `{character}`, which is not portable in a file or folder name"
             ),
             RuleProblem::RouteFormatNeverFills { token, holds } => {
                 super::creation::never_fills(formatter, token, *holds)
             }
             RuleProblem::RouteClockWithColon { token } => write!(
                 formatter,
-                "holds `{{{{{token}}}}}`, which writes the clock with `:`, and `:` is not portable in a folder name; `{{{{{token}|slug}}}}` writes it without"
+                "holds `{{{{{token}}}}}`, which writes the clock with `:`, and `:` is not portable in a file or folder name; `{{{{{token}|slug}}}}` writes it without"
             ),
             RuleProblem::RouteOutsideAllowedPaths => formatter.write_str(
-                "routes to a folder no document could stand directly inside under the rule's own `allowed_paths`",
+                "routes to a place no document could stand at under the rule's own `allowed_paths`",
             ),
             RuleProblem::RouteWeight { weight } => write!(
                 formatter,
-                "routes through a folder that weighs {weight} with the rule's own `allowed_paths`, past the ceiling of {PLACEMENT_CEILING} on judging one against the other"
+                "routes to a place that weighs {weight} with the rule's own `allowed_paths`, past the ceiling of {PLACEMENT_CEILING} on judging one against the other"
             ),
             RuleProblem::TargetTypeField { declared } => write!(
                 formatter,

@@ -542,12 +542,20 @@ pub enum SkipReason {
     /// of the repair proceeds.
     UnlistableFolder,
     /// The fix moves a document, and the move's link cascade would respell
-    /// a link to it in a frontmatter field a schema rule reads by value — a
+    /// a link in a frontmatter field a schema rule reads by value — a
     /// selector key, a closed set, a length limit, a forbidden field, the
     /// tags, a field of a type other than text or link, or a field holding a
-    /// finding — so the respelling could change what the holder is judged
-    /// to be. The note names the holder and the field.
+    /// finding. The link is one to the moved document, where respelling it
+    /// could change a finding of its holder, or a relative link the document
+    /// holds itself, where respelling it would. The note names the holder and
+    /// the field.
     RespellsAJudgedLink,
+    /// The note's route reads a frontmatter field that gives it no file or
+    /// folder name: missing, empty, a list, a map, a link, a value no path can
+    /// hold, one giving the file a new name a wikilink may not reach, or one
+    /// another fix would change. The note names the field, and says whether to
+    /// correct it or to repair again.
+    RouteFieldUnusable,
     // Move-following emits the four tombstone/hash reasons and link_not_rewritable.
     // Similarity emits too_common and too_short, and shares link_not_rewritable,
     // as the closest-heading suggestion does.
@@ -684,8 +692,11 @@ pub struct SkippedFinding {
     /// in required fields.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub required_fields: Option<RequiredFieldHead>,
-    /// The operation the plan would have held had the proposal cleared its
-    /// threshold, where the reason is that it did not.
+    /// The write a lower threshold makes, on the note where this plan's routes
+    /// leave it, where the reason is that the proposal did not clear its
+    /// threshold. A fix admitted at that threshold can change a field the route
+    /// reads. The route then waits, and the fix is written where the note
+    /// stands.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proposed: Option<Operation>,
     /// Words about the skip, for a person reading the plan.

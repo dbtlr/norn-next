@@ -21,6 +21,12 @@
 //!   ends a token wherever it stands, brackets included.
 //! - `{{path.NAME}}` — the path segment a schema rule's `match.path` capture
 //!   `<NAME>` took in the path of the document being filled.
+//! - `{{frontmatter.NAME}}` — the scalar the note a repair route moves holds
+//!   under the frontmatter field `NAME`, in the one text form a field value
+//!   has ([`AuthoredValue::scalar_text`]). `NAME` is a whole top-level field
+//!   name, spaces and dots inside it included.
+//! - `{{stem}}` — the current name of the file a repair route moves, without
+//!   its folders and its final extension.
 //!
 //! Any token may carry filters, each after a `|` and applied left to right:
 //! `{{var.title | strip_date_prefix | titlecase}}`. Spaces directly around a
@@ -48,7 +54,8 @@
 //! — `{{seq}}` only in a target's file name, `{{title}}` only in a creation
 //! rule's body and frontmatter defaults, a variable only where the rule
 //! declares it, a path capture only in a schema rule's default or route and
-//! only where its own `match.path` captures it — is the creation rule's or the
+//! only where its own `match.path` captures it, a field or the stem of the
+//! moved note only in a route — is the creation rule's or the
 //! schema rule's to judge, because it depends on which part of which rule the
 //! template is.
 //!
@@ -67,10 +74,10 @@
 //! every machine. A fill here never refuses for what a value holds; what a
 //! target's path refuses is [`Target::fill`](super::Target::fill)'s.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use norn_wire::{CalendarDay, Captures, DocumentPath, leaf_stem};
+use norn_wire::{AuthoredValue, CalendarDay, Captures, DocumentPath, ValueMap, leaf_stem};
 
 use unicode_normalization::UnicodeNormalization;
 use unicode_normalization::char::is_combining_mark;
@@ -78,6 +85,7 @@ use unicode_normalization::char::is_combining_mark;
 use norn_wire::PathProblem;
 
 use super::moment::{self, Locale};
+use super::typed::holds_wikilink;
 
 /// A template's text, read into the literal runs and tokens it is made of.
 ///
@@ -172,6 +180,9 @@ pub(crate) enum Slot {
         format: String,
     },
     Path(String),
+    /// `{{frontmatter.NAME}}`.
+    Field(String),
+    Stem,
 }
 
 /// The name a formatted clock token is written by. Both format alike.
@@ -242,6 +253,15 @@ impl Template {
         })
     }
 
+    /// Every field of the moved note a token of this template reads, in the
+    /// order written, once for each token reading it.
+    pub fn note_fields(&self) -> impl Iterator<Item = &str> {
+        self.tokens().filter_map(|token| match &token.slot {
+            Slot::Field(name) => Some(name.as_str()),
+            _ => None,
+        })
+    }
+
     /// Whether the template holds a token: one that does not is its own text
     /// under every fill.
     pub fn is_templated(&self) -> bool {
@@ -302,6 +322,29 @@ impl Template {
 }
 
 impl Token {
+    /// Whether the token reads the note a repair route moves: its fields or
+    /// its file name.
+    pub(crate) fn reads_moved_note(&self) -> bool {
+        matches!(self.slot, Slot::Field(_) | Slot::Stem)
+    }
+
+    /// The token's kind alone, which holds no text an author chose: `date` for
+    /// `date:YYYY//MM|slug`.
+    pub(crate) fn kind(&self) -> &'static str {
+        match &self.slot {
+            Slot::Seq => "seq",
+            Slot::Var(_) => "var",
+            Slot::Title => "title",
+            Slot::Now => "now",
+            Slot::Date => "date",
+            Slot::Time => "time",
+            Slot::Clock { name, .. } => name.as_str(),
+            Slot::Path(_) => "path",
+            Slot::Field(_) => "frontmatter",
+            Slot::Stem => "stem",
+        }
+    }
+
     /// Whether the text this token fills holds a `:` from the clock: a time of
     /// day that no filter slugs away.
     pub(crate) fn writes_colon(&self) -> bool {
@@ -351,6 +394,15 @@ impl Token {
                 .get(name)
                 .map(str::to_string)
                 .ok_or_else(|| FillError::MissingCapture { name: name.clone() })?,
+            Slot::Field(name) => {
+                values
+                    .field(name)
+                    .map_err(|problem| FillError::UnusableField {
+                        name: name.clone(),
+                        problem,
+                    })?
+            }
+            Slot::Stem => values.stem.clone().ok_or(FillError::NoStem)?,
         };
         Ok(self
             .filters
@@ -408,6 +460,16 @@ impl Token {
             "now" => Slot::Now,
             "date" => Slot::Date,
             "time" => Slot::Time,
+            "stem" => Slot::Stem,
+            _ if name.starts_with(FIELD_PREFIX) => {
+                let field = &name[FIELD_PREFIX.len()..];
+                if !is_field_name(field) {
+                    return Err(TemplateError::FieldName {
+                        name: field.to_string(),
+                    });
+                }
+                Slot::Field(field.to_string())
+            }
             _ => match (name.strip_prefix("var."), name.strip_prefix("path.")) {
                 (Some(variable), _) if is_identifier(variable) => Slot::Var(variable.to_string()),
                 (Some(variable), _) => {
@@ -467,6 +529,8 @@ impl fmt::Display for Token {
             Slot::Time => formatter.write_str("time")?,
             Slot::Clock { name, format } => write!(formatter, "{}:{format}", name.as_str())?,
             Slot::Path(name) => write!(formatter, "path.{name}")?,
+            Slot::Field(name) => write!(formatter, "{FIELD_PREFIX}{name}")?,
+            Slot::Stem => formatter.write_str("stem")?,
         }
         for filter in &self.filters {
             write!(formatter, "|{}", filter.name())?;
@@ -565,6 +629,18 @@ pub(crate) fn is_identifier(name: &str) -> bool {
         .next()
         .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
         && characters.all(|rest| rest.is_ascii_alphanumeric() || rest == '_' || rest == '-')
+}
+
+/// What a token reading a field of the moved note starts with.
+const FIELD_PREFIX: &str = "frontmatter.";
+
+/// Whether a template can name the frontmatter field `name`: any text but an
+/// empty one, one a space starts or ends, or one holding a brace. One holding
+/// `|` cannot be named either: the bar starts a filter, so no such name reaches
+/// this check. A field's name is its author's, so it is read as the note spells
+/// it — `Due Date`, `größe` — and never as a path into a nested value.
+fn is_field_name(name: &str) -> bool {
+    !name.is_empty() && name.trim() == name && !name.contains(['{', '}'])
 }
 
 /// One clock reading in the local zone: the calendar day, the time to the
@@ -702,7 +778,8 @@ impl std::error::Error for NotALocalTimestamp {}
 /// What a template is filled from: the variables a caller supplied, one
 /// clock reading, the sequence number where one is allocated, the title of a
 /// document whose path is known, the path captures where a schema rule's
-/// match bound them, and the locale a format is written in.
+/// match bound them, the locale a format is written in, and the stem and
+/// fields of the note a repair route moves.
 #[derive(Clone, Debug)]
 pub struct TemplateValues {
     variables: BTreeMap<String, String>,
@@ -711,6 +788,9 @@ pub struct TemplateValues {
     title: Option<String>,
     captures: Captures,
     locale: Option<Locale>,
+    stem: Option<String>,
+    fields: Option<ValueMap>,
+    link_fields: BTreeSet<String>,
 }
 
 impl TemplateValues {
@@ -731,6 +811,9 @@ impl TemplateValues {
             title: None,
             captures: Captures::default(),
             locale: None,
+            stem: None,
+            fields: None,
+            link_fields: BTreeSet::new(),
         }
     }
 
@@ -766,15 +849,56 @@ impl TemplateValues {
     /// of the document being filled: what `{{title}}` stands for.
     #[must_use]
     pub fn titled_by(mut self, path: &DocumentPath) -> Self {
-        let path = path.as_str();
-        let file_name = path.rsplit_once('/').map_or(path, |(_, name)| name);
-        self.title = Some(leaf_stem(file_name).to_string());
+        self.title = Some(leaf_stem(file_name(path.as_str())).to_string());
         self
+    }
+
+    /// The same values, read from the note a repair route moves: `path` where
+    /// it stands, whose file name `{{stem}}` stands for, and `fields` what its
+    /// frontmatter holds, `None` where it does not read; `link_fields` are
+    /// the fields the schema declares `link`.
+    #[must_use]
+    pub(super) fn moving(
+        mut self,
+        path: &str,
+        fields: Option<ValueMap>,
+        link_fields: &BTreeSet<String>,
+    ) -> Self {
+        self.link_fields.clone_from(link_fields);
+        self.stem = Some(leaf_stem(file_name(path)).to_string());
+        self.fields = fields;
+        self
+    }
+
+    /// The one text the moved note holds under `name`, or why it holds none.
+    /// A link is refused: the vault's own moves respell one, and the document
+    /// it names is not its text. So is a bare value of a field declared
+    /// `link`, which a repair writes as the link it names.
+    fn field(&self, name: &str) -> Result<String, FieldProblem> {
+        let fields = self.fields.as_ref().ok_or(FieldProblem::Unread)?;
+        let (_, value) = fields
+            .entries()
+            .iter()
+            .find(|(held, _)| held == name)
+            .ok_or(FieldProblem::Missing)?;
+        match value {
+            AuthoredValue::Null => Err(FieldProblem::Null),
+            AuthoredValue::List(_) => Err(FieldProblem::List),
+            AuthoredValue::Map(_) => Err(FieldProblem::Map),
+            AuthoredValue::String(text) if holds_wikilink(text) => Err(FieldProblem::Link),
+            _ if self.link_fields.contains(name) => Err(FieldProblem::DeclaredLink),
+            scalar => Ok(scalar.scalar_text().expect("a scalar has a text form")),
+        }
     }
 
     pub(crate) fn seq(&self) -> Option<u64> {
         self.seq
     }
+}
+
+/// The last segment of `path`.
+pub(super) fn file_name(path: &str) -> &str {
+    path.rsplit_once('/').map_or(path, |(_, name)| name)
 }
 
 /// Why a template does not fill.
@@ -809,6 +933,16 @@ pub enum FillError {
         /// The capture, as the token names it.
         name: String,
     },
+    /// `{{stem}}` is filled with no note to take it from. A schema read holds
+    /// it to a route, which is always filled for one.
+    NoStem,
+    /// The moved note holds no one plain value under a field a token reads.
+    UnusableField {
+        /// The field.
+        name: String,
+        /// Why its value is not usable.
+        problem: FieldProblem,
+    },
     /// A value would break the target's path.
     UnsafeValue {
         /// The token between its braces, with its filters:
@@ -829,6 +963,54 @@ pub enum FillError {
         /// What the document-path grammar refuses in it.
         problem: PathProblem,
     },
+    /// A route fills to a path with a file or folder name longer than
+    /// 255 bytes, the most the file systems a vault is kept on take.
+    NameTooLong {
+        /// The name.
+        name: String,
+    },
+    /// A route gives a note a new file name that a wikilink may not reach.
+    UnlinkableName {
+        /// The name, without its extension.
+        name: String,
+        /// The field of the note whose value is at fault, where one is.
+        field: Option<String>,
+    },
+}
+
+impl FillError {
+    /// The field of the moved note whose value is at fault, where one is.
+    pub fn field(&self) -> Option<&str> {
+        match self {
+            FillError::UnusableField { name, .. } => Some(name),
+            FillError::UnlinkableName { field, .. } => field.as_deref(),
+            FillError::UnsafeValue { token, .. } => {
+                let written = token.strip_prefix(FIELD_PREFIX)?;
+                Some(written.split_once('|').map_or(written, |(name, _)| name))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Why a frontmatter field of a note gives a template no value.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FieldProblem {
+    /// The note's frontmatter does not read, so what it holds is unknown.
+    Unread,
+    /// The note does not hold the field.
+    Missing,
+    /// The field holds null.
+    Null,
+    /// The field holds a list.
+    List,
+    /// The field holds a map.
+    Map,
+    /// The field's text holds a wikilink.
+    Link,
+    /// The field is declared `link`, so whatever it holds is, or is to be, a
+    /// link.
+    DeclaredLink,
 }
 
 /// How a value would break a target's path.
@@ -844,6 +1026,9 @@ pub enum UnsafeValue {
     /// It is empty, so it would leave a segment or a file name with nothing
     /// where it stands.
     Empty,
+    /// It holds a line break or another control character, which no path
+    /// holds.
+    ControlCharacter,
 }
 
 impl fmt::Display for FillError {
@@ -868,6 +1053,30 @@ impl fmt::Display for FillError {
                     "no value is supplied for the path capture `{name}`"
                 )
             }
+            FillError::NoStem => formatter.write_str("`{{stem}}` is filled with no note"),
+            FillError::UnusableField { name, problem } => match problem {
+                FieldProblem::Unread => write!(
+                    formatter,
+                    "it reads the field `{name}`, and the note's frontmatter cannot be read"
+                ),
+                FieldProblem::Missing => write!(
+                    formatter,
+                    "it reads the field `{name}`, which the note does not hold"
+                ),
+                problem => {
+                    let why = match problem {
+                        FieldProblem::List => "is a list",
+                        FieldProblem::Map => "is a map",
+                        FieldProblem::Link => "holds a wikilink",
+                        FieldProblem::DeclaredLink => "is declared `link`",
+                        _ => "is empty",
+                    };
+                    write!(
+                        formatter,
+                        "it reads the field `{name}`, which {why}, and a route takes one plain value"
+                    )
+                }
+            },
             FillError::UnsafeValue {
                 token,
                 value,
@@ -880,10 +1089,31 @@ impl fmt::Display for FillError {
                         "is a `.` or `..` segment, which would leave the folder it stands in"
                     }
                     UnsafeValue::Empty => "is empty, which would leave nothing where it stands",
+                    UnsafeValue::ControlCharacter => {
+                        "holds a line break or another control character, which no path holds"
+                    }
                 };
+                let (value, cut) = shown(value);
                 write!(
                     formatter,
-                    "`{{{{{token}}}}}` fills the target with `{value}`, which {why}"
+                    "`{{{{{token}}}}}` fills the target with `{value}{cut}`, which {why}"
+                )
+            }
+            FillError::NameTooLong { name } => {
+                let (name, cut) = shown(name);
+                write!(
+                    formatter,
+                    "it fills to the name `{name}{cut}`, which is longer than the {LONGEST_NAME} bytes a file or folder name may have"
+                )
+            }
+            FillError::UnlinkableName { name, field } => {
+                let (name, cut) = shown(name);
+                if let Some(field) = field {
+                    write!(formatter, "it reads the field `{field}`, and ")?;
+                }
+                write!(
+                    formatter,
+                    "it fills to the file name `{name}{cut}`, which a wikilink may not reach: a new name holds no `#`, `|`, `^`, `[`, `]` or `%%`, and no space at either end"
                 )
             }
             FillError::NotADocumentPath { path, problem } => {
@@ -897,6 +1127,19 @@ impl fmt::Display for FillError {
 }
 
 impl std::error::Error for FillError {}
+
+/// The most bytes a file or folder name may have on the file systems a vault
+/// is kept on.
+pub(super) const LONGEST_NAME: usize = 255;
+
+/// `value` as a refusal shows it: whole, or its start and an ellipsis.
+fn shown(value: &str) -> (&str, &str) {
+    const SHOWN: usize = 80;
+    match value.char_indices().nth(SHOWN) {
+        Some((cut, _)) => (&value[..cut], "…"),
+        None => (value, ""),
+    }
+}
 
 /// Why text is not a template.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -939,6 +1182,11 @@ pub enum TemplateError {
         /// The name, as written.
         name: String,
     },
+    /// `{{frontmatter.NAME}}` with a name no field is read by.
+    FieldName {
+        /// The name, as written.
+        name: String,
+    },
 }
 
 impl fmt::Display for TemplateError {
@@ -950,7 +1198,7 @@ impl fmt::Display for TemplateError {
             ),
             TemplateError::UnknownToken { token } => write!(
                 formatter,
-                "holds `{{{{{token}}}}}`, and a token is `{{{{seq}}}}`, `{{{{var.NAME}}}}`, `{{{{title}}}}`, `{{{{now}}}}`, `{{{{date}}}}`, `{{{{time}}}}` or `{{{{path.NAME}}}}`"
+                "holds `{{{{{token}}}}}`, and a token is `{{{{seq}}}}`, `{{{{var.NAME}}}}`, `{{{{title}}}}`, `{{{{now}}}}`, `{{{{date}}}}`, `{{{{time}}}}`, `{{{{path.NAME}}}}`, `{{{{frontmatter.NAME}}}}` or `{{{{stem}}}}`"
             ),
             TemplateError::UnknownFilter { token, filter } => {
                 write!(formatter, "holds `{{{{{token}}}}}`, ")?;
@@ -981,6 +1229,10 @@ impl fmt::Display for TemplateError {
             TemplateError::CaptureName { name } => write!(
                 formatter,
                 "reads the path capture `{name}`, and a capture's name is an ASCII letter or `_` followed by letters, digits, `_` or `-`"
+            ),
+            TemplateError::FieldName { name } => write!(
+                formatter,
+                "reads the frontmatter field `{name}`, and `{{{{frontmatter.NAME}}}}` takes the field's name as a note writes it, with no brace in it and no space around it"
             ),
         }
     }

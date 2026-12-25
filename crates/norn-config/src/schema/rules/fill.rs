@@ -10,7 +10,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use norn_wire::{AuthoredValue, Binding, Captures, CaseFold};
+use norn_wire::{AuthoredValue, Binding, Captures, CaseFold, DocumentPath, ValueMap};
 
 use super::super::moment::Locale;
 use super::super::template::{FillError, LocalTimestamp, NotALocalTimestamp};
@@ -35,11 +35,18 @@ pub enum FillRefusal {
     },
     /// It reads the clock, which gives no reading a template can fill.
     NoClockReading(NotALocalTimestamp),
-    /// It fills to no value: a route's capture or localized format that cannot
-    /// stand in a path segment ([`FillError::UnsafeValue`]). Schema read holds a default's
+    /// It fills to no value: a route's capture, field or localized format that
+    /// cannot stand in a path segment ([`FillError::UnsafeValue`]), or a field
+    /// holding no one plain value ([`FillError::UnusableField`]). Schema read holds a default's
     /// tokens to the clock's and its own rule's captures, so a default never
     /// fills to none.
     Unfillable(FillError),
+    /// It is a route filling to a place its rule's own allowed paths do not
+    /// admit.
+    OutsideAllowedPaths {
+        /// The place.
+        path: String,
+    },
 }
 
 impl fmt::Display for FillRefusal {
@@ -56,6 +63,10 @@ impl fmt::Display for FillRefusal {
                 "the clock cannot be read as a local time a template can fill: {unread}"
             ),
             FillRefusal::Unfillable(error) => error.fmt(formatter),
+            FillRefusal::OutsideAllowedPaths { path } => write!(
+                formatter,
+                "it fills to `{path}`, which the rule's own `allowed_paths` do not admit"
+            ),
         }
     }
 }
@@ -120,46 +131,63 @@ impl Rule {
         )
     }
 
-    /// The folder this rule's `allowed_paths` route sends a document standing
-    /// at `path` to, filled; `None` where the rule declares no route.
+    /// Where this rule's `allowed_paths` route sends the document standing at
+    /// `path`, filled; `None` where the rule declares no route. A route naming
+    /// a folder keeps the document's file name.
     ///
     /// Filled as [`Rule::fill_default`] fills a default — captures bound,
-    /// clock read, work tallied alike — and each value judged as a creation
-    /// rule's target judges one: a capture
-    /// holding `:` or filtered to nothing fills no folder. The caller
-    /// judges the whole destination as a document path too.
+    /// clock read, work tallied alike — with the document's own fields from
+    /// `frontmatter`, called only for a route reading one and answering `None`
+    /// where the block does not read. Each value and the whole path are judged
+    /// as a creation rule's target judges them.
+    ///
+    /// **A route that reads the document or names the file is held to the
+    /// rule's own allowed paths here.** A rule selecting by path selects the
+    /// document no longer where it lands, so no judgment there would say that
+    /// a field's value sent it somewhere the rule never allowed.
     ///
     /// Read by repair's routes (`norn-host`'s
     /// `planner::repair::declared::routes`), which move a misplaced document
-    /// into the folder this fills, the document's file name after it.
+    /// to the place this fills.
     #[allow(clippy::too_many_arguments)] // One fill's whole context, as `Rule::read` takes it.
     pub fn fill_route<'s>(
         &'s self,
         path: &str,
+        frontmatter: &mut dyn FnMut() -> Option<ValueMap>,
         case: CaseFold,
         clock: &mut dyn FnMut() -> Result<LocalTimestamp, NotALocalTimestamp>,
         locale: &mut dyn FnMut() -> Locale,
         bindings: &mut PathBindings<'s>,
         work: &mut RuleWork,
-    ) -> Option<Result<String, FillRefusal>> {
-        let route = self.allowed_paths.as_ref()?.route.as_ref()?;
+    ) -> Option<Result<DocumentPath, FillRefusal>> {
+        let allowed = self.allowed_paths.as_ref()?;
+        let route = allowed.route.as_ref()?;
         let locale = route.needs_locale().then(locale);
-        Some(
-            self.read(
-                route.reads_clock(),
-                route.reads_captures(),
-                path,
-                case,
-                clock,
-                bindings,
-                work,
-            )
-            .and_then(|(at, captures)| {
-                route
-                    .fill(at, locale, captures)
-                    .map_err(FillRefusal::Unfillable)
-            }),
-        )
+        let read = self.read(
+            route.reads_clock(),
+            route.reads_captures(),
+            path,
+            case,
+            clock,
+            bindings,
+            work,
+        );
+        Some(read.and_then(|(at, captures)| {
+            let fields = if route.reads_fields() {
+                frontmatter()
+            } else {
+                None
+            };
+            let to = route
+                .fill(path, fields, at, locale, captures)
+                .map_err(FillRefusal::Unfillable)?;
+            if route.held_to_allowed_paths() && !allowed.admits(to.as_str(), case, work) {
+                return Err(FillRefusal::OutsideAllowedPaths {
+                    path: to.as_str().to_string(),
+                });
+            }
+            Ok(to)
+        }))
     }
 
     /// The clock reading and the captures a fill reads, each taken only where

@@ -17,6 +17,19 @@ Tokens: `{{var.NAME}}` (declared), `{{seq}}` (target file name only),
 `{{var.title}}`), `{{now}}`, `{{date}}`, `{{time}}`. Schema rule defaults and routes take the
 clock tokens and `{{path.NAME}}`.
 
+A rule's `allowed_paths.route`, which `repair` moves a misplaced note by, also
+takes `{{frontmatter.FIELD}}` (one plain value) and `{{stem}}` (its current file
+name):
+
+```yaml
+route: "projects/{{frontmatter.project}}/{{frontmatter.title | slug}}.md"
+```
+
+End it in `/` to keep the file name, or in `.md` to set it. The note stays, with a
+reason, if a field is unusable, the place is taken or a new file name holds `#`,
+`|`, `^`, `[`, `]` or `%%` (`slug` avoids that). Preview the
+[repair](repair.md).
+
 Filters apply left to right: `slug`, `titlecase`, `sentencecase`, `lower`,
 `upper`, `unsep` (`-`, `_` to spaces), `strip_date_prefix`.
 

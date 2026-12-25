@@ -3448,6 +3448,10 @@ fn a_repair_continuation_costs_the_same_at_both_scales_for_every_rule_narrowing(
 /// One rule routing the route bar's subject into `aaa-route/placed/`.
 const ROUTE_SCHEMA: &str = "version: 1\nrules:\n  routed:\n    match: {frontmatter: {type: aaa-routed}}\n    allowed_paths: {paths: ['aaa-route/placed/**'], route: 'aaa-route/placed/'}\n";
 
+/// The same bar with a route reading two fields of its subject and naming the
+/// file.
+const FIELD_ROUTE_SCHEMA: &str = "version: 1\nrules:\n  routed:\n    match: {frontmatter: {type: aaa-routed}}\n    allowed_paths: {paths: ['aaa-route/placed/**'], route: 'aaa-route/placed/{{frontmatter.area}}/{{frontmatter.name | slug}}.md'}\n";
+
 /// Where the route bar's misplaced document stands, and how its in-links
 /// spell it.
 const ROUTED_AT: &str = "aaa-route/loose/aaa-route-subject";
@@ -3456,9 +3460,19 @@ const ROUTED_AT: &str = "aaa-route/loose/aaa-route-subject";
 /// linking it by path, and preview the repair of the document's misplacement
 /// through the host.
 fn one_route(label: &str, profile: &norn_fixtures::Profile, links: usize) -> CounterSnapshot {
+    one_route_by(ROUTE_SCHEMA, label, profile, links)
+}
+
+/// [`one_route`] under `schema`.
+fn one_route_by(
+    schema: &str,
+    label: &str,
+    profile: &norn_fixtures::Profile,
+    links: usize,
+) -> CounterSnapshot {
     let sandbox = Sandbox::new(Path::new(env!("CARGO_TARGET_TMPDIR")), label).expect("a sandbox");
     let vault = attach::Vault::generate(&sandbox.work_dir().join("attached"), profile.name);
-    std::fs::write(vault.path().join(".norn/schema.yaml"), ROUTE_SCHEMA).expect("the schema");
+    std::fs::write(vault.path().join(".norn/schema.yaml"), schema).expect("the schema");
     let write = |path: String, text: String| {
         let at = vault.path().join(path);
         std::fs::create_dir_all(at.parent().expect("a planted document's folder"))
@@ -3467,7 +3481,7 @@ fn one_route(label: &str, profile: &norn_fixtures::Profile, links: usize) -> Cou
     };
     write(
         format!("{ROUTED_AT}.md"),
-        "---\ntype: aaa-routed\n---\n# Subject\n".to_string(),
+        "---\ntype: aaa-routed\narea: rail\nname: Placed Subject\n---\n# Subject\n".to_string(),
     );
     for at in 0..links {
         write(
@@ -3634,6 +3648,48 @@ fn a_routes_cascade_costs_the_links_it_touches_and_not_the_vault_through_a_repai
         "the route's cascade failed the lane:\n{}",
         failures.join("\n")
     );
+}
+
+/// **A route by fields that renames its document costs the links it touches,
+/// and not the vault**: over `ambiguous` (300 documents) and `realistic` (2000)
+/// every counter is the same, and the links rewritten and documents opened are
+/// those a folder route of the same document reads.
+#[test]
+#[ignore = "counter-lane case: runs in dedicated full-regression counter steps"]
+fn a_route_by_fields_costs_what_a_folder_route_does_at_every_vault_size() {
+    let small = norn_fixtures::Profile::by_name("ambiguous").expect("the ambiguity profile");
+    let large = norn_fixtures::Profile::by_name("realistic").expect("the gate profile");
+    let by_fields = |label, profile| one_route_by(FIELD_ROUTE_SCHEMA, label, profile, ROUTE_LINKS);
+    let at_small = by_fields("counter-gate-field-route-ambiguous", &small);
+    let at_large = by_fields("counter-gate-field-route-realistic", &large);
+    let links = ROUTE_LINKS as u64;
+    let mut failures = Vec::new();
+    for (name, expected) in [
+        ("operations", 1),
+        ("rewrites_planned", links),
+        ("document_opens", 2 * links + 2),
+        ("target_reads", links + 1),
+        ("judgments", 5),
+        ("judgment_full_scan_steps", 0),
+        ("full_scan_steps", 0),
+    ] {
+        if at_large.get(name) != expected {
+            failures.push(format!(
+                "`{name}` read {}, not {expected}",
+                at_large.get(name)
+            ));
+        }
+    }
+    record_the_counters("a repair routing a document by its fields", &at_large);
+    failures.extend(
+        SizeIndependencePair::new(
+            "a repair routing a document by its fields",
+            ScaleObservation::new(&small, at_small),
+            ScaleObservation::new(&large, at_large),
+        )
+        .violations(),
+    );
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 /// The directory the planted documents sit in, beside the generated tree.

@@ -12958,6 +12958,11 @@ mod round_trip {
                 r#""unreadable_target""#
             );
             round_trip(&SkipReason::UnreadableTarget);
+            assert_eq!(
+                wire(&SkipReason::RouteFieldUnusable),
+                r#""route_field_unusable""#
+            );
+            round_trip(&SkipReason::RouteFieldUnusable);
         }
         // an_unreadable_directory_finding_marks_a_place
         {

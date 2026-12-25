@@ -1,7 +1,7 @@
 //! Closest-heading suggestions, composed after the batch's routes settle.
 
 use super::names::{self, NameFix};
-use super::{Composed, Reckoned, skip};
+use super::{Composed, Reckoned, Respellable, respells, skip};
 use crate::planner::repair::Reading;
 use norn_store::similarity;
 use norn_wire::{AuthorCondition, Confidence, ContentHash, FindingKind, OperationKind, SkipReason};
@@ -15,12 +15,15 @@ fn score_note(heading: &str, score: similarity::Score) -> String {
 }
 
 /// Compose anchor fixes last, using the selected link's original spelling
-/// and the target's heading projection; no target body is loaded.
+/// and the target's heading projection; no target body is loaded. One a
+/// respelled link of `respellable` would break a rule with is skipped
+/// ([`respells::vetoed`]).
 pub(super) fn fixes<R: Reading>(
     reckoned: &Reckoned<'_>,
     composed: &mut Composed,
     vault: &R,
     tagged: &std::collections::BTreeSet<norn_wire::DocumentPath>,
+    respellable: Option<&Respellable>,
 ) -> Result<(), R::Error> {
     let document = &reckoned.document;
     if !reckoned.rows.iter().any(|row| {
@@ -184,7 +187,9 @@ pub(super) fn fixes<R: Reading>(
             note: score_note(&heading.text, best),
         });
     }
-    names::compose(reckoned, document, composed, fixes);
+    names::compose(reckoned, document, composed, fixes, &|state| {
+        respells::vetoed(reckoned, document, state, respellable)
+    });
     Ok(())
 }
 

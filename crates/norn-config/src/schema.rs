@@ -180,8 +180,8 @@ pub use rules::{
     TargetTypeIntersection, TargetTypes,
 };
 pub use template::{
-    FillError, LocalTimestamp, NotALocalTimestamp, Template, TemplateError, TemplateValues,
-    UnsafeValue,
+    FieldProblem, FillError, LocalTimestamp, NotALocalTimestamp, Template, TemplateError,
+    TemplateValues, UnsafeValue,
 };
 pub use typed::{Comparison, ComparisonSignal, DateValue, FieldType, Offset, TypedValue};
 

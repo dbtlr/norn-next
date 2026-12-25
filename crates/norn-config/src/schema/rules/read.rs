@@ -9,7 +9,7 @@ use serde_yaml::{Mapping, Value};
 
 use norn_wire::{AuthoredValue, FiniteFloat, PathProblem, Severity};
 
-use super::super::creation::DefaultValue;
+use super::super::creation::{DefaultValue, MarkdownName, markdown_name, standing_in};
 use super::super::template::{Part, Slot, Template, is_identifier};
 use super::super::{
     DeclaredField, FieldType, GlobProblem, Pattern, VaultSchemaError, at, known_keys_only,
@@ -182,6 +182,7 @@ fn read_rule(name: &str, rule: &Value, declared: &Declared<'_>) -> Result<Rule, 
             &format!("{section}.allowed_paths"),
             value,
             &captures,
+            declared,
         )?),
     };
 
@@ -368,7 +369,12 @@ fn read_default(
                 .map(AuthoredValue::Float)
                 .ok_or_else(|| section_error(at_path, "a finite number", value))?
         }),
-        Value::String(source) => DefaultValue::Text(rule_template(at_path, source, captures)?),
+        Value::String(source) => DefaultValue::Text(rule_template(
+            at_path,
+            source,
+            captures,
+            RuleTemplate::Default,
+        )?),
         Value::Sequence(items) if top => DefaultValue::List(
             items
                 .iter()
@@ -382,12 +388,23 @@ fn read_default(
     })
 }
 
-/// A rule's template: the grammar's tokens restricted to the clock's and to
-/// the captures the rule's own `match.path` defines.
+/// Which of a rule's templates one is, which decides the tokens it admits.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RuleTemplate {
+    Default,
+    /// A route is filled for a note that stands, so it reads that note's
+    /// fields and file name too.
+    Route,
+}
+
+/// A rule's template: the grammar's tokens restricted to the clock's, to the
+/// captures the rule's own `match.path` defines and, in a route, to those
+/// reading the moved note.
 fn rule_template(
     at_path: &str,
     source: &str,
     captures: &BTreeSet<String>,
+    admits: RuleTemplate,
 ) -> Result<Template, VaultSchemaError> {
     let template =
         Template::parse(source).map_err(|error| refusal(at_path, RuleProblem::Template(error)))?;
@@ -404,11 +421,14 @@ fn rule_template(
                     RuleProblem::UndefinedCapture { name: name.clone() },
                 ));
             }
-            Slot::Seq | Slot::Var(_) | Slot::Title => {
+            Slot::Field(_) | Slot::Stem if admits == RuleTemplate::Route => {}
+            Slot::Seq | Slot::Var(_) | Slot::Title | Slot::Field(_) | Slot::Stem => {
+                let token = token.to_string();
                 return Err(refusal(
                     at_path,
-                    RuleProblem::InadmissibleToken {
-                        token: token.to_string(),
+                    match admits {
+                        RuleTemplate::Default => RuleProblem::InadmissibleToken { token },
+                        RuleTemplate::Route => RuleProblem::InadmissibleRouteToken { token },
                     },
                 ));
             }
@@ -540,6 +560,7 @@ fn read_allowed_paths(
     at_path: &str,
     value: &Value,
     captures: &BTreeSet<String>,
+    declared: &Declared<'_>,
 ) -> Result<AllowedPaths, VaultSchemaError> {
     let Value::Mapping(allowed) = value else {
         return Err(section_error(at_path, "a mapping holding `paths`", value));
@@ -569,34 +590,37 @@ fn read_allowed_paths(
             let at_route = format!("{at_path}.route");
             let source = value
                 .as_str()
-                .ok_or_else(|| section_error(&at_route, "a folder path", value))?;
-            Some(read_route(&at_route, source, captures)?)
+                .ok_or_else(|| section_error(&at_route, "a folder or file path", value))?;
+            Some(read_route(&at_route, source, captures, declared)?)
         }
     };
     Ok(AllowedPaths { paths, route })
 }
 
-/// A route: a rule template naming a folder, ending in `/`, judged on its
-/// literal text with each token standing as a plain value, as a creation
-/// rule's target is.
+/// A route: a rule template naming a folder where it ends in `/`, and
+/// otherwise the file, ending in `.md`; judged on its literal text with each
+/// token standing as a plain value, as a creation rule's target is.
 fn read_route(
     at_path: &str,
     source: &str,
     captures: &BTreeSet<String>,
+    declared: &Declared<'_>,
 ) -> Result<Route, VaultSchemaError> {
-    let template = rule_template(at_path, source, captures)?;
-    let standing: String = template
-        .parts()
-        .iter()
-        .map(|part| match part {
-            Part::Literal(text) => text.as_str(),
-            Part::Token(_) => "0",
-        })
-        .collect();
-    let Some(folder) = standing.strip_suffix('/') else {
-        return Err(refusal(at_path, RuleProblem::RouteNotFolder));
+    let template = rule_template(at_path, source, captures, RuleTemplate::Route)?;
+    let standing = standing_in(&template);
+    let problem = match standing.strip_suffix('/') {
+        Some(folder) => PathProblem::of_segments(folder),
+        None => match markdown_name(&template) {
+            MarkdownName::Named => PathProblem::of_document(&standing),
+            MarkdownName::NotMarkdown => {
+                return Err(refusal(at_path, RuleProblem::RouteNamesNoPlace));
+            }
+            MarkdownName::Empty => {
+                return Err(refusal(at_path, RuleProblem::RouteFileNameEmpty));
+            }
+        },
     };
-    if let Some(problem) = PathProblem::of_segments(folder) {
+    if let Some(problem) = problem {
         return Err(refusal(at_path, RuleProblem::RoutePath(problem)));
     }
     if let Some(character) = [':', '*', '?']
@@ -625,7 +649,15 @@ fn read_route(
             },
         ));
     }
-    Ok(Route { template })
+    let link_fields = template
+        .note_fields()
+        .filter(|field| declared(field) == FieldType::Link)
+        .map(str::to_string)
+        .collect();
+    Ok(Route {
+        template,
+        link_fields,
+    })
 }
 
 /// A list of rule globs, none of which captures.

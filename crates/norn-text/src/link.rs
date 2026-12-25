@@ -613,7 +613,7 @@ fn split_at_hash(raw: &str, hash: Option<usize>) -> (&str, Option<&str>, Option<
 /// the backslash as its escape, and no document's path holds one.
 ///
 /// Every other byte, a bare `^` included, round-trips.
-pub(crate) fn wikilink_target_is_representable(target: &str) -> bool {
+pub fn wikilink_target_is_representable(target: &str) -> bool {
     !target.is_empty()
         && target.trim() == target
         && !target.contains(['|', '#', '[', ']', '\n', '\r'])

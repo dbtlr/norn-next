@@ -36,6 +36,8 @@ This previews `notes/<today>-release-plan.md`, with the title
 | `{{time}}` | The local hour and minute, as `19:00` |
 | `{{date:FORMAT}}`, `{{time:FORMAT}}` | The same instant, written under a [format](#date-and-time-formats) |
 | `{{path.NAME}}` | The path segment a schema rule's `match.path` captured as `<NAME>` |
+| `{{frontmatter.NAME}}` | In a [route](#route-misplaced-notes), the value of the misplaced note's field `NAME` |
+| `{{stem}}` | In a route, the misplaced note's current file name, without its folder and last extension |
 
 A value you supply is used as text. A value holding `{{` is not read as a
 template. A template has no way to write a literal `{{`.
@@ -157,7 +159,8 @@ name. In a creation rule's target, use `{{var.title}}`.
 | Creation rule `target` | `var`, `seq`, `now`, `date`, `time` |
 | Creation rule `frontmatter_defaults` strings and `body` | `var`, `title`, `now`, `date`, `time` |
 | Inbox `target` | `seq`, `now`, `date`, `time` |
-| Schema rule `required` defaults and `allowed_paths.route` | `now`, `date`, `time`, `path` |
+| Schema rule `required` defaults | `now`, `date`, `time`, `path` |
+| Schema rule `allowed_paths.route` | `now`, `date`, `time`, `path`, `frontmatter`, `stem` |
 
 Where `date` and `time` may stand, so may their formatted forms.
 
@@ -170,6 +173,81 @@ A target and a route cannot hold `:`. Use `{{now}}` and an unformatted
 
 A value filled into a target or a route is checked after all its filters. It
 is refused if it is empty, is `.` or `..`, or holds `/`, `\` or `:`.
+
+## Route misplaced notes
+
+A rule's `allowed_paths` says where its notes may stand. Its `route` says where
+[`repair`](cli.md#repair-findings) moves one that stands elsewhere:
+
+```yaml
+version: 1
+rules:
+  inbox:
+    match: { path: "Inbox/**" }
+    allowed_paths:
+      paths: ["projects/**"]
+      route: "projects/{{frontmatter.project}}/{{frontmatter.title | slug}}.md"
+```
+
+`Inbox/Untitled.md`, with `project: Rail` and `title: Spring Launch`, moves to
+`projects/Rail/spring-launch.md`. The links to it follow, as for any move.
+
+A route ending in `/` names a folder, and the note keeps its file name:
+`projects/{{frontmatter.project}}/` gives `projects/Rail/Untitled.md`. Any other
+route names the file and ends in `.md`. Only a misplaced note is moved. A note
+that already stands where its rules allow is never renamed.
+
+`{{frontmatter.NAME}}` takes the whole name of a top-level field, as the note
+writes it: `{{frontmatter.Due Date}}`. A name holding `|` or a brace cannot be
+used. The field's value is one text, date, number or boolean. A date is used as
+written and a boolean is `true` or `false`. A number is written in plain decimal
+form: `1.50` gives `1.5`. One written with a fraction or an exponent keeps at
+least one decimal, so `2.00` gives `2.0` and `1e3` gives `1000.0`. An integer too
+large for a signed 64-bit number is rounded. Quote a value to keep its text.
+
+The note stays where it is, with the reason, when:
+
+- the field is missing, empty, a list, a map or a link, or is declared `link`
+- the value [cannot stand in a path](#where-tokens-may-stand), or makes a name
+  longer than 255 bytes
+- the new file name holds `#`, `|`, `^`, `[`, `]` or `%%`, or starts or ends with
+  a space, so a wikilink may not reach it. `| slug` avoids this. A name the note
+  already has is kept. A folder's name is not checked: `[[note]]` still works,
+  but a link that spells out such a folder breaks, and the preview warns of it
+- the filled path is excluded from the vault
+- the route uses `frontmatter` or `stem`, or names the file, and the filled path
+  is outside the rule's own `allowed_paths`
+- the rule's `match.path` can bind a capture the route uses in more than one way
+- a folder on the way cannot be listed, so what stands there is unknown
+- a file already stands there, or an earlier note of the same repair takes it
+- two rules route the note to different places
+- another rule does not allow the note there, or its rules would require a field
+  the note lacks or find something else wrong with it
+- the move would respell a link in the frontmatter that a rule judges: a link to
+  the note, or a relative link of its own that would then break a rule
+
+The route reads the note as it stands before the repair. If the same repair
+changes a field so that any of the note's routes would lead elsewhere, it makes
+that change and leaves the note. The next repair routes the note by the new
+value. Where the field's fix is possible only at the destination, nothing changes
+and repairing again does not help. The reason says so: correct the field first.
+
+A preview shows the exact move. If the note changes before you apply it, the plan
+is refused and nothing is written.
+
+### Move from `to_directory` and `to_path`
+
+Norn 0.48.3 moved notes with a `move_document` repair action. Write its
+destination as the `route` of the rule that says where the notes belong:
+
+| 0.48.3 | `route` |
+| --- | --- |
+| `to_directory: "projects/{frontmatter.project}"` | `"projects/{{frontmatter.project}}/"` |
+| `to_path: "projects/{frontmatter.project}/{stem}.md"` | `"projects/{{frontmatter.project}}/{{stem}}.md"` |
+| `to_path: "archive/{filename}"` | `"archive/"` |
+
+Double the braces, and end a folder in `/`. Single braces are ordinary text here,
+so `{stem}` would name a file `{stem}`.
 
 ## Filters
 
@@ -203,7 +281,8 @@ An unknown or empty filter makes the schema invalid. A reload then keeps the
 schema already in use.
 
 An earlier Norn build that reads `.norn/schema.yaml` but not these filters,
-formats, `{{title}}` or the `locale` key refuses a schema that uses them, and
+formats, `{{title}}`, `{{stem}}`, `{{frontmatter.NAME}}`, a route that names a
+file or the `locale` key refuses a schema that uses them, and
 changes nothing. Remove them from the schema before you go back to such a build.
 Norn 0.48.3 reads `.norn/config.yaml` instead, so this schema has no effect there.
 
