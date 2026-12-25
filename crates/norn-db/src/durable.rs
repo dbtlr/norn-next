@@ -17,7 +17,9 @@
 //!   and every directory made for it are synchronized before
 //!   [`create_durable`] returns.
 //! - **Deleted content is overwritten**: `secure_delete` stands on every
-//!   connection that writes.
+//!   connection that writes. Rarely, a copy of part of an index entry, such as
+//!   a path, stays in unused space: one that SQLite left behind when it moved
+//!   the entry to another page earlier.
 //! - **Only the owner can open the files.** A directory or a file others can
 //!   open is refused, never repaired.
 //!
@@ -615,7 +617,7 @@ pub fn inspect_past_the_refusal(
     schema: &DurableSchema,
     identity: &str,
 ) -> Result<DurableStanding, DurableRefusal> {
-    let (standing, ..) = connect_and_judge(path, schema, identity)?;
+    let (standing, ..) = connect_and_judge(path, schema, identity, Use::ByAWriter)?;
     Ok(standing)
 }
 
@@ -638,22 +640,35 @@ fn demand_still_alone(path: &Path, alone: bool) -> Result<(), DurableRefusal> {
     })
 }
 
+/// Who may open a database to write.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Use {
+    ByAWriter,
+    ByNobody,
+}
+
 /// The database's standing, a connection that read it, and whether that reads
 /// the main file alone.
 fn connect_and_judge(
     path: &Path,
     schema: &DurableSchema,
     identity: &str,
+    used: Use,
 ) -> Result<(DurableStanding, Connection, bool), DurableRefusal> {
     look(path)?;
     let alone = reads_alone(path)?;
-    let at_rest = match alone {
-        true => database::connect_without_the_log(path),
-        false => database::connect_at_rest(path),
+    let connection = if used == Use::ByNobody && !alone && log_stands_without_its_index(path)? {
+        refuse_a_journal(path)?;
+        connect_alone(path)?
+    } else {
+        let at_rest = match alone {
+            true => database::connect_without_the_log(path),
+            false => database::connect_at_rest(path),
+        };
+        at_rest
+            .map_err(DurableRefusal::shared)?
+            .ok_or(DurableRefusal::Absent(Absence::Unanchored))?
     };
-    let connection = at_rest
-        .map_err(DurableRefusal::shared)?
-        .ok_or(DurableRefusal::Absent(Absence::Unanchored))?;
     let standing = judge(&connection, schema, identity);
     demand_still_alone(path, alone)?;
     Ok((standing?, connection, alone))
@@ -676,18 +691,38 @@ pub fn read_durable_at_rest<T>(
     read: impl FnOnce(&Connection) -> Result<T, DurableRefusal>,
 ) -> Result<T, DurableRefusal> {
     refuse_the_remembered(path)?;
-    read_past_the_refusal(path, schema, identity, read)
+    read_in(path, schema, identity, Use::ByAWriter, read)
 }
 
-/// Read the database at `path` as [`read_durable_at_rest`] does, whatever is
-/// remembered against it. For one that [`check_durable`] has found whole.
-pub fn read_past_the_refusal<T>(
+/// Read a database that nothing opens to write, as [`read_durable_at_rest`]
+/// does.
+///
+/// **A filled log without its shared-memory file is read too**: no open that
+/// writes is still to come, which would make that file. `found_whole` says
+/// that [`check_durable`] has read all of it, so nothing remembered against it
+/// counts.
+pub fn read_durable_unused<T>(
     path: &Path,
     schema: &DurableSchema,
     identity: &str,
+    found_whole: bool,
     read: impl FnOnce(&Connection) -> Result<T, DurableRefusal>,
 ) -> Result<T, DurableRefusal> {
-    let (standing, connection, alone) = connect_and_judge(path, schema, identity)?;
+    match found_whole {
+        true => refuse_the_purged(path)?,
+        false => refuse_the_remembered(path)?,
+    }
+    read_in(path, schema, identity, Use::ByNobody, read)
+}
+
+fn read_in<T>(
+    path: &Path,
+    schema: &DurableSchema,
+    identity: &str,
+    used: Use,
+    read: impl FnOnce(&Connection) -> Result<T, DurableRefusal>,
+) -> Result<T, DurableRefusal> {
+    let (standing, connection, alone) = connect_and_judge(path, schema, identity, used)?;
     if let DurableStanding::Older { found } = standing {
         return Err(DurableRefusal::Environment {
             cause: EnvironmentCause::Io,
@@ -724,20 +759,15 @@ pub fn check_durable(
     rules: impl FnOnce(&Connection) -> Result<(), DurableRefusal>,
 ) -> Result<DurableCheck, DurableRefusal> {
     look(path)?;
-    let [_, log, _, journal] = database_paths(path);
-    if metadata(&journal)?.is_some_and(|journal| journal.len() > 0) {
-        // A connection that writes would undo a change with it.
-        return Err(DurableRefusal::Damaged {
-            detail: "a rollback journal stands beside it, which it never has".to_owned(),
-        });
-    }
+    let [_, log, ..] = database_paths(path);
+    refuse_a_journal(path)?;
     let log_missing = match held {
         true => log_is_missing(path)?,
         false => log_lacks_entries(path)?,
     };
     let log_len = metadata(&log)?.map(|log| log.len());
     let shared = metadata(&shared_memory(path))?.is_some();
-    let connection = if log_len.is_some_and(|len| len > 0) && !shared {
+    let connection = if log_stands_without_its_index(path)? {
         connect_alone(path)?
     } else {
         // An open reads nothing from a log without a frame, either. A
@@ -760,6 +790,25 @@ pub fn check_durable(
     })
 }
 
+/// Refuse a database with a rollback journal, which a connection that writes
+/// would undo a change with.
+fn refuse_a_journal(path: &Path) -> Result<(), DurableRefusal> {
+    let [_, _, _, journal] = database_paths(path);
+    match metadata(&journal)?.is_some_and(|journal| journal.len() > 0) {
+        true => Err(DurableRefusal::Damaged {
+            detail: "a rollback journal stands beside it, which it never has".to_owned(),
+        }),
+        false => Ok(()),
+    }
+}
+
+/// Whether the log holds something and its index, the shared-memory file, is
+/// not there, as in a backup made without it.
+fn log_stands_without_its_index(path: &Path) -> Result<bool, DurableRefusal> {
+    let [_, log, shared, _] = database_paths(path);
+    Ok(metadata(&log)?.is_some_and(|log| log.len() > 0) && metadata(&shared)?.is_none())
+}
+
 fn check_in(
     connection: &Connection,
     schema: &DurableSchema,
@@ -773,8 +822,11 @@ fn check_in(
         .query_row("PRAGMA integrity_check(1)", [], |row| row.get(0))
         .map_err(refused)?;
     if found != "ok" {
-        // SQLite names tables, indexes and row numbers here, and no value.
-        return Err(DurableRefusal::Damaged { detail: found });
+        // SQLite names tables, indexes and row numbers here, and no value. It
+        // begins with a line of its own, and a refusal is one line.
+        return Err(DurableRefusal::Damaged {
+            detail: found.replace('\n', " "),
+        });
     }
     let unreferenced = connection
         .prepare("PRAGMA foreign_key_check")
@@ -972,7 +1024,10 @@ pub fn forget_refusal(path: &Path) -> Result<(), DurableRefusal> {
     for suffix in [LOG_MISSING].into_iter().chain(refusals) {
         let mark = beside_directory(path, suffix)?;
         match std::fs::remove_file(&mark) {
-            Ok(()) => synchronize_directory(parent_of(&mark)?)?,
+            // It is gone for every process by now, so this is no failure even
+            // where the disk does not confirm it. A power cut can then bring
+            // it back, and it refuses until it is cleared again.
+            Ok(()) => drop(synchronize_directory(parent_of(&mark)?)),
             Err(error) if error.kind() == ErrorKind::NotFound => {}
             Err(error) => {
                 return Err(DurableRefusal::io(

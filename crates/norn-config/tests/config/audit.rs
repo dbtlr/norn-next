@@ -189,23 +189,6 @@ fn a_history_directory_is_apart_from_derived_state() {
     assert!(!directory.starts_with(dirs.derived_dir(&name("audit"))));
 }
 
-/// The histories on disk are the directories named by an ID; anything else
-/// is passed over, and no directory at all is no history.
-#[test]
-#[allow(clippy::disallowed_methods)] // Harness scaffolding: arranging what stands in the audit directory.
-fn the_histories_on_disk_are_the_directories_an_id_names() {
-    let scratch = Scratch::new("audit-listing");
-    let dirs = scratch.dirs();
-    assert_eq!(dirs.history_ids().unwrap(), []);
-    let other = HistoryId::new("f".repeat(32)).unwrap();
-    for id in [&other, &history()] {
-        std::fs::create_dir_all(dirs.history_dir(id)).unwrap();
-    }
-    std::fs::create_dir(dirs.audit_dir().join("lost+found")).unwrap();
-    std::fs::write(dirs.audit_dir().join("e".repeat(32)), "a file").unwrap();
-    assert_eq!(dirs.history_ids().unwrap(), [history(), other]);
-}
-
 /// A written registry can be confirmed durable, and an absent directory is
 /// reported rather than taken for one.
 #[test]

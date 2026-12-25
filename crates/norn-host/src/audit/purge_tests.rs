@@ -60,7 +60,7 @@ fn purge(
     let base = std::fs::canonicalize(host.dirs.data_dir()).unwrap();
     assert!(base.starts_with(temporary) && place.starts_with(host.dirs.data_dir()));
     let params = AuditPurgeParams::new(history.clone(), approve.map(str::to_owned));
-    host.purge(&params)
+    host.purge(&params, &mut |_| ())
         .map_err(|refused| match refused.detail() {
             ErrorDetail::AuditPurgeRefused {
                 history: named,
@@ -640,10 +640,10 @@ fn archives_are_paged_by_their_id() {
     }
 }
 
-/// **A reader and a deletion of old records give way to a purge**: neither
+/// **An open handle and a deletion of old records give way to a purge**: neither
 /// writes to what is purged, and nothing of it stands afterwards.
 #[test]
-fn a_purge_waits_for_nobody() {
+fn an_open_handle_and_an_expiry_give_way_to_a_purge() {
     let machine = Machine::new("purge-beside");
     let notes = machine.register("notes");
     let host = machine.host();

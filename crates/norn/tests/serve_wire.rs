@@ -414,6 +414,23 @@ fn every_served_verb_is_answered_over_loopback_behind_the_bearer() {
         assert_eq!(reply.status, 404, "an unregistered vault is missing");
         assert_eq!(reply.code(), "host/unknown-vault");
     }
+    let archive = json!({ "history": "01".repeat(16) });
+    let reply = answered(
+        Verb::Audit,
+        call::<norn_wire::AuditParams>(port, &bearer, Verb::Audit, &archive),
+    );
+    assert_eq!(reply.code(), "host/audit-read-refused");
+    assert_eq!(reply.status, 404, "{}", reply.body_text());
+    let reply = answered(
+        Verb::AuditExport,
+        call::<norn_wire::AuditExportParams>(
+            port,
+            &bearer,
+            Verb::AuditExport,
+            &json!({ "begin": archive }),
+        ),
+    );
+    assert_eq!(reply.code(), "host/audit-read-refused");
     let reply = answered(
         Verb::AuditArchives,
         call::<norn_wire::AuditArchivesParams>(port, &bearer, Verb::AuditArchives, &json!({})),
@@ -1007,6 +1024,8 @@ mod cli;
 
 #[path = "serve_wire/audit_cli.rs"]
 mod audit_cli;
+#[path = "serve_wire/audit_contract.rs"]
+mod audit_contract;
 
 #[path = "serve_wire/vault_cli.rs"]
 mod vault_cli;

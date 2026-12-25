@@ -646,7 +646,7 @@ fn a_vault_a_path_a_field_and_a_kind_are_spelled_one_way_in_every_command() {
 /// Every option description that two commands give must be the same words:
 /// the same option is spelled one way in help. The named exceptions are
 /// options whose meaning differs by command.
-const DESCRIBED_DIFFERENTLY: [&str; 9] = [
+const DESCRIBED_DIFFERENTLY: [&str; 11] = [
     "dry-run", // `vault reload` validates, `vault rebuild` reports; the others preview.
     // `serve --prepare` names a vault; `vault rebuild` gives back an approval.
     "approve-regeneration",
@@ -656,6 +656,8 @@ const DESCRIBED_DIFFERENTLY: [&str; 9] = [
     "check",   // `serve` judges the installation; `self-update` reports the update it would make.
     "summary", // `validate` tallies findings by kind; `count` breaks fields down.
     "target",  // `validate` and `repair` name a written link; the installers name a platform.
+    "path",    // `audit` names a file or a folder; the filters take a glob.
+    "replace", // `edit` replaces text; `audit export` a file.
     "schema",  // `vault register` reads a file instead of the default; `vault set` reads this file.
 ];
 
@@ -732,11 +734,13 @@ fn help_lists_the_same_options_short_and_long_and_describes_a_shared_option_once
 /// none: `serve` and `mcp` serve the whole installation, `completions` and `manpage` generate files
 /// that cover every vault, `vault register` names a new registration,
 /// `vault list` and `vault resolve` read the registry, no vault has the
-/// archives the audit commands name, the token commands
+/// archives `audit archives` and `audit purge` name, the token commands
 /// act on the installation's credentials, and the service commands run the
 /// channel's one host.
-const TAKES_VAULT: [&str; 23] = [
+const TAKES_VAULT: [&str; 25] = [
     "apply",
+    "audit",
+    "audit export",
     "cat",
     "count",
     "delete",
@@ -805,13 +809,14 @@ fn help_lists_only_options_the_command_accepts_and_vault_only_where_it_selects_o
             "`{path}`: --vault=NAME"
         );
         // Between a group and its subcommand: the `vault` group declares a
-        // hidden --vault that reaches the subcommands taking one. `token` and
+        // hidden --vault that reaches the subcommands taking one, and `audit`
+        // takes one itself. `token` and
         // `service` declare none, so their subcommands all refuse it there.
         if let [group, child] = words.as_slice() {
             let grouped = [*group, "--vault", "x", *child];
             assert_eq!(
                 cli_graph::accepts(&fixture, &port, &grouped, "--vault"),
-                accepted && *group == "vault",
+                accepted && matches!(*group, "vault" | "audit"),
                 "`{path}`: --vault between the group and the command name"
             );
         }
@@ -1120,6 +1125,12 @@ const OPTION_TESTS: &[(&str, &[&str])] = &[
     ("github-actions", &["a_later_github_actions_step_resolves_the_installed_copy"]),
     ("audit-detail", &["audit_settings_are_set_shown_and_refused_whole"]),
     ("audit-max-age", &["audit_settings_are_set_shown_and_refused_whole"]),
+    ("history", &["a_history_outlives_its_index_its_host_and_its_vaults_name"]),
+    ("since", &["every_surface_answers_the_same_selection"]),
+    ("until", &["every_surface_answers_the_same_selection"]),
+    ("record", &["every_surface_answers_the_same_selection"]),
+    ("outcome", &["every_surface_answers_the_same_selection"]),
+    ("output", &["a_failed_export_leaves_the_history_and_no_file"]),
     ("recover-audit", &["an_operator_recovers_a_history_or_approves_a_new_one"]),
     ("start-new", &["an_operator_recovers_a_history_or_approves_a_new_one"]),
     ("approve", &["an_operator_recovers_a_history_or_approves_a_new_one", "an_operator_lists_archives_and_purges_one"]),

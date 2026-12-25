@@ -970,29 +970,6 @@ pub(crate) fn synchronize_directory_of(path: &Path) -> Result<(), ConfigError> {
         .map_err(|error| unconfirmed("syncing the directory of", path, error))
 }
 
-/// The names of the directories in `directory`, ascending, or none where it is
-/// not there. Anything else in it, and a name that is not UTF-8, is passed
-/// over.
-#[allow(clippy::disallowed_methods)] // Machine-local layout: this crate owns it.
-pub(crate) fn directory_names(directory: &Path) -> Result<Vec<String>, ConfigError> {
-    let entries = match std::fs::read_dir(directory) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(io("reading", directory, error)),
-    };
-    let mut names = Vec::new();
-    for entry in entries {
-        let entry = entry.map_err(|error| io("reading", directory, error))?;
-        if entry.file_type().is_ok_and(|kind| kind.is_dir())
-            && let Ok(name) = entry.file_name().into_string()
-        {
-            names.push(name);
-        }
-    }
-    names.sort();
-    Ok(names)
-}
-
 /// The bytes of a small machine file at `path`, `None` when nothing is there,
 /// refused past [`READ_CAP`] and at a link, as every read here refuses one.
 /// For a file another program reads and nothing here locks: a service

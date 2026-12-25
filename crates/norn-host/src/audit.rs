@@ -46,7 +46,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, TryLockError};
 use std::time::SystemTime;
 
 use norn_config::ConfigDirs;
@@ -65,7 +65,10 @@ use crate::applier::{ChangeEnding, TextOf};
 
 mod archive;
 mod expiry;
+mod export;
+mod moment;
 mod purge;
+mod reading;
 mod recorder;
 mod recovery;
 mod turns;
@@ -92,8 +95,8 @@ pub(crate) struct AuditHistories {
     /// last vault whose registry change failed: vaults that take turns failing
     /// each leave one at every attempt.
     unnamed: Mutex<Option<(Registration, HistoryId)>>,
-    /// The last refusal each vault's history met, until it takes something
-    /// again: what a status shows.
+    /// The last refusal each vault's history met, until a change, a recovery or
+    /// an unregistration saves something: what a status shows.
     refusing: Mutex<BTreeMap<VaultName, DurableRefusal>>,
     /// Keeps a recovery, an expiry and the changes of one vault apart.
     turns: Turns,
@@ -114,18 +117,37 @@ struct Held {
     /// of a history that this process holds may be opened but through SQLite
     /// ([`History::log_lacks_entries`]).
     expiring: bool,
+    /// Held to read by each look that has joined the open handle's log, and
+    /// taken by whoever closes that handle ([`Held::close`]).
+    reading: Arc<RwLock<()>>,
     /// The lasting refusal a use has met and could not write down. One written
     /// down is read from the disk at each open.
     refused: Option<DurableRefusal>,
     /// Whether a recovery runs, whose uses pass what is remembered.
     recovering: bool,
+    /// How many recoveries have begun, which tells a look that one came while
+    /// it read.
+    recoveries: u64,
     /// Whether this process has taken the registry change that names the
     /// history to the disk. A host that stopped between the two leaves a name
     /// a power cut could still take back.
     named_durably: bool,
-    /// The vault whose changes it holds, once one was recorded.
+    /// The vault it was last opened for, whose rest closes it.
     vault: Option<VaultName>,
+    /// Whether a look or a mark opened the handle. A vault that is not attached
+    /// never rests, so nothing but the last of them would close it.
+    opened_in_passing: bool,
     changes: Changes,
+}
+
+impl Held {
+    /// Close the handle, once every look beside it has ended. Its close folds
+    /// the log in only where nobody else reads, and where the log was taken
+    /// from its name nothing else ever could.
+    fn close(&mut self) {
+        let _alone = self.reading.write().unwrap_or_else(PoisonError::into_inner);
+        self.open = None;
+    }
 }
 
 /// The changes of one history that this host has not finished with.
@@ -377,7 +399,7 @@ impl AuditHistories {
     }
 
     /// Run `act`, which saves something for `vault`, and keep its refusal for
-    /// a status until something is saved again.
+    /// a status until another that runs here saves something.
     pub(crate) fn noting<T>(
         &self,
         vault: &VaultName,
@@ -400,9 +422,10 @@ impl AuditHistories {
     /// What is wrong with the history of the vault `name`, or `None` where
     /// nothing is known to be. Nothing of the history is changed.
     ///
-    /// The last refusal this host met stands until something is saved, beside
-    /// what a look finds now: the cause may have passed. A look alone tells of
-    /// a history this host has not reached for.
+    /// The last refusal this host met stands until a change, a recovery or an
+    /// unregistration saves something, beside what a look finds now: the cause
+    /// may have passed. A mark of a setting or of a root does not clear it. A
+    /// look alone tells of a history this host has not reached for.
     pub(crate) fn trouble(&self, registry: &Registry, name: &VaultName) -> Option<AuditTrouble> {
         let met = lock(&self.refusing).get(name).cloned();
         if let Err(shared) = refuse_shared(registry, name) {
@@ -482,7 +505,7 @@ impl AuditHistories {
             };
             // One a recovery uses is opened again by its next step.
             if held.vault.as_ref() == Some(name) {
-                held.open = None;
+                held.close();
             }
         }
     }
@@ -510,7 +533,16 @@ impl AuditHistories {
             return Ok(None);
         };
         refuse_shared(registry, name)?;
+        let slot = self.slot(&history);
+        let passing = {
+            let mut held = lock(&slot);
+            held.vault = Some(name.clone());
+            held.opened_in_passing || held.open.is_none()
+        };
         let saved = self.with(&history, |open| open.mark(SystemTime::now(), mark));
+        // Where the mark opened the handle, it is no change's.
+        lock(&slot).opened_in_passing = passing;
+        self.close_unused(name, &history);
         match saved {
             Ok(()) => Ok(None),
             Err(AuditError::Refused(refusal)) if fault(&refusal).can_pass() => Err(refusal),
@@ -624,6 +656,7 @@ impl AuditHistories {
     ) -> Result<T, AuditError> {
         let slot = self.slot(history);
         let mut held = lock(&slot);
+        held.opened_in_passing &= held.open.is_some();
         let answer = self.reach(history, &mut held).and_then(act);
         if let Err(AuditError::Refused(refusal)) = &answer {
             self.remember_if_lasting(history, &mut held, refusal);
@@ -657,7 +690,7 @@ impl AuditHistories {
         }
         let stands = held.open.as_ref().map(History::stands);
         if !matches!(stands, Some(Ok(true))) {
-            held.open = None;
+            held.close();
         }
         if let Some(Err(refusal)) = stands {
             return Err(refusal.into());
@@ -784,7 +817,7 @@ pub(crate) fn judge_at_rest(
 pub(crate) fn judge_archive(dirs: &ConfigDirs, history: &HistoryId) -> Result<(), DurableRefusal> {
     let file = history_file(dirs, history);
     match History::remembered_refusal(&file)? {
-        None => History::inspect_at_rest(&file, history).map(|_| ()),
+        None => History::read_archive(&file, history, false, |_| Ok(())),
         Some(_) => History::check(&file, history, false).map(|_| ()),
     }
 }
@@ -930,6 +963,15 @@ pub(crate) fn stop_at(_: &str) {}
 /// guards is whole.
 fn lock<T>(guarded: &Mutex<T>) -> MutexGuard<'_, T> {
     guarded.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What [`lock`] answers, or `None` where another has it.
+fn try_lock<T>(mutex: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
+    match mutex.try_lock() {
+        Ok(held) => Some(held),
+        Err(TryLockError::Poisoned(held)) => Some(held.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    }
 }
 
 #[cfg(test)]

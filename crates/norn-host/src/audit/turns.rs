@@ -92,6 +92,11 @@ impl Turns {
         self.take(vault, Kind::Recovery, self.bound)
     }
 
+    /// Whether a recovery of `vault`'s history has its turn now.
+    pub(super) fn recovering(&self, vault: &VaultName) -> bool {
+        self.lock().get(vault).is_some_and(|now| now.recovering)
+    }
+
     /// The turn of one batch of an expiry, or `None` where anything else runs
     /// or waits.
     pub(super) fn expiry(&self, vault: &VaultName) -> Option<Turn<'_>> {

@@ -18,8 +18,9 @@
 
 use std::time::SystemTime;
 
+use norn_config::ConfigError;
 use norn_config::registry::{HistoryId, Registry};
-use norn_store::audit::{DurableRefusal, History};
+use norn_store::audit::{ArchiveSummary, DurableRefusal, History};
 use norn_wire::{
     ArchiveFile, ArchiveToPurge, AuditPurgeParams, AuditPurgeRefusal, AuditPurgeReport,
     ErrorDetail, ErrorEnvelope,
@@ -29,35 +30,63 @@ use super::archive::{as_shown, naming, unknown_which_are_live};
 use super::{AuditHistories, fault, history_file, lock, stop_at};
 
 /// What a purge may go on to delete.
-enum Marked {
+pub(super) enum Marked {
     /// This request's approval is on the disk.
     Now(ArchiveToPurge),
     /// An earlier one's was.
     Earlier,
 }
 
+/// What an approval came to.
+type Judged = Result<Marked, Box<AuditPurgeRefusal>>;
+
 impl AuditHistories {
     /// Delete the archive `params` names, where it approves exactly that.
-    /// Nothing outside the archive's own names is touched, and no reader of it
-    /// is waited for.
+    /// Nothing outside the archive's own names is touched. Each read of it that
+    /// runs is waited for, which is one page, one part of an export or the
+    /// archive list. An export that has more parts to read then fails.
+    ///
+    /// `alone` takes the registration lock, and gives it back. Changes of other
+    /// vaults need that lock too, so the archive is read, and a read of it is
+    /// waited for, without it. A purge that only proposes never takes it.
     #[allow(clippy::disallowed_methods)] // The registry surface is this crate's.
     pub(crate) fn purge(
         &self,
         params: &AuditPurgeParams,
+        alone: &mut dyn FnMut(bool),
     ) -> Result<AuditPurgeReport, ErrorEnvelope> {
         let history = &params.history;
-        // An archive that must be read whole is read here, since the approval
-        // is judged inside the registry file's lock.
-        let _ = self.summary(history, SystemTime::now());
-        let judge = |registry: &Registry| self.mark_approved(registry, params);
-        let judged = match params.approve {
-            Some(_) => norn_config::registry::mutate(&self.dirs, |registry| Ok(judge(registry))),
-            // It changes nothing, so it takes no lock either.
-            None => norn_config::registry::read(&self.dirs).map(|registry| judge(&registry)),
+        // A vault's history is in use, so it is not read as an archive is.
+        let registry = norn_config::registry::read(&self.dirs)
+            .map_err(|error| unknown_which_are_live(&error))?;
+        let vaults = naming(&registry, history);
+        if !vaults.is_empty() {
+            return Err(answer(history, AuditPurgeRefusal::live(vaults)));
+        }
+        let judged = loop {
+            // An archive that must be read whole is read here, and a read that
+            // runs is waited for here, not under the registry file's lock.
+            let told = self.summary(history, SystemTime::now());
+            let judged = match params.approve {
+                Some(_) => {
+                    alone(true);
+                    self.mark_unless_read(params)
+                }
+                None => self.propose(params, told),
+            };
+            // Another read began meanwhile, so this waits for that one too.
+            if let Some(judged) = judged.transpose() {
+                break judged;
+            }
+            alone(false);
         };
         let marked = judged
             .map_err(|error| unknown_which_are_live(&error))?
             .map_err(|refused| answer(history, *refused))?;
+        if params.approve.is_none() {
+            // An earlier approval is finished.
+            alone(true);
+        }
         stop_at("purge-marked");
         self.stop_expiring(history);
         self.delete_marked(history)
@@ -68,12 +97,48 @@ impl AuditHistories {
         })
     }
 
+    /// [`AuditHistories::mark_approved`] of a request that approves nothing.
+    /// It changes nothing, so it takes no lock.
+    #[allow(clippy::disallowed_methods)] // The registry surface is this crate's.
+    fn propose(
+        &self,
+        params: &AuditPurgeParams,
+        told: Result<ArchiveSummary, DurableRefusal>,
+    ) -> Result<Option<Judged>, ConfigError> {
+        let registry = norn_config::registry::read(&self.dirs)?;
+        Ok(Some(self.mark_approved(&registry, params, told)))
+    }
+
+    /// [`AuditHistories::mark_approved`] inside the registry file's lock, or
+    /// `None` where a read of the archive runs. Every other vault's first
+    /// write needs that lock, so nothing is waited for inside it.
+    #[allow(clippy::disallowed_methods)] // The registry surface is this crate's.
+    pub(super) fn mark_unless_read(
+        &self,
+        params: &AuditPurgeParams,
+    ) -> Result<Option<Judged>, ConfigError> {
+        norn_config::registry::mutate(&self.dirs, |registry| {
+            let slot = self.slot(&params.history);
+            let Some(held) = super::try_lock(&slot) else {
+                return Ok(None);
+            };
+            let told = self.look_at_held_archive(&held, &params.history, |reader| {
+                reader.summary(SystemTime::now())
+            });
+            // Held until the mark is made, so no read begins in between and
+            // is cut off by it.
+            Ok(Some(self.mark_approved(registry, params, told)))
+        })
+    }
+
     /// Mark the archive as purged where `params` approves it as it stands.
+    /// `told` is what it says of itself.
     fn mark_approved(
         &self,
         registry: &Registry,
         params: &AuditPurgeParams,
-    ) -> Result<Marked, Box<AuditPurgeRefusal>> {
+        told: Result<ArchiveSummary, DurableRefusal>,
+    ) -> Judged {
         let history = &params.history;
         let file = history_file(&self.dirs, history);
         let vaults = naming(registry, history);
@@ -85,7 +150,7 @@ impl AuditHistories {
             return Ok(Marked::Earlier);
         }
         let (would_delete, approval) = self
-            .to_purge(history)
+            .to_purge(history, told)
             .map_err(untouched)?
             .ok_or_else(AuditPurgeRefusal::unknown)?;
         match &params.approve {
@@ -116,6 +181,7 @@ impl AuditHistories {
     fn to_purge(
         &self,
         history: &HistoryId,
+        told: Result<ArchiveSummary, DurableRefusal>,
     ) -> Result<Option<(ArchiveToPurge, String)>, DurableRefusal> {
         let file = history_file(&self.dirs, history);
         let files = History::files_left(&file)?;
@@ -127,7 +193,6 @@ impl AuditHistories {
         let mut bound = format!("audit_purge\0{history}\0{}", directory.display());
         let database = file.file_name().unwrap_or_default().to_string_lossy();
         let own = ["", "-wal", "-shm", "-journal"].map(|suffix| format!("{database}{suffix}"));
-        let told = self.summary(history, SystemTime::now());
         bound.push_str(&match &told {
             Ok(summary) => format!(
                 "\0{}\0{}\0{:?}\0{}\0{}",

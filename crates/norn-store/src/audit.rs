@@ -53,9 +53,11 @@ pub use norn_db::{
 mod age;
 mod archive;
 mod check;
+mod read;
 
 pub use age::{AgeCutoff, Expirable, Expired, Governing, PAST_THE_LIMIT};
 pub use archive::ArchiveSummary;
+pub use read::{Order, Reader, Selected, Span, Targets, TextBudget, Told};
 
 /// The format this build writes. It changes only with a step in
 /// [`schema`]'s list that brings the one before it here.
@@ -173,7 +175,7 @@ stored_words! {
         Complete => "complete",
         /// Every target already stood as the plan wanted.
         Unchanged => "unchanged",
-        /// A check refused the plan, and nothing was written.
+        /// A check refused the plan, and no target was written.
         Refused => "refused",
         /// Norn stopped before it wrote any target, for a cause other than a
         /// check.
@@ -1110,7 +1112,7 @@ fn digest(hash: &ContentHash) -> [u8; 32] {
 
 /// `at` in UTC milliseconds from the Unix epoch, negative before it. A clock
 /// past what the column holds is stored as the furthest time that fits.
-fn milliseconds(at: SystemTime) -> i64 {
+pub fn milliseconds(at: SystemTime) -> i64 {
     let count = |span: std::time::Duration| i64::try_from(span.as_millis()).unwrap_or(i64::MAX);
     match at.duration_since(UNIX_EPOCH) {
         Ok(since) => count(since),

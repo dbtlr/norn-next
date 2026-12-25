@@ -53,13 +53,13 @@ use std::time::Instant;
 
 use norn_host::{Host, HostError, PendingApply, ProductionEntryOps};
 use norn_wire::{
-    Addressing, ApplyMode, ApplyParams, AuditArchivesParams, AuditPurgeParams, CatParams,
-    CountParams, DeleteParams, DescribeParams, DoctorRegistryParams, EditParams, ErrorEnvelope,
-    FindParams, GetParams, InitParams, ListParams, MigrateParams, MoveParams, NewParams,
-    RebuildParams, RegisterParams, ReloadParams, RepairParams, ResolveParams,
-    RewriteWikilinkParams, SearchParams, SetParams, StatusParams, TokenAddParams, TokenListParams,
-    TokenRevokeParams, TransitionRequest, UnregisterParams, ValidateParams, VaultAddress,
-    VaultName, VaultRecoverAuditParams, VaultSetAuditParams, VaultSetParams, Verb,
+    Addressing, ApplyMode, ApplyParams, AuditArchivesParams, AuditExportParams, AuditParams,
+    AuditPurgeParams, CatParams, CountParams, DeleteParams, DescribeParams, DoctorRegistryParams,
+    EditParams, ErrorEnvelope, FindParams, GetParams, InitParams, ListParams, MigrateParams,
+    MoveParams, NewParams, RebuildParams, RegisterParams, ReloadParams, RepairParams,
+    ResolveParams, RewriteWikilinkParams, SearchParams, SetParams, StatusParams, TokenAddParams,
+    TokenListParams, TokenRevokeParams, TransitionRequest, UnregisterParams, ValidateParams,
+    VaultAddress, VaultName, VaultRecoverAuditParams, VaultSetAuditParams, VaultSetParams, Verb,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -122,6 +122,8 @@ pub(crate) fn lane(verb: Verb) -> Option<Runs> {
         | Verb::Validate
         | Verb::Describe
         | Verb::VaultList
+        | Verb::Audit
+        | Verb::AuditExport
         | Verb::AuditArchives
         | Verb::VaultResolve
         | Verb::VaultStatus
@@ -333,6 +335,10 @@ pub(crate) fn dispatch(
         }),
         Verb::VaultRecoverAudit => call(body, |params: VaultRecoverAuditParams| {
             encoded(host.vault_recover_audit(&params))
+        }),
+        Verb::Audit => call(body, |params: AuditParams| encoded(host.audit(&params))),
+        Verb::AuditExport => call(body, |params: AuditExportParams| {
+            encoded(host.audit_export(&params))
         }),
         Verb::AuditArchives => call(body, |params: AuditArchivesParams| {
             encoded(host.audit_archives(&params))
@@ -880,6 +886,8 @@ mod report_tests {
             Verb::VaultSet => encoded(ServedHost::vault_set),
             Verb::VaultSetAudit => encoded(ServedHost::vault_set_audit),
             Verb::VaultRecoverAudit => encoded(ServedHost::vault_recover_audit),
+            Verb::Audit => encoded(ServedHost::audit),
+            Verb::AuditExport => encoded(ServedHost::audit_export),
             Verb::AuditArchives => encoded(ServedHost::audit_archives),
             Verb::AuditPurge => encoded(ServedHost::audit_purge),
             Verb::VaultResolve => encoded(ServedHost::vault_resolve),

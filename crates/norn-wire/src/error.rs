@@ -88,6 +88,7 @@ use crate::audit::{AuditFault, ChangeRecord, HistoryId};
 use crate::cursor::{CursorOrderChanged, PagedRows};
 use crate::document::DocumentPath;
 use crate::finding_row::{CandidateHead, Hint};
+use crate::history::AuditReadRefusal;
 use crate::name::VaultName;
 use crate::plan::document::ResolvedPlan;
 use crate::plan::forecast::Forecast;
@@ -581,8 +582,8 @@ pub enum ReasonCode {
     /// detail is the key and the value.
     #[serde(rename = "vault/unreadable-bound")]
     VaultUnreadableBound,
-    /// `vault/plan-refused` — a check refused the apply before anything was
-    /// published, so nothing was written: a target drifted, a condition does
+    /// `vault/plan-refused` — a check refused the apply before any target was
+    /// published, so no target was written: a target drifted, a condition does
     /// not hold, a result would violate the vault schema, or a create's name
     /// is taken. The detail is the plan resolved afresh against what the vault
     /// holds now, its forecast, each check that refused, and each operation
@@ -821,6 +822,11 @@ pub enum ReasonCode {
     /// was not approved, or the files refused. The detail is the ID and why.
     #[serde(rename = "host/audit-purge-refused")]
     HostAuditPurgeRefused,
+    /// `host/audit-read-refused` — an audit history was not read: no archive
+    /// has the ID, a registered vault uses the history, the history refused,
+    /// or a record that an export had selected is gone. The detail is why.
+    #[serde(rename = "host/audit-read-refused")]
+    HostAuditReadRefused,
 }
 
 impl ReasonCode {
@@ -830,7 +836,7 @@ impl ReasonCode {
     /// table, an exit-code table — walks this list in its tests, so a code
     /// minted without a row there fails a test rather than falling through a
     /// wildcard. The error suite holds it equal to the enum itself.
-    pub const ALL: [ReasonCode; 62] = [
+    pub const ALL: [ReasonCode; 63] = [
         ReasonCode::HostDuplicateRoot,
         ReasonCode::HostSharedSchema,
         ReasonCode::HostEntryUntrusted,
@@ -893,6 +899,7 @@ impl ReasonCode {
         ReasonCode::HostAuditUnavailable,
         ReasonCode::VaultAuditRecoveryRefused,
         ReasonCode::HostAuditPurgeRefused,
+        ReasonCode::HostAuditReadRefused,
     ];
 }
 
@@ -1504,6 +1511,13 @@ pub enum ErrorDetail {
         /// Why the purge was refused.
         refused: AuditPurgeRefusal,
     },
+    /// The detail of `host/audit-read-refused`: why the history was not read.
+    #[serde(rename = "host/audit-read-refused")]
+    #[non_exhaustive]
+    AuditReadRefused {
+        /// Why the read was refused.
+        refused: AuditReadRefusal,
+    },
     /// The detail of `vault/transition-withheld`: the registration and why
     /// the attach withheld it.
     #[serde(rename = "vault/transition-withheld")]
@@ -1959,6 +1973,12 @@ impl ErrorDetail {
         ErrorDetail::AuditPurgeRefused { history, refused }
     }
 
+    /// The detail of `host/audit-read-refused`, for a history that was not
+    /// read for `refused`.
+    pub const fn audit_read_refused(refused: AuditReadRefusal) -> Self {
+        ErrorDetail::AuditReadRefused { refused }
+    }
+
     /// The detail of `vault/transition-withheld`, for the registration `name`
     /// withheld for `withheld`.
     pub const fn transition_withheld(name: VaultName, withheld: TransitionWithheld) -> Self {
@@ -2056,6 +2076,7 @@ impl ErrorDetail {
             ErrorDetail::AuditUnavailable { .. } => ReasonCode::HostAuditUnavailable,
             ErrorDetail::AuditRecoveryRefused { .. } => ReasonCode::VaultAuditRecoveryRefused,
             ErrorDetail::AuditPurgeRefused { .. } => ReasonCode::HostAuditPurgeRefused,
+            ErrorDetail::AuditReadRefused { .. } => ReasonCode::HostAuditReadRefused,
             ErrorDetail::TransitionWithheld { .. } => ReasonCode::VaultTransitionWithheld,
             ErrorDetail::TransitionUnapproved { .. } => ReasonCode::HostTransitionUnapproved,
             ErrorDetail::ReportStale { .. } => ReasonCode::ServeReportStale,
@@ -2291,6 +2312,7 @@ pub(crate) mod tests {
             ReasonCode::HostAuditUnavailable => "host/audit-unavailable",
             ReasonCode::VaultAuditRecoveryRefused => "vault/audit-recovery-refused",
             ReasonCode::HostAuditPurgeRefused => "host/audit-purge-refused",
+            ReasonCode::HostAuditReadRefused => "host/audit-read-refused",
             ReasonCode::VaultTransitionWithheld => "vault/transition-withheld",
             ReasonCode::HostTransitionUnapproved => "host/transition-unapproved",
             ReasonCode::ServeReportStale => "serve/report-stale",
@@ -2453,6 +2475,9 @@ pub(crate) mod tests {
             ReasonCode::HostAuditPurgeRefused => ErrorDetail::audit_purge_refused(
                 HistoryId::from_bytes([1; 16]),
                 AuditPurgeRefusal::unknown(),
+            ),
+            ReasonCode::HostAuditReadRefused => ErrorDetail::audit_read_refused(
+                AuditReadRefusal::unknown(HistoryId::from_bytes([1; 16])),
             ),
             ReasonCode::HostTransitionLedgerRefused => ErrorDetail::transition_ledger_refused(
                 "/config/transitions.toml",

@@ -41,8 +41,8 @@ The record does not say who asked. Norn does not know.
 | Outcome | Meaning |
 |---|---|
 | `complete` | Every target was written or already stood as the plan wanted, and at least one was written. |
-| `unchanged` | Every target already stood as the plan wanted. Norn wrote nothing. |
-| `refused` | A check refused the plan. Norn wrote nothing. |
+| `unchanged` | Every target already stood as the plan wanted, so Norn wrote none. |
+| `refused` | A check refused the plan, so Norn wrote no target. |
 | `failed` | Norn stopped before it wrote any target, for a cause other than a check. |
 | `interrupted` | Norn stopped part-way and knows which targets it wrote. |
 | `unknown` | Norn cannot say what it wrote. The host stopped before it saved the outcome. |
@@ -50,6 +50,11 @@ The record does not say who asked. Norn does not know.
 
 A target's result is `wrote`, `already`, `not_written` or `unknown`. A finding
 that a repair skipped is no target.
+
+An outcome speaks of the targets alone. Norn can change folders even when it
+writes no target. Under `unchanged`, it can have removed a folder that a deleted
+or moved file left empty. Under `refused` or `failed`, it can have left a folder
+that it made for a new file. The record lists these folders.
 
 ### Marks
 
@@ -211,7 +216,9 @@ for each registration on each machine, from 1 to 36,500.
   with none is kept forever. Only a purge ends an archive sooner.
 - Norn overwrites deleted content. A copy can remain in the database file and
   its log until older readers finish and a later checkpoint completes, and in
-  backups or storage that keeps old blocks.
+  backups or storage that keeps old blocks. Rarely, SQLite also leaves a copy of
+  part of a deleted entry, such as a path, in unused space of the file. It stays
+  until that space is used again.
 
 The limit follows the host's clock. A clock set far ahead deletes records
 early.
@@ -232,8 +239,12 @@ cannot promise that the next record will be saved. Only a recovery shows that.
 A recovery never runs beside a write to the same vault.
 
 That is enough for a passing cause: a busy database, a full disk with space
-again, or a corrected permission. If it fails, nothing has changed, and the
-answer gives the cause:
+again, or a corrected permission.
+
+A recovery that fails lifts no refusal. Damage or a loss that Norn has seen
+still refuses the vault's writes, and so does any that this recovery found.
+What the recovery saved before it failed stays: outcomes, settled records and
+its mark. It changes no other entry. The answer gives the cause:
 
 | Cause | Remedy |
 |---|---|
@@ -292,10 +303,11 @@ includes them, whatever the other filters are.
 first line describes the history and the selection, then each line is one
 record or mark, with the text a record holds, and the last line gives their
 number. **An export without its last line is incomplete.** The selection is
-fixed when the export starts. If the age limit deletes a selected record before
-the export reaches it, the export fails and says so. An export to a file
-appears under its name only when it is complete. An export changes no record,
-and no write waits for one.
+fixed when the export starts. If a selected record is gone before the export
+reaches it, because the age limit deleted it or a backup without it was put
+back, the export fails and says so. An export to a file appears under its name
+only when it is complete. An export changes no record, and no write waits for
+one.
 
 `norn audit archives` lists the archived histories: the ID, the last known
 vault name and root, the time range, the number of records, the age limit, and
@@ -308,8 +320,15 @@ live history is refused.
 
 A purge first marks the archive as purged, which hides it from lists, queries
 and the installation check. Running the purge again, or starting the host,
-finishes one that was interrupted. A purge does not wait for readers. A query
-or an export still reading the archive fails and says so.
+finishes one that was interrupted.
+
+A purge waits while the archive is being read: for a page, for a part of an
+export, or for the archive list. It does not wait for the rest of a query or an
+export. If new reads keep starting, it keeps waiting. Once the archive is
+marked, every later read of it fails. An export that goes on says that the
+history was purged. The next page of a query is refused as `unknown`, like any
+ID that names no archive. A purge does not wait for a page or a part that began
+before the vault was unregistered, and that read can fail.
 
 ## Interfaces
 

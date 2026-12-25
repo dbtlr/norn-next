@@ -8,7 +8,7 @@
 //! disagree about whether a failure is worth asking again.
 //!
 //! **The class follows from the code and the detail together.** Most codes
-//! carry one class whatever their detail. Nine do not: an untrusted entry is
+//! carry one class whatever their detail. Ten do not: an untrusted entry is
 //! worth asking about again when its watcher or store is being rebuilt, and is
 //! not when the environment refused it or its schema does not read; a failed
 //! read is retryable when shared count storage was busy and is a defect when
@@ -20,7 +20,9 @@
 //! asking about again when it was only busy; a refused recovery of one is a
 //! conflict while an approval decides it and follows the history's own cause
 //! otherwise, and so is a refused purge of an archive, or one no archive's ID
-//! reaches; a document whose source was refused
+//! reaches; a refused read of an audit history is missing where no archive has
+//! the ID, a conflict where a cursor or an export no longer fits, and follows
+//! the history's own cause otherwise; a document whose source was refused
 //! is worth asking for again when it changed under the read, is missing when
 //! nothing the vault holds stands at its path, is too large past the limit and is
 //! an operator matter when the file itself is what refuses; and an apply that did not run takes
@@ -42,6 +44,7 @@ use serde::{Deserialize, Serialize};
 use crate::archive::AuditPurgeRefusal;
 use crate::audit::AuditFault;
 use crate::error::{ErrorDetail, ErrorEnvelope, ReadFailure};
+use crate::history::AuditReadRefusal;
 use crate::read::cat::SourceRefusal;
 use crate::transition::TransitionWithheld;
 use crate::trust::UntrustedReason;
@@ -169,6 +172,7 @@ impl ErrorDetail {
             ErrorDetail::AuditUnavailable { cause, .. } => audit_fault_class(*cause),
             ErrorDetail::AuditRecoveryRefused { refused, .. } => recovery_refused_class(refused),
             ErrorDetail::AuditPurgeRefused { refused, .. } => purge_refused_class(refused),
+            ErrorDetail::AuditReadRefused { refused } => audit_read_class(refused),
             ErrorDetail::TransitionWithheld { withheld, .. } => transition_withheld_class(withheld),
             ErrorDetail::RebuildRefused { refused, .. } => rebuild_refused_class(refused),
             ErrorDetail::SourceRefused { reason, .. } => source_refused_class(reason),
@@ -268,6 +272,15 @@ fn purge_refused_class(refused: &AuditPurgeRefusal) -> FaultClass {
     }
 }
 
+fn audit_read_class(refused: &AuditReadRefusal) -> FaultClass {
+    match refused {
+        AuditReadRefusal::Unknown { .. } => FaultClass::Missing,
+        // The caller names the vault, or begins the export again.
+        AuditReadRefusal::Live { .. } | AuditReadRefusal::Expired { .. } => FaultClass::Conflict,
+        AuditReadRefusal::Unreadable { cause, .. } => audit_fault_class(*cause),
+    }
+}
+
 fn read_failure_class(failure: &ReadFailure) -> FaultClass {
     match failure {
         ReadFailure::CountCursorExpired {} => FaultClass::Conflict,
@@ -301,11 +314,15 @@ mod tests {
         envelope(ErrorDetail::audit_purge_refused(history, refused))
     }
 
+    fn unread(refused: AuditReadRefusal) -> FaultClass {
+        envelope(ErrorDetail::audit_read_refused(refused)).fault_class()
+    }
+
     /// The class each code's members fall in, written out independently of
     /// `fault_class`, for the
     /// codes whose class does not depend on their detail. The match carries
     /// no wildcard, so a code minted without a row here does not compile; the
-    /// nine whose class depends on the detail answer `None` and are walked
+    /// ten whose class depends on the detail answer `None` and are walked
     /// variant by variant below.
     fn stated(code: &ReasonCode) -> Option<FaultClass> {
         use FaultClass::*;
@@ -370,7 +387,8 @@ mod tests {
             | ReasonCode::VaultSourceRefused
             | ReasonCode::HostAuditUnavailable
             | ReasonCode::VaultAuditRecoveryRefused
-            | ReasonCode::HostAuditPurgeRefused => return None,
+            | ReasonCode::HostAuditPurgeRefused
+            | ReasonCode::HostAuditReadRefused => return None,
         })
     }
 
@@ -467,8 +485,20 @@ mod tests {
             assert_eq!(envelope(unrecovered).fault_class(), class, "{cause:?}");
             let failed = AuditPurgeRefusal::failed(cause, "refused", true);
             assert_eq!(unpurged(failed).fault_class(), class, "{cause:?}");
+            let unreadable = AuditReadRefusal::unreadable(None, None, cause, "refused");
+            assert_eq!(unread(unreadable), class, "{cause:?}");
         }
         let id = HistoryId::from_bytes([1; 16]);
+        for (refused, class) in [
+            (AuditReadRefusal::unknown(id.clone()), FaultClass::Missing),
+            (
+                AuditReadRefusal::live(id.clone(), vec![a_name()]),
+                FaultClass::Conflict,
+            ),
+            (AuditReadRefusal::expired(id.clone()), FaultClass::Conflict),
+        ] {
+            assert_eq!(unread(refused), class);
+        }
         let replaced = ReplacedHistory::new(
             id.clone(),
             (AuditFault::Lost, "gone".to_owned()),

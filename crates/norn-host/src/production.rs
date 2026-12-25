@@ -3835,6 +3835,22 @@ impl EntryOps for ProductionEntryOps {
         answered.map_err(|refused| refused.answer(name, &self.dirs))
     }
 
+    fn audit(
+        &self,
+        registration: Option<&Registration>,
+        params: &norn_wire::AuditParams,
+    ) -> Result<norn_wire::AuditReport, norn_wire::ErrorEnvelope> {
+        self.audit.query(registration, params)
+    }
+
+    fn audit_export(
+        &self,
+        registration: Option<&Registration>,
+        params: &norn_wire::AuditExportParams,
+    ) -> Result<norn_wire::AuditExportReport, norn_wire::ErrorEnvelope> {
+        self.audit.export(registration, params)
+    }
+
     fn audit_archives(
         &self,
         params: &norn_wire::AuditArchivesParams,
@@ -3845,8 +3861,9 @@ impl EntryOps for ProductionEntryOps {
     fn purge_audit(
         &self,
         params: &norn_wire::AuditPurgeParams,
+        alone: &mut dyn FnMut(bool),
     ) -> Result<norn_wire::AuditPurgeReport, norn_wire::ErrorEnvelope> {
-        self.audit.purge(params)
+        self.audit.purge(params, alone)
     }
 
     /// The audit histories' age limits, which belong to no attachment.

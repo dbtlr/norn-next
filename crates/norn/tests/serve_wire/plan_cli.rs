@@ -417,7 +417,7 @@ fn a_recovery_forecast_names_the_targets_already_at_their_after_state() {
 }
 
 #[path = "plan_cli/terminal.rs"]
-mod terminal;
+pub(super) mod terminal;
 
 fn plan_error(output: &norn_testkit::process::Outcome, code: &str) -> Value {
     assert!(output.stdout.is_empty(), "{}", output.stdout_text());

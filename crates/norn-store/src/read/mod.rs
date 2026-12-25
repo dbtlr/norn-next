@@ -653,6 +653,7 @@ fn rows_named(rows: PagedRows) -> String {
         PagedRows::DocumentFinding => "one document's findings".to_string(),
         PagedRows::Facet => "facets".to_string(),
         PagedRows::RepairDocument => "a repair's documents".to_string(),
+        PagedRows::AuditEntry => "an audit history's entries".to_string(),
         PagedRows::Collection { of } => format!("a document's {}", collection_named(of)),
         _ => "rows".to_string(),
     }

@@ -390,6 +390,16 @@ pub enum CursorKey {
         /// The position the page stopped at.
         index: u64,
     },
+    /// An entry of an audit history, newest first by its place in the
+    /// history's order. The snapshot's epoch is the history.
+    #[non_exhaustive]
+    AuditEntry {
+        /// A digest of what the page selected. The place is one in this
+        /// selection and in no other.
+        selection: String,
+        /// The entry's place in the history's order.
+        position: u64,
+    },
 }
 
 impl CursorKey {
@@ -484,6 +494,15 @@ impl CursorKey {
         }
     }
 
+    /// An audit entry stopped at `position`, in the selection whose digest is
+    /// `selection`.
+    pub fn audit_entry(selection: impl Into<String>, position: u64) -> Self {
+        CursorKey::AuditEntry {
+            selection: selection.into(),
+            position,
+        }
+    }
+
     /// The rows this key names a position among.
     pub const fn rows(&self) -> PagedRows {
         match self {
@@ -495,6 +514,7 @@ impl CursorKey {
             CursorKey::RepairDocument { .. } => PagedRows::RepairDocument,
             CursorKey::Facet { .. } => PagedRows::Facet,
             CursorKey::Ordinal { of, .. } => PagedRows::Collection { of: *of },
+            CursorKey::AuditEntry { .. } => PagedRows::AuditEntry,
         }
     }
 }
@@ -534,6 +554,8 @@ pub enum PagedRows {
         /// The collection.
         of: CollectionSelector,
     },
+    /// Records and marks of an audit history, as an audit pages them.
+    AuditEntry,
 }
 
 impl PagedRows {
@@ -545,7 +567,10 @@ impl PagedRows {
             | PagedRows::Tally
             | PagedRows::Finding
             | PagedRows::RepairDocument => true,
-            PagedRows::DocumentFinding | PagedRows::Facet | PagedRows::Collection { .. } => false,
+            PagedRows::DocumentFinding
+            | PagedRows::Facet
+            | PagedRows::Collection { .. }
+            | PagedRows::AuditEntry => false,
         }
     }
 }

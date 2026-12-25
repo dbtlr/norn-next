@@ -25,7 +25,7 @@ mod rebuild;
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use mcp_schema::{assert_valid, validator};
 use norn_wire::{VaultAddress, VaultName, Verb};
@@ -218,15 +218,16 @@ fn wait_for_ready(client: &mut Client) {
 }
 
 /// The token commands, `transition_prepare`, `vault_set_audit`,
-/// `vault_recover_audit` and `audit_purge`: served on the native route,
+/// `vault_recover_audit`, `audit_export` and `audit_purge`: served on the native route,
 /// and never MCP tools.
-const NATIVE_ONLY: [&str; 7] = [
+const NATIVE_ONLY: [&str; 8] = [
     "token_add",
     "token_list",
     "token_revoke",
     "transition_prepare",
     "vault_set_audit",
     "vault_recover_audit",
+    "audit_export",
     "audit_purge",
 ];
 
@@ -640,25 +641,34 @@ fn every_served_mcp_tool_is_enrolled() {
         ))
         .unwrap(),
     );
-    let left = answered(
-        "vault_unregister",
-        serde_json::to_value(norn_wire::UnregisterParams::new(
-            VaultName::new("notes").unwrap(),
-        ))
-        .unwrap(),
-    );
-    // The changes above were recorded. Their history is an archive, unless
-    // the rebuild just asked for still held the vault.
+    answered("audit", json!({"vault": notes()}));
+    // The rebuild just asked for can still hold the vault.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let left = loop {
+        let left = answered(
+            "vault_unregister",
+            serde_json::to_value(norn_wire::UnregisterParams::new(
+                VaultName::new("notes").unwrap(),
+            ))
+            .unwrap(),
+        );
+        if left["isError"] != true {
+            break left;
+        }
+        assert!(Instant::now() < deadline, "still held: {left}");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    // The changes above were recorded, and their history is an archive now.
+    // The vault's own name reaches it no more, and its ID does.
+    let history = &left["structuredContent"]["archived"]["history"];
+    let read = answered("audit", json!({"history": history, "limit": 1}));
+    assert_ne!(read["isError"], true, "{read}");
+    assert_eq!(&read["structuredContent"]["history"], history, "{read}");
     let archives = answered("audit_archives", json!({}));
     let archives = &archives["structuredContent"]["archives"];
-    if left["isError"] == true {
-        assert_eq!(archives, &json!([]));
-    } else {
-        let archived = &left["structuredContent"]["archived"]["history"];
-        assert_eq!(&archives[0]["history"], archived, "{archives}");
-        assert_eq!(archives[0]["contents"]["vault"], "notes", "{archives}");
-        assert!(archives[0]["contents"]["records"].as_u64().unwrap() > 0);
-    }
+    assert_eq!(&archives[0]["history"], history, "{archives}");
+    assert_eq!(archives[0]["contents"]["vault"], "notes", "{archives}");
+    assert!(archives[0]["contents"]["records"].as_u64().unwrap() > 0);
     assert_eq!(
         called.into_iter().collect::<Vec<_>>(),
         {
@@ -711,7 +721,7 @@ fn every_served_mcp_tool_is_enrolled() {
 /// **The native-only verbs are not MCP tools, at the
 /// service.** Both revisions' `tools/list` omit `token_add`, `token_list`,
 /// `token_revoke`, `transition_prepare`, `vault_set_audit`,
-/// `vault_recover_audit` and `audit_purge`, and a
+/// `vault_recover_audit`, `audit_export` and `audit_purge`, and a
 /// `tools/call` naming each is refused as an unknown tool (`-32602`) with no
 /// token change, no ledger and no audit setting written; the same host serves them on the native route.
 #[test]
@@ -754,6 +764,10 @@ fn the_token_commands_are_neither_listed_nor_callable_over_mcp() {
             (
                 "vault_recover_audit",
                 json!({"name": "notes", "recovery": {"mode": "recover"}}),
+            ),
+            (
+                "audit_export",
+                json!({"begin": {"history": "01".repeat(16)}}),
             ),
             ("audit_purge", json!({"history": "01".repeat(16)})),
         ] {

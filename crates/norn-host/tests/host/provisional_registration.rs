@@ -108,8 +108,10 @@ impl EntryOps for PreHeld {
         fn retire(&self, registration: &Registration, keep_state: bool, standing: &[Registration]) -> Result<Option<norn_wire::ArchivedHistory>, RetireRefusal>;
         fn amend(&self, current: &Registration, amended: &Registration, standing: &[Registration]) -> Result<Option<norn_wire::UnsavedMark>, RetireRefusal>;
         fn set_audit(&self, name: &VaultName, change: &dyn Fn(&mut norn_wire::AuditSettings)) -> Result<(norn_wire::AuditSettings, Option<norn_wire::UnsavedMark>), RetireRefusal>;
+        fn audit(&self, registration: Option<&Registration>, params: &norn_wire::AuditParams) -> Result<norn_wire::AuditReport, norn_wire::ErrorEnvelope>;
+        fn audit_export(&self, registration: Option<&Registration>, params: &norn_wire::AuditExportParams) -> Result<norn_wire::AuditExportReport, norn_wire::ErrorEnvelope>;
         fn audit_archives(&self, params: &norn_wire::AuditArchivesParams) -> Result<norn_wire::AuditArchivesReport, norn_wire::ErrorEnvelope>;
-        fn purge_audit(&self, params: &norn_wire::AuditPurgeParams) -> Result<norn_wire::AuditPurgeReport, norn_wire::ErrorEnvelope>;
+        fn purge_audit(&self, params: &norn_wire::AuditPurgeParams, alone: &mut dyn FnMut(bool)) -> Result<norn_wire::AuditPurgeReport, norn_wire::ErrorEnvelope>;
         fn host_unit(&self) -> norn_host::BackgroundUnit;
         fn host_deadline(&self) -> Option<Instant>;
         fn audit_standing(&self) -> norn_host::AuditStanding<'_>;

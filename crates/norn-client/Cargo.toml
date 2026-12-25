@@ -39,6 +39,9 @@ sha2 = { workspace = true }
 # dispatch sends and reads.
 serde = { workspace = true }
 serde_json = { workspace = true }
+# An export's file takes its name by a rename that never replaces another,
+# where the file system has no links. The standard library has no such rename.
+rustix = { workspace = true }
 norn-config = { path = "../norn-config" }
 # Release authentication for `norn install`: a release is believed only after
 # its manifest signature, fields and archive bytes verify under the roots

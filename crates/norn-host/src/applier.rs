@@ -45,7 +45,8 @@
 //! already matches its after-state is landed whoever put it there, a
 //! hand-edited after-state included, so a plan every one of whose targets
 //! already holds its after-state answers applied, every target found, and
-//! writes nothing (see [`recompose`]). The one exception is a target whose
+//! writes no target, though it can remove a folder that a removal left empty
+//! (see [`recompose`]). The one exception is a target whose
 //! after-state equals its before-state: it is recomposed from the bytes it
 //! holds, so an edit made to change nothing there is refused.
 //!
@@ -55,7 +56,7 @@
 //! operations do, which name every file they disagree at ([`recompose`]) and
 //! are a client's fault to fix by previewing again, never vault drift; a root
 //! that is not the plan's answers with no plan; an interruption names what
-//! landed; an I/O failure before anything landed wrote nothing ([`outcome`]).
+//! landed; an I/O failure before anything landed wrote no target ([`outcome`]).
 //!
 //! **Memory.** From staging to publication the applier holds the plan — its
 //! operations and one fixed-size transition per target — one fixed-size
