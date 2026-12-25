@@ -64,14 +64,15 @@ use std::sync::Arc;
 use norn_fs::WatchError;
 use norn_store::{
     ContentModel, FindingLink, HeldLinks, LinkChange, PageRefusal, PathOverlay, PlanSide,
-    ProbedLink, RepairSelection, Snapshot, TargetNaming,
+    ProbedLink, RepairSelection, Snapshot, StoreError, TargetNaming, Validation,
 };
 use norn_wire::{
     AnswerReading, ApplyMode, ApplyParams, ApplyReport, AuthoredPlan, Citation, Confidence,
-    DeleteParams, DocumentPath, EditParams, ErrorDetail, ErrorEnvelope, FindParams, FindingRow,
-    Forecast, MoveParams, NewParams, PlanDocument, Predicate, Provenance, ReadFailure,
-    RepairParams, ResolvedPlan, RewriteWikilinkParams, RootIdentity, RuleSet, SetParams,
-    SkippedFinding, TrustState, UntrustedReason, VaultAddress, VaultAnswer, VaultName,
+    DeleteParams, DocumentPath, EditParams, ErrorDetail, ErrorEnvelope, FindParams, FindingKind,
+    FindingRow, Forecast, MoveParams, NewParams, PlanDocument, PlanMatch, Predicate, Provenance,
+    ReadFailure, RepairParams, ResolvedPlan, RewriteWikilinkParams, RootIdentity, RuleSet,
+    SetParams, SkippedFinding, TrustState, Unsatisfied, UntrustedReason, ValidateParams,
+    VaultAddress, VaultAnswer, VaultName,
 };
 
 use crate::applier;
@@ -89,6 +90,7 @@ use crate::planner::expand::{
     ExpandingFailure, Matched, MatchedDocument, Matcher, listed, resolve_expanding,
 };
 use crate::planner::links::LinkIndex;
+use crate::planner::match_set::{Selected, Unselected};
 use crate::planner::repair;
 use crate::planner::resolve::{PlanningFailure, Resolution};
 use crate::planner::rule::Rules;
@@ -676,6 +678,15 @@ impl Matcher for PlanSnapshot<'_> {
     /// request the builder refuses for what it asks, such as a bound that
     /// does not read as its key's declared type.
     fn matching(&self, predicates: &[Predicate]) -> Result<Matched, PageRefused> {
+        Ok(self.selected(predicates)?.map_err(Unselected::into_words))
+    }
+}
+
+impl PlanSnapshot<'_> {
+    /// Every document `predicates` match, as [`Matcher::matching`] answers
+    /// them, an unknown field told apart from every other part that could
+    /// not be applied.
+    fn selected(&self, predicates: &[Predicate]) -> Result<Selected, PageRefused> {
         let request = FindParams::new(self.vault.clone())
             .with_predicates(predicates.to_vec())
             .with_limit(norn_store::MAX_PAGE as u32);
@@ -686,10 +697,19 @@ impl Matcher for PlanSnapshot<'_> {
                 |page| snapshot.find(page, self.declared),
                 |page| {
                     if !page.unsatisfied.is_empty() {
-                        return ControlFlow::Break(format!(
+                        let words = format!(
                             "the find reports parts it could not apply: {}",
                             listed(&page.unsatisfied)
-                        ));
+                        );
+                        let unknown_field = page
+                            .unsatisfied
+                            .iter()
+                            .all(|part| matches!(part, Unsatisfied::UnknownPredicateKey { .. }));
+                        return ControlFlow::Break(if unknown_field {
+                            Unselected::UnknownField(words)
+                        } else {
+                            Unselected::Amiss(words)
+                        });
                     }
                     paths.extend(page.rows.into_iter().zip(page.content_hashes).map(
                         |(row, indexed)| MatchedDocument {
@@ -704,7 +724,9 @@ impl Matcher for PlanSnapshot<'_> {
         match paged {
             Ok((_, None)) => Ok(Ok(paths)),
             Ok((_, Some(unsatisfied))) => Ok(Err(unsatisfied)),
-            Err(refusal) => asked_amiss(refusal).map(Err).map_err(page_refusal),
+            Err(refusal) => asked_amiss(refusal)
+                .map(|words| Err(Unselected::Amiss(words)))
+                .map_err(page_refusal),
         }
     }
 }
@@ -859,6 +881,67 @@ impl LinkIndex for PlanSnapshot<'_> {
     ) -> Result<Option<norn_store::HeldHeadings>, PageRefused> {
         self.reading(|snapshot| snapshot.held_headings(&path.into()))?
             .map_err(|problem| page_refusal(PageRefusal::Store(problem)))
+    }
+
+    fn matched(&self, matching: &PlanMatch) -> Result<Selected, PageRefused> {
+        match matching {
+            PlanMatch::Fields { eq } => {
+                let equal: Vec<Predicate> = eq
+                    .iter()
+                    .map(|field| Predicate::equal_to(field.key.clone(), field.value.clone()))
+                    .collect();
+                self.selected(&equal)
+            }
+            PlanMatch::Stem { stem } => {
+                match self.reading(|snapshot| snapshot.documents_named(stem))? {
+                    Ok(named) => Ok(Ok(named
+                        .into_iter()
+                        .map(|document| MatchedDocument {
+                            path: DocumentPath::new(document.path.as_str())
+                                .expect("a stored document's path is a document path"),
+                            indexed: document.content_hash,
+                        })
+                        .collect())),
+                    Err(StoreError::Path { problem, .. }) => Ok(Err(Unselected::Amiss(format!(
+                        "`{stem}` is no filename stem: {problem}"
+                    )))),
+                    Err(problem) => Err(page_refusal(PageRefusal::Store(problem))),
+                }
+            }
+        }
+    }
+
+    /// The findings of the kinds that hide a match, read as a validate reads
+    /// them: a seek per kind, so it costs the findings there are.
+    fn unseen(&self, matching: &PlanMatch) -> Result<BTreeSet<DocumentPath>, PageRefused> {
+        let kinds: Vec<FindingKind> = match matching {
+            PlanMatch::Fields { .. } => crate::derivation::kinds_hiding_fields().collect(),
+            PlanMatch::Stem { .. } => vec![FindingKind::UnreadableDirectory],
+        };
+        let mut request = ValidateParams::new(self.vault.clone())
+            .with_kinds(kinds)
+            .with_limit(norn_store::MAX_PAGE as u32);
+        let mut places = BTreeSet::new();
+        loop {
+            let (page, order) = self.reading(|snapshot| {
+                (
+                    snapshot.validate(&request, self.declared),
+                    snapshot.path_order(),
+                )
+            })?;
+            let Validation::Findings { rows, next, .. } = page.map_err(page_refusal)?.answer else {
+                unreachable!("a validate that asks for no summary answers findings");
+            };
+            places.extend(
+                rows.into_iter()
+                    .map(|finding| finding.path)
+                    .filter(|path| !self.declared.exempts(path.as_str(), order)),
+            );
+            match next {
+                Some(after) => request = request.with_after(after),
+                None => return Ok(places),
+            }
+        }
     }
 
     /// Give an apply's handle back, closing its snapshot; a held snapshot is

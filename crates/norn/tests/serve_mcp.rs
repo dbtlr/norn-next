@@ -328,6 +328,91 @@ fn authored_operations_and_reviewed_plans_round_trip() {
     assert_eq!(served.terminate().0.code(), Some(0));
 }
 
+/// **A match set guards a write over MCP as it does on the CLI**, in both
+/// revisions: the advertised schemas take the condition, a preview carries it
+/// into the resolved plan, a second claimant refuses the preview, the direct
+/// write and the reviewed plan alike before anything is written, and the
+/// reviewed plan applies and is found again while the set holds.
+#[test]
+fn a_match_set_guards_direct_and_reviewed_writes() {
+    let (fixture, served, port, bearer) = host("serve-mcp-match-set");
+    for (name, mut client) in [
+        ("legacy", Client::legacy(port, &bearer)),
+        ("modern", Client::modern(port, &bearer)),
+    ] {
+        let root = a_vault(&fixture, name);
+        client.call(
+            "vault_register",
+            json!({"registration":{"name":name,"root":root}}),
+        );
+        let tools = client.tools();
+        let vault = json!({"by":"name","name":name});
+        let set = json!({"vault":vault,"path":"alpha.md",
+            "changes":[{"change":"set","field":"status","value":"done"}],
+            "conditions":[{"condition":"match_set","expected":["alpha.md"],
+                "match":{"by":"fields","eq":[{"key":"status","value":"draft"}]}}]});
+        let mut call = |tool: &str, arguments: &Value| {
+            let advertised = tools.iter().find(|held| held["name"] == tool).unwrap();
+            validator(&advertised["inputSchema"])
+                .validate(arguments)
+                .unwrap_or_else(|problem| panic!("{tool}: {problem}"));
+            client.call(tool, arguments.clone())
+        };
+        let shown = call("set_preview", &set);
+        let plan = &shown["structuredContent"]["report"]["plan"];
+        assert_eq!(plan["conditions"], set["conditions"], "{shown}");
+        let reviewed = json!({"plan":plan});
+
+        let alpha = std::fs::read(root.join("alpha.md")).unwrap();
+        // A save the watcher has not received yet can be missed, so each change
+        // is waited on before a write is asked to meet it.
+        std::fs::write(root.join("second.md"), "---\nstatus: draft\n---\n").unwrap();
+        support::eventually("the second note indexed", || {
+            call("set_preview", &set)["isError"] == true
+        });
+        for (tool, arguments) in [
+            ("set", &set),
+            ("apply", &reviewed),
+            ("set_preview", &set),
+            ("apply_preview", &reviewed),
+        ] {
+            let refused = call(tool, arguments);
+            assert_eq!(refused["isError"], true, "{tool}: {refused}");
+            let detail = &refused["structuredContent"]["error"]["detail"];
+            assert_eq!(detail["code"], "vault/plan-refused", "{tool}: {refused}");
+            assert_eq!(
+                detail["checks"],
+                json!([{"check":"match_set_differs",
+                    "match":{"by":"fields","eq":[{"key":"status","value":"draft"}]},
+                    "expected":{"paths":["alpha.md"],"total":1},
+                    "found":{"paths":["alpha.md","second.md"],"total":2},
+                    "missing":{"paths":[],"total":0},
+                    "unexpected":{"paths":["second.md"],"total":1}}]),
+                "{tool}"
+            );
+            assert_eq!(
+                std::fs::read(root.join("alpha.md")).unwrap(),
+                alpha,
+                "{tool}"
+            );
+        }
+
+        std::fs::remove_file(root.join("second.md")).unwrap();
+        support::eventually("the second note gone", || {
+            call("set_preview", &set)["isError"] != true
+        });
+        for result in ["wrote", "found"] {
+            let applied = call("apply", &reviewed);
+            assert_eq!(
+                applied["structuredContent"]["report"]["targets"],
+                json!([{"path":"alpha.md","result":result}]),
+                "{applied}"
+            );
+        }
+    }
+    assert_eq!(served.terminate().0.code(), Some(0));
+}
+
 // The shipped ladders have no migration steps. Use the same test step as
 // the CLI confirmation suite to get a real migration plan from the host.
 #[cfg(feature = "induced-failure")]

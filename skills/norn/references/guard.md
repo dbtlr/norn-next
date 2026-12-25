@@ -1,0 +1,34 @@
+# Require which notes match
+
+Use this when a write depends on other notes, such as “only this note has id T-41”. A `content_hash` guards one known file. It cannot see a second note claiming the id.
+
+Name every note you expect. `[]` means none yet.
+
+```sh
+norn set --vault notes projects/plan.md --set status=done --condition '{"condition":"match_set","match":{"by":"stem","stem":"plan"},"expected":["projects/plan.md"]}' --dry-run --format json
+```
+
+MCP · `set_preview`
+
+```json
+{"vault":{"by":"name","name":"notes"},"path":"projects/plan.md","changes":[{"change":"set","field":"status","value":"done"}],"conditions":[{"condition":"match_set","match":{"by":"stem","stem":"plan"},"expected":["projects/plan.md"]}]}
+```
+
+`match` is one of:
+
+- `{"by":"fields","eq":[{"key":"id","value":"T-41"}]}`: notes with all these values, as the `eq` filter reads them.
+- `{"by":"stem","stem":"T-41"}`: notes with this filename, without `.md`, in any folder and letter case.
+- `{"by":"created_stem"}`: the name this `new` takes, `{{seq}}` filled. In an `apply` plan, `"operation":ID` names a create by its `id`.
+
+The set is judged before the plan writes, so leave out notes the plan creates. One condition guards the whole plan. Preview and apply both check it, then [apply the reviewed plan](change.md).
+
+On `vault/plan-refused` read `error.detail.checks`:
+
+- `match_set_differs`: `missing` and `unexpected` list the first paths beside a true `total`. Read those notes and decide again. Do not just copy `found` into `expected`.
+- `match_set_unknown`: read `detail`. Fix a misspelled field or the notes it names, or send the plan again after files changed.
+
+Resend an interrupted plan unchanged. Its own landed changes still count as expected.
+
+A file saved after the last check, or a few milliseconds before the apply, can be missed. Under polling, that grows to about a quarter second plus scan time before the apply.
+
+A `fields` match is refused while any note’s fields are unknown: an unreadable note or folder, broken frontmatter or a file that is not UTF-8. A broken note under `paths.validation_exempt` does not refuse it and can hide a match. An unreadable note still matches by name. An unreadable folder also refuses a filename match.

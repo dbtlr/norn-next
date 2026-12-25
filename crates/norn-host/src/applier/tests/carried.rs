@@ -29,6 +29,7 @@ impl Fixture {
             shadows: &self.shadows,
             own_writes: &self.recorded as &dyn OwnWriteLedger,
             publishing: &|| true,
+            overtaken: &|| false,
             links,
         }
     }

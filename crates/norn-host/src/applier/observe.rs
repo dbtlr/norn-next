@@ -561,6 +561,8 @@ pub(super) fn failed_conditions<V: VaultView>(
             // Neither is judged against the vault as it stands: `stage::check`
             // judges them against the plan's composed results.
             PlanCondition::LinkResolution { .. } | PlanCondition::AddressResolution { .. } => true,
+            // Judged on the index, by `match_set::failed`.
+            PlanCondition::MatchSet { .. } => true,
         };
         if !holds {
             failed.push(condition.clone());

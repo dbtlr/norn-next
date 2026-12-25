@@ -543,6 +543,61 @@ fn apply_over(
     reporter: &ProgressReporter<ProductionAttachment>,
     evidence: &JobEvidence,
     clock: &OneReading<'_>,
+) -> Result<ApplyEnd, JobFailure> {
+    let since_intake = SinceIntake::default();
+    let ended = applied_over(
+        (name, attachment),
+        plan,
+        (progress, reporter),
+        evidence,
+        clock,
+        &since_intake,
+    );
+    // What the watcher observed is owed to the entry whether or not it
+    // refused the plan, and coverage it lost ends the leg: it was asked before
+    // the first publication, so nothing was written.
+    match since_intake.observed.into_inner() {
+        None => Ok(ended),
+        Some(Ok(batch)) => {
+            attachment.heal_observed.merge(batch);
+            Ok(ended)
+        }
+        Some(Err(error)) => {
+            attachment.subscription.take();
+            Err(watcher(error))
+        }
+    }
+}
+
+/// What the watcher observed between an apply's intake and its first
+/// publication, asked once and only of a plan requiring a match set.
+#[derive(Default)]
+struct SinceIntake {
+    observed: std::cell::RefCell<Option<Result<norn_fs::Batch, WatchError>>>,
+}
+
+/// Whether a fact of `batch` could change which documents match: a rescan, a
+/// document, or a path no file stands at, which can be a folder of documents
+/// that went. Only a file that still stands and is no document is passed over,
+/// as one an editor saves in place about itself: its temporary file, renamed
+/// away, leaves a path no file stands at, and refuses the plan.
+fn can_move_a_match(batch: &norn_fs::Batch, root: &Path) -> bool {
+    !batch.rescans().is_empty()
+        || batch
+            .vault_roots()
+            .iter()
+            .any(|at| is_markdown(at.as_path()) || !norn_fs::file_stands(&root.join(at.as_path())))
+}
+
+/// [`apply_over`]'s work, leaving what the watcher observed meanwhile in
+/// `since_intake`.
+fn applied_over(
+    (name, attachment): (&VaultName, &mut ProductionAttachment),
+    plan: PlanDocument,
+    (progress, reporter): (&ApplyProgress, &ProgressReporter<ProductionAttachment>),
+    evidence: &JobEvidence,
+    clock: &OneReading<'_>,
+    since_intake: &SinceIntake,
 ) -> ApplyEnd {
     let ground = attachment.plan_ground();
     let snapshot = {
@@ -619,6 +674,31 @@ fn apply_over(
         shadows: &attachment.shadows,
         own_writes: &attachment.own_writes,
         publishing: &|| reporter.begin_publishing(progress),
+        overtaken: &|| {
+            let Some(subscription) = &attachment.subscription else {
+                return true;
+            };
+            // A claimant saved a while ago waits settled in the delivery slot,
+            // so the slot is drained behind an open window, and what the
+            // window held, which is newer, is merged last.
+            subscription.begin_heal();
+            let (mut batch, drain_failure) = drain_settled(subscription);
+            let newest = subscription.finish_heal();
+            let observed = drain_failure.map_or(newest, Err).map(|newest| {
+                batch.merge(newest);
+                ProductionEntryOps::discard_control_file_facts(
+                    &attachment.registration,
+                    &attachment.covered_root,
+                    &mut batch,
+                );
+                batch
+            });
+            let overtaken = observed
+                .as_ref()
+                .map_or(true, |batch| can_move_a_match(batch, &ground.root));
+            *since_intake.observed.borrow_mut() = Some(observed);
+            overtaken
+        },
         links: &planned_on,
     }
     .apply_with_declared(resolved, &store, Some(&ground.declared));
@@ -2983,7 +3063,7 @@ impl EntryOps for ProductionEntryOps {
             reporter,
             &self.evidence,
             &OneReading::new(&clock, &locale),
-        );
+        )?;
         // Any answered apply may have committed lane-1 work: publication,
         // or confirmation of another writer's completed targets, even when
         // this attempt published nothing and answered a refusal.
@@ -3160,6 +3240,23 @@ impl EntryOps for ProductionEntryOps {
 
     fn semantic(&self) -> Option<&crate::semantic::SemanticEngines> {
         self.semantic.as_deref()
+    }
+
+    fn poll_observed(
+        &self,
+        name: &VaultName,
+        attachment: &mut Self::Attachment,
+    ) -> Result<Option<norn_fs::Batch>, JobFailure> {
+        if let Some(subscription) = &attachment.subscription {
+            match subscription.take_observed() {
+                Ok(batch) => attachment.heal_observed.merge(batch),
+                Err(error) => {
+                    attachment.subscription.take();
+                    return Err(watcher(error));
+                }
+            }
+        }
+        self.poll(name, attachment)
     }
 
     fn poll(
@@ -8985,6 +9082,31 @@ mod tests {
     struct EditedBeforeApply {
         inner: ProductionEntryOps,
         edit: ForeignEdit,
+        /// An edit made as a match set's intake begins, before it reads the
+        /// watcher.
+        before_intake: ForeignEdit,
+        /// Whether `edit` is waited on until the watch has settled it.
+        settled: bool,
+    }
+
+    /// Make `edit` and wait until the watch over `attachment` has observed a
+    /// change, which is before it settles one into a batch, or, where
+    /// `settled`, until a settled batch waits in its delivery slot.
+    fn make_observed(edit: &ForeignEdit, attachment: &ProductionAttachment, settled: bool) {
+        let Some(edit) = edit.lock().unwrap().take() else {
+            return;
+        };
+        let watch = attachment.subscription.as_ref().expect("a watch");
+        let untouched = watch.unchanged_observation();
+        edit();
+        let Some(untouched) = untouched else {
+            return;
+        };
+        let deadline = Instant::now() + lifecycle_budget().work();
+        while untouched.is_current() || (settled && !watch.holds_a_settled_batch()) {
+            assert!(Instant::now() < deadline, "the watch observed no change");
+            thread::sleep(Duration::from_millis(1));
+        }
     }
 
     impl EntryOps for EditedBeforeApply {
@@ -9051,7 +9173,7 @@ mod tests {
             progress: &ApplyProgress,
             reporter: &ProgressReporter<Self::Attachment>,
         ) -> Result<ApplyEnd, JobFailure> {
-            make_once(&self.edit);
+            make_observed(&self.edit, attachment, self.settled);
             self.inner.apply(name, attachment, plan, progress, reporter)
         }
         fn active_content_model(&self, attachment: &Self::Attachment) -> Arc<ContentModel> {
@@ -9095,6 +9217,14 @@ mod tests {
             attachment: &mut Self::Attachment,
         ) -> Result<Option<norn_fs::Batch>, JobFailure> {
             self.inner.poll(name, attachment)
+        }
+        fn poll_observed(
+            &self,
+            name: &VaultName,
+            attachment: &mut Self::Attachment,
+        ) -> Result<Option<norn_fs::Batch>, JobFailure> {
+            make_observed(&self.before_intake, attachment, false);
+            self.inner.poll_observed(name, attachment)
         }
         fn maintenance_deadline(&self, attachment: &Self::Attachment) -> Option<Instant> {
             self.inner.maintenance_deadline(attachment)
@@ -9162,10 +9292,125 @@ mod tests {
         let ops = EditedBeforeApply {
             inner: fixture_ops(&f),
             edit: Arc::clone(&edit),
+            before_intake: Arc::default(),
+            settled: false,
         };
         let (host, name, lease) = ready_host(&f, ops);
         host.when_a_read_lets_go(&name, move || make_once(&edit));
         (f, host, name, lease)
+    }
+
+    /// **A claimant saved a moment before an apply refuses it**, wherever the
+    /// save falls: one the watcher has observed and not settled as the
+    /// apply's intake begins, which the intake takes in, and one saved after
+    /// the intake, observed before the first publication, whether or not the
+    /// watcher has settled it by then. None is a file the plan names. A file
+    /// that is no document refuses nothing.
+    #[test]
+    fn a_claimant_the_watcher_has_not_settled_refuses_a_guarded_apply() {
+        let set = |name: &VaultName| {
+            norn_wire::SetParams::new(
+                norn_wire::VaultAddress::name(name.clone()),
+                norn_wire::ApplyMode::Apply,
+                norn_wire::WriteTarget::path(norn_wire::DocumentPath::new("a.md").unwrap()),
+                vec![norn_wire::FieldChange::set(
+                    "status",
+                    norn_wire::AuthoredValue::string("done"),
+                )],
+            )
+            .with_conditions(vec![norn_wire::AuthorCondition::match_set(
+                norn_wire::AuthorMatch::fields(vec![norn_wire::FieldEquals::new("id", "T-1")]),
+                vec![norn_wire::DocumentPath::new("a.md").unwrap()],
+            )])
+        };
+        for (at, before_intake, settled, refuses) in [
+            ("b.md", true, false, true),
+            ("b.md", false, false, true),
+            ("b.md", false, true, true),
+            ("workspace.json", false, false, false),
+            ("workspace.json", false, true, false),
+        ] {
+            let f = Fixture::new("match-set-race");
+            fs::write(f.vault().join("a.md"), "---\nid: T-1\n---\n").unwrap();
+            let claimant = f.vault().join(at);
+            let edit: ForeignEdit = Arc::new(std::sync::Mutex::new(Some(Box::new(move || {
+                fs::write(&claimant, "---\nid: T-1\n---\n").unwrap();
+            }))));
+            let (early, late) = match before_intake {
+                true => (edit, ForeignEdit::default()),
+                false => (ForeignEdit::default(), edit),
+            };
+            let ops = EditedBeforeApply {
+                inner: fixture_ops(&f),
+                edit: late,
+                before_intake: early,
+                settled,
+            };
+            let (host, name, _lease) = ready_host(&f, ops);
+            let answered = host.set(set(&name)).expect("the set is admitted").wait();
+            let read = fs::read_to_string(f.vault().join("a.md")).unwrap();
+            if !refuses {
+                answered.expect("no document changed, so the set applies");
+                assert_eq!(read, "---\nid: T-1\nstatus: done\n---\n");
+                continue;
+            }
+            assert_eq!(
+                read, "---\nid: T-1\n---\n",
+                "{at} {before_intake} {settled}"
+            );
+            let refusal = answered.expect_err("a second claimant stands");
+            let norn_wire::ErrorDetail::PlanRefused { checks, .. } = refusal.detail() else {
+                panic!("the refusal carries {:?}", refusal.detail());
+            };
+            match (before_intake, &checks[..]) {
+                (true, [norn_wire::RefusedCheck::MatchSetDiffers { unexpected, .. }]) => {
+                    assert_eq!(unexpected.paths()[0].as_str(), "b.md");
+                }
+                (false, [norn_wire::RefusedCheck::MatchSetUnknown { .. }]) => {}
+                other => panic!("{other:?}"),
+            }
+            // The change is the entry's to take in, whoever met it first.
+            let refusal = host.set(set(&name)).unwrap().wait().expect_err("b stands");
+            assert!(
+                format!("{refusal:?}").contains("MatchSetDiffers"),
+                "{refusal:?}"
+            );
+        }
+    }
+
+    /// **A guarded plan's own writes refuse no guarded plan**: one over many
+    /// documents applies while nobody else writes, and so does the next, sent
+    /// while the watcher still reports what the first published.
+    #[test]
+    fn a_long_guarded_plan_nobody_overtakes_applies() {
+        const MANY: usize = 150;
+        let f = Fixture::new("match-set-long");
+        fs::write(f.vault().join("a.md"), "---\nid: T-1\n---\n").unwrap();
+        for at in 0..MANY {
+            fs::write(f.vault().join(format!("n{at}.md")), "---\nwave: w\n---\n").unwrap();
+        }
+        let (host, name, _lease) = ready_host(&f, fixture_ops(&f));
+        for round in ["one", "two", "three"] {
+            let set = norn_wire::SetParams::new(
+                norn_wire::VaultAddress::name(name.clone()),
+                norn_wire::ApplyMode::Apply,
+                norn_wire::WriteTarget::matching([norn_wire::Predicate::equal_to("wave", "w")]),
+                vec![norn_wire::FieldChange::set(
+                    "round",
+                    norn_wire::AuthoredValue::string(round),
+                )],
+            )
+            .with_conditions(vec![norn_wire::AuthorCondition::match_set(
+                norn_wire::AuthorMatch::fields(vec![norn_wire::FieldEquals::new("id", "T-1")]),
+                vec![norn_wire::DocumentPath::new("a.md").unwrap()],
+            )]);
+            host.set(set)
+                .expect("the set is admitted")
+                .wait()
+                .unwrap_or_else(|refusal| panic!("round {round}: {refusal:?}"));
+            let last = fs::read_to_string(f.vault().join(format!("n{}.md", MANY - 1))).unwrap();
+            assert!(last.contains(&format!("round: {round}")), "{last}");
+        }
     }
 
     /// A set flipping every `wave: flip` document of `name` to `flipped`.
@@ -9392,6 +9637,7 @@ mod tests {
             fn count_leg_mint(&self, statements: u64);
             fn semantic(&self) -> Option<&crate::semantic::SemanticEngines>;
             fn poll(&self, name: &VaultName, attachment: &mut Self::Attachment) -> Result<Option<norn_fs::Batch>, JobFailure>;
+            fn poll_observed(&self, name: &VaultName, attachment: &mut Self::Attachment) -> Result<Option<norn_fs::Batch>, JobFailure>;
             fn rebuild(&self, name: &VaultName, attachment: Self::Attachment, progress: &ProgressReporter<Self::Attachment>) -> Result<Self::Attachment, JobFailure>;
             fn rolling_heal(&self, attachment: &Self::Attachment) -> Option<norn_wire::RollingHealStatus>;
             fn maintain_quiet(&self, name: &VaultName, attachment: &mut Self::Attachment, quiet: bool, turn: &mut MaintenanceTurn, progress: &ProgressReporter<Self::Attachment>) -> Result<(), JobFailure>;
@@ -22834,6 +23080,13 @@ rules:
         ) -> Result<Option<norn_fs::Batch>, JobFailure> {
             self.inner.poll(name, attachment)
         }
+        fn poll_observed(
+            &self,
+            name: &VaultName,
+            attachment: &mut Self::Attachment,
+        ) -> Result<Option<norn_fs::Batch>, JobFailure> {
+            self.inner.poll_observed(name, attachment)
+        }
 
         fn maintenance_deadline(&self, attachment: &Self::Attachment) -> Option<Instant> {
             self.inner.maintenance_deadline(attachment)
@@ -23053,6 +23306,13 @@ rules:
             attachment: &mut Self::Attachment,
         ) -> Result<Option<norn_fs::Batch>, JobFailure> {
             self.inner.poll(name, attachment)
+        }
+        fn poll_observed(
+            &self,
+            name: &VaultName,
+            attachment: &mut Self::Attachment,
+        ) -> Result<Option<norn_fs::Batch>, JobFailure> {
+            self.inner.poll_observed(name, attachment)
         }
 
         fn detach(&self, name: &VaultName, attachment: Self::Attachment) {
@@ -24328,6 +24588,13 @@ rules:
         ) -> Result<Option<norn_fs::Batch>, JobFailure> {
             self.inner.poll(name, attachment)
         }
+        fn poll_observed(
+            &self,
+            name: &VaultName,
+            attachment: &mut Self::Attachment,
+        ) -> Result<Option<norn_fs::Batch>, JobFailure> {
+            self.inner.poll_observed(name, attachment)
+        }
         fn detach(&self, name: &VaultName, attachment: Self::Attachment) {
             self.inner.detach(name, attachment)
         }
@@ -24392,6 +24659,13 @@ rules:
             attachment: &mut Self::Attachment,
         ) -> Result<Option<norn_fs::Batch>, JobFailure> {
             self.inner.poll(name, attachment)
+        }
+        fn poll_observed(
+            &self,
+            name: &VaultName,
+            attachment: &mut Self::Attachment,
+        ) -> Result<Option<norn_fs::Batch>, JobFailure> {
+            self.inner.poll_observed(name, attachment)
         }
         fn detach(&self, name: &VaultName, attachment: Self::Attachment) {
             self.inner.detach(name, attachment)
@@ -24475,6 +24749,13 @@ rules:
             attachment: &mut Self::Attachment,
         ) -> Result<Option<norn_fs::Batch>, JobFailure> {
             self.inner.poll(name, attachment)
+        }
+        fn poll_observed(
+            &self,
+            name: &VaultName,
+            attachment: &mut Self::Attachment,
+        ) -> Result<Option<norn_fs::Batch>, JobFailure> {
+            self.inner.poll_observed(name, attachment)
         }
         fn detach(&self, name: &VaultName, attachment: Self::Attachment) {
             self.detaches
@@ -24665,6 +24946,13 @@ rules:
             attachment: &mut Self::Attachment,
         ) -> Result<Option<norn_fs::Batch>, JobFailure> {
             self.inner.poll(name, attachment)
+        }
+        fn poll_observed(
+            &self,
+            name: &VaultName,
+            attachment: &mut Self::Attachment,
+        ) -> Result<Option<norn_fs::Batch>, JobFailure> {
+            self.inner.poll_observed(name, attachment)
         }
         fn detach(&self, name: &VaultName, attachment: Self::Attachment) {
             self.inner.detach(name, attachment)

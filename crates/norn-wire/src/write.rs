@@ -25,7 +25,8 @@
 //! A condition is what the author observed and requires to hold before any of
 //! the request's changes, so each operation carries all of them, and an
 //! operation whose condition no longer holds is left unresolved with the
-//! others on its document.
+//! others on its document. A match set is the exception: it guards the whole
+//! plan, and a mismatch refuses all of it.
 
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer};

@@ -62,7 +62,8 @@
 //! document, is left unresolved in words.
 //!
 //! **Expansion keeps what an operation says beyond its target.** Each
-//! expanded operation carries the original's kind and author conditions, in
+//! expanded operation carries the original's kind and author conditions — a
+//! match set, which guards the whole plan, on the first alone — in
 //! the order the matcher answers, which is path order, at the original's
 //! place in the plan. An authored `where` operation or folder move carrying an
 //! identifier or a requirement is a fault in the plan's shape
@@ -79,6 +80,7 @@ use norn_wire::{
 };
 
 use super::links::LinkIndex;
+use super::match_set::without_match_sets;
 use super::resolve::{PlanningFailure, Resolution, resolve_leaving_out};
 use super::rule::{self, Rules};
 use super::view::{Entry, Remembered, VaultView, identity_of};
@@ -143,6 +145,7 @@ where
         .ordered_expanded_targets()
         .or_else(|| authored.misplaced_cascades())
         .or_else(|| authored.control_files_beside_documents())
+        .or_else(|| authored.uncreated_stem())
     {
         return Err(ExpandingFailure::Planning(PlanningFailure::Fault(fault)));
     }
@@ -215,7 +218,10 @@ where
         };
         match matched {
             Ok(documents) => {
-                for document in documents {
+                for (nth, document) in documents.into_iter().enumerate() {
+                    if nth == 1 {
+                        without_match_sets(&mut operation.conditions);
+                    }
                     if let Some(changed) = changed_since_indexed(&document, view)
                         .map_err(|error| ExpandingFailure::Planning(PlanningFailure::View(error)))?
                     {
@@ -329,6 +335,10 @@ fn folder_moves<V: VaultView>(
         return Ok(Err(format!("the folder `{from}` holds no document")));
     }
     let depth = from_folder.as_path().components().count();
+    // What every move but the first carries, with its match sets taken out
+    // once rather than out of each copy: one can name every document moved.
+    let mut unguarded = operation.clone();
+    without_match_sets(&mut unguarded.conditions);
     let mut moves = Vec::with_capacity(contents.documents.len());
     for document in contents.documents {
         let rest: PathBuf = Path::new(document.as_str())
@@ -348,7 +358,12 @@ fn folder_moves<V: VaultView>(
                 )));
             }
         };
-        let mut moved = operation.clone();
+        let carrying = if moves.is_empty() {
+            operation
+        } else {
+            &unguarded
+        };
+        let mut moved = carrying.clone();
         moved.kind = OperationKind::move_document(document, destination);
         moves.push(moved);
     }
@@ -445,12 +460,13 @@ mod tests {
     use std::cell::Cell;
 
     use norn_wire::{
-        AuthorCondition, AuthoredValue, ExpectedField, FileState, OperationId, Transition,
-        VaultAddress, VaultName,
+        AuthorCondition, AuthorMatch, AuthoredValue, ExpectedField, FileState, OperationId,
+        Transition, VaultAddress, VaultName,
     };
 
     use super::super::compose::content_hash;
     use super::super::links::testing::{EmptyStore, Untouched};
+    use super::super::match_set::is_match_set;
     use super::super::rule::testing::no_rules;
     use super::super::view::memory::MemoryVault;
     use super::*;
@@ -870,7 +886,8 @@ mod tests {
     }
 
     /// **A folder move expands in path order, reports non-markdown files left
-    /// behind, and admits destinations beside the source folder.**
+    /// behind, and admits destinations beside the source folder.** Its match
+    /// set stays on the first move alone, and its other conditions on each.
     #[test]
     fn a_folder_move_expands_in_path_order_and_admits_sibling_destinations() {
         let vault = MemoryVault::with(&[
@@ -882,8 +899,9 @@ mod tests {
         ]);
         let guard = AuthorCondition::content_hash(path("other.md"), content_hash(b"o\n"));
         let before = Operation::new(OperationKind::create_document(path("z.md"), "z"));
+        let set = AuthorCondition::match_set(AuthorMatch::stem("a"), vec![path("notes/a.md")]);
         let bulk = moving_folder("notes", "archive/notes")
-            .with_conditions(vec![guard.clone()])
+            .with_conditions(vec![set.clone(), guard.clone()])
             .with_footnote("tidy");
         let resolution = planned(&vault, vec![before.clone(), bulk], &Answering::paths(&[]));
         assert!(
@@ -891,20 +909,27 @@ mod tests {
             "{:?}",
             resolution.unresolved
         );
-        let moved = |from: &str, to: &str| {
+        let moved = |from: &str, to: &str, conditions: Vec<AuthorCondition>| {
             moving(from, to)
-                .with_conditions(vec![guard.clone()])
+                .with_conditions(conditions)
                 .with_footnote("tidy")
         };
+        let rest = || vec![guard.clone()];
         assert_eq!(
             resolution.plan.operations,
             vec![
                 before,
-                moved("notes/a.md", "archive/notes/a.md"),
-                moved("notes/b.md", "archive/notes/b.md"),
-                moved("notes/deep/c.MD", "archive/notes/deep/c.MD"),
+                moved(
+                    "notes/a.md",
+                    "archive/notes/a.md",
+                    vec![set.clone(), guard.clone()]
+                ),
+                moved("notes/b.md", "archive/notes/b.md", rest()),
+                moved("notes/deep/c.MD", "archive/notes/deep/c.MD", rest()),
             ]
         );
+        let sets = resolution.plan.conditions.iter();
+        assert_eq!(sets.filter(|held| is_match_set(held)).count(), 1);
         assert_eq!(
             resolution.forecast.left_behind,
             vec![FilePath::new("notes/img.png").expect("a file path")]

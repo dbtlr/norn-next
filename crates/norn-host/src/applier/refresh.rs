@@ -6,16 +6,18 @@ use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
 use norn_fs::{NormalizedPath, PathNormalizer};
 use norn_wire::{
-    AuthoredPlan, DocumentPath, Forecast, Operation, OperationId, PlanCondition, RefusedCheck,
-    ResolvedPlan, UnresolvedOperation, UnresolvedReason,
+    AuthorCondition, AuthoredPlan, DocumentPath, Forecast, IdentifiedOperations, Operation,
+    OperationId, PlanCondition, RefusedCheck, ResolvedPlan, UnresolvedOperation, UnresolvedReason,
 };
 
+use super::match_set;
 use super::observe::{TargetState, observe, units};
 use super::outcome::{ApplyOutcome, Refused};
 use super::schema::Citations;
 use super::stage::{Links, check, drifted_checks};
 use crate::derivation::Declared;
 use crate::planner::compose::touched;
+use crate::planner::match_set::{is_match_set, key, recorded, without_match_sets};
 use crate::planner::resolve::{PlanningFailure, resolve};
 use crate::planner::view::identity_of;
 use crate::planner::view::{TreeView, VaultView};
@@ -47,7 +49,8 @@ enum Fate {
 /// forecast, because a hash cannot tell whether it already carries this
 /// plan's change. Every fresh plan carries the refused plan's footnote, its
 /// address-resolution conditions as recorded (a fresh plan sent back is
-/// checked against them again), and its force, an empty one whose
+/// checked against them again), its match sets as what has landed left them
+/// ([`match_set::rebased`]), and its force, an empty one whose
 /// operations no longer plan included, and a forced fresh plan's forecast
 /// lists the schema violations its force lets through, judged under
 /// `declared` by the applier's one judgment, so it is what a preview of the
@@ -131,7 +134,21 @@ pub(super) fn refuse_and_refresh(
     // would author it, with no cascade: planning generates a move's cascade
     // afresh from the links the vault holds now, and an authored plan
     // carrying one is no plan.
-    let authored_again: Vec<Operation> = plan.operations.iter().map(uncascaded).collect();
+    let match_sets = match match_set::rebased(&plan, &states, view, links) {
+        Ok(rebased) => rebased,
+        Err(refusal) => {
+            return ApplyOutcome::Unread {
+                refusal,
+                healing: Vec::new(),
+            };
+        }
+    };
+    let identified = IdentifiedOperations::of(&plan.operations);
+    let authored_again: Vec<Operation> = plan
+        .operations
+        .iter()
+        .map(|operation| authored_afresh(operation, &identified, &match_sets))
+        .collect();
     let mut authored = AuthoredPlan::new(
         plan.vault.clone(),
         again
@@ -214,6 +231,19 @@ pub(super) fn refuse_and_refresh(
     fresh
         .conditions
         .extend(address_resolutions(&plan.conditions));
+    // A match set guards the whole plan, so the fresh plan carries each one,
+    // whichever operations it kept.
+    let mut carried: BTreeSet<String> = fresh
+        .conditions
+        .iter()
+        .filter(|condition| is_match_set(condition))
+        .map(key)
+        .collect();
+    for (_, now) in match_sets {
+        if carried.insert(key(&now)) {
+            fresh.conditions.push(now);
+        }
+    }
     let cited = citations.cited_by(&forced);
     ApplyOutcome::Refused(Box::new(Refused {
         plan: fresh,
@@ -247,11 +277,27 @@ fn address_resolutions(conditions: &[PlanCondition]) -> Vec<PlanCondition> {
         .collect()
 }
 
-/// `operation` as its caller authored it: the same operation carrying no
-/// link cascade.
-fn uncascaded(operation: &Operation) -> Operation {
+/// `operation`, one of the refused plan's, which `identified` indexes, as its
+/// caller would author it now: the same operation carrying no link cascade,
+/// each match set expecting what `match_sets` pairs it with. A created stem is
+/// named as the stem it came to, since the creation may have landed and be
+/// dropped.
+fn authored_afresh(
+    operation: &Operation,
+    identified: &IdentifiedOperations<'_>,
+    match_sets: &[(PlanCondition, PlanCondition)],
+) -> Operation {
     let mut authored = operation.clone();
     authored.cascade.clear();
+    for condition in &mut authored.conditions {
+        let recorded = recorded(condition, operation, identified);
+        let now = match_sets
+            .iter()
+            .find(|(was, _)| Some(was) == recorded.as_ref());
+        if let Some((_, PlanCondition::MatchSet { matching, expected })) = now {
+            *condition = AuthorCondition::match_set(matching.clone().into(), expected.clone());
+        }
+    }
     authored
 }
 
@@ -270,7 +316,16 @@ fn forced_through(
     if !fresh.force {
         return Vec::new();
     }
-    check(fresh, view, declared, links, citations)
+    // What the force lets through is asked of the operations alone, so a match
+    // set that does not hold, which the checks report, hides none of it.
+    let mut unguarded = fresh.clone();
+    unguarded
+        .conditions
+        .retain(|condition| !is_match_set(condition));
+    for operation in &mut unguarded.operations {
+        without_match_sets(&mut operation.conditions);
+    }
+    check(&unguarded, view, declared, links, citations)
         .map_or_else(|_| Vec::new(), |checked| checked.forced)
 }
 

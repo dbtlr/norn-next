@@ -112,6 +112,18 @@ check the actual targets and the assumptions the plan depends on. A new
 backlink can change the safety of a deletion even when the target’s bytes
 are identical. Preview and apply use the same judgment.
 
+A plan can also require the exact set of notes that match some values or a
+name. No hash of a named file can show that another note joined the set, so
+the index answers. An apply first takes in every change the watcher has
+observed, then asks for new ones once more just before its first write. If
+the set is not known, refuse. A note whose fields are unknown might hold the
+values, so it leaves every match on fields unknown. A folder that cannot be
+listed might hold any note, so it leaves every match unknown. The exception is
+a place the schema exempts from validation, which can therefore hide a match. No lock
+covers the folder, so a file saved after that last look, or just before it and
+not yet received by the watcher, can still slip through. Say so wherever the
+guard is offered.
+
 Stage the entire plan before publishing any target. Individual files can be
 replaced atomically. A multi-file edit can stop partway through. Preserve
 the distinction between a refusal, an interruption and an unknown outcome

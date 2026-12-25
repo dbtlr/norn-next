@@ -129,6 +129,13 @@ pub fn path_identity(path: &Path) -> Result<Option<Identity>, Refusal> {
     name_identity(path)
 }
 
+/// Whether a regular file stands at `path`, through no link. A name nothing
+/// stands at, and one that cannot be read, is no file.
+#[allow(clippy::disallowed_methods)] // The vault filesystem seam: this crate owns vault stat.
+pub fn file_stands(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|standing| standing.is_file())
+}
+
 /// The identity of the directory `path` names, where it names one this
 /// process can read.
 ///

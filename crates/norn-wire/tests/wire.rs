@@ -2174,11 +2174,16 @@ mod schema {
             );
             assert_eq!(
                 sorted(tag_constants(&schema_of::<AuthorCondition>(), "condition")),
-                sorted(["content_hash", "expected_value"])
+                sorted(["content_hash", "expected_value", "match_set"])
             );
             assert_eq!(
                 sorted(tag_constants(&schema_of::<PlanCondition>(), "condition")),
-                sorted(["content_hash", "link_resolution", "address_resolution"])
+                sorted([
+                    "content_hash",
+                    "link_resolution",
+                    "address_resolution",
+                    "match_set"
+                ])
             );
             let conditions = schema_of::<PlanCondition>();
             let address = branch(&conditions, "condition", "address_resolution");
@@ -3046,44 +3051,45 @@ mod round_trip {
     use norn_wire::{
         Addressing, AdvisoriesOmitted, Advisory, AdvisoryValueType, AllowedTypes, AmbiguousEnd,
         Anchor, AnswerAdvisory, AnswerReading, AnswerShape, AppliedTarget, ApplyMode, ApplyParams,
-        ApplyReport, Attention, AuthorCondition, AuthoredPlan, AuthoredValue, BlockRow, BodyText,
-        BuildStep, CANDIDATE_HEAD, Candidate, CandidateHead, ChangesetOutcome, CheckFinding,
-        CheckLevel, Citation, CitedFinding, Collection, CollectionPage, CollectionSelector, Column,
-        ComparedBy, ComputedAdvisories, Confidence, ConflictingDefault, ContainerKind, ContentHash,
-        ControlFile, ControlFileFailure, CountParams, Cursor, CursorKey, CursorOrderChanged,
-        DefaultCandidate, DeleteParams, DescribeParams, Direction, Directory, DoctorRegistryParams,
-        DoctorRegistryReport, DocumentEdit, DocumentPath, DocumentPathHead, DocumentRow, Drift,
-        EditParams, ElsewhereNamesDocuments, EmbeddingCoverage, EngineHealth, EngineSection,
-        EngineStatus, ErrorDetail, ErrorEnvelope, ExpectedField, Facet, FacetKind, FieldChange,
-        FieldShape, FieldType, FieldValue, FilePath, FileState, FindParams, FindReport,
-        FindingKind, FindingRow, FindingScope, FindingSelector, Fingerprints, FolderPath, Forecast,
-        Freshness, GetParams, GetReport, GroupEntry, GroupKey, HeadingRow, Hint, Hit,
-        HygieneConflict, IllegalContentHash, IllegalOperationId, IllegalRuleSet, IllegalValueHead,
-        InitParams, InitReport, InterruptionCause, KindTally, LadderDeclaration, LinkAddress,
-        LinkAdvisory, LinkFamily, LinkHealth, LinkKey, LinkRewrite, LinkRow, ListParams,
-        ListReport, MaintainerIdentity, MalformedLadder, MigrateParams, MigrateReport,
-        MigrationRefusal, ModelIdentity, MoveParams, MoveSubject, Moved, NameSet, NewParams,
-        NewSubject, NoProblems, NoRetrievalRung, NonFiniteScore, NotReady, Operation, OperationId,
-        OperationKind, Page, PagedRows, PathProblem, PathRuleKind, PendingTransition,
-        PlanCondition, PlanDocument, PlanFault, PlannedWork, PollBackend, Predicate, Provenance,
-        Published, ROOT_FOLDER, ReadFailure, ReasonCode, RefusedCheck, RegisterParams,
-        RegisterReport, Registration, RegistryProblem, RegistrySanity, ReloadFailure,
-        ReloadOutcome, ReloadParams, ReloadReport, ReloadStage, RepairAdvisories, RepairAdvisory,
-        RepairParams, RequestBound, RequestPart, RequestScope, RequiredField, RequiredFieldHead,
-        ResolutionTarget, ResolveParams, ResolveReport, ResolvedPlan, Resolves,
-        RewriteWikilinkParams, RollUp, RootIdentity, RuleAllowedPaths, RuleClosedSet, RuleExclude,
-        RuleForbiddenFix, RuleMatch, RuleSet, Rung, RungReport, RungSelection, RungSet,
-        RungSkipReason, SchemaHygiene, SchemaRule, SchemaSource, SchemaViolation, Score,
-        SearchParams, SearchReport, SetParams, Severity, ShapeUse, SidecarRevision, SkipReason,
-        SkippedCandidates, SkippedFinding, Snapshot, Sort, SortKey, Span, SpellingUse,
-        StatusParams, StatusReport, TagRow, TagSource, TagStance, Tally, TargetResult,
-        TotalBelowHead, Transition, TransitionDirection, TransitionWithheld, TrustState, TypeUse,
-        UnknownPollBackend, UnregisterParams, UnregisterReport, UnresolvedOperation,
-        UnresolvedReason, Unsatisfied, UntrustedReason, VALUE_HEAD_BYTES, ValidateParams,
-        ValidateReport, ValueCandidate, ValueCandidateHead, ValueHead, ValueMap, Variables,
-        VaultAddress, VaultAnswer, VaultChange, VaultName, VaultReplace, VaultRoot, VaultSetParams,
-        VaultSetReport, VaultStatus, VaultTransition, Verb, WarmingPhase, WatcherLossCause,
-        WriteTarget, WrongTargetType, is_refused_character, is_refused_segment, leaf_stem,
+        ApplyReport, Attention, AuthorCondition, AuthorMatch, AuthoredPlan, AuthoredValue,
+        BlockRow, BodyText, BuildStep, CANDIDATE_HEAD, Candidate, CandidateHead, ChangesetOutcome,
+        CheckFinding, CheckLevel, Citation, CitedFinding, Collection, CollectionPage,
+        CollectionSelector, Column, ComparedBy, ComputedAdvisories, Confidence, ConflictingDefault,
+        ContainerKind, ContentHash, ControlFile, ControlFileFailure, CountParams, Cursor,
+        CursorKey, CursorOrderChanged, DefaultCandidate, DeleteParams, DescribeParams, Direction,
+        Directory, DoctorRegistryParams, DoctorRegistryReport, DocumentEdit, DocumentPath,
+        DocumentPathHead, DocumentRow, Drift, EditParams, ElsewhereNamesDocuments,
+        EmbeddingCoverage, EngineHealth, EngineSection, EngineStatus, ErrorDetail, ErrorEnvelope,
+        ExpectedField, Facet, FacetKind, FieldChange, FieldEquals, FieldShape, FieldType,
+        FieldValue, FilePath, FileState, FindParams, FindReport, FindingKind, FindingRow,
+        FindingScope, FindingSelector, Fingerprints, FolderPath, Forecast, Freshness, GetParams,
+        GetReport, GroupEntry, GroupKey, HeadingRow, Hint, Hit, HygieneConflict,
+        IllegalContentHash, IllegalOperationId, IllegalRuleSet, IllegalValueHead, InitParams,
+        InitReport, InterruptionCause, KindTally, LadderDeclaration, LinkAddress, LinkAdvisory,
+        LinkFamily, LinkHealth, LinkKey, LinkRewrite, LinkRow, ListParams, ListReport,
+        MaintainerIdentity, MalformedLadder, MigrateParams, MigrateReport, MigrationRefusal,
+        ModelIdentity, MoveParams, MoveSubject, Moved, NameSet, NewParams, NewSubject, NoProblems,
+        NoRetrievalRung, NonFiniteScore, NotReady, Operation, OperationId, OperationKind, Page,
+        PagedRows, PathProblem, PathRuleKind, PendingTransition, PlanCondition, PlanDocument,
+        PlanFault, PlanMatch, PlannedWork, PollBackend, Predicate, Provenance, Published,
+        ROOT_FOLDER, ReadFailure, ReasonCode, RefusedCheck, RegisterParams, RegisterReport,
+        Registration, RegistryProblem, RegistrySanity, ReloadFailure, ReloadOutcome, ReloadParams,
+        ReloadReport, ReloadStage, RepairAdvisories, RepairAdvisory, RepairParams, RequestBound,
+        RequestPart, RequestScope, RequiredField, RequiredFieldHead, ResolutionTarget,
+        ResolveParams, ResolveReport, ResolvedPlan, Resolves, RewriteWikilinkParams, RollUp,
+        RootIdentity, RuleAllowedPaths, RuleClosedSet, RuleExclude, RuleForbiddenFix, RuleMatch,
+        RuleSet, Rung, RungReport, RungSelection, RungSet, RungSkipReason, SchemaHygiene,
+        SchemaRule, SchemaSource, SchemaViolation, Score, SearchParams, SearchReport, SetParams,
+        Severity, ShapeUse, SidecarRevision, SkipReason, SkippedCandidates, SkippedFinding,
+        Snapshot, Sort, SortKey, Span, SpellingUse, StatusParams, StatusReport, TagRow, TagSource,
+        TagStance, Tally, TargetResult, TotalBelowHead, Transition, TransitionDirection,
+        TransitionWithheld, TrustState, TypeUse, UnknownPollBackend, UnregisterParams,
+        UnregisterReport, UnresolvedOperation, UnresolvedReason, Unsatisfied, UntrustedReason,
+        VALUE_HEAD_BYTES, ValidateParams, ValidateReport, ValueCandidate, ValueCandidateHead,
+        ValueHead, ValueMap, Variables, VaultAddress, VaultAnswer, VaultChange, VaultName,
+        VaultReplace, VaultRoot, VaultSetParams, VaultSetReport, VaultStatus, VaultTransition,
+        Verb, WarmingPhase, WatcherLossCause, WriteTarget, WrongTargetType, is_refused_character,
+        is_refused_segment, leaf_stem,
     };
     use serde::de::value::{Error as ValueError, F64Deserializer};
     use serde::de::{DeserializeOwned, IntoDeserializer};
@@ -4934,6 +4940,16 @@ mod round_trip {
                 ExpectedField::present(AuthoredValue::string("draft")),
             ),
             AuthorCondition::expected_value(path("notes/a.md"), "owner", ExpectedField::absent()),
+            AuthorCondition::match_set(
+                AuthorMatch::fields(vec![FieldEquals::new("id", "T-41")]),
+                vec![path("notes/a.md")],
+            ),
+            AuthorCondition::match_set(AuthorMatch::stem("T-41"), Vec::new()),
+            AuthorCondition::match_set(
+                AuthorMatch::created_stem(Some(operation_id("new-task"))),
+                Vec::new(),
+            ),
+            AuthorCondition::match_set(AuthorMatch::created_stem(None), Vec::new()),
         ]
     }
 
@@ -4962,6 +4978,11 @@ mod round_trip {
                 LinkKey::new(path("notes/d.md"), LinkFamily::Markdown, "missing.md"),
                 Resolves::none(),
             ),
+            PlanCondition::match_set(
+                PlanMatch::fields(vec![FieldEquals::new("id", "T-41")]),
+                vec![path("notes/a.md")],
+            ),
+            PlanCondition::match_set(PlanMatch::stem("T-41"), Vec::new()),
         ]
     }
 
@@ -5304,6 +5325,16 @@ mod round_trip {
             )),
             RefusedCheck::violation(a_rule_violation()),
             RefusedCheck::name_taken(path("notes/new.md")),
+            RefusedCheck::match_set_differs(
+                PlanMatch::stem("T-41"),
+                &BTreeSet::from([path("notes/a.md")]),
+                &BTreeSet::from([path("notes/b.md")]),
+            ),
+            RefusedCheck::match_set_unknown(
+                PlanMatch::fields(vec![FieldEquals::new("idd", "T-41")]),
+                &BTreeSet::new(),
+                "the vault knows no such field",
+            ),
         ]
     }
 
@@ -5390,6 +5421,8 @@ mod round_trip {
             PlanFault::expanded_target_ordered(vec![2]),
             PlanFault::misplaced_cascade(vec![0]),
             PlanFault::control_file_beside_documents(vec![1]),
+            PlanFault::uncreated_stem(1, Some(operation_id("new-task"))),
+            PlanFault::uncreated_stem(0, None),
         ]
     }
 
@@ -10854,6 +10887,132 @@ mod round_trip {
                     "k",
                     AuthoredValue::Null
                 )
+            );
+        }
+        // a_match_set_names_its_selection_and_every_expected_path
+        {
+            let a = || vec![path("notes/a.md")];
+            for (condition, json) in [
+                (
+                    AuthorCondition::match_set(
+                        AuthorMatch::fields(vec![
+                            FieldEquals::new("id", "T-41"),
+                            FieldEquals::new("type", "task"),
+                        ]),
+                        a(),
+                    ),
+                    r#"{"condition":"match_set","match":{"by":"fields","eq":[{"key":"id","value":"T-41"},{"key":"type","value":"task"}]},"expected":["notes/a.md"]}"#,
+                ),
+                (
+                    AuthorCondition::match_set(AuthorMatch::stem("T-41"), a()),
+                    r#"{"condition":"match_set","match":{"by":"stem","stem":"T-41"},"expected":["notes/a.md"]}"#,
+                ),
+                (
+                    AuthorCondition::match_set(
+                        AuthorMatch::created_stem(Some(operation_id("new"))),
+                        Vec::new(),
+                    ),
+                    r#"{"condition":"match_set","match":{"by":"created_stem","operation":"new"},"expected":[]}"#,
+                ),
+                (
+                    AuthorCondition::match_set(AuthorMatch::created_stem(None), Vec::new()),
+                    r#"{"condition":"match_set","match":{"by":"created_stem"},"expected":[]}"#,
+                ),
+            ] {
+                assert_eq!(wire(&condition), json);
+                round_trip(&condition);
+            }
+            for refused in [
+                r#"{"condition":"match_set","match":{"by":"fields","eq":[]},"expected":[]}"#,
+                r#"{"condition":"match_set","match":{"by":"stem","stem":""},"expected":[]}"#,
+                r#"{"condition":"match_set","match":{"by":"stem","stem":"tasks/T-41"},"expected":[]}"#,
+                r#"{"condition":"match_set","match":{"by":"stem","stem":"T-41"}}"#,
+                r#"{"condition":"match_set","match":{"by":"stem","stem":"T-41","eq":[]},"expected":[]}"#,
+                r#"{"condition":"match_set","match":{"by":"everything"},"expected":[]}"#,
+                r#"{"condition":"match_set","match":{"by":"stem","stem":"T-41"},"expected":[],"only":true}"#,
+            ] {
+                assert!(
+                    serde_json::from_str::<AuthorCondition>(refused).is_err(),
+                    "{refused} was read"
+                );
+                assert!(
+                    serde_json::from_str::<PlanCondition>(refused).is_err(),
+                    "{refused} was read"
+                );
+            }
+            // A resolved plan names every stem it depends on.
+            assert!(
+                serde_json::from_str::<PlanCondition>(
+                    r#"{"condition":"match_set","match":{"by":"created_stem"},"expected":[]}"#
+                )
+                .is_err()
+            );
+        }
+        // a_match_set_refusal_heads_each_set_beside_its_true_total
+        {
+            let numbered = |count: usize| {
+                (0..count)
+                    .map(|at| path(&format!("n/{at:03}.md")))
+                    .collect()
+            };
+            let mut found: BTreeSet<DocumentPath> = numbered(200);
+            let expected = found.clone();
+            found.insert(path("z.md"));
+            let RefusedCheck::MatchSetDiffers {
+                expected,
+                found,
+                missing,
+                unexpected,
+                ..
+            } = RefusedCheck::match_set_differs(PlanMatch::stem("x"), &expected, &found)
+            else {
+                panic!("another check");
+            };
+            assert_eq!((expected.paths().len(), expected.total()), (5, 200));
+            assert_eq!((found.paths().len(), found.total()), (5, 201));
+            assert_eq!((missing.paths().len(), missing.total()), (0, 0));
+            assert_eq!(
+                (unexpected.paths(), unexpected.total()),
+                (&[path("z.md")][..], 1)
+            );
+        }
+        // a_match_set_takes_the_stem_of_a_creation_of_its_own_plan_alone
+        {
+            let guarded = |kind: OperationKind, named: Option<&str>| {
+                Operation::new(kind).with_conditions(vec![AuthorCondition::match_set(
+                    AuthorMatch::created_stem(named.map(operation_id)),
+                    Vec::new(),
+                )])
+            };
+            let create = || OperationKind::create_document(path("n.md"), "");
+            let delete = || OperationKind::delete_document(path("notes/a.md"));
+            let plan =
+                |operations| AuthoredPlan::new(VaultAddress::name(name("notes")), operations);
+            let made = || Operation::new(create()).with_id(operation_id("made"));
+            assert_eq!(plan(vec![guarded(create(), None)]).uncreated_stem(), None);
+            assert_eq!(
+                plan(vec![guarded(delete(), Some("made")), made()]).uncreated_stem(),
+                None
+            );
+            assert_eq!(
+                plan(vec![made(), guarded(delete(), None)]).uncreated_stem(),
+                Some(PlanFault::uncreated_stem(1, None))
+            );
+            // Of two operations holding one identifier, the first answers.
+            let unmade = || Operation::new(delete()).with_id(operation_id("made"));
+            assert_eq!(
+                plan(vec![guarded(delete(), Some("made")), made(), unmade()]).uncreated_stem(),
+                None
+            );
+            assert_eq!(
+                plan(vec![guarded(delete(), Some("made")), unmade(), made()]).uncreated_stem(),
+                Some(PlanFault::uncreated_stem(0, Some(operation_id("made"))))
+            );
+            let mut resolved = a_bare_resolved_plan();
+            resolved.operations = vec![guarded(delete(), Some("gone"))];
+            assert_eq!(
+                resolved.uncreated_stem(),
+                Some(PlanFault::uncreated_stem(0, Some(operation_id("gone"))))
             );
         }
         // an_expected_value_is_absent_or_present_with_its_value

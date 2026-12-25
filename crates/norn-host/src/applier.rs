@@ -68,7 +68,9 @@
 //! landed destination — is read whole once, one copy, as planning reads it
 //! where its index lags. A re-sent plan must finish over a vault whose index
 //! has not taken in what the vault holds, so a check never
-//! refuses a plan for what the index has not yet seen.
+//! refuses a plan for what the index has not yet seen, but one: a match set is
+//! a fact only the index can answer, so [`match_set`] refuses where the index
+//! cannot vouch for a document that is no landed target of the plan.
 //!
 //! **Who applies here.** The apply job, which takes the entry's claim,
 //! derives the facts delivered by then, plans an authored plan through the
@@ -79,6 +81,7 @@
 //! targets; no is a teardown, and the applier removes every shadow and
 //! publishes nothing.
 
+mod match_set;
 mod observe;
 mod outcome;
 mod place;
@@ -106,6 +109,7 @@ pub(crate) use outcome::{Applied, ApplyOutcome, Interrupted};
 use crate::derivation::Declared;
 use crate::planner::control::{SchemaPlace, role_at};
 use crate::planner::forecast::forecast;
+use crate::planner::match_set::is_match_set;
 use crate::planner::view::{TreeView, VaultView};
 use crate::production::{PlanEffect, commit_plan_changeset_with_context, pinned_declaration};
 #[cfg(feature = "induced-failure")]
@@ -167,6 +171,11 @@ pub(crate) struct Applier<'a> {
     /// does. An answer of no is a teardown the apply stops at: every shadow
     /// is removed and nothing is published.
     pub(crate) publishing: &'a dyn Fn() -> bool,
+    /// Asked of a plan requiring a match set, once every target is staged
+    /// and before `publishing`: whether the vault's watcher has observed a
+    /// change since the apply's intake. An answer of yes refuses the plan,
+    /// since which documents match is then not known.
+    pub(crate) overtaken: &'a dyn Fn() -> bool,
     /// Where the plan's resolution change set is computed again: the apply
     /// job's one snapshot, taken after its intake the first time a read asks
     /// for it. Released before a changeset commits, so no read snapshot is
@@ -248,6 +257,12 @@ impl Applier<'_> {
         let forced = std::mem::take(&mut staged.forced);
         let links = std::mem::take(&mut staged.links);
         let pre_derived = std::mem::take(&mut staged.pre_derived);
+        if plan.conditions.iter().any(is_match_set) && (self.overtaken)() {
+            drop(pre_derived);
+            stage::discard_all(&self.ground(), self.shadows, &plan, staged.targets);
+            let checks = match_set::overtaken(&plan);
+            return self.refuse(plan, declared, checks, citations);
+        }
         if !(self.publishing)() {
             drop(pre_derived);
             stage::discard_all(&self.ground(), self.shadows, &plan, staged.targets);

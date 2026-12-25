@@ -5,9 +5,10 @@ use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
 use norn_wire::{
-    AuthorCondition, AuthoredPlan, ContentHash, DocumentPath, ExpectedField, FileState, Forecast,
-    Operation, OperationId, OperationsTag, PlanCondition, PlanFault, ResolvedPlan, RootIdentity,
-    Transition, UnresolvedOperation, UnresolvedReason,
+    AuthorCondition, AuthorMatch, AuthoredPlan, ContentHash, DocumentPath, ExpectedField,
+    FileState, Forecast, IdentifiedOperations, Operation, OperationId, OperationsTag,
+    PlanCondition, PlanFault, ResolvedPlan, RootIdentity, Transition, UnresolvedOperation,
+    UnresolvedReason,
 };
 
 use super::cascade::generate;
@@ -16,6 +17,7 @@ use super::edit;
 use super::forecast::forecast;
 use super::lineage::Lineage;
 use super::links::{CarriedLinks, LinkIndex, Target, change_set, vouch_for_carried};
+use super::match_set;
 use super::order::dependencies;
 use super::view::{self, Remembered, VaultView, identity_of};
 
@@ -102,6 +104,7 @@ pub(crate) fn resolve_leaving_out<V: VaultView, I: LinkIndex + ?Sized>(
     if let Some(fault) = authored
         .misplaced_cascades()
         .or_else(|| authored.control_files_beside_documents())
+        .or_else(|| authored.uncreated_stem())
     {
         return Err(PlanningFailure::Fault(fault));
     }
@@ -425,6 +428,9 @@ fn failures<V: VaultView>(
                     field,
                     expect,
                 } => unmet_expectation(path, field, expect, composition, view)?,
+                // Judged by the applier's check, which every preview and
+                // apply ends in, never by planning.
+                AuthorCondition::MatchSet { .. } => None,
             };
             if let Some(detail) = unmet {
                 failed
@@ -568,6 +574,20 @@ fn leave_out_what_falls_with<V: VaultView>(
         for required in &operation.requires {
             requiring.entry(required).or_default().push(position);
         }
+        // A match set taking a creation's stem has none to take where the
+        // creation does not resolve.
+        for condition in &operation.conditions {
+            if let AuthorCondition::MatchSet {
+                matching:
+                    AuthorMatch::CreatedStem {
+                        operation: Some(creation),
+                    },
+                ..
+            } = condition
+            {
+                requiring.entry(creation).or_default().push(position);
+            }
+        }
     }
     let mut fallen: Vec<usize> = left_out.keys().copied().collect();
     while let Some(position) = fallen.pop() {
@@ -612,6 +632,11 @@ fn leave_out_what_falls_with<V: VaultView>(
 /// condition that the document holds the bytes planning read there, which
 /// the applier checks as it checks a content hash, so a document changed
 /// since planning refuses the apply rather than being judged again.
+///
+/// **A match set is the whole plan's**, so one on an operation left out is
+/// recorded too: the plan the rest resolved to requires what the caller
+/// required of the plan they sent. One taking the stem of a creation that was
+/// given no path is not, since there is no name to guard.
 fn plan_conditions<V: VaultView>(
     operations: &[Operation],
     order: &[usize],
@@ -624,6 +649,7 @@ fn plan_conditions<V: VaultView>(
             let (path, observed) = match condition {
                 AuthorCondition::ContentHash { path, hash } => (path, Some(hash)),
                 AuthorCondition::ExpectedValue { path, .. } => (path, None),
+                AuthorCondition::MatchSet { .. } => continue,
             };
             let identity = identity_of(view.normalizer(), path);
             if composition.before(&identity).is_some() {
@@ -639,6 +665,17 @@ fn plan_conditions<V: VaultView>(
             };
             let condition = PlanCondition::content_hash(at, hash);
             if !conditions.contains(&condition) {
+                conditions.push(condition);
+            }
+        }
+    }
+    let identified = IdentifiedOperations::of(operations);
+    let mut sets = BTreeSet::new();
+    for operation in operations {
+        for condition in &operation.conditions {
+            if let Some(condition) = match_set::recorded(condition, operation, &identified)
+                && sets.insert(match_set::key(&condition))
+            {
                 conditions.push(condition);
             }
         }

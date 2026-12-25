@@ -282,6 +282,19 @@ impl Cause {
         }
     }
 
+    /// Whether what a document's fields hold is unknown where this cause
+    /// stands: nothing read its bytes or its block, or the folder it would be
+    /// found in. The match carries no wildcard, so a new cause states its side.
+    const fn hides_fields(self) -> bool {
+        match self {
+            Cause::Undecodable(_)
+            | Cause::Unreadable
+            | Cause::UnreadableDirectory
+            | Cause::UnreadBlock(_) => true,
+            Cause::TagBreach(_) | Cause::RuleBreach(_) => false,
+        }
+    }
+
     /// What an act has to read to conclude this cause.
     pub(crate) const fn decided(self) -> Decided {
         match self {
@@ -598,6 +611,16 @@ const CONTENT_KINDS: [FindingKind; decided_count(Decided::ByBytes)] =
 /// something else entirely, and reading its presence as the pair being whole
 /// would leave the block's own finding lost.
 pub(crate) const UNREAD_BLOCK_KINDS: [FindingKind; unread_block_count()] = unread_block_kinds();
+
+/// The kinds stating that a document's fields are unknown, each cause judged by
+/// [`Cause::hides_fields`]. A kind no cause carries ([`KINDS_NO_CAUSE_CARRIES`])
+/// is about a link of a document that derived whole.
+pub(crate) fn kinds_hiding_fields() -> impl Iterator<Item = FindingKind> {
+    CAUSES
+        .iter()
+        .filter(|cause| cause.hides_fields())
+        .map(|cause| cause.kind())
+}
 
 /// How many causes in [`CAUSES`] are an unread frontmatter block.
 const fn unread_block_count() -> usize {

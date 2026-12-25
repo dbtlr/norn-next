@@ -490,6 +490,70 @@ available as `--col field:content_hash`.
 Hashes from the earlier Norn line are BLAKE3. They aren’t interchangeable
 with these tokens, so read a new one before you guard a write.
 
+### Guard a write with the notes that match
+
+A content hash guards one file you already know. It can’t tell you that a
+second note now claims the same id. For that, require the exact set of notes
+that match. This write goes ahead only while `projects/plan.md` is the one
+note named `plan`:
+
+```sh
+norn set --vault notes projects/plan.md --set status=done --dry-run \
+  --condition '{"condition":"match_set","match":{"by":"stem","stem":"plan"},"expected":["projects/plan.md"]}'
+```
+
+`expected` lists every matching path in any order. An empty list means that
+no note matches yet. `match` takes one of three forms:
+
+| `match` | Notes it matches |
+|---|---|
+| `{"by":"fields","eq":[{"key":"id","value":"T-41"}]}` | Notes that hold every listed value, read as `--where id=T-41` reads it. Declared types, link fields and tags compare the same way. |
+| `{"by":"stem","stem":"T-41"}` | Notes with this filename without `.md`, in any folder. Letter case is ignored, as it is for a link. |
+| `{"by":"created_stem","operation":"new-task"}` | Notes with the filename that a create operation takes once its path is filled, `{{seq}}` included. `operation` is the create’s `id` in the same plan. Leave it out to mean the operation that carries the condition, as with `norn new`. |
+
+Norn judges the set as the vault stands before the plan writes, so don’t list
+a note the plan creates. One condition guards the whole plan. Each preview
+checks it, and each apply checks it again before the first write, whether you
+send operations or a reviewed plan. On a mismatch nothing is written and
+`--force` doesn’t help. `error.detail.checks` holds a `match_set_differs`
+entry with the `expected`, `found`, `missing` and `unexpected` paths. Each
+lists the first five with the true `total`. The fresh plan in the refusal
+keeps the condition.
+
+When you resend a resolved plan that was interrupted, changes the plan itself
+already made don’t count as a mismatch. Another writer’s note still does.
+
+A few limits are worth knowing:
+
+- An apply first takes in every change Norn’s watcher has received.
+  A change to any `.md` file while the plan is being checked refuses the plan
+  with `match_set_unknown`, even under an excluded path. So does any change
+  to a folder, or any other file removed or renamed. Send the plan again.
+  **A file saved after that last check isn’t caught, and one saved a few
+  milliseconds before the apply can be missed too**, because the watcher may not
+  have received it yet. Norn doesn’t lock the folder against other programs.
+- A vault watched by polling (`--watch poll`) can also miss a file saved up to
+  one polling interval before the apply. That is about a quarter second plus
+  the time a scan takes.
+- A preview answers from the index, as a read does, so it can miss a change
+  saved within the last second or so. The apply checks again.
+- A field that no note holds and the schema doesn’t name is refused as
+  `match_set_unknown`, so a typo can’t pass as “none yet”.
+- A match on fields is refused as `match_set_unknown` while any note’s fields
+  are unknown, because that note might match. This covers a note Norn can’t
+  read, frontmatter that doesn’t parse, never closes or is too large, a file
+  that isn’t UTF-8, a file name Norn can’t use and a folder Norn can’t read.
+  `detail` names the first five paths with the true total, and `norn validate`
+  says what is wrong with each. **A note under `paths.validation_exempt`
+  doesn’t refuse the plan, so a broken one there can still hide a match.**
+- A match on a filename doesn’t depend on fields. A note Norn can’t read still
+  matches by name, and a file that isn’t UTF-8 doesn’t. A folder Norn can’t read
+  could hold a note of that name, so it refuses the plan as `match_set_unknown`
+  too, unless it is under `paths.validation_exempt`. An excluded path never
+  matches.
+- The condition holds for this one plan. It isn’t a rule that keeps a value
+  unique.
+
 ## Search documents
 
 `search` ranks documents by relevance to a plain-text query. A bare search

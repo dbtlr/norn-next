@@ -862,6 +862,9 @@ mod repair;
 #[path = "plan_cli/skipped.rs"]
 mod skipped;
 
+#[path = "plan_cli/match_set.rs"]
+mod match_set;
+
 #[path = "plan_cli/migrate.rs"]
 mod migrate;
 

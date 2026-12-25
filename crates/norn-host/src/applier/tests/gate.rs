@@ -451,6 +451,7 @@ fn refused_and_interrupted_forced_plans_cite_their_rule_sets() {
         shadows: &fixture.shadows,
         own_writes: &fixture.recorded,
         publishing: &publishing,
+        overtaken: &|| false,
         links: &links.index(),
     };
     let envelope = applier

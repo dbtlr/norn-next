@@ -1,6 +1,6 @@
 ---
 name: norn
-description: Use Norn through MCP or CLI to read, search, validate, edit or repair a Markdown vault, manage registrations or operate the Norn host.
+description: Use Norn through MCP or CLI to read, search, validate, edit or repair a Markdown vault, manage registrations or operate its host.
 license: MIT
 ---
 
@@ -29,14 +29,13 @@ MCP `help` `{}` lists `topic` values.
 - [Filters and columns](references/filters.md)
 - [Search, count and rules](references/discover.md)
 - Edit [text](references/edit.md) or [fields](references/set.md), then [apply](references/change.md)
-- [Create notes](references/create.md), [creation rules](references/templates.md)
+- [Create notes](references/create.md), [creation rules](references/templates.md), [guard matches](references/guard.md)
 - [Move, delete or retarget](references/files.md)
 - [Validate links and fields](references/validate.md), [linked types](references/link-types.md)
 - [Repair findings](references/repair.md), [one field or link](references/subject.md)
 - [Recover writes](references/recover.md)
 - [Registrations](references/registration.md)
-- [Setup, migration, status, reload, rebuild](references/vault.md)
-- [Host and services](references/operator.md)
-- [MCP connections and tokens](references/connection.md)
+- [Vault setup, migration, upkeep](references/vault.md)
+- [Host](references/operator.md), [MCP, tokens](references/connection.md)
 - [Install, update](references/install.md), [version transitions](references/transition.md)
 - CLI [reports](references/output.md), [exits](references/exits.md), [aliases](references/aliases.md), [shell](references/shell.md)

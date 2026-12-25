@@ -79,6 +79,24 @@ pub(super) fn fault_text(fault: &PlanFault) -> String {
              plan for the control files, another for the documents.",
             Operations::at(positions).with("writes", "write")
         ),
+        PlanFault::UncreatedStem {
+            position,
+            operation,
+            ..
+        } => {
+            let carrying = Operations::at(&[*position]).subject;
+            match operation {
+                Some(id) => format!(
+                    "{carrying} expects the notes matching the stem \"{}\" creates, but no \
+                     create operation in the plan carries that id. Name a create operation.",
+                    literal(id.as_str())
+                ),
+                None => format!(
+                    "{carrying} expects the notes matching the stem it creates, but it creates \
+                     no note. Name a create operation by its id."
+                ),
+            }
+        }
         other => format!(
             "Check the plan: {}.",
             literal(&serde_json::to_string(other).expect("wire data serializes"))

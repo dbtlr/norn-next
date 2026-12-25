@@ -182,7 +182,9 @@ impl Landing {
                     before,
                     after,
                 } => Some((keyed(link), (before.clone(), after.clone()))),
-                PlanCondition::ContentHash { .. } | PlanCondition::AddressResolution { .. } => None,
+                PlanCondition::ContentHash { .. }
+                | PlanCondition::AddressResolution { .. }
+                | PlanCondition::MatchSet { .. } => None,
             })
             .collect();
         let advised = advisories

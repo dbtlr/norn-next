@@ -4,11 +4,11 @@ use std::collections::{HashMap, HashSet};
 use loomcli_core::{Error, ViewContext};
 use norn_console::literal;
 use norn_wire::{
-    AmbiguousEnd, ApplyReport, Backlinks, ChangesetOutcome, ControlFile, DocumentPath, ErrorDetail,
-    ErrorEnvelope, Forecast, InterruptionCause, LinkAdvisory, LinkFamily, OperationKind,
-    PlanCondition, RefusedCheck, RepairAdvisories, ResolvedPlan, Resolves, SchemaViolation,
-    SkippedCandidates, SkippedFinding, TargetResult, UnresolvedReason, ValueHead, VaultAddress,
-    Verb,
+    AmbiguousEnd, ApplyReport, Backlinks, ChangesetOutcome, ControlFile, DocumentPath,
+    DocumentPathHead, ErrorDetail, ErrorEnvelope, Forecast, InterruptionCause, LinkAdvisory,
+    LinkFamily, OperationKind, PlanCondition, PlanMatch, RefusedCheck, RepairAdvisories,
+    ResolvedPlan, Resolves, SchemaViolation, SkippedCandidates, SkippedFinding, TargetResult,
+    UnresolvedReason, ValueHead, VaultAddress, Verb,
 };
 use serde::Serialize;
 
@@ -154,6 +154,39 @@ pub(crate) fn refusal(verb: Verb, error: &ErrorEnvelope) -> Option<String> {
                     RefusedCheck::NameTaken { path, .. } => {
                         text.push_str(&format!("{path} is already taken. "))
                     }
+                    RefusedCheck::MatchSetDiffers {
+                        matching,
+                        expected,
+                        found,
+                        missing,
+                        unexpected,
+                        ..
+                    } => {
+                        text.push_str(&format!(
+                            "The notes {} are not the ones the plan expects. Expected {}. \
+                             Found {}. ",
+                            selected_by(matching),
+                            counted(expected),
+                            counted(found)
+                        ));
+                        for (label, head) in [("Missing", missing), ("Unexpected", unexpected)] {
+                            if head.total() > 0 {
+                                text.push_str(&format!("{label}: {}. ", counted(head)));
+                            }
+                        }
+                        text.push_str(
+                            "Read these notes. Any plan that keeps this condition, including one \
+                             returned here, is refused until they match. To expect a different \
+                             set, plan again. ",
+                        );
+                    }
+                    RefusedCheck::MatchSetUnknown {
+                        matching, detail, ..
+                    } => text.push_str(&format!(
+                        "Which notes {} is not known: {}. ",
+                        selected_by(matching).trim_start_matches("that "),
+                        literal(detail)
+                    )),
                     _ => text.push_str(&format!("Check failed: {}. ", raw(check))),
                 }
             }
@@ -206,6 +239,33 @@ pub(crate) fn refusal(verb: Verb, error: &ErrorEnvelope) -> Option<String> {
             Some(text)
         }
         _ => None,
+    }
+}
+
+/// What a match set selects by, after "notes".
+fn selected_by(matching: &PlanMatch) -> String {
+    match matching {
+        PlanMatch::Fields { eq } => {
+            let fields: Vec<String> = eq
+                .iter()
+                .map(|field| format!("{} {}", raw(&field.key), raw(&field.value)))
+                .collect();
+            format!("that have {}", fields.join(" and "))
+        }
+        PlanMatch::Stem { stem } => format!("that are named {}", raw(stem)),
+    }
+}
+
+/// The paths a head carries, saying how many more there are.
+fn counted(head: &DocumentPathHead) -> String {
+    if head.total() == 0 {
+        return "none".into();
+    }
+    let paths: Vec<String> = head.paths().iter().map(raw).collect();
+    let more = head.total() - paths.len() as u64;
+    match more {
+        0 => paths.join(", "),
+        _ => format!("{} and {more} more", paths.join(", ")),
     }
 }
 

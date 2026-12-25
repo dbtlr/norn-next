@@ -217,6 +217,39 @@ pub(crate) trait LinkIndex {
         Ok(None)
     }
 
+    /// The documents `matching` selects in the vault as the index holds it:
+    /// field values as a read's `eq` filter compares them, and a stem as a
+    /// link's name is compared.
+    ///
+    /// An index answering for no store knows no document, so it answers that
+    /// the set is not known rather than that nothing matches: the default.
+    fn matched(
+        &self,
+        matching: &norn_wire::PlanMatch,
+    ) -> Result<super::match_set::Selected, Self::Error> {
+        let _ = matching;
+        Ok(Err(super::match_set::Unselected::Amiss(
+            "no index stands to match documents on".to_string(),
+        )))
+    }
+
+    /// The places of the vault, as the index holds it, where a document
+    /// `matching` selects could stand unseen. For a match on fields, the notes
+    /// whose fields are unknown, unreadable or of unreadable frontmatter, and
+    /// the folders that could not be listed; for one on a stem, those folders
+    /// alone, a note being known by name whatever it holds. A place the schema
+    /// exempts from validation is left out.
+    ///
+    /// An index answering for no store names none: it knows no match either
+    /// ([`LinkIndex::matched`]).
+    fn unseen(
+        &self,
+        matching: &norn_wire::PlanMatch,
+    ) -> Result<BTreeSet<DocumentPath>, Self::Error> {
+        let _ = matching;
+        Ok(BTreeSet::new())
+    }
+
     /// Say the index will not be read again for the plan at hand, so a handle
     /// it holds for that plan alone may be given back. A later read may take
     /// another.
@@ -874,7 +907,9 @@ pub(crate) fn failed_address_resolutions<I: LinkIndex + ?Sized>(
         .iter()
         .filter_map(|condition| match condition {
             PlanCondition::AddressResolution { link, after } => Some((condition, link, after)),
-            PlanCondition::ContentHash { .. } | PlanCondition::LinkResolution { .. } => None,
+            PlanCondition::ContentHash { .. }
+            | PlanCondition::LinkResolution { .. }
+            | PlanCondition::MatchSet { .. } => None,
         })
         .collect();
     if recorded.is_empty() {

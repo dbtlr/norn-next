@@ -33,6 +33,7 @@ pub(crate) mod backlinks;
 pub(crate) mod document;
 pub(crate) mod forecast;
 pub(crate) mod hash;
+pub(crate) mod match_set;
 pub(crate) mod operation;
 pub(crate) mod outcome;
 pub(crate) mod root;
