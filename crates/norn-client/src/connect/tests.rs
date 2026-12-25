@@ -45,8 +45,8 @@ const PATIENT: Pace = Pace {
     ..PACE
 };
 
-/// How long the fake holds each `count` in a case whose result must not
-/// depend on when checks run: not at all, so a refusal comes before the first
+/// How long the fake holds a `count` in a case whose result must not depend on
+/// when checks run: not at all, so its answer usually comes before the first
 /// check, and long enough for several checks to come before it.
 const COUNT_DELAYS: [Duration; 2] = [Duration::ZERO, Duration::from_millis(100)];
 
@@ -1167,9 +1167,12 @@ fn a_redial_takes_a_fresh_warming_baseline() {
         let case = Case::new("norn-connect-new-run");
         runtime().block_on(async {
             // Only an advance in the serving host's own run licenses another
-            // attempt. Any number of checks may run, so every check advances,
-            // in the run of the host then serving: the second host serves
-            // from the first one's draining refusal, the second count.
+            // attempt. Any number of checks may run, so every check advances.
+            // Checks report the second host's run once the second count, which
+            // the first host refuses as draining, has arrived. That refusal
+            // and the second host's own are answered at once: a check between
+            // them would hand the client the fresh baseline that it must take
+            // from the refusal itself.
             let counts = AtomicUsize::new(0);
             let fake = Arc::new(Fake::new(move |verb, call| {
                 if verb == "vault_status" {
@@ -1185,8 +1188,8 @@ fn a_redial_takes_a_fresh_warming_baseline() {
                 counts.store(call, Ordering::SeqCst);
                 match call {
                     1 => Reply::After(delay, 503, not_ready(reading(7, 50))),
-                    2 => Reply::After(delay, 503, draining()),
-                    3 => Reply::After(delay, 503, not_ready(reading(8, 2))),
+                    2 => Reply::Answer(503, draining()),
+                    3 => Reply::Answer(503, not_ready(reading(8, 2))),
                     _ => Reply::After(delay, 200, json!({})),
                 }
             }));
