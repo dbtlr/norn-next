@@ -30,6 +30,8 @@ struct PreHeld {
     gate: Arc<(Mutex<bool>, Condvar)>,
     /// Runs when a recovery has read the history and is about to write.
     before_settling: Option<Box<dyn Fn() + Send + Sync>>,
+    /// Runs when a recovery has given the registration lock back.
+    let_go: Option<Box<dyn Fn() + Send + Sync>>,
 }
 macro_rules! delegate {
     ($(fn $method:ident(&self $(, $arg:ident: $ty:ty)*) $(-> $ret:ty)?;)*) => {
@@ -71,7 +73,11 @@ impl EntryOps for PreHeld {
                 if take && let Some(run) = &self.before_settling {
                     run();
                 }
-                settle(take)
+                let stands = settle(take);
+                if !take && let Some(run) = &self.let_go {
+                    run();
+                }
+                stands
             })
     }
 
@@ -140,6 +146,7 @@ fn host(
             hold: AtomicBool::new(hold),
             gate,
             before_settling: None,
+            let_go: None,
         },
         LifecyclePolicy {
             idle_after: Duration::from_secs(7200),
@@ -306,6 +313,7 @@ fn a_fresh_first_public_caller_triggers_attachment_and_waits_for_its_own_capabil
             hold: AtomicBool::new(true),
             gate: preattach.clone(),
             before_settling: None,
+            let_go: None,
         },
         LifecyclePolicy {
             idle_after: Duration::from_secs(7200),
@@ -386,6 +394,7 @@ fn dynamic_registration_and_replacement_reobserve_storage_before_any_read() {
                 hold: AtomicBool::new(true),
                 gate: gate.clone(),
                 before_settling: None,
+                let_go: None,
             },
             LifecyclePolicy {
                 idle_after: Duration::from_secs(7200),
@@ -490,6 +499,7 @@ fn foreign_and_inaccessible_storage_cannot_make_a_provisional_waiter() {
                 hold: AtomicBool::new(true),
                 gate: gate.clone(),
                 before_settling: None,
+                let_go: None,
             },
             LifecyclePolicy {
                 idle_after: Duration::from_secs(7200),
@@ -515,6 +525,110 @@ fn foreign_and_inaccessible_storage_cannot_make_a_provisional_waiter() {
     }
 }
 
+type Hook = Option<Box<dyn Fn() + Send + Sync>>;
+
+/// A host that serves nothing yet, with what runs inside its recoveries.
+fn recovering_host(dirs: &ConfigDirs, before_settling: Hook, let_go: Hook) -> Host<PreHeld> {
+    Host::new(
+        RegistryRead::from_entries([]),
+        PreHeld {
+            inner: ProductionEntryOps::new(dirs.clone(), ProductionPolicy::new(2, 2).unwrap()),
+            hold: AtomicBool::new(false),
+            gate: Arc::default(),
+            before_settling,
+            let_go,
+        },
+        LifecyclePolicy {
+            idle_after: Duration::from_secs(7200),
+            worker_slots: 1,
+            watch_poll_interval: Duration::from_millis(25),
+            read_settle_bound: norn_host::READ_SETTLE_BOUND,
+            background_threads: norn_host::BACKGROUND_THREADS,
+            background_turn_budget: norn_host::BACKGROUND_TURN_BUDGET,
+        },
+    )
+    .unwrap()
+}
+
+/// A history of the registered vault at `root` that no change of the host's
+/// made, so nothing needs to attach.
+fn a_history(dirs: &ConfigDirs, root: &Path) -> norn_store::audit::History {
+    let history = norn_store::audit::mint_history_id().unwrap();
+    let made = norn_store::audit::History::create(
+        &dirs.history_dir(&history).join("history.sqlite3"),
+        &history,
+        &name(),
+        &VaultRoot::new(root).unwrap(),
+        std::time::SystemTime::now(),
+    )
+    .unwrap();
+    norn_config::registry::mutate(dirs, |registry| {
+        let mut settings = registry.audit(&name()).unwrap();
+        settings.history = Some(history);
+        registry.set_audit(&name(), settings);
+        Ok(())
+    })
+    .unwrap();
+    made
+}
+
+/// **Another vault is registered while a recovery reads the files that a
+/// pending record names**, which takes long for a change of many files. The
+/// vault that is being recovered stays registered meanwhile.
+#[test]
+fn a_vault_is_registered_while_a_recovery_reads_the_files() {
+    let (_scratch, root, dirs, _lease) = fixture("recovery-files");
+    let work = root.with_file_name("work");
+    std::fs::create_dir(&work).unwrap();
+    let (reading, read) = std::sync::mpsc::sync_channel(1);
+    let (go, gone) = std::sync::mpsc::sync_channel::<()>(1);
+    let gone = Mutex::new(gone);
+    let let_go = Box::new(move || {
+        reading.send(()).unwrap();
+        let _ = gone.lock().unwrap().recv_timeout(BUDGET.work());
+    });
+    let host = recovering_host(&dirs, None, Some(let_go));
+    let register = |name: VaultName, root: &Path| {
+        let registration = Registration::new(name, VaultRoot::new(root).unwrap());
+        host.vault_register(&norn_wire::RegisterParams::new(registration))
+            .map(|_| ())
+    };
+    register(name(), &root).unwrap();
+    let id = norn_store::audit::mint_record_id().unwrap();
+    let change = norn_store::audit::Change {
+        id: &id,
+        started: std::time::SystemTime::now(),
+        command: norn_wire::Verb::Set,
+        forced: false,
+        root: &norn_wire::RootIdentity::from_device_and_inode(1, 2),
+        build: "stopped",
+        skipped: &[],
+        targets: &[],
+    };
+    a_history(&dirs, &root)
+        .begin(&change, norn_store::audit::Capture::Metadata)
+        .unwrap();
+    std::thread::scope(|scope| {
+        let recovery = scope.spawn(|| {
+            let target = norn_wire::RegistrationTarget::Name(name());
+            host.vault_recover_audit(&norn_wire::VaultRecoverAuditParams::recover(target))
+        });
+        let reads = read.recv_timeout(BUDGET.work() / 3);
+        let (done, registered) = std::sync::mpsc::channel();
+        let (register, work) = (&register, &work);
+        scope.spawn(move || {
+            let _ = done.send(register(VaultName::new("work").unwrap(), work));
+        });
+        let registered = registered.recv_timeout(BUDGET.work() / 3);
+        let gone = host.vault_unregister(&norn_wire::UnregisterParams::new(name()));
+        let _ = go.send(());
+        reads.expect("the files are read with the lock given back");
+        registered.expect("the registration waited").unwrap();
+        gone.expect_err("it is being recovered");
+        recovery.join().unwrap().unwrap();
+    });
+}
+
 /// **No other registration waits while a recovery reads a history**, which
 /// can take seconds. An edit that leaves the vault where it is does not stop
 /// it, and one whose vault is unregistered by then is refused.
@@ -527,49 +641,17 @@ fn registrations_change_while_a_recovery_reads() {
     let (reading, read) = std::sync::mpsc::sync_channel(0);
     let (go, gone) = std::sync::mpsc::sync_channel::<()>(0);
     let gone = Mutex::new(gone);
-    let host = Host::new(
-        RegistryRead::from_entries([]),
-        PreHeld {
-            inner: ProductionEntryOps::new(dirs.clone(), ProductionPolicy::new(2, 2).unwrap()),
-            hold: AtomicBool::new(false),
-            gate: Arc::default(),
-            before_settling: Some(Box::new(move || {
-                reading.send(()).unwrap();
-                let _ = gone.lock().unwrap().recv_timeout(BUDGET.work());
-            })),
-        },
-        LifecyclePolicy {
-            idle_after: Duration::from_secs(7200),
-            worker_slots: 1,
-            watch_poll_interval: Duration::from_millis(25),
-            read_settle_bound: norn_host::READ_SETTLE_BOUND,
-            background_threads: norn_host::BACKGROUND_THREADS,
-            background_turn_budget: norn_host::BACKGROUND_TURN_BUDGET,
-        },
-    )
-    .unwrap();
+    let before_settling = Box::new(move || {
+        reading.send(()).unwrap();
+        let _ = gone.lock().unwrap().recv_timeout(BUDGET.work());
+    });
+    let host = recovering_host(&dirs, Some(before_settling), None);
     for (name, root) in [(name(), &root), (other.clone(), &work)] {
         let registration = Registration::new(name, VaultRoot::new(root).unwrap());
         host.vault_register(&norn_wire::RegisterParams::new(registration))
             .unwrap();
     }
-    // A history no change of this host made, so nothing needs to attach.
-    let history = norn_store::audit::mint_history_id().unwrap();
-    norn_store::audit::History::create(
-        &dirs.history_dir(&history).join("history.sqlite3"),
-        &history,
-        &name(),
-        &VaultRoot::new(&root).unwrap(),
-        std::time::SystemTime::now(),
-    )
-    .unwrap();
-    norn_config::registry::mutate(&dirs, |registry| {
-        let mut settings = registry.audit(&name()).unwrap();
-        settings.history = Some(history.clone());
-        registry.set_audit(&name(), settings);
-        Ok(())
-    })
-    .unwrap();
+    drop(a_history(&dirs, &root));
     let set = |name: VaultName| {
         let change = norn_wire::VaultChange::set(norn_wire::PollBackend::Poll);
         host.vault_set(&norn_wire::VaultSetParams::new(name).with_poll_backend(change))

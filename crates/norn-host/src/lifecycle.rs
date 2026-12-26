@@ -981,7 +981,7 @@ pub trait EntryOps: Send + Sync + 'static {
     /// `settle(true)` takes the registration lock until this answers, and says
     /// whether `registration` still stands. It is called before anything is
     /// written. `settle(false)` gives the lock back, so that nothing waits for
-    /// it while this waits for another host.
+    /// it while this waits for another host or reads the files of a vault.
     ///
     /// The default keeps no history, and refuses as a host that does not serve
     /// the verb.
@@ -6751,10 +6751,10 @@ impl<O: EntryOps> Host<O> {
     }
 
     /// Recover the audit history of the registration `params` selects, or
-    /// start a new one, with its entry in service. The history is read without
-    /// the registration lock, so no other vault waits for that. What the
-    /// recovery writes is written under it, once the registration is found as
-    /// it was, so no change to one runs beside that part.
+    /// start a new one, with its entry in service. The history, and the files
+    /// a pending record names, are read without the registration lock, so no
+    /// other vault waits for that. What the recovery writes is written under
+    /// it, once the registration is found as it was.
     pub(crate) fn recover_audit_history(
         &self,
         params: &VaultRecoverAuditParams,
