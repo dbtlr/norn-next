@@ -600,3 +600,33 @@ fn a_mark_leaves_no_handle_open() {
     host.rest(&notes.name);
     assert!(lock(&slot).open.is_none());
 }
+
+/// **First writes that are refused leave no handle open** on the histories
+/// that nothing takes up again. Each would use up a file the host may open,
+/// until every vault's writes are refused. Vaults that take turns drop each
+/// other's, and where the folder cannot be opened a vault drops its own.
+#[test]
+fn refused_first_writes_leave_no_handle_open() {
+    for (mode, turns) in [(0o500, [0, 1]), (0o100, [0, 0])] {
+        let machine = Machine::new(&format!("audit-refused-first-{mode:o}"));
+        let vaults = [machine.register("notes"), machine.register("work")];
+        let host = machine.host();
+        let config = machine.dirs.config_dir().to_path_buf();
+        chmod(&config, mode);
+        let refused: Vec<_> = (0..6)
+            .map(|write| record(&host, &vaults[turns[write % 2]]))
+            .collect();
+        chmod(&config, 0o700);
+        assert!(refused.iter().all(Result::is_err), "{refused:?}");
+        let held: Vec<_> = lock(&host.held).values().cloned().collect();
+        let open = held.iter().filter(|slot| lock(slot).open.is_some());
+        assert_eq!(
+            open.count(),
+            1,
+            "{mode:o}: the one its vault takes up again"
+        );
+        for vault in &vaults {
+            record(&host, vault).unwrap();
+        }
+    }
+}
