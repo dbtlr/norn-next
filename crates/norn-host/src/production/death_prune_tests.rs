@@ -24,12 +24,15 @@ fn engines_and_ops(
 }
 
 /// Attach the fixture's vault through `ops`, with its watcher taken out so
-/// the case's own reconciles are the only ones that run.
+/// the case's own reconciles are the only ones that run. What the watcher had
+/// reported by then goes too: on macOS that can be the fixture's own writes,
+/// which the attach has read, and a leg makes way for a change that waits.
 fn attach(f: &Fixture, ops: &ProductionEntryOps) -> ProductionAttachment {
     let mut attachment = ops
         .attach(&f.registration(), &ProgressReporter::disconnected())
         .expect("an attach");
     attachment.subscription.take();
+    attachment.heal_observed = norn_fs::Batch::default();
     attachment
 }
 
