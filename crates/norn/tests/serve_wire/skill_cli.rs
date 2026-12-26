@@ -601,8 +601,9 @@ fn altered(value: &Value, constants: &BTreeSet<String>) -> Vec<Value> {
 
 /// **Shortening a schema changes no verdict.** The advertised schema and the
 /// native one it is derived from agree on every paired example and on altered
-/// copies of each. The pinned vault address, which the native schema takes and
-/// discovery leaves out, is the one difference, and no copy spells it whole.
+/// copies of each. They differ in two places no example or copy reaches:
+/// discovery leaves out the pinned vault address, and leaves the values inside
+/// a returned resolved plan to the host.
 #[test]
 fn advertised_and_native_schemas_agree_on_paired_examples_and_altered_copies() {
     let fixture = Fixture::new("skill-verdicts");

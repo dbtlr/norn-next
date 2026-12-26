@@ -4,8 +4,9 @@ use crate::{Answer, Reply, Target, Tool};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-/// What a client tells its model about the whole server, sent once when it
-/// connects. Clients cut this short, some after 512 characters, so those hold
+/// What a client tells its model about the whole server, sent in the
+/// 2025-11-25 `initialize` answer and in each 2026-07-28 `server/discover`
+/// answer. Clients cut this short, some after 512 characters, so those hold
 /// the way to change a vault safely. Each tool's description says the rest.
 pub const INSTRUCTIONS: &str = "Norn reads and changes registered Markdown vaults. \
     Choose one with `vault_list`. Read with `find` and `get`. To change documents, call a \

@@ -41,8 +41,8 @@ mod messages {
 
     // Measure every tool together before transport compression, including
     // future additions. Joining like branches and naming a vault one way took
-    // the 37-tool legacy result from 194,131 bytes to 159,415, and from 48,430
-    // o200k_base tokens to 39,476.
+    // the 37-tool legacy result from 194,131 bytes to 159,125, and from 48,430
+    // o200k_base tokens to 39,416.
     #[test]
     fn legacy_discovery_fits_in_200_000_bytes() {
         let bytes = prepared().legacy_body.len();
@@ -51,7 +51,7 @@ mod messages {
     }
 
     // Including serverInfo, the modern result went from 194,278 bytes to
-    // 159,562, and from 48,472 tokens to 39,518.
+    // 159,272, and from 48,472 tokens to 39,458.
     #[test]
     fn modern_discovery_fits_in_200_000_bytes() {
         let bytes = prepared().modern_body.len();
@@ -1536,6 +1536,11 @@ mod tools {
             assert!(
                 !tool.input_schema.to_string().contains(r#""poll_backend""#),
                 "{} still describes a registration",
+                tool.name
+            );
+            assert!(
+                !tool.input_schema.to_string().contains("precondition"),
+                "{} offers a precondition its schema refuses",
                 tool.name
             );
         }

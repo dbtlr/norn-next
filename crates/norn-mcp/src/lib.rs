@@ -204,6 +204,12 @@ pub fn input_schema(verb: Verb, mut schema: Value) -> Result<(Value, bool), Sche
             {
                 guard.remove("description");
             }
+            // This native prose offers the pinned address discovery leaves out.
+            if verb == Verb::VaultMigrate
+                && let Some(vault) = properties.get_mut("vault").and_then(Value::as_object_mut)
+            {
+                vault.remove("description");
+            }
         }
         if let Some(required) = root.get_mut("required").and_then(Value::as_array_mut) {
             required.retain(|key| key != "mode");
