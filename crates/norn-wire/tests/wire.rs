@@ -235,6 +235,60 @@ mod verbs {
             },
             Spelling {
                 vault_at: VaultAt::Params,
+                verb: Verb::VaultSetAudit,
+                params_type: "VaultSetAuditParams",
+                report_type: "VaultSetAuditReport",
+                report_rows: None,
+                params: serde_json::to_value(Verb::VaultSetAudit.params_schema()).unwrap(),
+                report: schema_of::<norn_wire::VaultSetAuditReport>(),
+            },
+            Spelling {
+                vault_at: VaultAt::Params,
+                verb: Verb::VaultRecoverAudit,
+                params_type: "VaultRecoverAuditParams",
+                report_type: "VaultRecoverAuditReport",
+                report_rows: None,
+                params: serde_json::to_value(Verb::VaultRecoverAudit.params_schema()).unwrap(),
+                report: schema_of::<norn_wire::VaultRecoverAuditReport>(),
+            },
+            Spelling {
+                vault_at: VaultAt::Params,
+                verb: Verb::Audit,
+                params_type: "AuditParams",
+                report_type: "AuditReport",
+                report_rows: None,
+                params: serde_json::to_value(Verb::Audit.params_schema()).unwrap(),
+                report: schema_of::<norn_wire::AuditReport>(),
+            },
+            Spelling {
+                vault_at: VaultAt::Params,
+                verb: Verb::AuditExport,
+                params_type: "AuditExportParams",
+                report_type: "AuditExportReport",
+                report_rows: None,
+                params: serde_json::to_value(Verb::AuditExport.params_schema()).unwrap(),
+                report: schema_of::<norn_wire::AuditExportReport>(),
+            },
+            Spelling {
+                vault_at: VaultAt::Params,
+                verb: Verb::AuditArchives,
+                params_type: "AuditArchivesParams",
+                report_type: "AuditArchivesReport",
+                report_rows: None,
+                params: serde_json::to_value(Verb::AuditArchives.params_schema()).unwrap(),
+                report: schema_of::<norn_wire::AuditArchivesReport>(),
+            },
+            Spelling {
+                vault_at: VaultAt::Params,
+                verb: Verb::AuditPurge,
+                params_type: "AuditPurgeParams",
+                report_type: "AuditPurgeReport",
+                report_rows: None,
+                params: serde_json::to_value(Verb::AuditPurge.params_schema()).unwrap(),
+                report: schema_of::<norn_wire::AuditPurgeReport>(),
+            },
+            Spelling {
+                vault_at: VaultAt::Params,
                 verb: Verb::VaultResolve,
                 params_type: "ResolveParams",
                 report_type: "ResolveReport",
@@ -909,6 +963,43 @@ mod schema {
             schema_of::<Resolves>(),
             schema_of::<LinkAdvisory>(),
             schema_of::<FilePath>(),
+            schema_of::<norn_wire::HistoryId>(),
+            schema_of::<norn_wire::RecordId>(),
+            schema_of::<norn_wire::AuditDetail>(),
+            schema_of::<norn_wire::AuditMaxAge>(),
+            schema_of::<norn_wire::AuditFault>(),
+            schema_of::<norn_wire::AuditSettings>(),
+            schema_of::<norn_wire::UnsavedMark>(),
+            schema_of::<norn_wire::ChangeRecord>(),
+            schema_of::<norn_wire::UnsavedOutcome>(),
+            schema_of::<norn_wire::AuditTrouble>(),
+            schema_of::<norn_wire::VaultSetAuditParams>(),
+            schema_of::<norn_wire::VaultSetAuditReport>(),
+            schema_of::<norn_wire::AuditLook>(),
+            schema_of::<norn_wire::VaultRecoverAuditParams>(),
+            schema_of::<norn_wire::VaultRecoverAuditReport>(),
+            schema_of::<norn_wire::AuditRecovery>(),
+            schema_of::<norn_wire::AuditRecoveryRefusal>(),
+            schema_of::<norn_wire::ReplacedHistory>(),
+            schema_of::<norn_wire::PreservedFile>(),
+            schema_of::<norn_wire::AuditParams>(),
+            schema_of::<norn_wire::AuditReport>(),
+            schema_of::<norn_wire::AuditExportParams>(),
+            schema_of::<norn_wire::AuditExportReport>(),
+            schema_of::<norn_wire::AuditExportHeader>(),
+            schema_of::<norn_wire::AuditExportEnd>(),
+            schema_of::<norn_wire::AuditReadRefusal>(),
+            schema_of::<norn_wire::AuditArchivesParams>(),
+            schema_of::<norn_wire::AuditArchivesReport>(),
+            schema_of::<norn_wire::AuditArchive>(),
+            schema_of::<norn_wire::ArchiveContents>(),
+            schema_of::<norn_wire::AuditPurgeParams>(),
+            schema_of::<norn_wire::AuditPurgeReport>(),
+            schema_of::<norn_wire::AuditPurgeRefusal>(),
+            schema_of::<norn_wire::ArchiveToPurge>(),
+            schema_of::<norn_wire::ArchiveFile>(),
+            schema_of::<norn_wire::ArchivedHistory>(),
+            schema_of::<norn_wire::UnsavedArchive>(),
         ]
     }
 
@@ -1173,13 +1264,15 @@ mod schema {
     /// ErrorEnvelope, ReasonCode, ErrorDetail, FindingKind, TrustState, UntrustedReason, NameSet, and Severity advertise their contracted tags and references.
     #[test]
     fn envelope_error_and_trust_schema_tags_and_references() {
-        // an_envelope_advertises_exactly_three_fields
+        // an_envelope_requires_three_fields_and_can_name_a_record
         {
             let schema = schema_of::<ErrorEnvelope>();
             assert_eq!(schema.get("type").and_then(Value::as_str), Some("object"));
             assert_eq!(
                 property_names(&schema),
-                ["code", "message", "detail"].into_iter().collect()
+                ["code", "message", "detail", "record"]
+                    .into_iter()
+                    .collect()
             );
             let required: BTreeSet<&str> = schema["required"]
                 .as_array()
@@ -1281,6 +1374,10 @@ mod schema {
                     "serve/host-unprepared",
                     "vault/rebuild-refused",
                     "vault/source-refused",
+                    "host/audit-unavailable",
+                    "vault/audit-recovery-refused",
+                    "host/audit-purge-refused",
+                    "host/audit-read-refused",
                 ])
             );
         }
@@ -1356,6 +1453,10 @@ mod schema {
                     "serve/host-unprepared",
                     "vault/rebuild-refused",
                     "vault/source-refused",
+                    "host/audit-unavailable",
+                    "vault/audit-recovery-refused",
+                    "host/audit-purge-refused",
+                    "host/audit-read-refused",
                 ])
             );
         }
@@ -3231,11 +3332,15 @@ mod round_trip {
             ReasonCode::TokenLastToken,
             ReasonCode::TokenFileUnwritable,
             ReasonCode::HostTransitionLedgerRefused,
+            ReasonCode::HostAuditUnavailable,
             ReasonCode::VaultTransitionWithheld,
             ReasonCode::HostTransitionUnapproved,
             ReasonCode::ServeReportStale,
             ReasonCode::ServeHostUnprepared,
             ReasonCode::VaultRebuildRefused,
+            ReasonCode::VaultAuditRecoveryRefused,
+            ReasonCode::HostAuditPurgeRefused,
+            ReasonCode::HostAuditReadRefused,
             ReasonCode::VaultSourceRefused,
         ]
     }
@@ -3410,6 +3515,24 @@ mod round_trip {
             details.push(ErrorDetail::engine_failed(rung, "the answer failed"));
         }
         details.extend(apply_details());
+        details.extend(
+            norn_wire::AuditFault::ALL
+                .map(|cause| ErrorDetail::audit_unavailable(name("notes"), cause, "refused")),
+        );
+        details.extend(
+            recovery_refusals()
+                .into_iter()
+                .map(|refused| ErrorDetail::audit_recovery_refused(name("notes"), refused)),
+        );
+        details.extend(purge_refusals().into_iter().map(|refused| {
+            let history = norn_wire::HistoryId::from_bytes([1; 16]);
+            ErrorDetail::audit_purge_refused(history, refused)
+        }));
+        details.extend(
+            read_refusals()
+                .into_iter()
+                .map(ErrorDetail::audit_read_refused),
+        );
         details.extend([
             ErrorDetail::bad_request(),
             ErrorDetail::unauthorized(),
@@ -3490,6 +3613,138 @@ mod round_trip {
             "the sidecar was written for model other/9",
             "regenerate-0123456789abcdef",
         )
+    }
+
+    fn a_replaced_history() -> norn_wire::ReplacedHistory {
+        norn_wire::ReplacedHistory::new(
+            norn_wire::HistoryId::from_bytes([1; 16]),
+            (norn_wire::AuditFault::Damaged, "torn".to_owned()),
+            (
+                "/data/audit/01".to_owned(),
+                vec![norn_wire::PreservedFile::new("history.sqlite3", 8192)],
+            ),
+            vec![norn_wire::RecordId::from_bytes([2; 16])],
+        )
+    }
+
+    /// Every reason a read of an audit history is refused for.
+    fn read_refusals() -> Vec<norn_wire::AuditReadRefusal> {
+        use norn_wire::{AuditFault, AuditReadRefusal};
+        let history = || norn_wire::HistoryId::from_bytes([1; 16]);
+        vec![
+            AuditReadRefusal::unknown(history()),
+            AuditReadRefusal::live(history(), vec![name("notes")]),
+            AuditReadRefusal::unreadable(Some(name("notes")), None, AuditFault::Io, "refused"),
+            AuditReadRefusal::unreadable(None, Some(history()), AuditFault::Damaged, "torn"),
+            AuditReadRefusal::expired(history()),
+        ]
+    }
+
+    /// Every reason a purge is refused for.
+    fn purge_refusals() -> Vec<norn_wire::AuditPurgeRefusal> {
+        use norn_wire::{ArchiveFile, ArchiveToPurge, AuditArchive, AuditPurgeRefusal};
+        let would_delete = || {
+            let history = norn_wire::HistoryId::from_bytes([1; 16]);
+            ArchiveToPurge::new(
+                AuditArchive::unreadable(history, norn_wire::AuditFault::Damaged, "torn"),
+                "/data/audit/x",
+                vec![ArchiveFile::new("history.sqlite3", 7)],
+            )
+        };
+        vec![
+            AuditPurgeRefusal::unknown(),
+            AuditPurgeRefusal::live(vec![name("notes")]),
+            AuditPurgeRefusal::unapproved(would_delete(), "purge-0123456789abcdef"),
+            AuditPurgeRefusal::approval_stale(would_delete(), "purge-0123456789abcdef"),
+            AuditPurgeRefusal::failed(norn_wire::AuditFault::NotPermitted, "refused", true),
+        ]
+    }
+
+    /// Every reason a recovery of an audit history is refused for.
+    fn recovery_refusals() -> Vec<norn_wire::AuditRecoveryRefusal> {
+        use norn_wire::{AuditFault, AuditLook, AuditRecoveryRefusal, AuditTrouble};
+        let trouble = AuditTrouble::new(AuditFault::Lost, "gone", "restore it");
+        let history = norn_wire::HistoryId::from_bytes([1; 16]);
+        let looks = [
+            AuditLook::nothing_wrong(),
+            AuditLook::trouble(AuditFault::Busy, "held"),
+        ];
+        let mut refusals: Vec<_> = looks
+            .map(|look| {
+                let placed = Some((history.clone(), "/data/audit/01".to_owned()));
+                AuditRecoveryRefusal::unusable(trouble.clone().with_look(look), placed)
+            })
+            .into();
+        refusals.extend([
+            AuditRecoveryRefusal::unusable(trouble.with_writes_accepted(), None),
+            AuditRecoveryRefusal::new_history_unapproved(a_replaced_history(), "token"),
+            AuditRecoveryRefusal::approval_stale(a_replaced_history(), "token"),
+            AuditRecoveryRefusal::recovery_is_enough(history),
+            AuditRecoveryRefusal::no_history(),
+        ]);
+        refusals
+    }
+
+    /// **A recovery is asked for and answered in one spelling each**, and a
+    /// new history without its approval is a request that changes nothing.
+    #[test]
+    fn a_recovery_crosses_as_it_was_said() {
+        use norn_wire::{
+            RecoveryWork, RegistrationTarget, VaultRecoverAuditParams, VaultRecoverAuditReport,
+        };
+        let target = || RegistrationTarget::Name(name("notes"));
+        for (params, recovery, changes) in [
+            (
+                VaultRecoverAuditParams::recover(target()),
+                serde_json::json!({"mode": "recover"}),
+                true,
+            ),
+            (
+                VaultRecoverAuditParams::start_new(target(), None),
+                serde_json::json!({"mode": "start_new"}),
+                false,
+            ),
+            (
+                VaultRecoverAuditParams::start_new(target(), Some("t".to_owned())),
+                serde_json::json!({"mode": "start_new", "approve": "t"}),
+                true,
+            ),
+        ] {
+            let sent = serde_json::json!({"name": "notes", "recovery": recovery});
+            assert_eq!(serde_json::to_value(&params).unwrap(), sent);
+            assert_eq!(params.changes(), changes);
+            let read: VaultRecoverAuditParams = serde_json::from_value(sent).unwrap();
+            assert_eq!(read, params);
+        }
+        let history = norn_wire::HistoryId::from_bytes([3; 16]);
+        let work = RecoveryWork {
+            cause: Some(norn_wire::AuditFault::Lost),
+            saved: 1,
+            settled: 2,
+            log_missing: true,
+            missing_records: vec![norn_wire::RecordId::from_bytes([2; 16])],
+        };
+        for (report, outcome) in [
+            (
+                VaultRecoverAuditReport::recovered(name("notes"), history.clone(), work),
+                "recovered",
+            ),
+            (
+                VaultRecoverAuditReport::started_new(
+                    name("notes"),
+                    history,
+                    true,
+                    a_replaced_history(),
+                ),
+                "started_new",
+            ),
+        ] {
+            let sent = serde_json::to_value(&report).unwrap();
+            assert_eq!(sent["outcome"], outcome);
+            assert_eq!(sent["writable"], true);
+            let read: VaultRecoverAuditReport = serde_json::from_value(sent).unwrap();
+            assert_eq!(read, report);
+        }
     }
 
     /// Every reason a rebuild is refused for.
@@ -3684,6 +3939,7 @@ mod round_trip {
             CursorKey::document_finding("notes/a.md", None, FindingKind::UndeclaredTag, 7),
             CursorKey::document_finding("notes/a.md", Some(3), FindingKind::Broken, 7),
             CursorKey::repair_document("notes/a.md"),
+            CursorKey::audit_entry("0123456789abcdef", 7),
         ];
         keys.extend(
             [
@@ -4647,6 +4903,10 @@ mod round_trip {
                 .map(|failure| Attention::reload_failed(name("notes"), failure)),
         );
         attentions.push(Attention::reload_pending(name("notes")));
+        attentions.push(Attention::audit_unavailable(
+            name("notes"),
+            norn_wire::AuditTrouble::new(norn_wire::AuditFault::Lost, "gone", "restore it"),
+        ));
         attentions.push(Attention::transition_pending(
             name("notes"),
             "0.2.0+def",
@@ -5460,6 +5720,37 @@ mod round_trip {
                 Vec::new(),
             ),
         ]
+    }
+
+    /// **An answer to a write names its record, and one without a record is
+    /// the answer an earlier build gave**, so either side can be the older.
+    #[test]
+    fn a_record_is_added_to_an_answer_and_changes_nothing_else() {
+        let id = norn_wire::RecordId::new("00112233445566778899aabbccddeeff").unwrap();
+        let why = norn_wire::UnsavedOutcome::new(norn_wire::AuditFault::NoSpace, "disk full");
+        for record in [
+            norn_wire::ChangeRecord::saved(id.clone()),
+            norn_wire::ChangeRecord::unsaved(Some(id), why.clone()),
+            norn_wire::ChangeRecord::unsaved(None, why),
+        ] {
+            let bare = serde_json::to_value(a_park()).unwrap();
+            assert!(bare.get("record").is_none(), "{bare}");
+            let refused = a_park().with_record(record.clone());
+            round_trip(&refused);
+            assert_eq!(refused.record(), Some(&record));
+            let mut value = serde_json::to_value(&refused).unwrap();
+            value.as_object_mut().unwrap().remove("record").unwrap();
+            assert_eq!(value, bare);
+
+            let [previewed, applied, _] = apply_reports().try_into().unwrap();
+            assert_eq!(previewed.clone().with_record(record.clone()), previewed);
+            let bare = serde_json::to_value(&applied).unwrap();
+            let named = applied.with_record(record);
+            round_trip(&named);
+            let mut value = serde_json::to_value(&named).unwrap();
+            value.as_object_mut().unwrap().remove("record").unwrap();
+            assert_eq!(value, bare);
+        }
     }
 
     /// A lifecycle refusal an apply that did not run carries as its cause.
@@ -6948,7 +7239,9 @@ mod round_trip {
             }
             for document in plan_documents() {
                 for mode in apply_modes() {
-                    round_trip(&ApplyParams::new(mode, document.clone()));
+                    let params = ApplyParams::new(mode, document.clone());
+                    round_trip(&params.clone().previewed_by(Verb::Set));
+                    round_trip(&params);
                 }
             }
             round_trip(&VaultAnswer::new(

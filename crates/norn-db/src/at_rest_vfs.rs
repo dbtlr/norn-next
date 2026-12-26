@@ -14,7 +14,8 @@
 //! open carries is what prevents that, so an open needs both.
 //!
 //! **This is the crate's one module allowed `unsafe`.** SQLite takes a file
-//! layer only as a C structure of function pointers.
+//! layer only as a C structure of function pointers, and hands out a
+//! connection's own file only as one ([`first_bytes`]).
 #![allow(unsafe_code)]
 
 use std::ffi::{CStr, c_char, c_int};
@@ -69,6 +70,37 @@ pub(crate) fn register() -> Result<(), c_int> {
             code => Err(code),
         }
     })
+}
+
+/// The first bytes of `connection`'s main file as they stand on the disk, with
+/// no lock taken and no log read. What a shorter file does not hold is zero.
+pub(crate) fn first_bytes(connection: &rusqlite::Connection) -> rusqlite::Result<[u8; 48]> {
+    let failed = |code| rusqlite::Error::SqliteFailure(ffi::Error::new(code), None);
+    let mut file: *mut ffi::sqlite3_file = std::ptr::null_mut();
+    // SAFETY: the handle is an open connection's, borrowed for this call, and
+    // this control writes one file pointer where it is told to.
+    let code = unsafe {
+        ffi::sqlite3_file_control(
+            connection.handle(),
+            c"main".as_ptr(),
+            ffi::SQLITE_FCNTL_FILE_POINTER,
+            (&raw mut file).cast(),
+        )
+    };
+    if code != ffi::SQLITE_OK {
+        return Err(failed(code));
+    }
+    // SAFETY: SQLite answered its own file, which lives as long as the
+    // connection, or null. An open file's methods are set and static.
+    let read = unsafe { file.as_ref().and_then(|file| file.pMethods.as_ref()) }
+        .and_then(|methods| methods.xRead)
+        .ok_or_else(|| failed(ffi::SQLITE_CANTOPEN))?;
+    let mut bytes = [0_u8; 48];
+    // SAFETY: the method is the file's own, and the length is the buffer's.
+    match unsafe { read(file, bytes.as_mut_ptr().cast(), 48, 0) } {
+        ffi::SQLITE_OK | ffi::SQLITE_IOERR_SHORT_READ => Ok(bytes),
+        code => Err(failed(code)),
+    }
 }
 
 /// Open a named file read-only, and only if it stands. SQLite reads the

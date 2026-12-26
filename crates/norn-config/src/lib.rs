@@ -142,6 +142,11 @@ const WEIGHTS_DIRECTORY: &str = "weights";
 /// The directory under the data directory holding per-vault derived state.
 const VAULTS_DIRECTORY: &str = "vaults";
 
+/// The directory under the data directory holding audit histories, one
+/// directory each. Beside [`VAULTS_DIRECTORY`] and never inside it: nothing
+/// that discards derived state builds a path here.
+const AUDIT_DIRECTORY: &str = "audit";
+
 /// Which build this is, and therefore which machine-local state it may reach.
 ///
 /// The value is fixed at compile time by the `channel-live` feature and read
@@ -305,6 +310,21 @@ impl ConfigDirs {
     /// need not exist.
     pub fn derived_dir(&self, name: &VaultName) -> PathBuf {
         self.vaults_dir().join(name.as_str())
+    }
+
+    /// Where every audit history sits.
+    pub fn audit_dir(&self) -> PathBuf {
+        self.data.join(AUDIT_DIRECTORY)
+    }
+
+    /// Where one audit history sits.
+    ///
+    /// **Keyed by the history, never by a vault's name**, so a name registered
+    /// again finds nothing here. The ID is one safe path component by its
+    /// type, wherever it was read from. A pure path, as
+    /// [`ConfigDirs::derived_dir`] is.
+    pub fn history_dir(&self, history: &norn_wire::HistoryId) -> PathBuf {
+        self.audit_dir().join(history.as_str())
     }
 
     /// The three names one derived store is keyed by, taken from this value,

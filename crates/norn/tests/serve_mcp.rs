@@ -25,7 +25,7 @@ mod rebuild;
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use mcp_schema::{assert_valid, validator};
 use norn_wire::{VaultAddress, VaultName, Verb};
@@ -217,17 +217,22 @@ fn wait_for_ready(client: &mut Client) {
     });
 }
 
-/// The token commands and `transition_prepare`: served on the native route,
+/// The token commands, `transition_prepare`, `vault_set_audit`,
+/// `vault_recover_audit`, `audit_export` and `audit_purge`: served on the native route,
 /// and never MCP tools.
-const NATIVE_ONLY: [&str; 4] = [
+const NATIVE_ONLY: [&str; 8] = [
     "token_add",
     "token_list",
     "token_revoke",
     "transition_prepare",
+    "vault_set_audit",
+    "vault_recover_audit",
+    "audit_export",
+    "audit_purge",
 ];
 
 /// The tool names the round-trip test walks: every served verb but the
-/// four native-only verbs, each mode verb followed by its preview, then MCP help.
+/// native-only verbs, each mode verb followed by its preview, then MCP help.
 fn expected_tools() -> Vec<String> {
     let mut names = Vec::new();
     for verb in Verb::ALL {
@@ -636,13 +641,34 @@ fn every_served_mcp_tool_is_enrolled() {
         ))
         .unwrap(),
     );
-    answered(
-        "vault_unregister",
-        serde_json::to_value(norn_wire::UnregisterParams::new(
-            VaultName::new("notes").unwrap(),
-        ))
-        .unwrap(),
-    );
+    answered("audit", json!({"vault": notes()}));
+    // The rebuild just asked for can still hold the vault.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let left = loop {
+        let left = answered(
+            "vault_unregister",
+            serde_json::to_value(norn_wire::UnregisterParams::new(
+                VaultName::new("notes").unwrap(),
+            ))
+            .unwrap(),
+        );
+        if left["isError"] != true {
+            break left;
+        }
+        assert!(Instant::now() < deadline, "still held: {left}");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    // The changes above were recorded, and their history is an archive now.
+    // The vault's own name reaches it no more, and its ID does.
+    let history = &left["structuredContent"]["archived"]["history"];
+    let read = answered("audit", json!({"history": history, "limit": 1}));
+    assert_ne!(read["isError"], true, "{read}");
+    assert_eq!(&read["structuredContent"]["history"], history, "{read}");
+    let archives = answered("audit_archives", json!({}));
+    let archives = &archives["structuredContent"]["archives"];
+    assert_eq!(&archives[0]["history"], history, "{archives}");
+    assert_eq!(archives[0]["contents"]["vault"], "notes", "{archives}");
+    assert!(archives[0]["contents"]["records"].as_u64().unwrap() > 0);
     assert_eq!(
         called.into_iter().collect::<Vec<_>>(),
         {
@@ -666,6 +692,7 @@ fn every_served_mcp_tool_is_enrolled() {
             }
             "vault_unregister" | "vault_set" => json!({"name": "absent"}),
             "vault_resolve" => json!({"directory": ""}),
+            "audit_archives" => json!({"limit": 0}),
             "apply" => json!({"plan": {}}),
             "help" => json!({"topic":"unknown"}),
             _ => json!({"vault": absent}),
@@ -691,11 +718,12 @@ fn every_served_mcp_tool_is_enrolled() {
     assert_eq!(served.terminate().0.code(), Some(0));
 }
 
-/// **The token commands and `transition_prepare` are not MCP tools, at the
+/// **The native-only verbs are not MCP tools, at the
 /// service.** Both revisions' `tools/list` omit `token_add`, `token_list`,
-/// `token_revoke` and `transition_prepare`, and a `tools/call` naming each is
-/// refused as an unknown tool (`-32602`) with no token change and no ledger
-/// written; the same host serves them on the native route.
+/// `token_revoke`, `transition_prepare`, `vault_set_audit`,
+/// `vault_recover_audit`, `audit_export` and `audit_purge`, and a
+/// `tools/call` naming each is refused as an unknown tool (`-32602`) with no
+/// token change, no ledger and no audit setting written; the same host serves them on the native route.
 #[test]
 fn the_token_commands_are_neither_listed_nor_callable_over_mcp() {
     let (fixture, served, port, bearer) = host("serve-mcp-token-exception");
@@ -708,6 +736,11 @@ fn the_token_commands_are_neither_listed_nor_callable_over_mcp() {
     };
     let mut legacy = Client::legacy(port, &bearer);
     let mut modern = Client::modern(port, &bearer);
+    let root = a_vault(&fixture, "notes");
+    legacy.call(
+        "vault_register",
+        json!({"registration": {"name": "notes", "root": root}}),
+    );
     for client in [&mut legacy, &mut modern] {
         let names: Vec<String> = client
             .tools()
@@ -727,6 +760,16 @@ fn the_token_commands_are_neither_listed_nor_callable_over_mcp() {
                 "transition_prepare",
                 json!({"target": "0.0.1+a", "registrations": []}),
             ),
+            ("vault_set_audit", full_detail()),
+            (
+                "vault_recover_audit",
+                json!({"name": "notes", "recovery": {"mode": "recover"}}),
+            ),
+            (
+                "audit_export",
+                json!({"begin": {"history": "01".repeat(16)}}),
+            ),
+            ("audit_purge", json!({"history": "01".repeat(16)})),
         ] {
             let (reply, value) = client.exchange(
                 "tools/call",
@@ -747,9 +790,32 @@ fn the_token_commands_are_neither_listed_nor_callable_over_mcp() {
             .exists(),
         "a refused call wrote the transition ledger"
     );
+    // The very same request is served on the native route.
+    let mut status = || modern.call("vault_status", json!({"vault": notes()}));
+    let detail = |status: Value| status["structuredContent"]["status"]["audit"]["detail"].clone();
+    assert_eq!(detail(status()), "metadata", "a refused call changed it");
+    let body = full_detail().to_string();
+    let native = support::exchange(
+        port,
+        "POST",
+        "/v1/wire/vault_set_audit",
+        Some(&bearer),
+        body.as_bytes(),
+    );
+    assert_eq!(native.status, 200, "{}", native.body_text());
+    assert_eq!(detail(status()), "full");
     let native = support::exchange(port, "POST", "/v1/wire/token_list", Some(&bearer), b"{}");
     assert_eq!(native.status, 200, "{}", native.body_text());
     assert_eq!(served.terminate().0.code(), Some(0));
+}
+
+/// A request to store whole notes in the audit history.
+fn full_detail() -> Value {
+    json!({
+        "name": "notes",
+        "detail": {"change": "set", "value": "full"},
+        "max_age_days": {"change": "keep"},
+    })
 }
 
 /// Every key named `forecast` anywhere in `value`.

@@ -10,10 +10,10 @@ mod places;
 mod reader_tests;
 mod rolling;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
-use norn_config::registry::{Entry as Registration, PollBackend};
+use norn_config::registry::{AuditSettings, Entry as Registration, PollBackend};
 use norn_config::schema::VaultSchema;
 use norn_config::{ConfigDirs, IN_VAULT_SCHEMA_PATH};
 #[cfg(test)]
@@ -23,6 +23,7 @@ use norn_fs::{
     RescanScope, ShadowHome, Subscription, WatchError, canonical_spelling, discard_homes,
     try_acquire, watch, watch_polling,
 };
+use norn_store::audit::Mark;
 use norn_store::{
     Change, ContentModel, DerivedFinding, DirectoryPrefix, DocumentPath, FeedRead, FindingFacts,
     IncrementProvenance, Provenance, RebuildReason, SchemaPin, SchemaReloadError, SchemaReloadPin,
@@ -30,7 +31,8 @@ use norn_store::{
     SubjectScope,
 };
 use norn_wire::{
-    FindingKind, FindingScope, MaintainerIdentity, PlanDocument, UntrustedReason, VaultName,
+    ArchivedHistory, AuditRecovery, FindingKind, FindingScope, MaintainerIdentity, PlanDocument,
+    UnsavedMark, UntrustedReason, VaultName, VaultRecoverAuditReport, Verb,
 };
 
 use crate::applier::Applier;
@@ -361,6 +363,13 @@ pub struct ProductionEntryOps {
     /// The transition ledger as this host reads and writes it: every attach,
     /// activation, preparation, rebuild and status reading goes through it.
     ledger: crate::transition::HostLedger,
+    /// The audit history of every vault this host serves.
+    audit: crate::audit::AuditHistories,
+    /// The maintainer lock each vault's attachment here holds, while it does.
+    /// The guard over one vault's is held by whichever of an attach and a
+    /// recovery takes that lock ([`EntryOps::recover_audit`]), so neither
+    /// meets the other's hold as another maintainer's.
+    maintained: Mutex<BTreeMap<VaultName, Arc<Mutex<Weak<Maintainership>>>>>,
     /// What a rebuild's judgments have read, summed over every rebuild and
     /// dry run: the installation check's own counts.
     rebuild_cost: Mutex<norn_wire::CheckCost>,
@@ -483,7 +492,7 @@ pub struct ProductionAttachment {
     /// order: an attachment dropped rather than released gives its resources
     /// back in the order [`release`] gives them back, so the lock never ends
     /// while this process's watch over the vault still stands.
-    maintainership: Maintainership,
+    maintainership: Arc<Maintainership>,
 }
 
 /// Retires a vault's engine delivery where it is dropped: the slot is marked
@@ -535,9 +544,11 @@ type WatchEntrypoint = fn(&Path, &Path, &[&Path]) -> Result<(Subscription, OwnWr
 ///
 /// **The ground is the coverage's**, as a preview's is, and the root is asked
 /// whether it still stands there before anything is planned.
+#[allow(clippy::too_many_arguments)] // The job's own seven, and where it is recorded.
 fn apply_over(
     name: &VaultName,
     attachment: &mut ProductionAttachment,
+    recording: Recording<'_>,
     plan: PlanDocument,
     progress: &ApplyProgress,
     reporter: &ProgressReporter<ProductionAttachment>,
@@ -547,6 +558,7 @@ fn apply_over(
     let since_intake = SinceIntake::default();
     let ended = applied_over(
         (name, attachment),
+        recording,
         plan,
         (progress, reporter),
         evidence,
@@ -568,6 +580,10 @@ fn apply_over(
         }
     }
 }
+
+/// Where an apply is recorded: the host's histories, the build that writes,
+/// and the command the change was asked for by.
+type Recording<'a> = (&'a crate::audit::AuditHistories, &'a str, Verb);
 
 /// What the watcher observed between an apply's intake and its first
 /// publication, asked once and only of a plan requiring a match set.
@@ -593,6 +609,7 @@ fn can_move_a_match(batch: &norn_fs::Batch, root: &Path) -> bool {
 /// `since_intake`.
 fn applied_over(
     (name, attachment): (&VaultName, &mut ProductionAttachment),
+    (histories, build, command): Recording<'_>,
     plan: PlanDocument,
     (progress, reporter): (&ApplyProgress, &ProgressReporter<ProductionAttachment>),
     evidence: &JobEvidence,
@@ -666,6 +683,11 @@ fn applied_over(
         }
     };
     progress.planned(&resolved);
+    let registration = attachment.registration.clone();
+    let look =
+        |record: &norn_store::audit::PendingRecord| crate::applier::observed(record, &ground.root);
+    let recorder =
+        crate::audit::JobRecorder::new(histories, &registration, (command, build), progress, &look);
     let outcome = Applier {
         anchor: &ground.root,
         root: ground.identity,
@@ -673,6 +695,7 @@ fn applied_over(
         schema: &ground.schema,
         shadows: &attachment.shadows,
         own_writes: &attachment.own_writes,
+        recorder: &recorder,
         publishing: &|| reporter.begin_publishing(progress),
         overtaken: &|| {
             let Some(subscription) = &attachment.subscription else {
@@ -722,7 +745,11 @@ fn applied_over(
         });
     ApplyEnd {
         answer: match outcome.into_wire() {
-            Some(answer) => ApplyEnding::Answered(answer.map(|report| (snapshot, report))),
+            Some(answer) => ApplyEnding::Answered(
+                progress
+                    .naming_the_record(answer)
+                    .map(|report| (snapshot, report)),
+            ),
             None => ApplyEnding::StoodDown,
         },
         heal,
@@ -994,6 +1021,8 @@ impl ProductionEntryOps {
             loading_probe: None,
             readers: norn_store::ReadBudget::new(policy.read_budget),
             ledger: crate::transition::HostLedger::new(dirs.clone(), Arc::clone(&evidence)),
+            audit: crate::audit::AuditHistories::new(dirs.clone()),
+            maintained: Mutex::default(),
             dirs,
             policy,
             evidence,
@@ -1921,12 +1950,18 @@ impl ProductionEntryOps {
     /// are spared. The registry file's own lock is held across the discard,
     /// so another writer of the file waits for it too. The lock refusals and
     /// the registry file's are told without the paths they name.
+    ///
+    /// `ahead` runs under the vault's lock and before the registry file's.
+    /// `first` runs once the file has been read and before anything is
+    /// discarded, and its refusal leaves both as they stood.
     #[allow(clippy::disallowed_methods)] // The registry surface is this crate's.
     fn retire_state(
         &self,
         registration: &Registration,
         discard: bool,
         standing: &[Registration],
+        ahead: impl FnOnce(),
+        first: impl FnOnce(&norn_config::registry::Registry) -> Result<(), RetireRefusal>,
         write: impl FnOnce(&mut norn_config::registry::Registry),
     ) -> Result<(), RetireRefusal> {
         let name = &registration.name;
@@ -1946,7 +1981,11 @@ impl ProductionEntryOps {
         // A maintainership that is ending holds no engine: the slot goes
         // back before the sidecar it would read from is discarded.
         self.discard(name);
+        ahead();
         settled(norn_config::registry::mutate(&self.dirs, |registry| {
+            if let Err(refused) = first(registry) {
+                return Ok(Err(refused));
+            }
             // A root the file records is somebody's vault whether or not
             // this host serves it, so the file's registrations are spared
             // beside the served ones.
@@ -1956,13 +1995,47 @@ impl ProductionEntryOps {
                 .map(|registration| registration.root.as_path())
                 .collect::<Vec<_>>();
             if discard && let Err(refused) = self.discard_state(registration, &spared) {
-                return Ok(Err(refused));
+                return Ok(Err(RetireRefusal::Undiscarded(refused)));
             }
             #[cfg(test)]
             tests::run_inside_retirement();
             write(registry);
             Ok(Ok(()))
         }))
+    }
+
+    /// The maintainer lock of the vault `name`, where this host holds it.
+    fn maintained_here(&self, name: &VaultName) -> Arc<Mutex<Weak<Maintainership>>> {
+        let mut maintained = held(&self.maintained);
+        Arc::clone(maintained.entry(name.clone()).or_default())
+    }
+
+    /// Hold the maintainer lock of the vault `name` for a recovery: the hold
+    /// this host's attachment has, or one of its own. A hold whose lock file
+    /// was replaced keeps no other host away, so it counts for nothing.
+    fn maintain_for_a_recovery(
+        &self,
+        name: &VaultName,
+        held_here: &Weak<Maintainership>,
+    ) -> Result<Arc<Maintainership>, crate::registry::RegistrationRefusal> {
+        use crate::registry::RegistrationRefusal;
+        let refused = |refused: &norn_fs::Refusal| {
+            RegistrationRefusal::StateRefused(crate::refusal::data_dir_refusal_told(refused))
+        };
+        if let Some(held) = held_here.upgrade()
+            && held.still_current().map_err(|error| refused(&error))?
+        {
+            return Ok(held);
+        }
+        #[cfg(test)]
+        crate::child_gate::await_spawns_in_flight();
+        match try_acquire(&self.derived(name).join(MAINTAINER_LOCK_FILE)) {
+            Ok(Acquisition::Acquired(guard)) => Ok(Arc::new(guard)),
+            Ok(Acquisition::Contended { incumbent }) => Err(
+                RegistrationRefusal::MaintainerContended(map_incumbent(incumbent)),
+            ),
+            Err(error) => Err(refused(&error)),
+        }
     }
 
     /// Resolve the registry's single backend selection directly to the fs
@@ -2168,13 +2241,20 @@ impl ProductionEntryOps {
         let derived = self.derived(&registration.name);
         #[cfg(test)]
         crate::child_gate::await_spawns_in_flight();
-        let maintainership =
+        let maintainership = {
+            let maintained = self.maintained_here(&registration.name);
+            let mut held_here = held(&maintained);
             match try_acquire(&derived.join(MAINTAINER_LOCK_FILE)).map_err(data_dir_effect)? {
-                Acquisition::Acquired(guard) => guard,
+                Acquisition::Acquired(guard) => {
+                    let guard = Arc::new(guard);
+                    *held_here = Arc::downgrade(&guard);
+                    guard
+                }
                 Acquisition::Contended { incumbent } => {
                     return Err(JobFailure::MaintainerContended(map_incumbent(incumbent)));
                 }
-            };
+            }
+        };
         // The startup sweep leaves a registered vault's count residue to this
         // attach, so it is swept here, the moment the lock is held and before
         // any step that can fail (a missing root, a watcher, a store open)
@@ -2570,11 +2650,11 @@ impl ProductionEntryOps {
 /// host's serving set follows it rather than standing as though the file had
 /// refused. A refusal is told without the paths it names.
 fn settled(
-    changed: Result<Result<(), String>, norn_config::ConfigError>,
+    changed: Result<Result<(), RetireRefusal>, norn_config::ConfigError>,
 ) -> Result<(), RetireRefusal> {
     match changed {
         Ok(Ok(())) | Err(norn_config::ConfigError::MutationUnconfirmed { .. }) => Ok(()),
-        Ok(Err(refused)) => Err(RetireRefusal::Undiscarded(refused)),
+        Ok(Err(refused)) => Err(refused),
         Err(refused) => Err(RetireRefusal::Unrecorded(RegistryUnwritable::new(
             crate::refusal::config_refusal_told(&refused),
         ))),
@@ -3040,6 +3120,7 @@ impl EntryOps for ProductionEntryOps {
         &self,
         name: &VaultName,
         attachment: &mut Self::Attachment,
+        command: Verb,
         plan: PlanDocument,
         progress: &ApplyProgress,
         reporter: &ProgressReporter<Self::Attachment>,
@@ -3058,6 +3139,7 @@ impl EntryOps for ProductionEntryOps {
         let ended = apply_over(
             name,
             attachment,
+            (&self.audit, &self.build, command),
             plan,
             progress,
             reporter,
@@ -3492,6 +3574,7 @@ impl EntryOps for ProductionEntryOps {
     }
 
     fn detach(&self, name: &VaultName, attachment: Self::Attachment) {
+        self.audit.rest(name);
         // The engine goes back with the rest of the entry's resources: an
         // idled-out or deregistered vault holds no open sidecar connection
         // and answers nothing. Its sidecar file is retained state.
@@ -3573,13 +3656,35 @@ impl EntryOps for ProductionEntryOps {
         registration: &Registration,
         keep_state: bool,
         standing: &[Registration],
-    ) -> Result<(), RetireRefusal> {
-        self.retire_state(registration, !keep_state, standing, |registry| {
-            registry.remove(&registration.name);
-        })?;
+    ) -> Result<Option<ArchivedHistory>, RetireRefusal> {
+        let mut archived = None;
+        let root = norn_fs::canonical_spelling(registration.root.as_path());
+        let look =
+            |record: &norn_store::audit::PendingRecord| crate::applier::observed(record, &root);
+        self.retire_state(
+            registration,
+            !keep_state,
+            standing,
+            || self.audit.settle_ahead(registration, &look),
+            |registry| {
+                archived = self
+                    .audit
+                    .archive(registry, registration, &look)
+                    .map_err(RetireRefusal::AuditUnavailable)?;
+                Ok(())
+            },
+            |registry| {
+                registry.remove(&registration.name);
+            },
+        )?;
+        crate::audit::stop_at("unregistered");
+        if let Some(archived) = &archived {
+            self.audit.release(&archived.history);
+        }
+        self.audit.forget_vault(&registration.name);
         // The registry change is made, so the name's record goes with it.
         crate::transition::forget(&self.ledger, &registration.name, keep_state);
-        Ok(())
+        Ok(archived)
     }
 
     /// An amendment that leaves the root standing is the file's change
@@ -3599,7 +3704,8 @@ impl EntryOps for ProductionEntryOps {
         current: &Registration,
         amended: &Registration,
         standing: &[Registration],
-    ) -> Result<(), RetireRefusal> {
+    ) -> Result<Option<UnsavedMark>, RetireRefusal> {
+        let mut unsaved = None;
         let amend = |registry: &mut norn_config::registry::Registry| {
             registry.amend(amended.clone());
         };
@@ -3618,12 +3724,165 @@ impl EntryOps for ProductionEntryOps {
                 .chain([amended])
                 .cloned()
                 .collect::<Vec<_>>();
-            self.retire_state(current, true, &standing, amend)?;
+            let mark = Mark::Root {
+                from: current.root.clone(),
+                to: amended.root.clone(),
+            };
+            let mark_first = |registry: &norn_config::registry::Registry| {
+                unsaved = self
+                    .audit
+                    .mark_change(registry, &current.name, &mark)
+                    .map_err(RetireRefusal::AuditUnavailable)?;
+                Ok(())
+            };
+            self.retire_state(current, true, &standing, || (), mark_first, amend)?;
         }
         // The registry change is made: the record follows it, and the consent
         // it carried was given for the registration as it stood.
         crate::transition::amended(&self.ledger, amended);
-        Ok(())
+        Ok(unsaved)
+    }
+
+    /// The change is made inside the registry file's locked change, so the
+    /// settings the mark says were in force are the ones the file held. A
+    /// change that leaves them as they are saves no mark.
+    #[allow(clippy::disallowed_methods)] // The registry surface is this crate's.
+    fn set_audit(
+        &self,
+        name: &VaultName,
+        change: &dyn Fn(&mut AuditSettings),
+    ) -> Result<(AuditSettings, Option<UnsavedMark>), RetireRefusal> {
+        let mut now = AuditSettings::default();
+        let mut unsaved = None;
+        settled(norn_config::registry::mutate(&self.dirs, |registry| {
+            let Some(from) = registry.audit(name) else {
+                return Ok(Err(RetireRefusal::Unrecorded(RegistryUnwritable::new(
+                    format!("the registry file no longer records `{name}`"),
+                ))));
+            };
+            now = from.clone();
+            change(&mut now);
+            if now == from {
+                return Ok(Ok(()));
+            }
+            let mark = Mark::Settings {
+                from,
+                to: now.clone(),
+            };
+            match self.audit.mark_change(registry, name, &mark) {
+                Ok(left) => unsaved = left,
+                Err(refusal) => return Ok(Err(RetireRefusal::AuditUnavailable(refusal))),
+            }
+            registry.set_audit(name, now.clone());
+            Ok(Ok(()))
+        }))?;
+        self.audit.expire_soon();
+        Ok((now, unsaved))
+    }
+
+    /// The part that writes runs under the vault's maintainer lock, so no
+    /// other host has a change of its own pending in the history then.
+    fn recover_audit(
+        &self,
+        registration: &Registration,
+        recovery: &AuditRecovery,
+        settle: &mut dyn FnMut(bool) -> bool,
+    ) -> Result<VaultRecoverAuditReport, norn_wire::ErrorEnvelope> {
+        use crate::registry::RegistrationRefusal;
+        const BOUND: Duration = Duration::from_secs(5);
+        let name = &registration.name;
+        let maintained = self.maintained_here(name);
+        // An attach that comes meanwhile waits for the guard, and so for the
+        // recovery to let go of the lock. Whoever has the lock now is waited
+        // for, bounded, with no other vault's registration held back.
+        let claim = || {
+            let deadline = Instant::now() + BOUND;
+            loop {
+                if !settle(true) {
+                    return Err(RegistrationRefusal::Changed);
+                }
+                let held_here = held(&maintained);
+                match self.maintain_for_a_recovery(name, &held_here) {
+                    Err(RegistrationRefusal::MaintainerContended(_))
+                        if Instant::now() < deadline => {}
+                    claimed => return claimed.map(|lock| (lock, held_here)),
+                }
+                drop(held_here);
+                settle(false);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        let answered = match recovery {
+            AuditRecovery::Recover { .. } => {
+                let root = norn_fs::canonical_spelling(registration.root.as_path());
+                let look = |record: &norn_store::audit::PendingRecord| {
+                    crate::applier::observed(record, &root)
+                };
+                self.audit.recover(registration, &look, claim)
+            }
+            AuditRecovery::StartNew { approve, .. } => {
+                self.audit
+                    .start_new(registration, approve.as_deref(), claim)
+            }
+            // The vocabulary is `norn-wire`'s and grows there.
+            _ => {
+                return Err(norn_wire::ErrorEnvelope::new(
+                    "this host does not know this way to recover an audit history",
+                    norn_wire::ErrorDetail::unknown_verb(),
+                ));
+            }
+        };
+        answered.map_err(|refused| refused.answer(name, &self.dirs))
+    }
+
+    fn audit(
+        &self,
+        registration: Option<&Registration>,
+        params: &norn_wire::AuditParams,
+    ) -> Result<norn_wire::AuditReport, norn_wire::ErrorEnvelope> {
+        self.audit.query(registration, params)
+    }
+
+    fn audit_export(
+        &self,
+        registration: Option<&Registration>,
+        params: &norn_wire::AuditExportParams,
+    ) -> Result<norn_wire::AuditExportReport, norn_wire::ErrorEnvelope> {
+        self.audit.export(registration, params)
+    }
+
+    fn audit_archives(
+        &self,
+        params: &norn_wire::AuditArchivesParams,
+    ) -> Result<norn_wire::AuditArchivesReport, norn_wire::ErrorEnvelope> {
+        self.audit.archives(params)
+    }
+
+    fn purge_audit(
+        &self,
+        params: &norn_wire::AuditPurgeParams,
+        alone: &mut dyn FnMut(bool),
+    ) -> Result<norn_wire::AuditPurgeReport, norn_wire::ErrorEnvelope> {
+        self.audit.purge(params, alone)
+    }
+
+    /// The audit histories' age limits, which belong to no attachment.
+    fn host_unit(&self) -> crate::BackgroundUnit {
+        self.audit.expire_step()
+    }
+
+    fn host_deadline(&self) -> Option<Instant> {
+        Some(self.audit.expiry_due())
+    }
+
+    #[allow(clippy::disallowed_methods)] // The registry surface is this crate's.
+    fn audit_standing(&self) -> crate::lifecycle::AuditStanding<'_> {
+        let registry = norn_config::registry::read(&self.dirs)
+            .map_err(|error| crate::audit::AuditHistories::registry_trouble(&error));
+        crate::lifecycle::AuditStanding::of(move |name| match &registry {
+            Ok(registry) => (registry.audit(name), self.audit.trouble(registry, name)),
+            Err(trouble) => (None, Some(trouble.clone())),
+        })
     }
 
     /// The engine goes back for a leg whose attachment went with an unwinding
@@ -7275,6 +7534,12 @@ fn unrebuilt(name: &VaultName, detail: &str) -> norn_wire::ErrorEnvelope {
     )
 }
 
+/// The lock guards no data that a panic could leave half-written.
+fn held<T>(lock: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    lock.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 fn map_incumbent(incumbent: norn_fs::Incumbent) -> MaintainerIdentity {
     match incumbent {
         norn_fs::Incumbent::Named {
@@ -7961,6 +8226,7 @@ mod tests {
         use super::*;
         include!("production/transition_tests.rs");
         include!("production/rebuild_tests.rs");
+        include!("production/audit_tests.rs");
     }
 
     /// The death prune as a unit of a maintenance leg: its clock and due
@@ -8200,6 +8466,19 @@ mod tests {
             let folding = norn_testkit::churn::folding(&self.vault()).expect("the volume answers");
             norn_testkit::churn::runs_where_the_volume_folds(folding, case)
         }
+        /// Put the vault in the registry file, as a registration does: a write
+        /// is recorded in the history that file names.
+        fn register(&self) {
+            let dirs = ConfigDirs::new(self.root.join("config"), self.root.join("data")).unwrap();
+            norn_config::registry::mutate(&dirs, |registry| {
+                if registry.get(&self.registration().name).is_none() {
+                    registry.insert(self.registration());
+                }
+                Ok(())
+            })
+            .unwrap();
+        }
+
         /// The registration every attach in these cases is handed.
         fn registration(&self) -> Registration {
             Registration::new(
@@ -8584,6 +8863,7 @@ mod tests {
         f: &Fixture,
         ops: O,
     ) -> (crate::Host<O>, VaultName, crate::DemandLease<O>) {
+        f.register();
         let registration = f.registration();
         let name = registration.name.clone();
         let registry = crate::RegistryRead::from_entries([registration]);
@@ -9169,12 +9449,14 @@ mod tests {
             &self,
             name: &VaultName,
             attachment: &mut Self::Attachment,
+            command: norn_wire::Verb,
             plan: PlanDocument,
             progress: &ApplyProgress,
             reporter: &ProgressReporter<Self::Attachment>,
         ) -> Result<ApplyEnd, JobFailure> {
             make_observed(&self.edit, attachment, self.settled);
-            self.inner.apply(name, attachment, plan, progress, reporter)
+            self.inner
+                .apply(name, attachment, command, plan, progress, reporter)
         }
         fn active_content_model(&self, attachment: &Self::Attachment) -> Arc<ContentModel> {
             self.inner.active_content_model(attachment)
@@ -9631,7 +9913,7 @@ mod tests {
             fn active_content_model(&self, attachment: &Self::Attachment) -> Arc<ContentModel>;
             fn control_root(&self, attachment: &Self::Attachment) -> Option<PathBuf>;
             fn plan_ground(&self, attachment: &Self::Attachment) -> Option<PlanGround>;
-            fn apply(&self, name: &VaultName, attachment: &mut Self::Attachment, plan: PlanDocument, apply: &ApplyProgress, progress: &ProgressReporter<Self::Attachment>) -> Result<ApplyEnd, JobFailure>;
+            fn apply(&self, name: &VaultName, attachment: &mut Self::Attachment, command: norn_wire::Verb, plan: PlanDocument, apply: &ApplyProgress, progress: &ProgressReporter<Self::Attachment>) -> Result<ApplyEnd, JobFailure>;
             fn withheld_trust(&self, attachment: &Self::Attachment) -> Option<UntrustedReason>;
             fn advisories(&self, attachment: &Self::Attachment) -> Vec<AttachmentAdvisory>;
             fn count_leg_mint(&self, statements: u64);
@@ -9651,8 +9933,8 @@ mod tests {
             fn maintain(&self, name: &VaultName, attachment: &mut Self::Attachment) -> Result<(), JobFailure>;
             fn detach(&self, name: &VaultName, attachment: Self::Attachment);
             fn record(&self, registration: &Registration) -> Result<(), RecordRefusal>;
-            fn retire(&self, registration: &Registration, keep_state: bool, standing: &[Registration]) -> Result<(), RetireRefusal>;
-            fn amend(&self, current: &Registration, amended: &Registration, standing: &[Registration]) -> Result<(), RetireRefusal>;
+            fn retire(&self, registration: &Registration, keep_state: bool, standing: &[Registration]) -> Result<Option<ArchivedHistory>, RetireRefusal>;
+            fn amend(&self, current: &Registration, amended: &Registration, standing: &[Registration]) -> Result<Option<UnsavedMark>, RetireRefusal>;
             fn discard(&self, name: &VaultName);
         }
     }
@@ -11554,6 +11836,7 @@ rules:
             VaultName,
             crate::DemandLease<ProductionEntryOps>,
         ) {
+            f.register();
             let registration = f.registration();
             let name = registration.name.clone();
             let host = crate::Host::new(
@@ -24683,11 +24966,14 @@ rules:
             &self,
             name: &VaultName,
             attachment: &mut Self::Attachment,
+            command: norn_wire::Verb,
             plan: PlanDocument,
             progress: &ApplyProgress,
             reporter: &ProgressReporter<Self::Attachment>,
         ) -> Result<ApplyEnd, JobFailure> {
-            let ended = self.inner.apply(name, attachment, plan, progress, reporter);
+            let ended = self
+                .inner
+                .apply(name, attachment, command, plan, progress, reporter);
             if let Some(meanwhile) = self.meanwhile.lock().unwrap().take() {
                 meanwhile();
             }
@@ -24775,6 +25061,7 @@ rules:
             &self,
             name: &VaultName,
             attachment: &mut Self::Attachment,
+            command: norn_wire::Verb,
             plan: PlanDocument,
             progress: &ApplyProgress,
             reporter: &ProgressReporter<Self::Attachment>,
@@ -24782,7 +25069,8 @@ rules:
             let lock = attachment.maintainership.path().to_path_buf();
             fs::remove_file(&lock).unwrap();
             fs::write(&lock, "replacement lock identity").unwrap();
-            self.inner.apply(name, attachment, plan, progress, reporter)
+            self.inner
+                .apply(name, attachment, command, plan, progress, reporter)
         }
     }
 
@@ -24970,12 +25258,14 @@ rules:
             &self,
             name: &VaultName,
             attachment: &mut Self::Attachment,
+            command: norn_wire::Verb,
             plan: PlanDocument,
             progress: &ApplyProgress,
             reporter: &ProgressReporter<Self::Attachment>,
         ) -> Result<ApplyEnd, JobFailure> {
             fs::write(&self.schema, self.theirs).unwrap();
-            self.inner.apply(name, attachment, plan, progress, reporter)
+            self.inner
+                .apply(name, attachment, command, plan, progress, reporter)
         }
     }
 
@@ -24996,6 +25286,7 @@ rules:
         let schema = f.vault().join(".norn/schema.yaml");
         let theirs = "version: 1\n# theirs\n";
         fs::create_dir_all(f.vault().join(".norn")).unwrap();
+        f.register();
         let name = VaultName::new("notes").unwrap();
         let entry = Registration::new(name.clone(), VaultRoot::new(f.vault()).unwrap());
         let registry = crate::RegistryRead::from_entries([entry]);
@@ -25030,11 +25321,19 @@ rules:
             theirs,
             "init replaced the schema another writer created: {answered:?}"
         );
-        assert_eq!(
-            answered,
-            Ok(norn_wire::InitReport::already_set_up(
-                norn_wire::DocumentPath::new(".norn/schema.yaml").unwrap()
-            ))
+        // Its own write was refused, and the answer names the record of that.
+        let norn_wire::InitReport::AlreadySetUp {
+            schema: stands,
+            record: Some(record),
+            ..
+        } = answered.unwrap()
+        else {
+            panic!("init did not answer the vault set up");
+        };
+        assert_eq!(stands.as_str(), ".norn/schema.yaml");
+        assert!(
+            record.id.is_some() && record.unsaved.is_none(),
+            "{record:?}"
         );
     }
 
@@ -25054,6 +25353,7 @@ rules:
         let bystander = f.vault().join("other.md");
         fs::write(&target, "status draft\n").unwrap();
         fs::write(&bystander, "other before\n").unwrap();
+        f.register();
         let name = VaultName::new("notes").unwrap();
         let entry = Registration::new(name.clone(), VaultRoot::new(f.vault()).unwrap());
         let registry = crate::RegistryRead::from_entries([entry]);
@@ -25184,6 +25484,7 @@ rules:
         ops.apply(
             name,
             attachment,
+            norn_wire::Verb::Apply,
             plan,
             &ApplyProgress::default(),
             &ProgressReporter::disconnected(),

@@ -4,6 +4,7 @@
 //! directories injected at construction (or isolated child processes for
 //! `environment`).
 
+mod audit;
 mod common;
 
 mod concurrency;

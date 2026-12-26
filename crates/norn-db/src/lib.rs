@@ -41,6 +41,13 @@
 //! - [`inspect_at_rest`] — what [`open`] would do with a database, judged
 //!   over a connection that only reads and can neither create nor delete a
 //!   file, for a check that must change nothing.
+//! - [`open_durable`] and [`create_durable`] — the open for a database
+//!   nothing can rebuild: it creates, keeps, migrates or refuses, and never
+//!   removes one. [`inspect_durable_at_rest`] is its judgment over files it
+//!   does not change, [`read_durable_at_rest`] reads rows so, and
+//!   [`check_durable`] reads the whole database so.
+//! - [`mark_purged`] and [`finish_purge`] — the one way such a database is
+//!   ever deleted, in two steps that a stopped process can be finished from.
 //! - [`meta`] — the pinned scalars an open reads before it trusts anything
 //!   else, the mechanics keys among them, and the read and write of one.
 //! - [`digest`] and [`schema_digest`] — which statement list produced this
@@ -71,13 +78,16 @@ pub use rusqlite;
 mod at_rest_vfs;
 mod ceremony;
 mod database;
+mod durable;
 mod error;
 #[cfg(feature = "induced-failure")]
 pub mod faults;
+mod log_look;
 pub mod meta;
 mod plan;
 #[cfg(feature = "induced-failure")]
 pub mod profiling;
+mod purge;
 mod schema;
 mod temporary;
 
@@ -91,8 +101,19 @@ pub use database::{
     open_read_only_to_copy, open_read_only_to_verify, open_read_only_until, prepare_parent,
     remove_database, statements_begun_on_this_thread, wal_bytes,
 };
+pub use durable::{
+    Absence, DurableCheck, DurableDatabase, DurableRefusal, DurableSchema, DurableStanding,
+    DurableStep, EnvironmentCause, LastingCause, check_durable, create_durable, forget_refusal,
+    inspect_durable_at_rest, inspect_past_the_refusal, log_is_missing, log_lacks_entries,
+    mint_an_identity, open_durable, open_durable_beside, open_past_the_refusal,
+    read_durable_at_rest, read_durable_unused, read_each_file, remember_refusal,
+    remembered_refusal, stamp_of_the_files,
+};
 pub use error::{DbError, damage_or_fail, is_damaged, sql, sql_at_statement};
 pub use plan::{ColumnRead, EmittedPlan, PlanStep};
+pub use purge::{
+    LeftFile, directories_known, files_left, finish_purge, is_purged, mark_purged, purges_left,
+};
 pub use schema::{digest, schema_digest};
 pub use temporary::{
     TemporaryCleanupReceipt, TemporaryCleanupStatus, TemporaryDatabase, TemporaryFile,

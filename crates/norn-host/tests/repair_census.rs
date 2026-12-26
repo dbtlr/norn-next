@@ -88,6 +88,11 @@
 //! states it does not cover among them — and so are the statements the
 //! full-text index runs for itself.
 //!
+//! **The audit history's statements are held to it too.** Every repair is
+//! recorded in the vault's history, a database of its own, so what a record
+//! costs must not follow how many there are. Those statements are planned on
+//! that database.
+//!
 //! The record is process-wide and names no connection, so this suite is one
 //! case in a binary of its own: nothing else runs in its process.
 #![cfg(unix)]
@@ -99,6 +104,7 @@ use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::path::Path;
 
+use norn_store::audit::History;
 use norn_store::{
     FieldMatch, FieldOrder, MERGED_SOURCE_VALUES, PartialText, ReadFilter, RepairAdvisoryStatement,
     Store, StoredPathOrder, SuffixKey, induced_failure,
@@ -107,8 +113,9 @@ use norn_testkit::explain::{Access, PlanRow, QueryPlan};
 use norn_testkit::process::Sandbox;
 use norn_testkit::wait::{Observed, wait_until};
 use norn_wire::{
-    ApplyMode, ApplyReport, CalendarDay, Confidence, FindingKind, FindingSelector, Predicate,
-    Provenance, ReasonCode, RepairParams, ResolutionTarget, ResolvedPlan, Severity, VaultAddress,
+    ApplyMode, ApplyParams, ApplyReport, AuthoredPlan, CalendarDay, Confidence, FindingKind,
+    FindingSelector, PlanDocument, Predicate, Provenance, ReasonCode, RepairParams,
+    ResolutionTarget, ResolvedPlan, Severity, VaultAddress,
 };
 
 /// The schema the census vault pins: a task rule with a default, a synonym
@@ -381,6 +388,18 @@ fn every_statement_a_repair_runs_is_planned_as_an_index_search() {
         },
     )
     .expect("the move settles");
+    // A vault's first change makes its audit history, whose creation is no
+    // repair's. This one asks for nothing.
+    host.apply(ApplyParams::new(
+        ApplyMode::Apply,
+        PlanDocument::operations(AuthoredPlan::new(
+            VaultAddress::name(vault.name().clone()),
+            Vec::new(),
+        )),
+    ))
+    .expect("admitted")
+    .wait()
+    .expect("nothing to change");
     let attached = induced_failure::statements_begun();
 
     let ran = repairs_over_every_arm(&host, &VaultAddress::name(vault.name().clone()));
@@ -426,7 +445,8 @@ fn every_statement_a_repair_runs_is_planned_as_an_index_search() {
         "a statement matches a pattern: {patterned:?}"
     );
     let mut store = vault.store();
-    let plans = plans_of(&store, &statements);
+    let history = audit_history(&vault);
+    let plans = plans_of(&store, &history, &statements);
     let opening = |plan: &QueryPlan, select_list: &str| {
         plan.sql()
             .split_whitespace()
@@ -623,7 +643,7 @@ fn every_statement_a_repair_runs_is_planned_as_an_index_search() {
 
     induced_failure::execute_out_of_band(&mut store, "DROP INDEX links_document_ordinal")
         .expect("drop the index");
-    let replanned = plans_of(&store, &statements);
+    let replanned = plans_of(&store, &history, &statements);
     assert!(
         !census(&replanned).is_empty(),
         "with links_document_ordinal dropped, the census found every statement searched"
@@ -1698,13 +1718,25 @@ fn provenance(plan: &ResolvedPlan) -> &Provenance {
         .expect("a repair's plan carries provenance")
 }
 
-/// The plan SQLite reports for each of `statements` on `store`, as the
-/// testkit's plan of it.
-fn plans_of(store: &Store, statements: &BTreeSet<String>) -> Vec<QueryPlan> {
+/// The audit history the repairs of `vault` were recorded in.
+fn audit_history(vault: &attach::Vault) -> History {
+    let dirs = vault.dirs();
+    let id = norn_config::registry::read(&dirs)
+        .expect("the registry file")
+        .audit(vault.name())
+        .and_then(|settings| settings.history)
+        .expect("a history");
+    History::open(&dirs.history_dir(&id).join("history.sqlite3"), &id).expect("it opens")
+}
+
+/// The plan SQLite reports for each of `statements`, as the testkit's plan of
+/// it: on `store`, or on `history` for one that names no table of the store's.
+fn plans_of(store: &Store, history: &History, statements: &BTreeSet<String>) -> Vec<QueryPlan> {
     statements
         .iter()
         .map(|sql| {
             let explained = induced_failure::explain_out_of_band(store, sql)
+                .or_else(|_| induced_failure::explain_in_audit_history(history, sql))
                 .unwrap_or_else(|error| panic!("explaining {sql}: {error:?}"));
             let rows = explained
                 .steps

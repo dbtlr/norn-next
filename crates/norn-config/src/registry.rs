@@ -17,6 +17,16 @@
 //! - **No vault is opened.** An entry names a root and possibly a schema
 //!   source. Neither path is checked for existence, and neither file is read.
 //!
+//! # What an entry holds beside its registration
+//!
+//! A vault's audit settings and the ID of its history sit in its entry
+//! ([`AuditSettings`]) and are not fields of the [`Registration`]. A client
+//! addresses a vault by its registration, so a setting there would make a
+//! saved plan stale when it changed. No file in a vault reaches them: this
+//! file is the only place they are read from. They stay with the entry
+//! through [`Registry::amend`] and leave with it through [`Registry::insert`]
+//! and [`Registry::remove`].
+//!
 //! # What a rewrite preserves
 //!
 //! A key this build does not model survives a rewrite, at the top level and
@@ -39,6 +49,9 @@
 //! root = "/home/person/work"
 //! schema_source = "/home/person/.config/norn/schemas/work.yaml"
 //! poll_backend = "poll"
+//! audit_history = "00112233445566778899aabbccddeeff"
+//! audit_detail = "full"
+//! audit_max_age_days = 90
 //! ```
 //!
 //! The entry's name is the table key rather than a field, because it is the
@@ -61,9 +74,19 @@ const VAULTS_KEY: &str = "vaults";
 const ROOT_KEY: &str = "root";
 const SCHEMA_SOURCE_KEY: &str = "schema_source";
 const POLL_BACKEND_KEY: &str = "poll_backend";
+const AUDIT_HISTORY_KEY: &str = "audit_history";
+const AUDIT_DETAIL_KEY: &str = "audit_detail";
+const AUDIT_MAX_AGE_KEY: &str = "audit_max_age_days";
 
 /// Every key of an entry [`Registry::load`] reads.
-const READ_KEYS: [&str; 3] = [ROOT_KEY, SCHEMA_SOURCE_KEY, POLL_BACKEND_KEY];
+const READ_KEYS: [&str; 6] = [
+    ROOT_KEY,
+    SCHEMA_SOURCE_KEY,
+    POLL_BACKEND_KEY,
+    AUDIT_HISTORY_KEY,
+    AUDIT_DETAIL_KEY,
+    AUDIT_MAX_AGE_KEY,
+];
 
 /// A vault's root directory, as recorded.
 ///
@@ -86,6 +109,10 @@ pub use norn_wire::SchemaSource;
 /// mount — and polling is what does. The vocabulary is `norn-wire`'s and is
 /// re-exported here.
 pub use norn_wire::PollBackend;
+
+/// A vault's audit settings and the history its entry names. `norn-wire`'s,
+/// and re-exported on the same terms.
+pub use norn_wire::{AuditDetail, AuditMaxAge, AuditSettings, HistoryId};
 
 /// A path outside the grammar a root or a schema source is held to.
 pub use norn_wire::IllegalPath;
@@ -120,6 +147,9 @@ pub struct Registry {
     /// ones, which is what preserves a key this build does not model.
     raw: BTreeMap<VaultName, Table>,
     entries: BTreeMap<VaultName, Entry>,
+    /// The audit settings of each entry that states any. An entry absent here
+    /// has the defaults, and names no history.
+    audit: BTreeMap<VaultName, AuditSettings>,
 }
 
 impl Registry {
@@ -131,6 +161,36 @@ impl Registry {
     /// Every entry, in name order.
     pub fn entries(&self) -> impl Iterator<Item = &Entry> {
         self.entries.values()
+    }
+
+    /// The audit settings of the entry registered under `name`, or `None`
+    /// where no entry is.
+    pub fn audit(&self, name: &VaultName) -> Option<AuditSettings> {
+        self.entries
+            .contains_key(name)
+            .then(|| self.audit.get(name).cloned().unwrap_or_default())
+    }
+
+    /// Put `settings` in the entry registered under `name`, and answer
+    /// whether there is one. The registration and every other key stay as
+    /// they are.
+    pub fn set_audit(&mut self, name: &VaultName, settings: AuditSettings) -> bool {
+        if !self.entries.contains_key(name) {
+            return false;
+        }
+        if settings == AuditSettings::default() {
+            self.audit.remove(name);
+        } else {
+            self.audit.insert(name.clone(), settings);
+        }
+        true
+    }
+
+    /// Every history an entry names, with the entry's name.
+    pub fn histories(&self) -> impl Iterator<Item = (&VaultName, &HistoryId)> {
+        self.audit
+            .iter()
+            .filter_map(|(name, settings)| Some((name, settings.history.as_ref()?)))
     }
 
     /// The keys of the entry registered under `name` that this build does not
@@ -150,9 +210,12 @@ impl Registry {
     ///
     /// Keyed by the entry's own name, so the key and the field cannot disagree.
     /// A displaced entry takes the keys this build does not model with it —
-    /// the replacement is a new entry, not a continuation of the old one.
+    /// the replacement is a new entry, not a continuation of the old one. Its
+    /// audit settings and its history go for the same reason: a name
+    /// registered again never reads an earlier vault's history.
     pub fn insert(&mut self, entry: Entry) -> Option<Entry> {
         self.raw.remove(&entry.name);
+        self.audit.remove(&entry.name);
         self.entries.insert(entry.name.clone(), entry)
     }
 
@@ -161,7 +224,8 @@ impl Registry {
     ///
     /// An amendment is the entry going on, where [`Registry::insert`] is a
     /// new one arriving: its fields are the ones `entry` holds, and a key a
-    /// newer build wrote beside them stays with it. A name nothing is
+    /// newer build wrote beside them stays with it, and so do its audit
+    /// settings. A name nothing is
     /// registered under is registered as new.
     pub fn amend(&mut self, entry: Entry) -> Option<Entry> {
         self.entries.insert(entry.name.clone(), entry)
@@ -176,6 +240,7 @@ impl Registry {
     /// state nobody asked to keep.
     pub fn remove(&mut self, name: &VaultName) -> Option<Entry> {
         self.raw.remove(name);
+        self.audit.remove(name);
         self.entries.remove(name)
     }
 
@@ -183,7 +248,7 @@ impl Registry {
     /// not model included: what a mutation compares to see that it changed
     /// nothing.
     fn same(a: &Self, b: &Self) -> bool {
-        a.entries == b.entries && a.raw == b.raw
+        a.entries == b.entries && a.raw == b.raw && a.audit == b.audit
     }
 
     fn load(
@@ -196,6 +261,7 @@ impl Registry {
 
         let mut raw = BTreeMap::new();
         let mut entries = BTreeMap::new();
+        let mut audit = BTreeMap::new();
         for (key, value) in &section {
             let context = format!("vault `{key}`");
             let table = document::entry_table(path, &context, value)?;
@@ -218,6 +284,11 @@ impl Registry {
                     None => None,
                 };
 
+            let settings = load_audit(path, &context, &table)?;
+            if settings != AuditSettings::default() {
+                audit.insert(name.clone(), settings);
+            }
+
             raw.insert(name.clone(), table);
             // `Registration` is `#[non_exhaustive]` and belongs to another
             // crate, so a field added to it is filled in here by
@@ -237,6 +308,7 @@ impl Registry {
             document,
             raw,
             entries,
+            audit,
         })
     }
 
@@ -272,11 +344,66 @@ impl Registry {
                     .poll_backend
                     .map(|backend| Value::String(backend.as_str().to_string())),
             );
+            render_audit(&mut table, self.audit.get(name));
             section.insert(name.as_str().to_string(), Value::Table(table));
         }
         self.document.set_section(VAULTS_KEY, section);
         self.document.render(path)
     }
+}
+
+/// The audit settings an entry states. A key left out is its default, and a
+/// value this build does not know is refused by the key's name: read as the
+/// default, an unknown detail level could hide that text is being stored, and
+/// an unknown history would let the next write start another one.
+fn load_audit(path: &Path, context: &str, table: &Table) -> Result<AuditSettings, ConfigError> {
+    let refused = |key: &str, found: &dyn std::fmt::Display, problem: &dyn std::fmt::Display| {
+        corrupt(path, format!("{context}: `{key}` is `{found}`: {problem}"))
+    };
+    let history = document::optional_string(path, context, table, AUDIT_HISTORY_KEY)?
+        .map(|text| HistoryId::new(&text).map_err(|e| refused(AUDIT_HISTORY_KEY, &text, &e)))
+        .transpose()?;
+    let detail = document::optional_string(path, context, table, AUDIT_DETAIL_KEY)?
+        .map(|text| {
+            AuditDetail::parse(&text).ok_or_else(|| {
+                refused(
+                    AUDIT_DETAIL_KEY,
+                    &text,
+                    &"a detail level is `metadata` or `full`",
+                )
+            })
+        })
+        .transpose()?
+        .unwrap_or_default();
+    let max_age = document::optional_integer(path, context, table, AUDIT_MAX_AGE_KEY)?
+        .map(|days| AuditMaxAge::new(days).map_err(|e| refused(AUDIT_MAX_AGE_KEY, &days, &e)))
+        .transpose()?;
+    Ok(AuditSettings::new(detail, max_age, history))
+}
+
+/// Write an entry's audit settings, stating only what is not a default.
+fn render_audit(table: &mut Table, settings: Option<&AuditSettings>) {
+    let settings = settings.cloned().unwrap_or_default();
+    document::set_optional(
+        table,
+        AUDIT_HISTORY_KEY,
+        settings
+            .history
+            .map(|history| Value::String(history.as_str().to_string())),
+    );
+    document::set_optional(
+        table,
+        AUDIT_DETAIL_KEY,
+        (settings.detail != AuditDetail::default())
+            .then(|| Value::String(settings.detail.as_str().to_string())),
+    );
+    document::set_optional(
+        table,
+        AUDIT_MAX_AGE_KEY,
+        settings
+            .max_age_days
+            .map(|limit| Value::Integer(limit.days().into())),
+    );
 }
 
 /// The registry file, as this crate reads and replaces it.
@@ -304,6 +431,16 @@ fn stored(dirs: &ConfigDirs) -> Stored<Registry> {
 /// one this crate writes.
 pub fn read(dirs: &ConfigDirs) -> Result<Registry, ConfigError> {
     stored(dirs).read()
+}
+
+/// Take the registry file's last replacement to the disk.
+///
+/// [`mutate`] reports a replacement whose directory it could not synchronize
+/// as [`MutationUnconfirmed`](ConfigError::MutationUnconfirmed), and a process
+/// that stopped inside one leaves no report at all. A caller that must not act
+/// before the file is durable asks here, whichever process wrote it.
+pub fn confirm_durable(dirs: &ConfigDirs) -> Result<(), ConfigError> {
+    crate::file::synchronize_directory_of(&dirs.registry_file())
 }
 
 /// Read the registry, hand it to `apply`, and write back what `apply` leaves.

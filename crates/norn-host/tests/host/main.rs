@@ -15,6 +15,12 @@ mod attach;
 mod baselines;
 
 mod applies;
+#[cfg(feature = "induced-failure")]
+mod audit;
+#[cfg(feature = "induced-failure")]
+mod audit_archive;
+#[cfg(feature = "induced-failure")]
+mod audit_recovery;
 mod cat;
 mod churn;
 mod coverage;

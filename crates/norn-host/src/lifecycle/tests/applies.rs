@@ -184,7 +184,9 @@ fn an_apply_handed_off_into_a_full_queue(ops: &Arc<FakeOps>, maintenance_due: bo
     if maintenance_due {
         arrange_for(&ops.maintenance_due_at, &a);
     }
-    let pending = host.admit_apply(&a, a_plan(&a)).expect("admitted");
+    let pending = host
+        .admit_apply(&a, norn_wire::Verb::Apply, a_plan(&a))
+        .expect("admitted");
     ops.block_reconcile.store(false, Ordering::SeqCst);
     ops.facts_on_next_polls.store(1, Ordering::SeqCst);
     poll_watchers(&host.shared);
@@ -282,7 +284,9 @@ fn admission_takes_free_claim_and_prevents_quiet_maintenance() {
         );
         ops.block_apply.store(true, Ordering::SeqCst);
 
-        let pending = host.admit_apply(&name, a_plan(&name)).expect("admitted");
+        let pending = host
+            .admit_apply(&name, norn_wire::Verb::Apply, a_plan(&name))
+            .expect("admitted");
         assert!(
             entry.gate.lock().unwrap().claim.is_held(),
             "the apply was admitted over a free claim and did not take it"
@@ -314,7 +318,9 @@ fn admission_takes_free_claim_and_prevents_quiet_maintenance() {
         let epoch = entry.gate.lock().unwrap().claim.epoch();
         let progress = reporter(&entry, epoch);
         assert!(progress.quiet_maintenance_allowed());
-        let pending = host.admit_apply(&name, a_plan(&name)).expect("admitted");
+        let pending = host
+            .admit_apply(&name, norn_wire::Verb::Apply, a_plan(&name))
+            .expect("admitted");
         let allowed_with_apply_waiting = progress.quiet_maintenance_allowed();
         ops.maintenance_release.store(true, Ordering::SeqCst);
         applied(pending.wait());
@@ -340,7 +346,7 @@ fn apply_preempts_next_reconcile_turn_maintenance_and_sustained_edit_streams() {
         owe_maintenance(&host, &ops, &name);
 
         let pending = host
-            .admit_apply(&name, a_plan(&name))
+            .admit_apply(&name, norn_wire::Verb::Apply, a_plan(&name))
             .expect("an apply over an entry taking in a change is admitted");
         {
             let state = entry.gate.lock().unwrap();
@@ -389,7 +395,7 @@ fn apply_preempts_next_reconcile_turn_maintenance_and_sustained_edit_streams() {
         wait_for_reconciles_begun(&ops, 3);
 
         let pending = host
-            .admit_apply(&name, a_plan(&name))
+            .admit_apply(&name, norn_wire::Verb::Apply, a_plan(&name))
             .expect("an apply over an entry taking in a stream is admitted");
         ops.later_reconcile_release.store(true, Ordering::SeqCst);
         let when = wait_for_an_apply(&ops);
@@ -413,7 +419,9 @@ fn apply_preempts_next_reconcile_turn_maintenance_and_sustained_edit_streams() {
         wait_for_flag("poll_started", &ops.poll_started);
         owe_maintenance(&host, &ops, &name);
 
-        let pending = host.admit_apply(&name, a_plan(&name)).expect("admitted");
+        let pending = host
+            .admit_apply(&name, norn_wire::Verb::Apply, a_plan(&name))
+            .expect("admitted");
         assert!(
             !host
                 .shared
@@ -453,7 +461,9 @@ fn apply_intake_publishes_healing_and_respects_fact_cutoff() {
         ops.block_reconcile.store(true, Ordering::SeqCst);
         ops.facts_on_next_polls.store(1, Ordering::SeqCst);
         ops.block_apply.store(true, Ordering::SeqCst);
-        let pending = host.admit_apply(&name, a_plan(&name)).expect("admitted");
+        let pending = host
+            .admit_apply(&name, norn_wire::Verb::Apply, a_plan(&name))
+            .expect("admitted");
         wait_for_flag("reconcile_started", &ops.reconcile_started);
 
         assert!(
@@ -482,7 +492,9 @@ fn apply_intake_publishes_healing_and_respects_fact_cutoff() {
         ops.facts_on_next_polls.store(1, Ordering::SeqCst);
         ops.block_apply.store(true, Ordering::SeqCst);
 
-        let pending = host.admit_apply(&name, a_plan(&name)).expect("admitted");
+        let pending = host
+            .admit_apply(&name, norn_wire::Verb::Apply, a_plan(&name))
+            .expect("admitted");
         wait_for_flag("apply_started", &ops.apply_started);
         assert_eq!(
             ops.applies_ran
@@ -537,7 +549,9 @@ fn apply_unwinds_before_and_after_publishing_mark_and_late_wait() {
         ops.panic_in_apply_before_publishing
             .store(true, Ordering::SeqCst);
 
-        let pending = host.admit_apply(&name, a_plan(&name)).expect("admitted");
+        let pending = host
+            .admit_apply(&name, norn_wire::Verb::Apply, a_plan(&name))
+            .expect("admitted");
         let refused = pending
             .wait()
             .expect_err("an unwound apply answered applied");
@@ -559,7 +573,9 @@ fn apply_unwinds_before_and_after_publishing_mark_and_late_wait() {
         ops.panic_in_apply_before_publishing
             .store(true, Ordering::SeqCst);
 
-        let pending = host.admit_apply(&name, a_plan(&name)).expect("admitted");
+        let pending = host
+            .admit_apply(&name, norn_wire::Verb::Apply, a_plan(&name))
+            .expect("admitted");
         wait_for_state(&host, &name, unwound(APPLY_PANIC));
         ops.panic_in_apply_before_publishing
             .store(false, Ordering::SeqCst);
@@ -583,7 +599,9 @@ fn apply_unwinds_before_and_after_publishing_mark_and_late_wait() {
         ops.panic_in_apply_after_publishing
             .store(true, Ordering::SeqCst);
 
-        let pending = host.admit_apply(&name, a_plan(&name)).expect("admitted");
+        let pending = host
+            .admit_apply(&name, norn_wire::Verb::Apply, a_plan(&name))
+            .expect("admitted");
         let unknown = pending
             .wait()
             .expect_err("an unwound apply answered applied");
@@ -607,7 +625,9 @@ fn apply_changeset_healing_and_dropped_handle_completion() {
         let (host, name, lease) = a_ready_vault(&ops);
         ops.heal_in_apply.store(true, Ordering::SeqCst);
 
-        let pending = host.admit_apply(&name, a_plan(&name)).expect("admitted");
+        let pending = host
+            .admit_apply(&name, norn_wire::Verb::Apply, a_plan(&name))
+            .expect("admitted");
         match applied(pending.wait()) {
             ApplyReport::Applied {
                 plan, changeset, ..
@@ -634,7 +654,10 @@ fn apply_changeset_healing_and_dropped_handle_completion() {
         let entry = host.shared.entries.get(&name).unwrap();
         ops.block_apply.store(true, Ordering::SeqCst);
 
-        drop(host.admit_apply(&name, a_plan(&name)).expect("admitted"));
+        drop(
+            host.admit_apply(&name, norn_wire::Verb::Apply, a_plan(&name))
+                .expect("admitted"),
+        );
         wait_for_flag("apply_started", &ops.apply_started);
         ops.apply_release.store(true, Ordering::SeqCst);
         wait_until(
@@ -654,7 +677,7 @@ fn apply_changeset_healing_and_dropped_handle_completion() {
 
         ops.block_apply.store(false, Ordering::SeqCst);
         applied(
-            host.admit_apply(&name, a_plan(&name))
+            host.admit_apply(&name, norn_wire::Verb::Apply, a_plan(&name))
                 .expect("admitted")
                 .wait(),
         );
@@ -693,7 +716,9 @@ fn apply_over_queued_channel_jobs_or_watcher_poll_handoff() {
             state.claim.slot().expect("the reconcile is in the channel")
         };
 
-        let pending = host.admit_apply(&name, a_plan(&name)).expect("admitted");
+        let pending = host
+            .admit_apply(&name, norn_wire::Verb::Apply, a_plan(&name))
+            .expect("admitted");
         {
             let state = entry.gate.lock().unwrap();
             assert!(
@@ -740,7 +765,9 @@ fn apply_over_queued_channel_jobs_or_watcher_poll_handoff() {
             "no idle detach waits in the channel"
         );
 
-        let pending = host.admit_apply(&name, a_plan(&name)).expect("admitted");
+        let pending = host
+            .admit_apply(&name, norn_wire::Verb::Apply, a_plan(&name))
+            .expect("admitted");
         ops.block_attach.store(false, Ordering::SeqCst);
         ops.attach_release.store(true, Ordering::SeqCst);
 
@@ -758,7 +785,9 @@ fn apply_over_queued_channel_jobs_or_watcher_poll_handoff() {
         let poll = thread::spawn(move || poll_watchers(&polling));
         wait_for_flag("poll_started", &ops.poll_started);
 
-        let pending = host.admit_apply(&name, a_plan(&name)).expect("admitted");
+        let pending = host
+            .admit_apply(&name, norn_wire::Verb::Apply, a_plan(&name))
+            .expect("admitted");
         assert!(
             !host
                 .shared
@@ -791,8 +820,12 @@ fn queued_applies_answered_not_applied_on_unwind_lost_trust_or_failed_attach() {
         let (host, name, lease) = a_ready_vault(&ops);
         ops.panic_in_reconcile.store(true, Ordering::SeqCst);
         hold_a_reconcile_turn(&ops, &host);
-        let first = host.admit_apply(&name, a_plan(&name)).expect("admitted");
-        let second = host.admit_apply(&name, a_plan(&name)).expect("admitted");
+        let first = host
+            .admit_apply(&name, norn_wire::Verb::Apply, a_plan(&name))
+            .expect("admitted");
+        let second = host
+            .admit_apply(&name, norn_wire::Verb::Apply, a_plan(&name))
+            .expect("admitted");
 
         ops.reconcile_release.store(true, Ordering::SeqCst);
         let expected =
@@ -809,7 +842,9 @@ fn queued_applies_answered_not_applied_on_unwind_lost_trust_or_failed_attach() {
         let (host, name, lease) = a_ready_vault(&ops);
         ops.terminal_reconcile.store(true, Ordering::SeqCst);
         hold_a_reconcile_turn(&ops, &host);
-        let pending = host.admit_apply(&name, a_plan(&name)).expect("admitted");
+        let pending = host
+            .admit_apply(&name, norn_wire::Verb::Apply, a_plan(&name))
+            .expect("admitted");
 
         ops.reconcile_release.store(true, Ordering::SeqCst);
         let lost = TrustState::untrusted(watcher_lost(WatchError::Backend("lost".into())));
@@ -829,7 +864,7 @@ fn queued_applies_answered_not_applied_on_unwind_lost_trust_or_failed_attach() {
         ops.block_attach.store(true, Ordering::SeqCst);
         ops.terminal_attach.store(true, Ordering::SeqCst);
         let pending = host
-            .admit_apply(&name, a_plan(&name))
+            .admit_apply(&name, norn_wire::Verb::Apply, a_plan(&name))
             .expect("an apply over an unattached vault is admitted");
         wait_for_flag("attach_started", &ops.attach_started);
         assert!(
@@ -875,7 +910,9 @@ fn a_park_answers_every_queued_apply_not_applied_at_once_with_the_park() {
         let lease = host.demand(&name).unwrap();
         wait_for_state(&host, &name, TrustState::Ready);
         hold_a_reconcile_turn(&ops, &host);
-        let pending = host.admit_apply(&name, a_plan(&name)).expect("admitted");
+        let pending = host
+            .admit_apply(&name, norn_wire::Verb::Apply, a_plan(&name))
+            .expect("admitted");
 
         let refused = park_entry(&host, &name, &root, park);
         let cause = not_applied_cause(answer_of(pending));
@@ -890,7 +927,9 @@ fn a_park_answers_every_queued_apply_not_applied_at_once_with_the_park() {
     let host = host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&name]), 1);
     ops.block_attach.store(true, Ordering::SeqCst);
     ops.contend_attach.store(true, Ordering::SeqCst);
-    let pending = host.admit_apply(&name, a_plan(&name)).expect("admitted");
+    let pending = host
+        .admit_apply(&name, norn_wire::Verb::Apply, a_plan(&name))
+        .expect("admitted");
     wait_for_flag("attach_started", &ops.attach_started);
     ops.attach_release.store(true, Ordering::SeqCst);
     let cause = not_applied_cause(answer_of(pending));
@@ -912,7 +951,9 @@ fn host_destruction_answers_queued_applies_at_once_behind_turn_or_detach() {
         let ops = Arc::new(FakeOps::default());
         let (host, name, lease) = a_ready_vault(&ops);
         hold_a_reconcile_turn(&ops, &host);
-        let pending = host.admit_apply(&name, a_plan(&name)).expect("admitted");
+        let pending = host
+            .admit_apply(&name, norn_wire::Verb::Apply, a_plan(&name))
+            .expect("admitted");
 
         let destroyed = thread::spawn(move || drop(host));
         let cause = not_applied_cause(answer_of(pending));
@@ -943,7 +984,9 @@ fn host_destruction_answers_queued_applies_at_once_behind_turn_or_detach() {
         let (host, name, lease) = a_ready_vault(&ops);
         drop(lease);
         hold_an_idle_detach(&ops, &host, &name);
-        let pending = host.admit_apply(&name, a_plan(&name)).expect("admitted");
+        let pending = host
+            .admit_apply(&name, norn_wire::Verb::Apply, a_plan(&name))
+            .expect("admitted");
 
         let destroyed = thread::spawn(move || drop(host));
         let cause = not_applied_cause(answer_of(pending));
@@ -982,7 +1025,7 @@ fn idle_detach_in_flight_rearms_attach_or_answers_queue_when_unrearmed() {
         hold_an_idle_detach(&ops, &host, &name);
 
         let pending = host
-            .admit_apply(&name, a_plan(&name))
+            .admit_apply(&name, norn_wire::Verb::Apply, a_plan(&name))
             .expect("an apply over an entry releasing for idleness is admitted");
         ops.block_detach.store(false, Ordering::SeqCst);
         ops.detach_release.store(true, Ordering::SeqCst);
@@ -1013,7 +1056,9 @@ fn idle_detach_in_flight_rearms_attach_or_answers_queue_when_unrearmed() {
         );
         hold_an_idle_detach(&ops, &host, &name);
 
-        let pending = host.admit_apply(&name, a_plan(&name)).expect("admitted");
+        let pending = host
+            .admit_apply(&name, norn_wire::Verb::Apply, a_plan(&name))
+            .expect("admitted");
         ops.block_detach.store(false, Ordering::SeqCst);
         ops.detach_release.store(true, Ordering::SeqCst);
 
@@ -1036,7 +1081,9 @@ fn apply_queued_behind_attach_recovery_rebuild_or_schema_reload() {
         let name = VaultName::new("notes").unwrap();
         let host = host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&name]), 1);
         ops.block_attach.store(true, Ordering::SeqCst);
-        let pending = host.admit_apply(&name, a_plan(&name)).expect("admitted");
+        let pending = host
+            .admit_apply(&name, norn_wire::Verb::Apply, a_plan(&name))
+            .expect("admitted");
         wait_for_flag("attach_started", &ops.attach_started);
         ops.facts_on_next_polls.store(1, Ordering::SeqCst);
         ops.block_reconcile_at.store(1, Ordering::SeqCst);
@@ -1062,7 +1109,9 @@ fn apply_queued_behind_attach_recovery_rebuild_or_schema_reload() {
         ops.block_recover.store(true, Ordering::SeqCst);
         let recovering = host.demand(&name).unwrap();
         wait_for_flag("recover_started", &ops.recover_started);
-        let pending = host.admit_apply(&name, a_plan(&name)).expect("admitted");
+        let pending = host
+            .admit_apply(&name, norn_wire::Verb::Apply, a_plan(&name))
+            .expect("admitted");
         ops.block_reconcile_at.store(2, Ordering::SeqCst);
         ops.recover_release.store(true, Ordering::SeqCst);
         the_turn_runs_ahead_of_the_queue(&ops, &host, &name, 2);
@@ -1084,14 +1133,15 @@ fn apply_queued_behind_attach_recovery_rebuild_or_schema_reload() {
             "the database disk image is malformed",
         ));
         assert_eq!(
-            host.admit_apply(&name, a_plan(&name))
+            host.admit_apply(&name, norn_wire::Verb::Apply, a_plan(&name))
                 .expect_err("an apply was admitted over a rebuild"),
             ReadRefusal::NotServing(Demand::State(damaged)).answer(&name)
         );
         ops.rebuild_release.store(true, Ordering::SeqCst);
         wait_for_state(&host, &name, TrustState::Ready);
         applied(answer_of(
-            host.admit_apply(&name, a_plan(&name)).expect("admitted"),
+            host.admit_apply(&name, norn_wire::Verb::Apply, a_plan(&name))
+                .expect("admitted"),
         ));
         drop((lease, host));
     }
@@ -1112,7 +1162,7 @@ fn apply_queued_behind_attach_recovery_rebuild_or_schema_reload() {
             "a second reload during the activation"
         );
         let pending = host
-            .admit_apply(&name, a_plan(&name))
+            .admit_apply(&name, norn_wire::Verb::Apply, a_plan(&name))
             .expect("an apply over a reloading entry is admitted");
         let intake = ops.reconciles.load(Ordering::SeqCst) + 1;
         ops.hold_reconciles_from.store(intake, Ordering::SeqCst);
@@ -1191,7 +1241,9 @@ fn registration_changes_refuse_as_held_while_an_apply_is_queued_or_running() {
     let (host, name, lease) = a_ready_vault(&ops);
     hold_a_reconcile_turn(&ops, &host);
     ops.block_apply.store(true, Ordering::SeqCst);
-    let pending = host.admit_apply(&name, a_plan(&name)).expect("admitted");
+    let pending = host
+        .admit_apply(&name, norn_wire::Verb::Apply, a_plan(&name))
+        .expect("admitted");
 
     registration_changes_refuse_as_held(&host, &name);
     assert!(
@@ -1221,7 +1273,9 @@ fn teardown_stops_pre_publication_apply_while_publishing_apply_finishes() {
         let ops = Arc::new(FakeOps::default());
         let (host, name, root, lease) = a_ready_vault_on_disk(&ops, &scratch);
         ops.block_apply.store(true, Ordering::SeqCst);
-        let pending = host.admit_apply(&name, a_plan(&name)).expect("admitted");
+        let pending = host
+            .admit_apply(&name, norn_wire::Verb::Apply, a_plan(&name))
+            .expect("admitted");
         wait_for_flag("apply_started", &ops.apply_started);
 
         let parked = park_entry(&host, &name, &root, Park::DuplicateRoot);
@@ -1248,7 +1302,9 @@ fn teardown_stops_pre_publication_apply_while_publishing_apply_finishes() {
         let ops = Arc::new(FakeOps::default());
         let (host, name, root, lease) = a_ready_vault_on_disk(&ops, &scratch);
         ops.block_apply_publishing.store(true, Ordering::SeqCst);
-        let pending = host.admit_apply(&name, a_plan(&name)).expect("admitted");
+        let pending = host
+            .admit_apply(&name, norn_wire::Verb::Apply, a_plan(&name))
+            .expect("admitted");
         wait_for_flag("apply_publishing_started", &ops.apply_publishing_started);
 
         park_entry(&host, &name, &root, Park::DuplicateRoot);
@@ -1290,7 +1346,9 @@ fn apply_reader_mint_retry_refusal_and_queued_attach_mint_failure() {
         let (host, name, lease) = a_ready_vault(&ops);
         ops.reader_mint_fails.store(false, Ordering::SeqCst);
 
-        let pending = host.admit_apply(&name, a_plan(&name)).expect("admitted");
+        let pending = host
+            .admit_apply(&name, norn_wire::Verb::Apply, a_plan(&name))
+            .expect("admitted");
         for _ in 0..3 {
             dispatcher_tick(&host.shared, Instant::now());
         }
@@ -1305,7 +1363,7 @@ fn apply_reader_mint_retry_refusal_and_queued_attach_mint_failure() {
         let (host, name, lease) = a_ready_vault(&ops);
 
         let refused = host
-            .admit_apply(&name, a_plan(&name))
+            .admit_apply(&name, norn_wire::Verb::Apply, a_plan(&name))
             .expect_err("an apply over an entry no reader can serve was admitted");
         assert_eq!(
             refused,
@@ -1328,7 +1386,7 @@ fn apply_reader_mint_retry_refusal_and_queued_attach_mint_failure() {
         ops.reader_mint_fails.store(true, Ordering::SeqCst);
         ops.block_attach.store(true, Ordering::SeqCst);
         let pending = host
-            .admit_apply(&name, a_plan(&name))
+            .admit_apply(&name, norn_wire::Verb::Apply, a_plan(&name))
             .expect("an apply over an unattached vault is admitted");
         wait_for_flag("attach_started", &ops.attach_started);
         ops.attach_release.store(true, Ordering::SeqCst);
@@ -1361,7 +1419,9 @@ fn read_damage_carried_before_or_during_turn_and_admission_refusal() {
         hold_a_reconcile_turn(&ops, &host);
         ops.facts_on_next_polls.store(1, Ordering::SeqCst);
         owe_maintenance(&host, &ops, &name);
-        let pending = host.admit_apply(&name, a_plan(&name)).expect("admitted");
+        let pending = host
+            .admit_apply(&name, norn_wire::Verb::Apply, a_plan(&name))
+            .expect("admitted");
         let refusal = host.withdraw_for_read_damage(&hold, "the store is damaged".to_string());
         assert!(
             !matches!(
@@ -1409,7 +1469,9 @@ fn read_damage_carried_before_or_during_turn_and_admission_refusal() {
         let holding_lease = host.demand(&holding).unwrap();
         wait_for_flag("attach_started", &ops.attach_started);
 
-        let pending = host.admit_apply(&name, a_plan(&name)).expect("admitted");
+        let pending = host
+            .admit_apply(&name, norn_wire::Verb::Apply, a_plan(&name))
+            .expect("admitted");
         let _ = host.withdraw_for_read_damage(&hold, "the store is damaged".to_string());
         drop(hold);
         arrange_for(&ops.continuous_fact_handoff_for, &name);
@@ -1450,7 +1512,7 @@ fn read_damage_carried_before_or_during_turn_and_admission_refusal() {
         drop(hold);
 
         let refused = host
-            .admit_apply(&name, a_plan(&name))
+            .admit_apply(&name, norn_wire::Verb::Apply, a_plan(&name))
             .expect_err("an apply over carried damage was admitted");
         assert_eq!(
             refused,
@@ -1494,7 +1556,9 @@ fn damage_or_lost_maintainership_during_apply_intake_snapshot_or_execution() {
             .expect("a ready entry answers a read");
         ops.block_reconcile.store(true, Ordering::SeqCst);
         ops.facts_on_next_polls.store(1, Ordering::SeqCst);
-        let pending = host.admit_apply(&name, a_plan(&name)).expect("admitted");
+        let pending = host
+            .admit_apply(&name, norn_wire::Verb::Apply, a_plan(&name))
+            .expect("admitted");
         wait_for_flag("reconcile_started", &ops.reconcile_started);
         assert!(
             entry.gate.lock().unwrap().running_apply.is_some(),
@@ -1530,7 +1594,9 @@ fn damage_or_lost_maintainership_during_apply_intake_snapshot_or_execution() {
         ops.damage_in_apply.store(true, Ordering::SeqCst);
         ops.block_rebuild.store(true, Ordering::SeqCst);
 
-        let pending = host.admit_apply(&name, a_plan(&name)).expect("admitted");
+        let pending = host
+            .admit_apply(&name, norn_wire::Verb::Apply, a_plan(&name))
+            .expect("admitted");
         let damaged = TrustState::untrusted(UntrustedReason::store_damaged_rebuilding(
             "the store is damaged",
         ));
@@ -1552,7 +1618,9 @@ fn damage_or_lost_maintainership_during_apply_intake_snapshot_or_execution() {
             .begin_read(&name)
             .expect("a ready entry answers a read");
         ops.block_apply.store(true, Ordering::SeqCst);
-        let pending = host.admit_apply(&name, a_plan(&name)).expect("admitted");
+        let pending = host
+            .admit_apply(&name, norn_wire::Verb::Apply, a_plan(&name))
+            .expect("admitted");
         wait_for_flag("apply_started", &ops.apply_started);
         let reconciled = ops.reconciles.load(Ordering::SeqCst);
         let _ = host.withdraw_for_read_damage(&hold, "the store is damaged".to_string());
@@ -1580,7 +1648,9 @@ fn damage_or_lost_maintainership_during_apply_intake_snapshot_or_execution() {
         ops.lost_apply.store(true, Ordering::SeqCst);
         ops.block_attach.store(true, Ordering::SeqCst);
 
-        let pending = host.admit_apply(&name, a_plan(&name)).expect("admitted");
+        let pending = host
+            .admit_apply(&name, norn_wire::Verb::Apply, a_plan(&name))
+            .expect("admitted");
         assert_eq!(
             not_applied_cause(answer_of(pending)).runless(),
             ReadRefusal::NotServing(Demand::State(TrustState::warming(
@@ -1687,11 +1757,14 @@ impl EntryOps for Arc<HeldAfterItsChangeset> {
         &self,
         name: &VaultName,
         attachment: &mut Self::Attachment,
+        command: norn_wire::Verb,
         plan: PlanDocument,
         progress: &ApplyProgress,
         reporter: &ProgressReporter<Self::Attachment>,
     ) -> Result<ApplyEnd, JobFailure> {
-        let ended = self.inner.apply(name, attachment, plan, progress, reporter);
+        let ended = self
+            .inner
+            .apply(name, attachment, command, plan, progress, reporter);
         self.ended.store(true, Ordering::SeqCst);
         wait_for_flag("the case to release the apply", &self.release);
         ended
@@ -1718,6 +1791,15 @@ fn an_apply_healing_over_a_park_is_healed_by_the_attach_that_serves_again() {
     let dirs =
         norn_config::ConfigDirs::new(scratch.root().join("config"), scratch.root().join("data"))
             .unwrap();
+    // An apply is recorded in the history the registry file names.
+    norn_config::registry::mutate(&dirs, |registry| {
+        registry.insert(RegistryEntry::new(
+            name.clone(),
+            VaultRoot::new(&root).unwrap(),
+        ));
+        Ok(())
+    })
+    .unwrap();
     let database = dirs.derived_dir(&name).join("store.sqlite3");
     let order = crate::production::stored_path_order(
         norn_fs::PathNormalizer::detect(&root)
@@ -1773,7 +1855,11 @@ fn an_apply_healing_over_a_park_is_healed_by_the_attach_that_serves_again() {
         )],
     );
     let pending = host
-        .admit_apply(&name, PlanDocument::operations(plan))
+        .admit_apply(
+            &name,
+            norn_wire::Verb::Apply,
+            PlanDocument::operations(plan),
+        )
         .expect("admitted");
     wait_for_flag("the apply to end", &ops.ended);
     out_of_band("DROP TRIGGER refuse_every_write;");
@@ -1825,7 +1911,9 @@ fn pending_apply_abandon_and_wait_until_boundaries() {
         let ops = Arc::new(FakeOps::default());
         let (host, name, lease) = a_ready_vault(&ops);
         ops.block_apply.store(true, Ordering::SeqCst);
-        let pending = host.admit_apply(&name, a_plan(&name)).expect("admitted");
+        let pending = host
+            .admit_apply(&name, norn_wire::Verb::Apply, a_plan(&name))
+            .expect("admitted");
         wait_for_flag("apply_started", &ops.apply_started);
 
         let refused = pending
@@ -1855,7 +1943,8 @@ fn pending_apply_abandon_and_wait_until_boundaries() {
 
         ops.block_apply.store(false, Ordering::SeqCst);
         applied(answer_of(
-            host.admit_apply(&name, a_plan(&name)).expect("admitted"),
+            host.admit_apply(&name, norn_wire::Verb::Apply, a_plan(&name))
+                .expect("admitted"),
         ));
         assert_eq!(ops.applies_stood_down.load(Ordering::SeqCst), 1);
         drop((lease, host));
@@ -1866,7 +1955,9 @@ fn pending_apply_abandon_and_wait_until_boundaries() {
         let ops = Arc::new(FakeOps::default());
         let (host, name, lease) = a_ready_vault(&ops);
         ops.block_apply_publishing.store(true, Ordering::SeqCst);
-        let pending = host.admit_apply(&name, a_plan(&name)).expect("admitted");
+        let pending = host
+            .admit_apply(&name, norn_wire::Verb::Apply, a_plan(&name))
+            .expect("admitted");
         wait_for_flag("apply_publishing_started", &ops.apply_publishing_started);
 
         let refused = pending
@@ -1901,9 +1992,13 @@ fn pending_apply_abandon_and_wait_until_boundaries() {
         let ops = Arc::new(FakeOps::default());
         let (host, name, lease) = a_ready_vault(&ops);
         ops.block_apply.store(true, Ordering::SeqCst);
-        let running = host.admit_apply(&name, a_plan(&name)).expect("admitted");
+        let running = host
+            .admit_apply(&name, norn_wire::Verb::Apply, a_plan(&name))
+            .expect("admitted");
         wait_for_flag("apply_started", &ops.apply_started);
-        let queued = host.admit_apply(&name, a_plan(&name)).expect("admitted");
+        let queued = host
+            .admit_apply(&name, norn_wire::Verb::Apply, a_plan(&name))
+            .expect("admitted");
 
         let refused = queued
             .abandon(stopping())
@@ -1933,7 +2028,9 @@ fn pending_apply_abandon_and_wait_until_boundaries() {
     {
         let ops = Arc::new(FakeOps::default());
         let (host, name, lease) = a_ready_vault(&ops);
-        let mut pending = host.admit_apply(&name, a_plan(&name)).expect("admitted");
+        let mut pending = host
+            .admit_apply(&name, norn_wire::Verb::Apply, a_plan(&name))
+            .expect("admitted");
         wait_for_an_apply(&ops);
         pending.await_reply();
         applied(pending.abandon(stopping()));
@@ -1945,7 +2042,9 @@ fn pending_apply_abandon_and_wait_until_boundaries() {
         let ops = Arc::new(FakeOps::default());
         let (host, name, lease) = a_ready_vault(&ops);
         ops.block_apply.store(true, Ordering::SeqCst);
-        let pending = host.admit_apply(&name, a_plan(&name)).expect("admitted");
+        let pending = host
+            .admit_apply(&name, norn_wire::Verb::Apply, a_plan(&name))
+            .expect("admitted");
         wait_for_flag("apply_started", &ops.apply_started);
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(20);

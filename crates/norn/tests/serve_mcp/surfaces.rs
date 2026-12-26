@@ -39,8 +39,10 @@ fn names(tools: &[Value]) -> Vec<String> {
 ///   whose registry half is the `doctor_registry` verb, and `serve` the host
 ///   entry whose `--prepare` is `transition_prepare`;
 /// - the tools are MCP help and the served verbs' tools and previews, less the
-///   four names `norn_mcp::NATIVE_ONLY` holds, which have commands
-///   (`transition_prepare`'s is `serve --prepare`);
+///   names `norn_mcp::NATIVE_ONLY` holds, which have commands
+///   (`transition_prepare`'s is `serve --prepare`, `vault_set_audit`'s is
+///   `vault set`, `vault_recover_audit`'s `doctor --recover-audit`,
+///   `audit_export`'s `audit export` and `audit_purge`'s `audit purge`);
 /// - a verb that takes a mode has `--dry-run` and `--yes` on its command and
 ///   a `_preview` twin as a tool, the two spellings of one choice; no other
 ///   verb has either, except `vault reload`, whose `--dry-run` validates.
@@ -54,6 +56,8 @@ fn the_cli_and_the_mcp_tools_follow_the_wire_registry_with_only_the_named_differ
     let commands: Vec<String> = graph.paths();
     let mut served_commands: Vec<String> = Verb::ALL.into_iter().map(cli_path_of).collect();
     served_commands.sort();
+    // `vault set` answers two verbs.
+    served_commands.dedup();
     let without_local: Vec<String> = commands
         .iter()
         .filter(|path| !local.contains(&path.as_str()))
@@ -91,7 +95,7 @@ fn the_cli_and_the_mcp_tools_follow_the_wire_registry_with_only_the_named_differ
         assert!(!legacy.contains(&local.to_owned()), "{local} is no tool");
     }
 
-    // The exception is exactly the four named verbs, which keep their
+    // The exception is exactly the named verbs, which keep their
     // commands: every other served verb, the registry's administrative ones
     // included, is a tool.
     assert_eq!(
@@ -100,7 +104,11 @@ fn the_cli_and_the_mcp_tools_follow_the_wire_registry_with_only_the_named_differ
             "token_add",
             "token_list",
             "token_revoke",
-            "transition_prepare"
+            "transition_prepare",
+            "vault_set_audit",
+            "vault_recover_audit",
+            "audit_export",
+            "audit_purge",
         ]
     );
     for verb in Verb::ALL {
@@ -188,8 +196,8 @@ fn modern_rpc(id: u64, method: &str, mut params: Value) -> Value {
 }
 
 /// **Through the stdio bridge, the native-only verbs are not tools in either
-/// revision.** `tools/list` omits `token_add`, `token_list`, `token_revoke`
-/// and `transition_prepare` and lists the very tools the registry derives, and a
+/// revision.** `tools/list` omits `token_add`, `token_list`, `token_revoke`,
+/// `transition_prepare`, `vault_set_audit`, `vault_recover_audit`, `audit_export` and `audit_purge` and lists the very tools the registry derives, and a
 /// `tools/call` of each is refused as an unknown tool (`-32602`) with no
 /// token change. The same host serves the verbs on the native route the CLI
 /// uses. (HTTP `/mcp`: `the_token_commands_are_neither_listed_nor_callable_over_mcp`;
@@ -207,7 +215,22 @@ fn the_token_verbs_are_unknown_tools_through_the_stdio_bridge_in_both_revisions(
             "transition_prepare",
             json!({"target": "0.0.1+a", "registrations": []}),
         ),
+        (
+            "vault_set_audit",
+            json!({"name": "notes", "detail": {"change": "set", "value": "full"},
+                   "max_age_days": {"change": "keep"}}),
+        ),
+        (
+            "vault_recover_audit",
+            json!({"name": "notes", "recovery": {"mode": "recover"}}),
+        ),
+        (
+            "audit_export",
+            json!({"begin": {"history": "01".repeat(16)}}),
+        ),
+        ("audit_purge", json!({"history": "01".repeat(16)})),
     ];
+    let modern_list = 3 + calls.len() as u64;
     let mut lines = vec![
         rpc(
             1,
@@ -225,10 +248,10 @@ fn the_token_verbs_are_unknown_tools_through_the_stdio_bridge_in_both_revisions(
             json!({"name": name, "arguments": arguments}),
         ));
     }
-    lines.push(modern_rpc(10, "tools/list", json!({})));
+    lines.push(modern_rpc(modern_list, "tools/list", json!({})));
     for (index, (name, arguments)) in calls.iter().enumerate() {
         lines.push(modern_rpc(
-            11 + index as u64,
+            modern_list + 1 + index as u64,
             "tools/call",
             json!({"name": name, "arguments": arguments}),
         ));
@@ -242,7 +265,7 @@ fn the_token_verbs_are_unknown_tools_through_the_stdio_bridge_in_both_revisions(
     };
 
     let expected = derived_tool_names();
-    for id in [2, 10] {
+    for id in [2, modern_list] {
         let listed = names(frame(id)["result"]["tools"].as_array().unwrap());
         assert_eq!(listed, expected, "the list answered {id}");
         for verb in NATIVE_ONLY {
@@ -250,7 +273,7 @@ fn the_token_verbs_are_unknown_tools_through_the_stdio_bridge_in_both_revisions(
         }
     }
     for (offset, (name, _)) in calls.iter().enumerate() {
-        for id in [3 + offset as u64, 11 + offset as u64] {
+        for id in [3 + offset as u64, modern_list + 1 + offset as u64] {
             let answer = frame(id);
             assert_eq!(answer["error"]["code"], -32602, "{name}: {answer}");
             assert!(answer.get("result").is_none(), "{name}: {answer}");

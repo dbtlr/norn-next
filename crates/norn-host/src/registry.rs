@@ -9,11 +9,15 @@ use norn_fs::{
     Identity, Refusal, canonical_spelling, canonical_spelling_through_links, path_identity,
     readable_directory,
 };
+use norn_store::audit::DurableRefusal;
 use norn_wire::{
-    DoctorRegistryParams, DoctorRegistryReport, EngineHealth, ErrorEnvelope, ListParams,
-    ListReport, MaintainerIdentity, NameSet, RegisterParams, RegisterReport, RegistryProblem,
-    RegistrySanity, ResolveParams, ResolveReport, RollUp, TooFewNames, UnregisterParams,
-    UnregisterReport, VaultName, VaultSetParams, VaultSetReport,
+    AuditArchivesParams, AuditArchivesReport, AuditExportParams, AuditExportReport, AuditParams,
+    AuditPurgeParams, AuditPurgeReport, AuditReport, DoctorRegistryParams, DoctorRegistryReport,
+    EngineHealth, ErrorEnvelope, ListParams, ListReport, MaintainerIdentity, NameSet,
+    RegisterParams, RegisterReport, RegistryProblem, RegistrySanity, ResolveParams, ResolveReport,
+    RollUp, TooFewNames, UnregisterParams, UnregisterReport, VaultName, VaultRecoverAuditParams,
+    VaultRecoverAuditReport, VaultSetAuditParams, VaultSetAuditReport, VaultSetParams,
+    VaultSetReport,
 };
 
 use crate::lifecycle::{EntryOps, Host, StandingPark};
@@ -235,7 +239,14 @@ impl<O: EntryOps> Host<O> {
     /// discard is refused `host/entry-untrusted` under the
     /// environmental-refusal reason, and a registry file that cannot be read
     /// or written is refused `host/registry-unwritable` — one that cannot be
-    /// read before anything is discarded. After any refusal the registration
+    /// read before anything is discarded.
+    ///
+    /// **The vault's audit history stays as an archive**, which the report
+    /// names. What it must still say is saved in it before anything is
+    /// discarded. A history that cannot take that for a cause that can pass
+    /// refuses the change as `host/audit-unavailable`; a damaged, lost or
+    /// newer one does not, and the report says what was not saved.
+    /// After any refusal the registration
     /// that stood before still stands, served by the entry that stood.
     /// Derived state is rebuildable, so what a refused change did discard is
     /// derived again by the next attach.
@@ -244,9 +255,10 @@ impl<O: EntryOps> Host<O> {
         params: &UnregisterParams,
     ) -> Result<UnregisterReport, ErrorEnvelope> {
         let name = params.name.registered_name();
-        self.unregister(&params.name, params.keep_state)
+        let archived = self
+            .unregister(&params.name, params.keep_state)
             .map_err(|refusal| refusal.answer(name))?;
-        Ok(UnregisterReport::new(name.clone(), !params.keep_state))
+        Ok(UnregisterReport::new(name.clone(), !params.keep_state).with_archived(archived))
     }
 
     /// Answer `doctor`'s registry half: the roll-up `vault status` computes,
@@ -355,6 +367,12 @@ impl<O: EntryOps> Host<O> {
     /// registration that stood before still stands, served by the entry that
     /// stood.
     ///
+    /// **A root move is marked in the vault's audit history first**, where the
+    /// vault has one. A history that cannot take the mark for a cause that can
+    /// pass refuses the move as `host/audit-unavailable`, before anything is
+    /// discarded. A damaged, lost or newer one does not hold the move back,
+    /// and the report says the mark was not saved.
+    ///
     /// Nothing is attached here. The edited registration is served by an
     /// entry that joins unattached, and the demand that follows attaches it
     /// under the registration as edited — its root, its schema source and
@@ -363,10 +381,83 @@ impl<O: EntryOps> Host<O> {
     /// undelivered and its advisories empty until that attach publishes them.
     pub fn vault_set(&self, params: &VaultSetParams) -> Result<VaultSetReport, ErrorEnvelope> {
         let name = params.name.registered_name();
-        let (registration, published) = self
+        let (registration, published, unsaved) = self
             .amend_registration(params)
             .map_err(|refusal| refusal.answer(name))?;
-        Ok(VaultSetReport::new(registration, published.published(name)))
+        Ok(VaultSetReport::new(registration, published.published(name)).with_unsaved_mark(unsaved))
+    }
+
+    /// Answer a `vault set` of audit settings: the registration, which stands
+    /// as it did, and the settings now in force.
+    ///
+    /// The settings are the registry entry's and no part of the registration,
+    /// so the entry is neither withdrawn nor detached, and a plan previewed
+    /// before the change still applies after it. A new detail level affects
+    /// later records only.
+    ///
+    /// Where the vault has an audit history the change is marked there first,
+    /// on the terms a root move is ([`Host::vault_set`]). A vault with none
+    /// gets neither a mark nor a history. A request that changes nothing
+    /// writes nothing.
+    pub fn vault_set_audit(
+        &self,
+        params: &VaultSetAuditParams,
+    ) -> Result<VaultSetAuditReport, ErrorEnvelope> {
+        self.change_audit_settings(params)
+            .map_err(|refusal| refusal.answer(params.name.registered_name()))
+    }
+
+    /// Answer a `vault_recover_audit`: make the vault's audit history usable
+    /// again, or start a new one where the request approves exactly that.
+    ///
+    /// The vault need not be attached, and one that is stays in service: its
+    /// reads go on. No file of the vault is written. Damage or a loss found
+    /// refuses the vault's writes from then on, also where they were accepted.
+    /// Any other refusal leaves them as they were.
+    pub fn vault_recover_audit(
+        &self,
+        params: &VaultRecoverAuditParams,
+    ) -> Result<VaultRecoverAuditReport, ErrorEnvelope> {
+        self.recover_audit_history(params)
+    }
+
+    /// Answer an `audit`: one page of the records and marks of a vault's audit
+    /// history or of an archive, newest first. It reads the history alone, so
+    /// it answers whatever state the vault's index is in, and no write waits
+    /// for it.
+    pub fn audit(&self, params: &AuditParams) -> Result<AuditReport, ErrorEnvelope> {
+        self.read_audit(params)
+    }
+
+    /// Answer an `audit_export`: one part of the same selection as JSON Lines,
+    /// oldest first, and where the next one begins. The host keeps nothing of
+    /// an export between two parts.
+    pub fn audit_export(
+        &self,
+        params: &AuditExportParams,
+    ) -> Result<AuditExportReport, ErrorEnvelope> {
+        self.export_audit(params)
+    }
+
+    /// Answer an `audit_archives`: the audit histories no registration names,
+    /// ascending by ID, a page at a time. One that cannot be read is listed
+    /// with its cause, and one being purged is not listed. No file changes.
+    pub fn audit_archives(
+        &self,
+        params: &AuditArchivesParams,
+    ) -> Result<AuditArchivesReport, ErrorEnvelope> {
+        self.list_audit_archives(params)
+    }
+
+    /// Answer an `audit_purge`: delete one archived audit history for good,
+    /// where the request approves exactly that one as it stands. Every other
+    /// refusal but a failure part-way deletes nothing, and the same request
+    /// finishes a purge that stopped part-way.
+    pub fn audit_purge(
+        &self,
+        params: &AuditPurgeParams,
+    ) -> Result<AuditPurgeReport, ErrorEnvelope> {
+        self.purge_audit_archive(params)
     }
 }
 
@@ -610,6 +701,10 @@ pub enum RetireRefusal {
     /// The registry file could not be read, and nothing was discarded; or it
     /// could not be written after the discard.
     Unrecorded(RegistryUnwritable),
+    /// The vault's audit history could not take the mark that is saved first,
+    /// for a cause that can pass. Nothing was discarded and the registry file
+    /// was not written.
+    AuditUnavailable(DurableRefusal),
 }
 
 impl From<RetireRefusal> for RegistrationRefusal {
@@ -623,6 +718,9 @@ impl From<RetireRefusal> for RegistrationRefusal {
             }
             RetireRefusal::Unrecorded(unwritable) => {
                 RegistrationRefusal::RegistryUnwritable(unwritable)
+            }
+            RetireRefusal::AuditUnavailable(refusal) => {
+                RegistrationRefusal::AuditUnavailable(refusal)
             }
         }
     }
@@ -685,6 +783,9 @@ pub(crate) enum RegistrationRefusal {
     StateRefused(String),
     /// The registry file was not read or not written.
     RegistryUnwritable(RegistryUnwritable),
+    /// The vault's audit history could not take a mark for a cause that can
+    /// pass.
+    AuditUnavailable(DurableRefusal),
 }
 
 /// `registration` as admitted: its root at its [`canonical_root`], with the

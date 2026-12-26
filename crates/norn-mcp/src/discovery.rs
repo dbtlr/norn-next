@@ -331,6 +331,12 @@ fn read_or_registry_description(verb: Verb) -> String {
         Verb::Validate => {
             "List findings or summarize by kind and severity. `resolves` is unsatisfied here. Use `find` to resolve a target."
         }
+        Verb::Audit => {
+            r#"List the changes Norn made or refused in one vault, newest first, e.g. `{"vault":{"by":"name","name":"notes"},"path":"projects/plan.md"}`. Give exactly one of `vault` or `history`, an archive's ID from `audit_archives`. Edits made outside Norn are not in it. A day or time without an offset is in the host's time zone. Outcome `unknown` means that Norn cannot say what it wrote: read the files. `holds_text` says that a record stores file text: name it in `record` to read that, and compare bytes with `byte_length` for truncation. For another page, pass `structuredContent.next` unchanged as `after`."#
+        }
+        Verb::AuditArchives => {
+            "List the audit histories of unregistered vaults with `{}`. For another page, pass `structuredContent.next` unchanged as `after`. No tool deletes one: a person runs `norn audit purge`."
+        }
         _ => verb.summary(),
     };
     let (page, cursor) = match verb {

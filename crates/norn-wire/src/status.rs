@@ -60,6 +60,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 
 use crate::address::{PollBackend, SchemaSource, VaultRoot};
+use crate::audit::{AuditSettings, AuditTrouble};
 use crate::compatibility::PlannedWork;
 use crate::error::{ErrorEnvelope, ReasonCode};
 use crate::name::VaultName;
@@ -514,6 +515,16 @@ pub enum Attention {
         /// Whether the root was unavailable when it was prepared.
         offline: bool,
     },
+    /// Something is wrong with the vault's audit history: it cannot take a
+    /// record, so the vault's writes are refused, or it may lack earlier ones.
+    /// The vault's reads are not affected.
+    #[non_exhaustive]
+    AuditUnavailable {
+        /// The vault.
+        name: VaultName,
+        /// What is wrong, and what corrects it.
+        trouble: AuditTrouble,
+    },
     /// The vault carries an advisory that wants attention.
     #[non_exhaustive]
     Advisory {
@@ -533,6 +544,11 @@ impl Attention {
     /// The vault `name` is parked under `code`.
     pub const fn parked(name: VaultName, code: ReasonCode) -> Self {
         Attention::Parked { name, code }
+    }
+
+    /// The vault `name`'s audit history cannot take a record, for `trouble`.
+    pub const fn audit_unavailable(name: VaultName, trouble: AuditTrouble) -> Self {
+        Attention::AuditUnavailable { name, trouble }
     }
 
     /// The vault `name` is served and its reads refuse, for `detail`.
@@ -650,6 +666,14 @@ pub struct VaultStatus {
     /// ledger holds no record for it or could not be read.
     #[serde(default)]
     pub transition: Option<VaultTransition>,
+    /// The vault's audit settings on this machine. Absent where the registry
+    /// file could not be read, and in a report an earlier build wrote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit: Option<AuditSettings>,
+    /// Why the vault's writes are refused, where its audit history cannot
+    /// take a record. Absent where nothing is known to be wrong with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit_trouble: Option<AuditTrouble>,
 }
 
 impl VaultStatus {
@@ -667,6 +691,8 @@ impl VaultStatus {
         VaultStatus {
             rolling_heal: None,
             transition: None,
+            audit: None,
+            audit_trouble: None,
             registration,
             published,
             fingerprints: None,
@@ -690,6 +716,21 @@ impl VaultStatus {
     #[must_use]
     pub fn with_transition(mut self, transition: VaultTransition) -> Self {
         self.transition = Some(transition);
+        self
+    }
+
+    /// The status carrying the registration's audit settings.
+    #[must_use]
+    pub fn with_audit(mut self, audit: AuditSettings) -> Self {
+        self.audit = Some(audit);
+        self
+    }
+
+    /// The status of a vault whose audit history cannot take a record, for
+    /// `trouble`.
+    #[must_use]
+    pub fn with_audit_trouble(mut self, trouble: AuditTrouble) -> Self {
+        self.audit_trouble = Some(trouble);
         self
     }
 
@@ -794,6 +835,12 @@ impl VaultStatus {
             attention.push(Attention::engine_self_disabled(
                 self.registration.name.clone(),
                 detail,
+            ));
+        }
+        if let Some(trouble) = &self.audit_trouble {
+            attention.push(Attention::audit_unavailable(
+                self.registration.name.clone(),
+                trouble.clone(),
             ));
         }
         attention.extend(

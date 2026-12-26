@@ -84,10 +84,16 @@ line included. Add another token first.
 
 The command line sends `token_add`, `token_list` and `token_revoke` over
 the host's authenticated native route. It also uses that route for
-`transition_prepare` when you run `norn serve --prepare`. MCP refuses all
-four as unknown tools. Any client with a valid token can send the same
-requests on the native route. Give a token only to a client you trust to
-manage tokens and prepare version changes.
+`transition_prepare` when you run `norn serve --prepare`, and for
+`vault_set_audit` when you change a vault's audit settings with
+`norn vault set`, and for `vault_recover_audit` when you
+[recover an audit history](cli.md#recover-an-audit-history) with `norn doctor`,
+for `audit_export` when you [export one](cli.md#export-the-audit-history), and
+for `audit_purge` when you [delete an archive](cli.md#purge-an-archive).
+MCP refuses all eight as unknown tools. Any client with a
+valid token can send the same requests on the native route. Give a token only
+to a client you trust to manage tokens, prepare version changes, decide
+what the [audit history](audit.md) stores, and replace or delete one.
 
 The local commands `serve`, `mcp`, `service`, `completions`, `manpage` and
 `install` have no MCP tools. `completions` and `manpage` generate files from the CLI grammar,
@@ -247,9 +253,10 @@ every caller. Each tool's description covers its own use.
 
 ## The tools
 
-`tools/list` returns all 37 tools in one page. Every served verb has a tool
-except the four native-only verbs `token_add`, `token_list`, `token_revoke`
-and `transition_prepare`. The host prepares the list once at startup. It is
+`tools/list` returns all 39 tools in one page. Every served verb has a tool
+except the eight native-only verbs `token_add`, `token_list`, `token_revoke`,
+`transition_prepare`, `vault_set_audit`, `vault_recover_audit`, `audit_export` and
+`audit_purge`. The host prepares the list once at startup. It is
 the same for every caller and changes only when the host restarts. Under
 2026-07-28 it carries `ttlMs: 300000`, which tells a client it may reuse
 the list for five minutes.
@@ -333,6 +340,35 @@ spellings when passing a preview back to `apply`. For example, if a
 preview sets a field to `1.0` and you change it to `1`, the operation
 no longer matches the previewed transition. Norn refuses the plan and
 writes nothing.
+
+An applied report names the change's audit record in `report.record.id`, and an
+error that answers a write names it in `error.record.id`. `record.unsaved` means
+that the history could not take the outcome. It does not mean that the change
+failed. If the history cannot take the change itself, the call is refused as
+`host/audit-unavailable` and writes nothing. See
+[the causes and remedies](cli.md#read-what-the-audit-history-holds-of-a-change).
+
+### Read what Norn changed
+
+`audit` lists the changes Norn made or refused in one vault, newest first:
+
+```json
+{"vault":{"by":"name","name":"notes"},"path":"projects/plan.md","since":"2026-12-01"}
+```
+
+Give exactly one of `vault` or `history`, an archive's ID from `audit_archives`.
+Filter with `since`, `until`, `path`, `record` and `outcomes`. A day or a time
+without an offset is in the host's time zone. Gap and recovery marks obey the
+time range and no other filter. For another page, pass `next` as `after` with
+the same filters.
+
+A list holds no file text. `holds_text` says that a record stores some, and naming
+that record in `record` returns it. A text was cut where it holds fewer bytes than
+`byte_length`: decode it first where `encoding` is `base64`. `target_count` says
+how many targets there are when `targets` holds fewer. A list shows at most 20 of
+the folders a record made and 20 of those it removed. The
+[CLI guide](cli.md#read-the-audit-history) describes every field and limit. There
+is no export over MCP: page through the same selection.
 
 ### Guard a write with a read
 
@@ -512,7 +548,7 @@ which tools a caller may see.
 
 | Group | Tools | `readOnlyHint` | `destructiveHint` |
 |---|---|---|---|
-| `read` | `help`, `find`, `search`, `get`, `cat`, `count`, `validate`, `describe`, `vault_list`, `vault_resolve`, `vault_status`, `doctor_registry`, and every `_preview` tool | true | not set |
+| `read` | `help`, `find`, `search`, `get`, `cat`, `count`, `validate`, `describe`, `vault_list`, `vault_resolve`, `vault_status`, `audit`, `audit_archives`, `doctor_registry`, and every `_preview` tool | true | not set |
 | `write` | `new` | false | false (it only creates) |
 | `write` | `apply`, `set`, `edit`, `move`, `delete`, `rewrite_wikilink`, `repair` | false | true |
 | `admin` | `vault_register`, `vault_reload`, `init` | false | false |

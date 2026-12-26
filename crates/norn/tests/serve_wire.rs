@@ -363,6 +363,32 @@ fn every_served_verb_is_answered_over_loopback_behind_the_bearer() {
         reply.body_text()
     );
     let reply = answered(
+        Verb::VaultSetAudit,
+        call::<norn_wire::VaultSetAuditParams>(
+            port,
+            &bearer,
+            Verb::VaultSetAudit,
+            &json!({
+                "name": "notes",
+                "detail": { "change": "keep" },
+                "max_age_days": { "change": "set", "value": 90 },
+            }),
+        ),
+    );
+    assert_eq!(reply.status, 200, "{}", reply.body_text());
+    // The changes above were recorded, and their history is whole.
+    let reply = answered(
+        Verb::VaultRecoverAudit,
+        call::<norn_wire::VaultRecoverAuditParams>(
+            port,
+            &bearer,
+            Verb::VaultRecoverAudit,
+            &json!({ "name": "notes", "recovery": { "mode": "recover" } }),
+        ),
+    );
+    assert_eq!(reply.status, 200, "{}", reply.body_text());
+    assert_eq!(json_of(&reply)["outcome"], "recovered");
+    let reply = answered(
         Verb::VaultUnregister,
         call::<UnregisterParams>(
             port,
@@ -388,6 +414,39 @@ fn every_served_verb_is_answered_over_loopback_behind_the_bearer() {
         assert_eq!(reply.status, 404, "an unregistered vault is missing");
         assert_eq!(reply.code(), "host/unknown-vault");
     }
+    let archive = json!({ "history": "01".repeat(16) });
+    let reply = answered(
+        Verb::Audit,
+        call::<norn_wire::AuditParams>(port, &bearer, Verb::Audit, &archive),
+    );
+    assert_eq!(reply.code(), "host/audit-read-refused");
+    assert_eq!(reply.status, 404, "{}", reply.body_text());
+    let reply = answered(
+        Verb::AuditExport,
+        call::<norn_wire::AuditExportParams>(
+            port,
+            &bearer,
+            Verb::AuditExport,
+            &json!({ "begin": archive }),
+        ),
+    );
+    assert_eq!(reply.code(), "host/audit-read-refused");
+    let reply = answered(
+        Verb::AuditArchives,
+        call::<norn_wire::AuditArchivesParams>(port, &bearer, Verb::AuditArchives, &json!({})),
+    );
+    assert_eq!(reply.status, 200, "{}", reply.body_text());
+    let reply = answered(
+        Verb::AuditPurge,
+        call::<norn_wire::AuditPurgeParams>(
+            port,
+            &bearer,
+            Verb::AuditPurge,
+            &json!({ "history": "01".repeat(16) }),
+        ),
+    );
+    assert_eq!(reply.status, 404, "{}", reply.body_text());
+    assert_eq!(reply.code(), "host/audit-purge-refused");
 
     // The token commands, on the installation rather than a vault.
     let reply = answered(
@@ -962,6 +1021,11 @@ mod counted {
 
 #[path = "serve_wire/cli.rs"]
 mod cli;
+
+#[path = "serve_wire/audit_cli.rs"]
+mod audit_cli;
+#[path = "serve_wire/audit_contract.rs"]
+mod audit_contract;
 
 #[path = "serve_wire/vault_cli.rs"]
 mod vault_cli;

@@ -918,7 +918,6 @@ fn write_through(
     bytes: &[u8],
     sensitivity: Sensitivity,
 ) -> Result<(), ConfigError> {
-    let directory = parent_of(path)?;
     // A rename onto a link replaces the link rather than what it points at, so
     // the writer and the reader would disagree about where the state is. Both
     // directions refuse instead.
@@ -957,7 +956,14 @@ fn write_through(
     //
     // The rename is a directory entry, so the directory is what has to reach
     // the disk for the replacement to survive a power cut.
-    let handle = std::fs::File::open(directory)
+    synchronize_directory_of(path)
+}
+
+/// Take the entry at `path`'s name to the disk. The file's own bytes were
+/// synchronized before its rename.
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)] // Config-directory bytes: this crate owns them.
+pub(crate) fn synchronize_directory_of(path: &Path) -> Result<(), ConfigError> {
+    let handle = std::fs::File::open(parent_of(path)?)
         .map_err(|error| unconfirmed("opening the directory of", path, error))?;
     handle
         .sync_all()

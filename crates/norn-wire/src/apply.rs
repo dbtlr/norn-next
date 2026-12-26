@@ -26,11 +26,13 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::audit::ChangeRecord;
 use crate::document::DocumentPath;
 use crate::plan::document::{PlanDocument, ResolvedPlan};
 use crate::plan::forecast::{FolderPath, Forecast, LinkAdvisory};
 use crate::plan::outcome::SchemaViolation;
 use crate::read::validate::RuleSet;
+use crate::verb::Verb;
 
 /// Whether a request previews a plan or applies it.
 ///
@@ -52,12 +54,49 @@ pub struct ApplyParams {
     pub mode: ApplyMode,
     /// The plan, naming the vault it is for.
     pub plan: PlanDocument,
+    /// The write verb whose reviewed preview this plan is, for the change's
+    /// audit record alone: a client that previewed a `move` and applies the
+    /// answer says `move`. It is the caller's word, and nothing else reads it.
+    /// Left out, and for any verb that writes no document, the record says
+    /// `apply`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(skip)]
+    pub command: Option<Verb>,
 }
 
 impl ApplyParams {
     /// A request to `mode` the `plan`.
     pub const fn new(mode: ApplyMode, plan: PlanDocument) -> Self {
-        ApplyParams { mode, plan }
+        ApplyParams {
+            mode,
+            plan,
+            command: None,
+        }
+    }
+
+    /// This request, applying what a preview of `command` answered.
+    #[must_use]
+    pub const fn previewed_by(mut self, command: Verb) -> Self {
+        self.command = Some(command);
+        self
+    }
+
+    /// The verb the change's audit record names.
+    pub fn recorded_command(&self) -> Verb {
+        self.command
+            .filter(|command| {
+                matches!(
+                    command,
+                    Verb::Set
+                        | Verb::Edit
+                        | Verb::New
+                        | Verb::Move
+                        | Verb::Delete
+                        | Verb::RewriteWikilink
+                        | Verb::Repair
+                )
+            })
+            .unwrap_or(Verb::Apply)
     }
 }
 
@@ -154,6 +193,10 @@ pub enum ApplyReport {
         /// appear in `links`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         incomplete_link_holders: Option<Box<[DocumentPath]>>,
+        /// What the vault's audit history holds of this change. Older reports
+        /// omit it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        record: Option<ChangeRecord>,
     },
 }
 
@@ -182,7 +225,18 @@ impl ApplyReport {
             rule_sets: Vec::new(),
             links: None,
             incomplete_link_holders: None,
+            record: None,
         }
+    }
+
+    /// The report naming `change` as what the audit history holds of it. A
+    /// preview changes nothing and has no record.
+    #[must_use]
+    pub fn with_record(mut self, change: ChangeRecord) -> Self {
+        if let ApplyReport::Applied { record, .. } = &mut self {
+            *record = Some(change);
+        }
+        self
     }
 
     /// Attach the warnings from the plan's checked resolution change set.

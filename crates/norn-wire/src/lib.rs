@@ -365,7 +365,8 @@
 //! [`ErrorDetail::unknown_vault`],
 //! [`ErrorDetail::already_served`], [`ErrorDetail::entry_held`],
 //! [`ErrorDetail::entry_not_ready`], [`ErrorDetail::reader_unavailable`],
-//! [`ErrorDetail::registry_unwritable`],
+//! [`ErrorDetail::registry_unwritable`], [`ErrorDetail::audit_unavailable`], [`ErrorDetail::audit_recovery_refused`],
+//! [`ErrorDetail::audit_purge_refused`], [`ErrorDetail::audit_read_refused`],
 //! [`ErrorDetail::ambiguous_root`], [`ErrorDetail::ambiguous_target`],
 //! [`ErrorDetail::unknown_target`], [`ErrorDetail::reload_busy`],
 //! [`ErrorDetail::reload_failed`], [`ErrorDetail::cursor_order_changed`],
@@ -638,6 +639,8 @@
 
 mod address;
 mod apply;
+mod archive;
+mod audit;
 mod base64url;
 mod build;
 mod calendar;
@@ -654,6 +657,7 @@ mod finding_selector;
 mod glob;
 mod hello;
 pub mod hex;
+mod history;
 mod name;
 mod object;
 mod plan;
@@ -679,6 +683,16 @@ pub use address::{
 };
 pub use apply::{
     AppliedTarget, ApplyMode, ApplyParams, ApplyReport, ChangesetOutcome, TargetResult,
+};
+pub use archive::{
+    ArchiveContents, ArchiveFile, ArchiveToPurge, ArchivedHistory, ArchivedRecords, AuditArchive,
+    AuditArchivesParams, AuditArchivesReport, AuditPurgeParams, AuditPurgeRefusal,
+    AuditPurgeReport, UnsavedArchive,
+};
+pub use audit::{
+    AuditDetail, AuditFault, AuditLook, AuditMaxAge, AuditSettings, AuditTrouble, ChangeRecord,
+    HistoryId, IllegalAuditId, IllegalAuditMaxAge, RecordId, UnsavedMark, UnsavedOutcome,
+    VaultSetAuditParams, VaultSetAuditReport,
 };
 pub use build::BuildIdentity;
 pub use calendar::{CalendarDay, IllegalDay, OnDay, WrittenDate};
@@ -721,6 +735,12 @@ pub use hello::{
     HELLO_BODY_BYTES, HelloAnswer, HelloChannel, HelloExpectation, HelloFacts, HelloFailure,
     HelloLaunch, HelloMismatch, HelloReply, HelloRequest, HelloState, Nonce, is_dialable,
     normalize_socket_address,
+};
+pub use history::{
+    AuditEntry, AuditExportEnd, AuditExportHeader, AuditExportLine, AuditExportParams,
+    AuditExportPlace, AuditExportReport, AuditExported, AuditMark, AuditMoment, AuditOutcome,
+    AuditParams, AuditReadRefusal, AuditRecord, AuditReport, AuditSelection, AuditTarget,
+    AuditText, AuditTextEncoding, IllegalMoment, MomentRead, UtcTime,
 };
 pub use name::{IllegalVaultName, VaultName};
 pub use plan::advisory::{
@@ -797,6 +817,10 @@ pub use vault::list::{ListParams, ListReport};
 pub use vault::migrate::{MigrateParams, MigrateReport, MigrationRefusal};
 pub use vault::rebuild::{
     RebuildParams, RebuildReason, RebuildRefusal, RebuildReport, Regeneration, VectorImpact,
+};
+pub use vault::recover_audit::{
+    AuditRecovery, AuditRecoveryRefusal, PreservedFile, RecoveryWork, ReplacedHistory,
+    VaultRecoverAuditParams, VaultRecoverAuditReport,
 };
 pub use vault::register::{RegisterParams, RegisterReport};
 pub use vault::reload::{ReloadOutcome, ReloadParams, ReloadReport};

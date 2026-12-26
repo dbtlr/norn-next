@@ -249,6 +249,19 @@ pub enum Verb {
     VaultList,
     /// Change a field of one registration.
     VaultSet,
+    /// Change one registration's audit settings on this machine.
+    VaultSetAudit,
+    /// Make one vault's audit history usable again, or start a new one on an
+    /// approval.
+    VaultRecoverAudit,
+    /// The records and marks of one vault's audit history, or of an archive.
+    Audit,
+    /// One part of an audit history written out as JSON Lines.
+    AuditExport,
+    /// The audit histories no registration names, and what each says of itself.
+    AuditArchives,
+    /// Delete one archived audit history for good, on an approval.
+    AuditPurge,
     /// Which registered vault contains a directory.
     VaultResolve,
     /// Where one vault's entry stands and what it is serving from, or, naming
@@ -309,6 +322,12 @@ impl Verb {
             Self::VaultUnregister => VerbEffect::Administers { destructive: true },
             Self::VaultList => VerbEffect::Reads,
             Self::VaultSet => VerbEffect::Administers { destructive: true },
+            Self::VaultSetAudit => VerbEffect::Administers { destructive: true },
+            Self::VaultRecoverAudit => VerbEffect::Administers { destructive: true },
+            Self::Audit => VerbEffect::Reads,
+            Self::AuditExport => VerbEffect::Reads,
+            Self::AuditArchives => VerbEffect::Reads,
+            Self::AuditPurge => VerbEffect::Administers { destructive: true },
             Self::VaultResolve => VerbEffect::Reads,
             Self::VaultStatus => VerbEffect::Reads,
             Self::VaultReload => VerbEffect::Administers { destructive: false },
@@ -345,6 +364,12 @@ impl Verb {
             Self::VaultUnregister => false,
             Self::VaultList => false,
             Self::VaultSet => false,
+            Self::VaultSetAudit => false,
+            Self::VaultRecoverAudit => false,
+            Self::Audit => false,
+            Self::AuditExport => false,
+            Self::AuditArchives => false,
+            Self::AuditPurge => false,
             Self::VaultResolve => false,
             Self::VaultStatus => false,
             Self::VaultReload => false,
@@ -389,6 +414,16 @@ impl Verb {
             Self::VaultUnregister => "Stop serving a registered name and remove its registration.",
             Self::VaultList => "Every registration this installation holds.",
             Self::VaultSet => "Change a field of one registration.",
+            Self::VaultSetAudit => "Change one registration's audit settings on this machine.",
+            Self::VaultRecoverAudit => {
+                "Make one vault's audit history usable again, or start a new one on an approval."
+            }
+            Self::Audit => "The records and marks of one vault's audit history, or of an archive.",
+            Self::AuditExport => "One part of an audit history written out as JSON Lines.",
+            Self::AuditArchives => {
+                "The audit histories no registration names, and what each says of itself."
+            }
+            Self::AuditPurge => "Delete one archived audit history for good, on an approval.",
             Self::VaultResolve => "Which registered vault contains a directory.",
             Self::VaultStatus => {
                 "Where one vault's entry stands and what it is serving from, or, naming no vault, where every entry this installation serves stands."
@@ -433,6 +468,12 @@ impl Verb {
             Self::VaultUnregister => schemars::schema_for!(crate::UnregisterParams),
             Self::VaultList => schemars::schema_for!(crate::ListParams),
             Self::VaultSet => schemars::schema_for!(crate::VaultSetParams),
+            Self::VaultSetAudit => schemars::schema_for!(crate::VaultSetAuditParams),
+            Self::VaultRecoverAudit => schemars::schema_for!(crate::VaultRecoverAuditParams),
+            Self::Audit => schemars::schema_for!(crate::AuditParams),
+            Self::AuditExport => schemars::schema_for!(crate::AuditExportParams),
+            Self::AuditArchives => schemars::schema_for!(crate::AuditArchivesParams),
+            Self::AuditPurge => schemars::schema_for!(crate::AuditPurgeParams),
             Self::VaultResolve => schemars::schema_for!(crate::ResolveParams),
             Self::VaultStatus => schemars::schema_for!(crate::StatusParams),
             Self::VaultReload => schemars::schema_for!(crate::ReloadParams),
@@ -451,7 +492,7 @@ impl Verb {
     /// Reading a verb back and enumerating the registry both walk this list,
     /// so a variant absent here is unreadable and unadvertisable — the schema
     /// suite holds this list equal to the enum itself.
-    pub const ALL: [Verb; 30] = [
+    pub const ALL: [Verb; 36] = [
         Verb::Find,
         Verb::Search,
         Verb::Get,
@@ -472,6 +513,12 @@ impl Verb {
         Verb::VaultUnregister,
         Verb::VaultList,
         Verb::VaultSet,
+        Verb::VaultSetAudit,
+        Verb::VaultRecoverAudit,
+        Verb::Audit,
+        Verb::AuditExport,
+        Verb::AuditArchives,
+        Verb::AuditPurge,
         Verb::VaultResolve,
         Verb::VaultStatus,
         Verb::VaultReload,
@@ -507,6 +554,12 @@ impl Verb {
             Verb::VaultUnregister => "vault_unregister",
             Verb::VaultList => "vault_list",
             Verb::VaultSet => "vault_set",
+            Verb::VaultSetAudit => "vault_set_audit",
+            Verb::VaultRecoverAudit => "vault_recover_audit",
+            Verb::Audit => "audit",
+            Verb::AuditExport => "audit_export",
+            Verb::AuditArchives => "audit_archives",
+            Verb::AuditPurge => "audit_purge",
             Verb::VaultResolve => "vault_resolve",
             Verb::VaultStatus => "vault_status",
             Verb::VaultReload => "vault_reload",
@@ -557,11 +610,18 @@ impl Verb {
             | Verb::VaultUnregister
             | Verb::VaultList
             | Verb::VaultSet
+            | Verb::VaultSetAudit
+            | Verb::VaultRecoverAudit
+            // An export names its vault inside the selection it begins with.
+            | Verb::AuditExport
+            | Verb::AuditArchives
+            | Verb::AuditPurge
             | Verb::VaultResolve
             | Verb::DoctorRegistry => Addressing::None,
             // One vault's standing, or every entry's. Naming a vault reports
-            // that entry; naming none reports the serving set.
-            Verb::VaultStatus => Addressing::Optional,
+            // that entry; naming none reports the serving set. An audit that
+            // names no vault names an archive.
+            Verb::VaultStatus | Verb::Audit => Addressing::Optional,
             // No vault address is carried, and the request acts on the
             // installation itself: the token file or the transition ledger,
             // not the serving set.

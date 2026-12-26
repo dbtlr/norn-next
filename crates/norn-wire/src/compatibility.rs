@@ -75,7 +75,8 @@ pub enum CheckLevel {
 pub struct CheckFinding {
     pub level: CheckLevel,
     /// What was checked: `settings`, `tokens`, `registry`, `root`, `schema`,
-    /// `config`, `engine.semantic`, `store` or `sidecar`.
+    /// `config`, `engine.semantic`, `store`, `sidecar`, `audit history` or
+    /// `audit archive`.
     pub subject: String,
     /// The file or directory the finding is about.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -254,7 +255,7 @@ pub struct CheckCost {
     pub roots_listed: u64,
     /// Schema and config files read, wherever they stand.
     pub control_files_read: u64,
-    /// Stores and sidecars judged by their metadata.
+    /// Stores, sidecars and audit histories judged by their metadata.
     pub databases_inspected: u64,
 }
 

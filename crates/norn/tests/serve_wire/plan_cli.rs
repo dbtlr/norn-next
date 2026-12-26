@@ -417,7 +417,7 @@ fn a_recovery_forecast_names_the_targets_already_at_their_after_state() {
 }
 
 #[path = "plan_cli/terminal.rs"]
-mod terminal;
+pub(super) mod terminal;
 
 fn plan_error(output: &norn_testkit::process::Outcome, code: &str) -> Value {
     assert!(output.stdout.is_empty(), "{}", output.stdout_text());
@@ -832,7 +832,7 @@ fn apply_returns_the_root_or_shape_refusal_without_replanning() {
         let mut stale = report["report"]["plan"].clone();
         stale[key] = invalid;
         std::fs::write(&file, stale.to_string()).unwrap();
-        let native = json_of(&call::<ApplyParams>(
+        let mut native = json_of(&call::<ApplyParams>(
             port,
             &bearer,
             Verb::Apply,
@@ -844,7 +844,10 @@ fn apply_returns_the_root_or_shape_refusal_without_replanning() {
             &["apply", "stale.json", "--yes", "--format", "json"],
             exit,
         );
-        let error = plan_error(&out, code);
+        let mut error = plan_error(&out, code);
+        // Two requests are two records, and the answers agree on the rest.
+        let named = |refusal: &mut Value| refusal["record"].take()["id"].clone();
+        assert_ne!(named(&mut error["error"]), named(&mut native));
         assert_eq!(error["error"], native);
         assert_eq!(std::fs::read(root.join("alpha.md")).unwrap(), original);
     }

@@ -13,6 +13,7 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use super::lane::Work;
 use super::{Entry, EntryOps, Job, ReadStance, Shared, dispatch_pending};
 
 /// What the scheduler has received and done, counted since the host began.
@@ -223,7 +224,15 @@ fn ask<O: EntryOps>(shared: &Arc<Shared<O>>) -> Option<Instant> {
     {
         panic!("the scheduler's ask unwound before asking any entry");
     }
-    let mut earliest: Option<Instant> = None;
+    // One reading of the clock, as for an entry's lane work.
+    let now = Instant::now();
+    let mut earliest = shared.ops.host_deadline().filter(|at| {
+        let owed = *at <= now;
+        if owed {
+            shared.lane.enqueue(Work::Host);
+        }
+        !owed
+    });
     for entry in shared.entries.snapshot() {
         if entry.gate.is_poisoned() {
             continue;
@@ -284,7 +293,7 @@ fn ask_entry<O: EntryOps>(
     // clock that came due between them, neither owed nor a deadline.
     let now = Instant::now();
     if state.read_stance() != ReadStance::Refuse && shared.ops.background_owed(entry.name()) {
-        shared.lane.enqueue(entry.name());
+        shared.lane.enqueue(entry.name().clone());
     }
     let lane_deadline = shared
         .ops

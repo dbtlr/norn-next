@@ -11,12 +11,13 @@ Check the exit code and any unsatisfied filters. Keep continuation and warning d
 
 ## Where to look
 
-A completed report goes to stdout even when the request needs attention. Warnings go to stderr, one per ignored setting. In machine formats a warning has `"type":"warning"`.
+A completed report goes to stdout even when the request needs attention. Warnings go to stderr. In machine formats each has `"type":"warning"`.
 
 Failures normally leave stdout empty. A two-stage command can preserve the first result there. For example, init may register a directory and then fail to write the starter. Check the registration before repeating anything.
 
 - A host refusal on stderr carries `class` and `error.code`, `error.message` and `error.detail`.
 - A local error on stderr carries `error.code`, `error.exitCode`, `error.message` and `error.hints`. A submitted resolved plan can appear in `error.detail.plan` when the outcome is unknown.
+- An answer to a write names its audit `record`. `record.unsaved` does not mean the write failed.
 - Read `doctor` and `serve --check` reports on stdout even on failure.
 
 For a numeric status see [exit codes](exits.md).

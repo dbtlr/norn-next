@@ -28,6 +28,8 @@ struct PreHeld {
     inner: ProductionEntryOps,
     hold: AtomicBool,
     gate: Arc<(Mutex<bool>, Condvar)>,
+    /// Runs when a recovery has read the history and is about to write.
+    before_settling: Option<Box<dyn Fn() + Send + Sync>>,
 }
 macro_rules! delegate {
     ($(fn $method:ident(&self $(, $arg:ident: $ty:ty)*) $(-> $ret:ty)?;)*) => {
@@ -58,6 +60,21 @@ impl EntryOps for PreHeld {
         self.inner.attach(registration, progress)
     }
 
+    fn recover_audit(
+        &self,
+        registration: &Registration,
+        recovery: &norn_wire::AuditRecovery,
+        settle: &mut dyn FnMut(bool) -> bool,
+    ) -> Result<norn_wire::VaultRecoverAuditReport, norn_wire::ErrorEnvelope> {
+        self.inner
+            .recover_audit(registration, recovery, &mut |take| {
+                if take && let Some(run) = &self.before_settling {
+                    run();
+                }
+                settle(take)
+            })
+    }
+
     delegate! {
         fn first_index_candidate(&self, registration: &Registration) -> bool;
         fn sweep_unregistered(&self, registered: &[VaultName]);
@@ -72,7 +89,7 @@ impl EntryOps for PreHeld {
         fn active_content_model(&self, attachment: &Self::Attachment) -> Arc<ContentModel>;
         fn control_root(&self, attachment: &Self::Attachment) -> Option<std::path::PathBuf>;
         fn plan_ground(&self, attachment: &Self::Attachment) -> Option<PlanGround>;
-        fn apply(&self, name: &VaultName, attachment: &mut Self::Attachment, plan: PlanDocument, apply: &ApplyProgress, progress: &ProgressReporter<Self::Attachment>) -> Result<ApplyEnd, JobFailure>;
+        fn apply(&self, name: &VaultName, attachment: &mut Self::Attachment, command: norn_wire::Verb, plan: PlanDocument, apply: &ApplyProgress, progress: &ProgressReporter<Self::Attachment>) -> Result<ApplyEnd, JobFailure>;
         fn withheld_trust(&self, attachment: &Self::Attachment) -> Option<UntrustedReason>;
         fn advisories(&self, attachment: &Self::Attachment) -> Vec<AttachmentAdvisory>;
         fn count_leg_mint(&self, statements: u64);
@@ -88,8 +105,16 @@ impl EntryOps for PreHeld {
         fn detach(&self, name: &VaultName, attachment: Self::Attachment);
         fn discard(&self, name: &VaultName);
         fn record(&self, registration: &Registration) -> Result<(), RecordRefusal>;
-        fn retire(&self, registration: &Registration, keep_state: bool, standing: &[Registration]) -> Result<(), RetireRefusal>;
-        fn amend(&self, current: &Registration, amended: &Registration, standing: &[Registration]) -> Result<(), RetireRefusal>;
+        fn retire(&self, registration: &Registration, keep_state: bool, standing: &[Registration]) -> Result<Option<norn_wire::ArchivedHistory>, RetireRefusal>;
+        fn amend(&self, current: &Registration, amended: &Registration, standing: &[Registration]) -> Result<Option<norn_wire::UnsavedMark>, RetireRefusal>;
+        fn set_audit(&self, name: &VaultName, change: &dyn Fn(&mut norn_wire::AuditSettings)) -> Result<(norn_wire::AuditSettings, Option<norn_wire::UnsavedMark>), RetireRefusal>;
+        fn audit(&self, registration: Option<&Registration>, params: &norn_wire::AuditParams) -> Result<norn_wire::AuditReport, norn_wire::ErrorEnvelope>;
+        fn audit_export(&self, registration: Option<&Registration>, params: &norn_wire::AuditExportParams) -> Result<norn_wire::AuditExportReport, norn_wire::ErrorEnvelope>;
+        fn audit_archives(&self, params: &norn_wire::AuditArchivesParams) -> Result<norn_wire::AuditArchivesReport, norn_wire::ErrorEnvelope>;
+        fn purge_audit(&self, params: &norn_wire::AuditPurgeParams, alone: &mut dyn FnMut(bool)) -> Result<norn_wire::AuditPurgeReport, norn_wire::ErrorEnvelope>;
+        fn host_unit(&self) -> norn_host::BackgroundUnit;
+        fn host_deadline(&self) -> Option<Instant>;
+        fn audit_standing(&self) -> norn_host::AuditStanding<'_>;
     }
 }
 
@@ -114,6 +139,7 @@ fn host(
             inner: ProductionEntryOps::new(dirs.clone(), ProductionPolicy::new(2, 2).unwrap()),
             hold: AtomicBool::new(hold),
             gate,
+            before_settling: None,
         },
         LifecyclePolicy {
             idle_after: Duration::from_secs(7200),
@@ -279,6 +305,7 @@ fn a_fresh_first_public_caller_triggers_attachment_and_waits_for_its_own_capabil
                 .with_loading_probe(canonical.clone()),
             hold: AtomicBool::new(true),
             gate: preattach.clone(),
+            before_settling: None,
         },
         LifecyclePolicy {
             idle_after: Duration::from_secs(7200),
@@ -358,6 +385,7 @@ fn dynamic_registration_and_replacement_reobserve_storage_before_any_read() {
                     .with_loading_probe(canonical.clone()),
                 hold: AtomicBool::new(true),
                 gate: gate.clone(),
+                before_settling: None,
             },
             LifecyclePolicy {
                 idle_after: Duration::from_secs(7200),
@@ -461,6 +489,7 @@ fn foreign_and_inaccessible_storage_cannot_make_a_provisional_waiter() {
                 inner: ops,
                 hold: AtomicBool::new(true),
                 gate: gate.clone(),
+                before_settling: None,
             },
             LifecyclePolicy {
                 idle_after: Duration::from_secs(7200),
@@ -483,5 +512,101 @@ fn foreign_and_inaccessible_storage_cannot_make_a_provisional_waiter() {
             _ => std::fs::remove_file(&store).unwrap(),
         }
         release(&gate);
+    }
+}
+
+/// **No other registration waits while a recovery reads a history**, which
+/// can take seconds. An edit that leaves the vault where it is does not stop
+/// it, and one whose vault is unregistered by then is refused.
+#[test]
+fn registrations_change_while_a_recovery_reads() {
+    let (_scratch, root, dirs, _lease) = fixture("recovery-reading");
+    let work = root.with_file_name("work");
+    std::fs::create_dir(&work).unwrap();
+    let other = VaultName::new("work").unwrap();
+    let (reading, read) = std::sync::mpsc::sync_channel(0);
+    let (go, gone) = std::sync::mpsc::sync_channel::<()>(0);
+    let gone = Mutex::new(gone);
+    let host = Host::new(
+        RegistryRead::from_entries([]),
+        PreHeld {
+            inner: ProductionEntryOps::new(dirs.clone(), ProductionPolicy::new(2, 2).unwrap()),
+            hold: AtomicBool::new(false),
+            gate: Arc::default(),
+            before_settling: Some(Box::new(move || {
+                reading.send(()).unwrap();
+                let _ = gone.lock().unwrap().recv_timeout(BUDGET.work());
+            })),
+        },
+        LifecyclePolicy {
+            idle_after: Duration::from_secs(7200),
+            worker_slots: 1,
+            watch_poll_interval: Duration::from_millis(25),
+            read_settle_bound: norn_host::READ_SETTLE_BOUND,
+            background_threads: norn_host::BACKGROUND_THREADS,
+            background_turn_budget: norn_host::BACKGROUND_TURN_BUDGET,
+        },
+    )
+    .unwrap();
+    for (name, root) in [(name(), &root), (other.clone(), &work)] {
+        let registration = Registration::new(name, VaultRoot::new(root).unwrap());
+        host.vault_register(&norn_wire::RegisterParams::new(registration))
+            .unwrap();
+    }
+    // A history no change of this host made, so nothing needs to attach.
+    let history = norn_store::audit::mint_history_id().unwrap();
+    norn_store::audit::History::create(
+        &dirs.history_dir(&history).join("history.sqlite3"),
+        &history,
+        &name(),
+        &VaultRoot::new(&root).unwrap(),
+        std::time::SystemTime::now(),
+    )
+    .unwrap();
+    norn_config::registry::mutate(&dirs, |registry| {
+        let mut settings = registry.audit(&name()).unwrap();
+        settings.history = Some(history.clone());
+        registry.set_audit(&name(), settings);
+        Ok(())
+    })
+    .unwrap();
+    let set = |name: VaultName| {
+        let change = norn_wire::VaultChange::set(norn_wire::PollBackend::Poll);
+        host.vault_set(&norn_wire::VaultSetParams::new(name).with_poll_backend(change))
+            .map(|_| ())
+    };
+    let unregister = || {
+        host.vault_unregister(&norn_wire::UnregisterParams::new(name()))
+            .map(|_| ())
+    };
+    type Edit<'e> = Box<dyn Fn() -> Result<(), norn_wire::ErrorEnvelope> + Send + 'e>;
+    let edits: [(Edit<'_>, bool); 3] = [
+        (Box::new(|| set(other.clone())), true),
+        (Box::new(|| set(name())), true),
+        (Box::new(unregister), false),
+    ];
+    for (edit, recovered) in edits {
+        let answer = std::thread::scope(|scope| {
+            let recovery = scope.spawn(|| {
+                let target = norn_wire::RegistrationTarget::Name(name());
+                host.vault_recover_audit(&norn_wire::VaultRecoverAuditParams::recover(target))
+            });
+            read.recv().unwrap();
+            let (done, changes) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                let _ = done.send(edit());
+            });
+            let changes = changes.recv_timeout(BUDGET.work() / 2);
+            let _ = go.send(());
+            changes.expect("a change waited").expect("the change");
+            recovery.join().unwrap()
+        });
+        match recovered {
+            true => drop(answer.expect("recovered")),
+            false => assert_eq!(
+                answer.expect_err("it changed").code(),
+                &norn_wire::ReasonCode::HostRegistrationChanged
+            ),
+        }
     }
 }

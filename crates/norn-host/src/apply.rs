@@ -72,7 +72,7 @@ use norn_wire::{
     FindingRow, Forecast, MoveParams, NewParams, PlanDocument, PlanMatch, Predicate, Provenance,
     ReadFailure, RepairParams, ResolvedPlan, RewriteWikilinkParams, RootIdentity, RuleSet,
     SetParams, SkippedFinding, TrustState, Unsatisfied, UntrustedReason, ValidateParams,
-    VaultAddress, VaultAnswer, VaultName,
+    VaultAddress, VaultAnswer, VaultName, Verb,
 };
 
 use crate::applier;
@@ -1141,11 +1141,17 @@ where
     /// the entry stands on a cause, and answered through the handle when the
     /// job that runs it ends.
     pub fn apply(&self, params: ApplyParams) -> Result<PendingApply, ErrorEnvelope> {
+        self.apply_for(params.recorded_command(), params)
+    }
+
+    /// [`Host::apply`] for `command`, the verb the caller asked with, which the
+    /// change's audit record names.
+    fn apply_for(&self, command: Verb, params: ApplyParams) -> Result<PendingApply, ErrorEnvelope> {
         let name = params.plan.vault().registered_name().clone();
         let name = &name;
         match params.mode {
             ApplyMode::Preview => Ok(PendingApply::answered(self.preview(name, params.plan))),
-            ApplyMode::Apply => self.admit_apply(name, params.plan),
+            ApplyMode::Apply => self.admit_apply(name, command, params.plan),
         }
     }
 
@@ -1153,21 +1159,21 @@ where
     /// operations and previewed or applied through [`Host::apply`].
     pub fn set(&self, params: SetParams) -> Result<PendingApply, ErrorEnvelope> {
         let mode = params.mode;
-        self.apply_operations(mode, params.plan())
+        self.apply_operations(Verb::Set, mode, params.plan())
     }
 
     /// Answer an `edit`: the edits `params` names to one document, compiled
     /// to operations and previewed or applied through [`Host::apply`].
     pub fn edit(&self, params: EditParams) -> Result<PendingApply, ErrorEnvelope> {
         let mode = params.mode;
-        self.apply_operations(mode, params.plan())
+        self.apply_operations(Verb::Edit, mode, params.plan())
     }
 
     /// Answer a `new`: the document `params` creates at its path, compiled
     /// to an operation and previewed or applied through [`Host::apply`].
     pub fn new_document(&self, params: NewParams) -> Result<PendingApply, ErrorEnvelope> {
         let mode = params.mode;
-        self.apply_operations(mode, params.plan())
+        self.apply_operations(Verb::New, mode, params.plan())
     }
 
     /// Answer a `move`: the document or folder `params` names, compiled to
@@ -1181,7 +1187,7 @@ where
     /// named for what it moves.
     pub fn move_path(&self, params: MoveParams) -> Result<PendingApply, ErrorEnvelope> {
         let mode = params.mode;
-        self.apply_operations(mode, params.plan())
+        self.apply_operations(Verb::Move, mode, params.plan())
     }
 
     /// Answer a `delete`: the document `params` removes, compiled to one
@@ -1195,7 +1201,7 @@ where
     /// advising on each link it leaves broken.
     pub fn delete(&self, params: DeleteParams) -> Result<PendingApply, ErrorEnvelope> {
         let mode = params.mode;
-        self.apply_operations(mode, params.plan())
+        self.apply_operations(Verb::Delete, mode, params.plan())
     }
 
     /// Answer a `rewrite_wikilink`: every wikilink naming what `params`
@@ -1216,7 +1222,7 @@ where
         params: RewriteWikilinkParams,
     ) -> Result<PendingApply, ErrorEnvelope> {
         let mode = params.mode;
-        self.apply_operations(mode, params.plan())
+        self.apply_operations(Verb::RewriteWikilink, mode, params.plan())
     }
 
     /// Answer a `repair`: the next batch of the findings `params` selects,
@@ -1255,7 +1261,10 @@ where
                     VaultAnswer::new(reading, Vec::new(), report)
                 })))
             }
-            ApplyMode::Apply => self.apply(ApplyParams::new(mode, PlanDocument::resolved(plan))),
+            ApplyMode::Apply => self.apply_for(
+                Verb::Repair,
+                ApplyParams::new(mode, PlanDocument::resolved(plan)),
+            ),
         }
     }
 
@@ -1410,13 +1419,18 @@ where
         Ok((reading, planned?))
     }
 
-    /// A write verb's compiled `plan`, entering the one `apply` path.
+    /// The `plan` the write verb `command` compiled to, entering the one
+    /// `apply` path.
     fn apply_operations(
         &self,
+        command: Verb,
         mode: ApplyMode,
         plan: AuthoredPlan,
     ) -> Result<PendingApply, ErrorEnvelope> {
-        self.apply(ApplyParams::new(mode, PlanDocument::operations(plan)))
+        self.apply_for(
+            command,
+            ApplyParams::new(mode, PlanDocument::operations(plan)),
+        )
     }
 
     /// Preview `plan` over the vault `name`: one read hold, one snapshot,

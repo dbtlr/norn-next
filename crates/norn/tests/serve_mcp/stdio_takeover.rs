@@ -261,7 +261,12 @@ fn an_explicit_host_keeps_serving_and_the_bridge_can_recover() {
         ORIGINAL,
     );
     assert_eq!(original.terminate().0.code(), Some(0));
-    let absent = named.ask(&request(2, "ping", json!({})));
+    let mut absent = named.ask(&request(2, "ping", json!({})));
+    if absent["error"]["data"]["error"]["code"] == "serve/outcome-unknown" {
+        // It went out on the old connection as that closed. The next one has
+        // no connection to go out on.
+        absent = named.ask(&request(3, "ping", json!({})));
+    }
     assert_eq!(absent["error"]["code"], -32603, "{absent}");
     assert!(
         absent["error"]["message"]

@@ -177,6 +177,18 @@ pub mod induced_failure {
             .map_err(|error| error::sql("running SQL out of band", error))
     }
 
+    /// Run SQL against an audit history's own connection: a later format's
+    /// version, or a dropped table, which no history operation writes.
+    pub fn execute_in_audit_history(
+        history: &mut crate::audit::History,
+        sql: &str,
+    ) -> Result<(), StoreError> {
+        history
+            .connection_out_of_band()
+            .execute_batch(sql)
+            .map_err(|error| error::sql("running SQL out of band", error))
+    }
+
     /// Read WAL autocheckpoint, cache size and synchronous on the writer connection.
     /// Independent read-only connections do not share these connection settings.
     pub fn construction_pragmas(store: &Store) -> Result<[i64; 3], StoreError> {
@@ -472,6 +484,22 @@ pub mod induced_failure {
         Ok(store
             .database
             .emitted_plan(sql, rusqlite::params_from_iter(unbound))?)
+    }
+
+    /// [`explain_out_of_band`] for a statement an audit history runs, on that
+    /// history's own connection.
+    pub fn explain_in_audit_history(
+        history: &crate::audit::History,
+        sql: &str,
+    ) -> Result<EmittedPlan, StoreError> {
+        let database = history.database_out_of_band();
+        let parameters = database
+            .connection()
+            .prepare(sql)
+            .map_err(|error| error::sql("preparing a recorded statement", error))?
+            .parameter_count();
+        let unbound = std::iter::repeat_n(rusqlite::types::Null, parameters);
+        Ok(database.emitted_plan(sql, rusqlite::params_from_iter(unbound))?)
     }
 
     fn arm_the_store_schema(database: &std::path::Path, code: i32) {

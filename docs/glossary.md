@@ -51,6 +51,14 @@ _Avoid_: Capture folder
 **Derived state**:
 Rebuildable state computed from vault documents. It is never the source of truth.
 
+**Audit history**:
+The durable account of the changes Norn made through one vault registration, kept apart from derived state because nothing can rebuild it. It is live while a vault registration names it and archived otherwise, and it answers for Norn's own writes alone.
+_Avoid_: Log (unqualified), journal, change feed
+
+**Change record**:
+One entry of an audit history: what one request set out to change, saved before any file is written, and what came of it. An outcome Norn cannot establish stays recorded as unknown.
+_Avoid_: Operation (which is one requested change within a plan), transaction, event
+
 **Trust state**:
 The explicit assessment of whether a vault entry's derived state may safely answer requests.
 

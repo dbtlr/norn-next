@@ -14,9 +14,9 @@ use norn_console::literal;
 
 use crate::check::work_words;
 use norn_wire::{
-    Advisory, Attention, ControlFile, ControlFileFailure, Drift, ErrorDetail, ErrorEnvelope,
-    Published, ReloadStage, RollUp, TransitionDirection, TrustState, UntrustedReason, VaultName,
-    VaultTransition,
+    Advisory, Attention, AuditLook, AuditTrouble, ControlFile, ControlFileFailure, Drift,
+    ErrorDetail, ErrorEnvelope, Published, ReloadStage, RollUp, TransitionDirection, TrustState,
+    UntrustedReason, VaultName, VaultTransition,
 };
 use serde::Serialize;
 
@@ -58,6 +58,14 @@ fn attention_line(attention: &Attention, command: Option<&str>) -> String {
             format!(
                 "reads refusing: {}. {READS_REFUSING_NEXT}",
                 sentence(&literal(detail))
+            ),
+        ),
+        Attention::AuditUnavailable { name, trouble, .. } => (
+            name,
+            format!(
+                "{}. {}",
+                audit_trouble_label(trouble).to_lowercase(),
+                audit_trouble_text(name, trouble, command)
             ),
         ),
         Attention::ReloadFailed { name, failure, .. } => (
@@ -103,6 +111,50 @@ fn attention_line(attention: &Attention, command: Option<&str>) -> String {
         other => return format!("Attention: {}\n", data(other)),
     };
     format!("Attention: {}: {text}\n", literal(name.as_str()))
+}
+
+/// What a vault with something wrong in its audit history is in for.
+pub(super) fn audit_trouble_label(trouble: &AuditTrouble) -> &'static str {
+    match trouble.writes_refused {
+        true => "Writes refused",
+        false => "Audit history incomplete",
+    }
+}
+
+/// What is wrong with the audit history of the vault `name`: what the host
+/// met, what a look at the files finds now, and what corrects it. The recovery
+/// it names reaches the host this invocation did.
+pub(super) fn audit_trouble_text(
+    name: &VaultName,
+    trouble: &AuditTrouble,
+    command: Option<&str>,
+) -> String {
+    let met = literal(&trouble.detail);
+    let met = sentence(&met);
+    let mut text = match trouble.writes_refused {
+        true => format!("The audit history cannot record a change: {met}."),
+        false => format!("The audit history records changes, and {met}."),
+    };
+    match &trouble.look {
+        Some(AuditLook::NothingWrong { .. }) => {
+            text.push_str(" A look at its files now finds nothing wrong.");
+        }
+        Some(AuditLook::Trouble { detail, .. }) if *detail != trouble.detail => {
+            text.push_str(&format!(
+                " A look at its files now finds: {}.",
+                sentence(&literal(detail))
+            ));
+        }
+        _ => {}
+    }
+    let recovery = format!("norn doctor --recover-audit --vault {name}");
+    let here = follow_up(command, "doctor --recover-audit", name);
+    let remedy = literal(&trouble.remedy).replace(&recovery, &here);
+    text.push_str(&format!(
+        " To correct it, {}. Reads are not affected.",
+        remedy.trim_end_matches('.')
+    ));
+    text
 }
 
 /// What returns a vault whose root moved or was removed to service: no
@@ -499,6 +551,22 @@ mod tests {
             (
                 json!({"attention": "reads_refusing", "name": "notes", "detail": "no handle"}),
                 "reads refusing: no handle. Other commands",
+            ),
+            (
+                json!({"attention": "audit_unavailable", "name": "notes", "trouble": {
+                    "cause": "no_space", "writes_refused": true, "detail": "disk full",
+                    "remedy": "run `norn doctor --recover-audit --vault notes`",
+                    "look": {"found": "nothing_wrong"}}}),
+                "writes refused. The audit history cannot record a change: disk full. A look at \
+                 its files now finds nothing wrong. To correct it, run `norn --port 47001 doctor \
+                 --recover-audit --vault notes`. Reads",
+            ),
+            (
+                json!({"attention": "audit_unavailable", "name": "notes", "trouble": {
+                    "cause": "io", "writes_refused": false, "detail": "its log is gone",
+                    "remedy": "act"}}),
+                "audit history incomplete. The audit history records changes, and its log is \
+                 gone. To correct it, act.",
             ),
             (
                 json!({"attention": "reload_failed", "name": "notes", "failure": failure}),

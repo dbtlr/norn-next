@@ -16,9 +16,13 @@ use norn_config::registry::Entry as Registration;
 use norn_fs::{Batch, Identity, RescanScope, WatchError};
 use norn_store::{ContentModel, StoreReading};
 use norn_wire::{
-    AnswerReading, BuildStep, ErrorDetail, ErrorEnvelope, MaintainerIdentity, NotReady,
-    PlanDocument, RegistrationTarget, TrustState, UntrustedReason, VaultAddress, VaultAnswer,
-    VaultName, VaultSetParams, WarmingPhase, WatcherLossCause,
+    AnswerReading, ArchivedHistory, AuditArchivesParams, AuditArchivesReport, AuditExportParams,
+    AuditExportReport, AuditParams, AuditPurgeParams, AuditPurgeReport, AuditRecovery, AuditReport,
+    AuditSelection, AuditSettings, AuditTrouble, BuildStep, ErrorDetail, ErrorEnvelope,
+    MaintainerIdentity, NotReady, PlanDocument, RegistrationTarget, TrustState, UnsavedMark,
+    UntrustedReason, VaultAddress, VaultAnswer, VaultName, VaultRecoverAuditParams,
+    VaultRecoverAuditReport, VaultSetAuditParams, VaultSetAuditReport, VaultSetParams, Verb,
+    WarmingPhase, WatcherLossCause,
 };
 
 use crate::apply::PlanGround;
@@ -443,7 +447,8 @@ pub trait EntryOps: Send + Sync + 'static {
     fn plan_ground(&self, _: &Self::Attachment) -> Option<PlanGround> {
         None
     }
-    /// Apply one admitted plan over this attachment, inside the entry's
+    /// Apply one admitted plan over this attachment, asked for by the verb
+    /// given and inside the entry's
     /// claim, after the job has taken in every fact the watcher delivered
     /// before it: take the one snapshot, plan the operations where the plan
     /// carries operations, record the resolved plan and the publishing mark
@@ -464,6 +469,7 @@ pub trait EntryOps: Send + Sync + 'static {
         &self,
         _: &VaultName,
         _: &mut Self::Attachment,
+        _: Verb,
         _: PlanDocument,
         _: &ApplyProgress,
         _: &ProgressReporter<Self::Attachment>,
@@ -895,6 +901,11 @@ pub trait EntryOps: Send + Sync + 'static {
     /// own, nor a directory that is the root of one of the `standing`
     /// registrations or of a registration the file records.
     ///
+    /// **The vault's audit history is left as an archive, whatever
+    /// `keep_state` says.** What it must still say is saved in it once the file
+    /// is read and before anything is discarded. The answer is that archive. A
+    /// history refusing for a cause that can pass refuses the retirement.
+    ///
     /// The caller keeps every door of its own off the vault before this runs,
     /// so nothing in this process reaches for the lock while it is held here.
     ///
@@ -904,7 +915,7 @@ pub trait EntryOps: Send + Sync + 'static {
         registration: &Registration,
         keep_state: bool,
         standing: &[Registration],
-    ) -> Result<(), RetireRefusal> {
+    ) -> Result<Option<ArchivedHistory>, RetireRefusal> {
         let _ = (registration, keep_state, standing);
         Err(RetireRefusal::Unrecorded(RegistryUnwritable::new(
             "this host keeps no registry file to write",
@@ -922,6 +933,11 @@ pub trait EntryOps: Send + Sync + 'static {
     /// roots [`EntryOps::retire`] spares and `amended`'s own; then the write.
     /// Where the root stands, the file is written and nothing else.
     ///
+    /// **A root move's audit mark is saved before all of that but the lock and
+    /// the file's read**, where the vault has a history. The answer is the mark
+    /// one that cannot take it left unsaved, and a history refusing for a
+    /// cause that can pass refuses the amendment.
+    ///
     /// The caller keeps every door of its own off the vault before this runs,
     /// as it does for a retirement.
     ///
@@ -931,11 +947,153 @@ pub trait EntryOps: Send + Sync + 'static {
         current: &Registration,
         amended: &Registration,
         standing: &[Registration],
-    ) -> Result<(), RetireRefusal> {
+    ) -> Result<Option<UnsavedMark>, RetireRefusal> {
         let _ = (current, amended, standing);
         Err(RetireRefusal::Unrecorded(RegistryUnwritable::new(
             "this host keeps no registry file to write",
         )))
+    }
+    /// Change the audit settings the registry file holds for `name` to what
+    /// `change` makes of them, and answer the settings now in force beside the
+    /// mark the vault's audit history could not take, if there is one.
+    ///
+    /// The mark is saved first, as [`EntryOps::amend`] saves a root move's.
+    ///
+    /// The default keeps no registry file, and refuses every change.
+    fn set_audit(
+        &self,
+        name: &VaultName,
+        change: &dyn Fn(&mut AuditSettings),
+    ) -> Result<(AuditSettings, Option<UnsavedMark>), RetireRefusal> {
+        let _ = (name, change);
+        Err(RetireRefusal::Unrecorded(RegistryUnwritable::new(
+            "this host keeps no registry file to write",
+        )))
+    }
+    /// Recover the audit history of `registration`, or start a new one in its
+    /// place, as `recovery` asks (the `audit::recovery` module).
+    ///
+    /// It waits, bounded, for a write to the vault that is running, and holds
+    /// the writes that follow back until it ends. The vault's entry stays in
+    /// service, attached or not.
+    ///
+    /// The caller holds no lock: reading a history can take seconds.
+    /// `settle(true)` takes the registration lock until this answers, and says
+    /// whether `registration` still stands. It is called before anything is
+    /// written. `settle(false)` gives the lock back, so that nothing waits for
+    /// it while this waits for another host.
+    ///
+    /// The default keeps no history, and refuses as a host that does not serve
+    /// the verb.
+    fn recover_audit(
+        &self,
+        registration: &Registration,
+        recovery: &AuditRecovery,
+        settle: &mut dyn FnMut(bool) -> bool,
+    ) -> Result<VaultRecoverAuditReport, ErrorEnvelope> {
+        let _ = (registration, recovery, settle);
+        Err(ErrorEnvelope::new(
+            "this host keeps no audit history to recover",
+            ErrorDetail::unknown_verb(),
+        ))
+    }
+    /// One page of the records and marks `params` selects. `registration` is
+    /// the vault it names, or `None` where it names an archive. It takes no
+    /// lock of the entry's. The default keeps no history, and refuses as a
+    /// host that does not serve the verb.
+    fn audit(
+        &self,
+        registration: Option<&Registration>,
+        params: &AuditParams,
+    ) -> Result<AuditReport, ErrorEnvelope> {
+        let _ = (registration, params);
+        Err(ErrorEnvelope::new(
+            "this host keeps no audit history to read",
+            ErrorDetail::unknown_verb(),
+        ))
+    }
+    /// One part of an export, on the terms of [`EntryOps::audit`].
+    fn audit_export(
+        &self,
+        registration: Option<&Registration>,
+        params: &AuditExportParams,
+    ) -> Result<AuditExportReport, ErrorEnvelope> {
+        let _ = (registration, params);
+        Err(ErrorEnvelope::new(
+            "this host keeps no audit history to export",
+            ErrorDetail::unknown_verb(),
+        ))
+    }
+    /// One page of the audit histories no registration names. The default
+    /// keeps none, and refuses as a host that does not serve the verb.
+    fn audit_archives(
+        &self,
+        params: &AuditArchivesParams,
+    ) -> Result<AuditArchivesReport, ErrorEnvelope> {
+        let _ = params;
+        Err(ErrorEnvelope::new(
+            "this host keeps no audit history to list",
+            ErrorDetail::unknown_verb(),
+        ))
+    }
+    /// Delete one archived audit history for good, where `params` approves
+    /// exactly that.
+    ///
+    /// The caller holds no lock: reading an archive can take seconds. `alone`
+    /// takes the registration lock with `true`, until this answers or gives it
+    /// back with `false`. It is taken before anything is deleted. The default
+    /// is [`EntryOps::audit_archives`]'s.
+    fn purge_audit(
+        &self,
+        params: &AuditPurgeParams,
+        alone: &mut dyn FnMut(bool),
+    ) -> Result<AuditPurgeReport, ErrorEnvelope> {
+        let _ = (params, alone);
+        Err(ErrorEnvelope::new(
+            "this host keeps no audit history to purge",
+            ErrorDetail::unknown_verb(),
+        ))
+    }
+    /// Run one background unit that belongs to the host and to no vault's
+    /// attachment, on a lane thread. The default runs none.
+    fn host_unit(&self) -> BackgroundUnit {
+        BackgroundUnit::NothingOwed
+    }
+    /// When the next [`EntryOps::host_unit`] is due, or `None` where there is
+    /// none. The scheduler reads it at each ask, so it is cheap and takes no
+    /// lock an entry gate is ever taken under. The default keeps no clock.
+    fn host_deadline(&self) -> Option<Instant> {
+        None
+    }
+    /// What the registry file holds of audit settings, and why any vault's
+    /// history cannot take a record, for a status. The default keeps no
+    /// registry file, and knows nothing.
+    fn audit_standing(&self) -> AuditStanding<'_> {
+        AuditStanding::default()
+    }
+}
+
+/// What a status says of each vault's audit history, over one reading of the
+/// registry file.
+#[derive(Default)]
+pub struct AuditStanding<'a> {
+    #[allow(clippy::type_complexity)] // One question, asked by name.
+    asks: Option<Box<dyn Fn(&VaultName) -> (Option<AuditSettings>, Option<AuditTrouble>) + 'a>>,
+}
+
+impl<'a> AuditStanding<'a> {
+    /// A standing `asks` answers for each vault.
+    pub fn of(
+        asks: impl Fn(&VaultName) -> (Option<AuditSettings>, Option<AuditTrouble>) + 'a,
+    ) -> Self {
+        AuditStanding {
+            asks: Some(Box::new(asks)),
+        }
+    }
+
+    /// The vault `name`'s settings, and why its writes are refused.
+    pub fn of_vault(&self, name: &VaultName) -> (Option<AuditSettings>, Option<AuditTrouble>) {
+        self.asks.as_ref().map_or((None, None), |asks| asks(name))
     }
 }
 
@@ -6419,14 +6577,14 @@ impl<O: EntryOps> Host<O> {
         &self,
         target: &RegistrationTarget,
         keep_state: bool,
-    ) -> Result<(), RegistrationRefusal> {
+    ) -> Result<Option<ArchivedHistory>, RegistrationRefusal> {
         let shared = &self.shared;
         let _changing = registration_gate(shared);
         let name = target.registered_name();
         let entry = self.registration_to_change(target)?;
         let withdrawal = Withdrawal::begin(shared, &entry)?;
         let standing = shared.entries.registrations();
-        shared
+        let archived = shared
             .ops
             .retire(&entry.registration, keep_state, &standing)?;
         withdrawal.commit();
@@ -6436,7 +6594,7 @@ impl<O: EntryOps> Host<O> {
             .remove(name)
             .expect("an entry withdrawn under the registration lock leaves the set as it stands");
         reclassify_after_departure(shared, name);
-        Ok(())
+        Ok(archived)
     }
 
     /// Amend `name`'s registration in the registry file and the serving set
@@ -6497,7 +6655,7 @@ impl<O: EntryOps> Host<O> {
     pub(crate) fn amend_registration(
         &self,
         edit: &VaultSetParams,
-    ) -> Result<(Registration, Demand), RegistrationRefusal> {
+    ) -> Result<(Registration, Demand, Option<UnsavedMark>), RegistrationRefusal> {
         let shared = &self.shared;
         let _changing = registration_gate(shared);
         let name = edit.name.registered_name();
@@ -6553,16 +6711,130 @@ impl<O: EntryOps> Host<O> {
                 &entry,
                 Withdrawal::idle_and_unparked,
             )?;
-            return Ok((amended, state.published_demand()));
+            return Ok((amended, state.published_demand(), None));
         }
         let withdrawal = Withdrawal::begin_unparked(shared, &entry)?;
         let standing = shared.entries.registrations();
-        shared.ops.amend(current, &amended, &standing)?;
+        let unsaved = shared.ops.amend(current, &amended, &standing)?;
         withdrawal.commit();
         let moved = amended.root != current.root;
         drop(entry);
         let published = serve_in_place(shared, amended.clone(), moved);
-        Ok((amended, published))
+        Ok((amended, published, unsaved))
+    }
+
+    /// Change the audit settings of the registration `params` selects, under
+    /// the registration lock, and leave its entry in service.
+    pub(crate) fn change_audit_settings(
+        &self,
+        params: &VaultSetAuditParams,
+    ) -> Result<VaultSetAuditReport, RegistrationRefusal> {
+        let shared = &self.shared;
+        let _changing = registration_gate(shared);
+        let entry = self.registration_to_change(&params.name)?;
+        let (settings, unsaved) =
+            shared
+                .ops
+                .set_audit(&entry.registration.name, &|settings: &mut AuditSettings| {
+                    if let Some(detail) = params.detail.value() {
+                        settings.detail = *detail;
+                    }
+                    settings.max_age_days = params.max_age_days.applied_to(settings.max_age_days);
+                })?;
+        // A new limit can put records past it now.
+        shared.scheduler.wake();
+        Ok(VaultSetAuditReport::new(
+            entry.registration.clone(),
+            settings,
+            unsaved,
+        ))
+    }
+
+    /// Recover the audit history of the registration `params` selects, or
+    /// start a new one, with its entry in service. The history is read without
+    /// the registration lock, so no other vault waits for that. What the
+    /// recovery writes is written under it, once the registration is found as
+    /// it was, so no change to one runs beside that part.
+    pub(crate) fn recover_audit_history(
+        &self,
+        params: &VaultRecoverAuditParams,
+    ) -> Result<VaultRecoverAuditReport, ErrorEnvelope> {
+        let shared = &self.shared;
+        let registration = self
+            .registration_to_change(&params.name)
+            .map_err(|refusal| refusal.answer(params.name.registered_name()))?
+            .registration
+            .clone();
+        let stands = |now: &Registration| match params.recovery {
+            // The history follows the vault through every edit but a move.
+            AuditRecovery::Recover { .. } => now.root == registration.root,
+            // What was approved covers the whole registration.
+            _ => *now == registration,
+        };
+        let mut changing = None;
+        let mut settle = |take: bool| {
+            changing = None;
+            if take {
+                changing = Some(registration_gate(shared));
+            }
+            !take
+                || self
+                    .registration_to_change(&params.name)
+                    .is_ok_and(|now| stands(&now.registration))
+        };
+        shared
+            .ops
+            .recover_audit(&registration, &params.recovery, &mut settle)
+    }
+
+    /// One page of a vault's audit history or of an archive. It waits for no
+    /// lock, and the vault's entry need not be attached.
+    pub(crate) fn read_audit(&self, params: &AuditParams) -> Result<AuditReport, ErrorEnvelope> {
+        let vault = self.audited(&params.selection)?;
+        self.shared.ops.audit(vault.as_ref(), params)
+    }
+
+    /// One part of an export, on the same terms.
+    pub(crate) fn export_audit(
+        &self,
+        params: &AuditExportParams,
+    ) -> Result<AuditExportReport, ErrorEnvelope> {
+        let vault = match params {
+            AuditExportParams::Begin(selection) => self.audited(selection)?,
+            _ => None,
+        };
+        self.shared.ops.audit_export(vault.as_ref(), params)
+    }
+
+    fn audited(&self, selection: &AuditSelection) -> Result<Option<Registration>, ErrorEnvelope> {
+        let address = selection.vault.as_ref();
+        address
+            .map(|address| self.selected_registration(address))
+            .transpose()
+    }
+
+    /// One page of the archived audit histories. It waits for no lock.
+    pub(crate) fn list_audit_archives(
+        &self,
+        params: &AuditArchivesParams,
+    ) -> Result<AuditArchivesReport, ErrorEnvelope> {
+        self.shared.ops.audit_archives(params)
+    }
+
+    /// Purge one archived audit history. What it approves and deletes is done
+    /// under the registration lock, so no change of a registration, no other
+    /// purge and nothing a recovery writes runs beside that part. It reads the
+    /// archive without the lock, so no other vault waits for that. A recovery
+    /// reads without it too, and the server keeps the unregistration that comes
+    /// before a purge away from it.
+    pub(crate) fn purge_audit_archive(
+        &self,
+        params: &AuditPurgeParams,
+    ) -> Result<AuditPurgeReport, ErrorEnvelope> {
+        let shared = &self.shared;
+        let mut changing = None;
+        let mut alone = |take: bool| changing = take.then(|| registration_gate(shared));
+        shared.ops.purge_audit(params, &mut alone)
     }
 
     /// The registration the vault `address` names, as the set serves it:
@@ -6731,6 +7003,10 @@ impl<O: EntryOps> Host<O> {
         let lanes = (0..policy.background_threads)
             .map(|_| lane::spawn(Arc::downgrade(&shared), Arc::clone(&shared.lane)))
             .collect();
+        // No entry's wake announces what the host itself owes.
+        if let Some(at) = shared.ops.host_deadline() {
+            shared.scheduler.retry_at(at);
+        }
         Ok(Self {
             shared,
             workers,
@@ -7082,6 +7358,7 @@ impl<O: EntryOps> Host<O> {
     pub(crate) fn admit_apply(
         &self,
         name: &VaultName,
+        command: Verb,
         plan: PlanDocument,
     ) -> Result<PendingApply, ErrorEnvelope> {
         let entry = self.selected_entry(plan.vault())?;
@@ -7136,6 +7413,7 @@ impl<O: EntryOps> Host<O> {
                 return Err(refusal);
             }
             state.applies.push(QueuedApply {
+                command,
                 plan,
                 reply,
                 progress: progress.clone(),
@@ -10438,6 +10716,7 @@ fn run_apply_job<O: EntryOps>(
         (attachment, apply, work)
     };
     let QueuedApply {
+        command,
         plan,
         reply,
         progress,
@@ -10497,7 +10776,7 @@ fn run_apply_job<O: EntryOps>(
     let ApplyEnd { answer, heal } =
         match shared
             .ops
-            .apply(&name, &mut attachment, plan, &progress, &reporter)
+            .apply(&name, &mut attachment, command, plan, &progress, &reporter)
         {
             Ok(ended) => ended,
             // The leg failed before its snapshot, so nothing was planned,
@@ -13062,6 +13341,7 @@ mod tests {
             &self,
             _: &VaultName,
             _: &mut FakeCoverage,
+            _: Verb,
             plan: PlanDocument,
             progress: &ApplyProgress,
             reporter: &ProgressReporter<FakeCoverage>,
@@ -13259,7 +13539,7 @@ mod tests {
             registration: &Registration,
             keep_state: bool,
             _: &[Registration],
-        ) -> Result<(), RetireRefusal> {
+        ) -> Result<Option<ArchivedHistory>, RetireRefusal> {
             if let Some(incumbent) = self
                 .maintained_elsewhere
                 .lock()
@@ -13294,7 +13574,7 @@ mod tests {
                 .lock()
                 .expect("retirements poisoned")
                 .push((registration.name.clone(), !keep_state));
-            Ok(())
+            Ok(None)
         }
 
         /// A root move meets the maintainer another process is arranged to
@@ -13306,7 +13586,7 @@ mod tests {
             current: &Registration,
             amended: &Registration,
             _: &[Registration],
-        ) -> Result<(), RetireRefusal> {
+        ) -> Result<Option<UnsavedMark>, RetireRefusal> {
             let moves = current.root != amended.root;
             if moves
                 && let Some(incumbent) = self
@@ -13343,7 +13623,7 @@ mod tests {
                 .lock()
                 .expect("amendments poisoned")
                 .push((current.clone(), amended.clone()));
-            Ok(())
+            Ok(None)
         }
     }
 

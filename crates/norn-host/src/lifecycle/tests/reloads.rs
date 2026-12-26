@@ -538,7 +538,9 @@ fn apply_admitted_while_reload_waits_runs_after_the_reload() {
         let (host, name, lease) = a_ready_vault(&ops);
         hold_a_maintenance_leg(&host, &ops, &name);
         let answer = a_waiting_reload(&host, &name, false);
-        let pending = host.admit_apply(&name, a_plan(&name)).expect("admitted");
+        let pending = host
+            .admit_apply(&name, norn_wire::Verb::Apply, a_plan(&name))
+            .expect("admitted");
 
         ops.block_reload.store(true, Ordering::SeqCst);
         ops.maintenance_release.store(true, Ordering::SeqCst);
@@ -560,7 +562,9 @@ fn apply_admitted_while_reload_waits_runs_after_the_reload() {
         let (host, name, lease) = a_ready_vault(&ops);
         let poll = hold_a_poll(&host, &ops);
         let answer = a_waiting_reload(&host, &name, false);
-        let pending = host.admit_apply(&name, a_plan(&name)).expect("admitted");
+        let pending = host
+            .admit_apply(&name, norn_wire::Verb::Apply, a_plan(&name))
+            .expect("admitted");
 
         ops.block_reload.store(true, Ordering::SeqCst);
         ops.poll_release.store(true, Ordering::SeqCst);
@@ -583,7 +587,9 @@ fn apply_admitted_while_reload_waits_runs_after_the_reload() {
         let (host, name, lease) = a_ready_vault(&ops);
         hold_a_settling_turn(&host, &ops, &name);
         let answer = a_waiting_reload(&host, &name, false);
-        let pending = host.admit_apply(&name, a_plan(&name)).expect("admitted");
+        let pending = host
+            .admit_apply(&name, norn_wire::Verb::Apply, a_plan(&name))
+            .expect("admitted");
 
         ops.block_reload.store(true, Ordering::SeqCst);
         end_the_turn_leaving_a_fact(&ops);
@@ -613,7 +619,9 @@ fn apply_admitted_while_reload_waits_runs_after_the_reload() {
             job
         };
         let answer = a_waiting_reload(&host, &name, false);
-        let pending = host.admit_apply(&name, a_plan(&name)).expect("admitted");
+        let pending = host
+            .admit_apply(&name, norn_wire::Verb::Apply, a_plan(&name))
+            .expect("admitted");
 
         ops.block_reload.store(true, Ordering::SeqCst);
         dispatch_followup(&host.shared, handed_on);
@@ -646,7 +654,9 @@ fn apply_admitted_while_reload_waits_runs_after_the_reload() {
         );
 
         let answer = a_waiting_reload(&host, &name, false);
-        let pending = host.admit_apply(&name, a_plan(&name)).expect("admitted");
+        let pending = host
+            .admit_apply(&name, norn_wire::Verb::Apply, a_plan(&name))
+            .expect("admitted");
         ops.block_reload.store(true, Ordering::SeqCst);
         ops.reconcile_boundary_release.store(true, Ordering::SeqCst);
 
@@ -691,7 +701,9 @@ fn explicit_work_refuses_reload_busy_at_once() {
         let ops = Arc::new(FakeOps::default());
         let (host, name, lease) = a_ready_vault(&ops);
         hold_a_maintenance_leg(&host, &ops, &name);
-        let pending = host.admit_apply(&name, a_plan(&name)).expect("admitted");
+        let pending = host
+            .admit_apply(&name, norn_wire::Verb::Apply, a_plan(&name))
+            .expect("admitted");
 
         assert_eq!(host.reload(&name), busy());
         assert_eq!(host.judge_reload(&name), busy());
@@ -706,7 +718,9 @@ fn explicit_work_refuses_reload_busy_at_once() {
         let ops = Arc::new(FakeOps::default());
         let (host, name, lease) = a_ready_vault(&ops);
         ops.block_apply.store(true, Ordering::SeqCst);
-        let pending = host.admit_apply(&name, a_plan(&name)).expect("admitted");
+        let pending = host
+            .admit_apply(&name, norn_wire::Verb::Apply, a_plan(&name))
+            .expect("admitted");
         wait_for_flag("apply_started", &ops.apply_started);
         let over_ready = host
             .reload(&name)
@@ -1137,7 +1151,9 @@ fn reload_end_drain_saturation_edit_stream_and_chained_reloads() {
         let (host, name, lease) = a_ready_vault(&ops);
         hold_a_settling_turn(&host, &ops, &name);
         let answer = a_waiting_reload(&host, &name, false);
-        let pending = host.admit_apply(&name, a_plan(&name)).expect("admitted");
+        let pending = host
+            .admit_apply(&name, norn_wire::Verb::Apply, a_plan(&name))
+            .expect("admitted");
 
         ops.block_reload.store(true, Ordering::SeqCst);
         end_the_turn_leaving_a_fact(&ops);

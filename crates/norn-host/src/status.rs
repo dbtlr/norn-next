@@ -152,8 +152,20 @@ impl<O: EntryOps> Host<O> {
             return Ok(StatusReport::roll_up(RollUp::of(&self.statuses())));
         };
         let ledger = self.ops().transition_ledger();
-        self.selected_observation(address)
-            .map(|observation| StatusReport::vault(self.status_of(observation, &ledger)))
+        let (settings, trouble) = self
+            .ops()
+            .audit_standing()
+            .of_vault(address.registered_name());
+        self.selected_observation(address).map(|observation| {
+            let mut status = self.status_of(observation, &ledger);
+            if let Some(settings) = settings {
+                status = status.with_audit(settings);
+            }
+            if let Some(trouble) = trouble {
+                status = status.with_audit_trouble(trouble);
+            }
+            StatusReport::vault(status)
+        })
     }
 
     /// The status of every entry this host serves, ascending by name: the
@@ -172,11 +184,18 @@ impl<O: EntryOps> Host<O> {
 
     /// [`Host::statuses`], each carrying what `ledger` records of it.
     pub(crate) fn statuses_over(&self, ledger: &LedgerReading) -> Vec<VaultStatus> {
+        let audit = self.ops().audit_standing();
         self.observe_all()
             .into_iter()
-            .map(|observed| match observed {
-                Ok(observation) => self.status_of(observation, ledger),
-                Err(held) => Self::unserved_status(held, ledger),
+            .map(|observed| {
+                let status = match observed {
+                    Ok(observation) => self.status_of(observation, ledger),
+                    Err(held) => Self::unserved_status(held, ledger),
+                };
+                match audit.of_vault(&status.registration.name) {
+                    (_, Some(trouble)) => status.with_audit_trouble(trouble),
+                    (_, None) => status,
+                }
             })
             .collect()
     }

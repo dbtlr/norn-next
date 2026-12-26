@@ -281,6 +281,7 @@ impl RegistrationRefusal {
                 ),
                 ErrorDetail::entry_untrusted(UntrustedReason::environmental_refusal(refusal)),
             ),
+            RegistrationRefusal::AuditUnavailable(refusal) => audit_unavailable(name, &refusal),
             RegistrationRefusal::RegistryUnwritable(refusal) => ErrorEnvelope::new(
                 "the registry file could not be read or written, so the registration that \
                  stood before still stands",
@@ -746,6 +747,14 @@ pub(crate) fn page_refusal(refusal: PageRefusal) -> PageRefused {
     PageRefused::Answered(ErrorEnvelope::new(message, detail))
 }
 
+/// [`page_refusal`] for a page bound, which reads no store.
+pub(crate) fn page_limit_refusal(refusal: PageRefusal) -> ErrorEnvelope {
+    match page_refusal(refusal) {
+        PageRefused::Answered(envelope) => envelope,
+        PageRefused::Damaged(told) => unreachable!("a page bound reads no store: {told}"),
+    }
+}
+
 /// A store refusal in words, naming no file.
 ///
 /// A refusal told here reaches a caller holding no hold — a read's refusal
@@ -822,6 +831,82 @@ pub(crate) fn engine_refusal_told(error: &EngineError) -> String {
         | EngineError::WrongWidth { .. }
         | EngineError::NonFiniteScore { .. } => error.to_string(),
         EngineError::SidecarDamaged { .. } => "the sidecar is damaged".to_string(),
+    }
+}
+
+/// `host/audit-unavailable` for the vault `name`: its audit history could not
+/// save what the change needs saved first, so the change was not made.
+pub(crate) fn audit_unavailable(
+    name: &VaultName,
+    refusal: &norn_store::audit::DurableRefusal,
+) -> ErrorEnvelope {
+    let cause = crate::audit::fault(refusal);
+    ErrorEnvelope::new(
+        format!(
+            "the audit history of `{name}` could not record this change, so nothing was changed: \
+             {refusal}. To correct it, {}",
+            audit_remedy(cause, Some(name))
+        ),
+        ErrorDetail::audit_unavailable(name.clone(), cause, refusal.to_string()),
+    )
+}
+
+/// The command that recovers the audit history of the vault `name`.
+pub(crate) fn recovery_command(name: &VaultName) -> String {
+    format!("norn doctor --recover-audit --vault {name}")
+}
+
+/// What makes a history that refused for `cause` usable again, as a clause.
+/// `recoverable` names the vault whose history a recovery can help, and is
+/// `None` for a history no vault uses and for a vault that has none.
+pub(crate) fn audit_remedy(
+    cause: norn_wire::AuditFault,
+    recoverable: Option<&VaultName>,
+) -> String {
+    use norn_wire::AuditFault;
+    const BACKUP: &str = "put a backup of the history's directory back";
+    let command = recoverable.map(recovery_command);
+    let corrected = match cause {
+        AuditFault::NewerFormat => return "use the Norn build that wrote the history".to_owned(),
+        AuditFault::Damaged | AuditFault::Lost => {
+            let mounted = match cause {
+                AuditFault::Lost => {
+                    "mount the volume that holds Norn's data directory if it is not mounted; \
+                     otherwise "
+                }
+                _ => "",
+            };
+            return match command {
+                None => format!("{mounted}{BACKUP}"),
+                Some(command) => format!(
+                    "{mounted}{BACKUP} if there is one, then run `{command}`. Without a backup, \
+                     `{command} --start-new` shows what starting a new history would mean and \
+                     changes nothing"
+                ),
+            };
+        }
+        AuditFault::Busy => "let whatever holds the history finish",
+        AuditFault::NoSpace => "free space on the disk that holds Norn's data directory",
+        AuditFault::NotPermitted => {
+            "give the history's directory, and the `audit` directory that holds it, mode 0700, \
+             and each file in the history's directory mode 0600, all owned by the user Norn runs \
+             as"
+        }
+        // The cause named can be a file of the history, which holds records.
+        // The vocabulary is `norn-wire`'s and grows there.
+        _ => "correct the cause named here and delete none of the history's files",
+    };
+    match command {
+        None => format!("{corrected}, then ask again"),
+        // It can be the registry file that failed, which no recovery repairs.
+        Some(command) if cause == AuditFault::Io => format!(
+            "{corrected}, then ask again; where the cause is in the history, `{command}` shows \
+             whether it takes a record"
+        ),
+        Some(command) => format!(
+            "{corrected}, then ask again, or run `{command}` to see whether the history takes a \
+             record"
+        ),
     }
 }
 
@@ -2318,5 +2403,26 @@ mod page_refusal_tests {
             !detail.contains("store.sqlite3") && !envelope.message().contains("store.sqlite3"),
             "the refusal names the database file: {envelope:?}"
         );
+    }
+
+    /// **No remedy for a history tells anyone to remove a file.** The cause
+    /// it follows can name the log, which holds committed records.
+    #[test]
+    fn no_audit_remedy_reads_as_an_instruction_to_remove_a_file() {
+        let name = norn_wire::VaultName::new("notes").unwrap();
+        for cause in norn_wire::AuditFault::ALL {
+            for recoverable in [None, Some(&name)] {
+                let remedy = super::audit_remedy(cause, recoverable);
+                assert!(!remedy.contains("remove"), "{cause:?}: {remedy}");
+                // The command is named exactly where a recovery can help.
+                assert_eq!(
+                    remedy.contains("norn doctor --recover-audit --vault notes"),
+                    recoverable.is_some() && cause != norn_wire::AuditFault::NewerFormat,
+                    "{cause:?}: {remedy}"
+                );
+            }
+        }
+        let remedy = super::audit_remedy(norn_wire::AuditFault::Io, None);
+        assert!(remedy.contains("delete none"));
     }
 }

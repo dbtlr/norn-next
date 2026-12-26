@@ -28,6 +28,7 @@ impl Fixture {
             schema: &self.schema,
             shadows: &self.shadows,
             own_writes: &self.recorded as &dyn OwnWriteLedger,
+            recorder: &self.tape,
             publishing: &|| true,
             overtaken: &|| false,
             links,

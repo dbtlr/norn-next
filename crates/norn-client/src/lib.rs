@@ -23,6 +23,7 @@ use norn_console::{CommandExample, HELP_COMMAND, HelpCommandFacts};
 
 mod alias;
 mod apply;
+mod audit;
 mod cat;
 mod check;
 mod completions;
@@ -213,13 +214,14 @@ const SERVE_HELP: &str = "Use --config and --port before or after serve. Attach 
 
 /// Why each command that selects no registered vault declares no `--vault`:
 /// the hint under Loom's unknown-option refusal, by command path.
-const NO_VAULT: [(&str, &str); 19] = [
+const NO_VAULT: [(&str, &str); 20] = [
     ("serve", "The host serves every registration."),
     ("mcp", mcp::NO_VAULT),
-    ("doctor", doctor::NO_VAULT),
     ("vault register", vault::REGISTER_NO_VAULT),
     ("vault list", vault::LIST_NO_VAULT),
     ("vault resolve", vault::RESOLVE_NO_VAULT),
+    ("audit archives", audit::NO_VAULT),
+    ("audit purge", audit::NO_VAULT),
     ("token add", token::NO_VAULT),
     ("token list", token::NO_VAULT),
     ("token revoke", token::NO_VAULT),
@@ -267,13 +269,15 @@ fn siblings_taking_vault(context: &FailureHookContext) -> String {
     let Some(group_node) = context.graph.command(&[group.as_str()]) else {
         return String::new();
     };
-    let taking: Vec<String> = group_node
+    let children = group_node
         .children
         .iter()
         .filter(|child| child.options.iter().any(|o| o.name() == "vault"))
         .filter_map(|child| child.name.as_deref())
-        .map(|name| format!("{group} {name}"))
-        .collect();
+        .map(|name| format!("{group} {name}"));
+    // A group that runs something of its own is one of them.
+    let own = group_node.has_action.then(|| group.clone());
+    let taking: Vec<String> = own.into_iter().chain(children).collect();
     if taking.is_empty() {
         String::new()
     } else {
@@ -553,6 +557,7 @@ pub fn run(
         .command(init::command(client()))
         .command(doctor::command(client()))
         .command(vault::command(client()))
+        .command(audit::command(client()))
         .command(serve_command(check, prepare, status.clone()))
         .command(service::command(client()))
         .command(mcp::command(client()))

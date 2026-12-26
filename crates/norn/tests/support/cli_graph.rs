@@ -74,14 +74,29 @@ fn section<'a>(help: &'a str, title: &str) -> Vec<&'a str> {
         .collect()
 }
 
-/// The `(name, is a group)` of each entry in a COMMANDS section.
-fn listed_commands(help: &str) -> Vec<(String, bool)> {
+/// How a COMMANDS section lists a command.
+#[derive(Clone, Copy, PartialEq)]
+enum Listed {
+    Command,
+    /// It runs nothing without one of its commands.
+    Group,
+    /// It runs something by itself too.
+    Both,
+}
+
+/// The name of each entry in a COMMANDS section, and what it is.
+fn listed_commands(help: &str) -> Vec<(String, Listed)> {
     section(help, "COMMANDS")
         .into_iter()
         .map(|line| {
             let mut words = line.split_whitespace();
             let name = words.next().expect("a command line names a command");
-            (name.to_owned(), words.next() == Some("<command>"))
+            let listed = match words.next() {
+                Some("<command>") => Listed::Group,
+                Some("[command]") => Listed::Both,
+                _ => Listed::Command,
+            };
+            (name.to_owned(), listed)
         })
         .collect()
 }
@@ -134,14 +149,19 @@ impl Graph {
                 },
             );
         };
-        for (name, group) in &root {
-            if !group {
+        for (name, listed) in &root {
+            if *listed != Listed::Group {
                 add(vec![name]);
+            }
+            if *listed == Listed::Command {
                 continue;
             }
             let group_help = help_of(fixture, &[name], "--help");
             for (child, nested) in listed_commands(&group_help) {
-                assert!(!nested, "`{name} {child}` nests another group");
+                assert!(
+                    nested == Listed::Command,
+                    "`{name} {child}` nests another group"
+                );
                 add(vec![name, &child]);
             }
         }
@@ -386,7 +406,10 @@ pub fn command_path(args: &[String], graph: &Graph) -> Option<String> {
         path.push(word);
         let joined = path.join(" ");
         if graph.commands.contains_key(&joined) {
-            return Some(joined);
+            // A group that runs something by itself, before its subcommand.
+            let child = words.peek().map(|next| format!("{joined} {next}"));
+            let child = child.filter(|child| graph.commands.contains_key(child));
+            return Some(child.unwrap_or(joined));
         }
         if path.len() == 2 {
             return None;
@@ -403,11 +426,20 @@ pub fn cli_path_of(verb: Verb) -> String {
     if verb == Verb::DoctorRegistry {
         return "doctor".to_owned();
     }
+    // The audit settings are flags of `vault set`, sent as their own verb so
+    // no MCP tool carries them.
+    if verb == Verb::VaultSetAudit {
+        return "vault set".to_owned();
+    }
+    // A recovery is asked for as `doctor --recover-audit`.
+    if verb == Verb::VaultRecoverAudit {
+        return "doctor".to_owned();
+    }
     // Preparation is the host entry's own step, `serve --prepare`.
     if verb == Verb::TransitionPrepare {
         return "serve".to_owned();
     }
-    for group in ["vault", "token"] {
+    for group in ["vault", "audit", "token"] {
         if let Some(child) = name.strip_prefix(&format!("{group}_")) {
             return format!("{group} {child}");
         }
@@ -440,6 +472,7 @@ pub fn expected_cli_paths() -> Vec<String> {
     let mut paths: Vec<String> = Verb::ALL.into_iter().map(cli_path_of).collect();
     paths.extend(LOCAL_COMMANDS.map(str::to_owned));
     paths.sort();
+    paths.dedup();
     paths
 }
 

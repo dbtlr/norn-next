@@ -21,7 +21,8 @@ the name the host suggests for it. `vault set` changes a registration's root,
 schema file or watch backend, `vault reload` activates edited control files
 (`--dry-run` only validates them), `vault rebuild` builds a vault's index
 again from its documents, and `vault unregister` removes a registration
-without touching its documents. `vault status` without
+without touching its documents. The vault's audit history stays as an
+[archive](#archived-audit-histories). `vault status` without
 `--vault` summarizes every registration.
 
 `vault set`, `vault unregister` and `vault rebuild` work on a vault that a
@@ -35,6 +36,46 @@ is still running after five seconds, or when an idle detach the host had
 already begun does not finish within five seconds. The message names which.
 Retry once that work has finished, or once more after routine work or a
 detach that did not finish.
+
+### Set what the audit history stores
+
+Norn's [audit history](audit.md) stores metadata by default and keeps it
+forever. Two flags of `vault set` change that for one vault on this machine:
+
+```sh
+norn vault set --vault notes --audit-detail full
+norn vault set --vault notes --audit-detail metadata --audit-max-age 365
+norn vault set --vault notes --audit-max-age off
+```
+
+`--audit-detail full` also stores the whole text of each note a later change
+touches. `metadata` stores no field value and no note text. `--audit-max-age`
+takes a number of days from 1 to 36500, or `off`. The answer and `vault status
+--vault NAME` show the settings in force and the history's ID, which names its
+directory under `audit/` in Norn's data directory.
+
+The settings are in the registry file, not in the vault, so nothing a vault
+holds or syncs can change them. A change detaches nothing and makes no saved
+plan stale. The two flags go in a command of their own: with `--root`,
+`--schema`, `--default-schema` or `--watch` the command exits 2 and changes
+nothing.
+
+An age limit deletes. The host removes the records past it in the background,
+soon after you set the limit and then about once an hour, whether or not the
+vault is in use. Raise or remove the limit to keep the records that are not
+deleted yet. A record of a change that is still open is never deleted. The
+history's file does not get smaller: Norn overwrites deleted records and uses
+the space again. Rarely, a copy of part of a deleted entry, such as a path,
+stays in unused space of the file until that space is used again.
+
+Once the vault has a history, a change of these settings or of the root is
+marked there first. If the history cannot take the mark for a cause that can
+pass, such as a full disk, nothing changes and the command stops with
+`host/audit-unavailable` (exit 25, or 24 while something holds the history). A
+damaged, lost or newer history does not hold the change back. The answer then
+warns that the change has no mark.
+
+### Select a vault by directory
 
 When you select a vault by directory, the command keeps the registration the
 host found, even if it reconnects. If the name now refers to a different
@@ -935,6 +976,56 @@ grants no approval and leaves all other checks in place. For `apply`, these
 settings come from the plan. The host supplies the conditions for `repair`
 and `vault migrate`. Neither command accepts `--force` or `--condition`.
 
+### Read what the audit history holds of a change
+
+Norn saves each change in the vault's [audit history](audit.md) before it
+writes a file, and the outcome after. The answer names the record:
+
+```text
+Applied to notes.
+Changed projects/plan.md
+Audit record 55fec8cec31ef5c009bd01cbb1a9c480
+```
+
+In JSON the record is `report.record`, or `error.record` for a change that was
+refused, interrupted or failed. It is absent from a preview, and from a request
+that was refused before it had a complete plan. When the history could not take
+the outcome, `record.unsaved` gives the `cause`:
+
+- With `record.id`, the record stands without its outcome. An applied change
+  was made all the same. Norn saves the outcome before the vault's next write.
+- Without `record.id`, the history holds nothing of the request. This happens
+  only when nothing was written.
+
+With `host/apply-outcome-unknown`, the record named may not have its outcome
+yet. To see what came of it, read it with [`norn audit --record`](#read-one-record).
+
+The record names the command you ran, also when you approve its change at the
+prompt. A plan you saved and send with `norn apply`, or over MCP with `apply`,
+is recorded as `apply`.
+
+**A change that cannot be saved first is not made.** The command stops with
+`host/audit-unavailable`, and no file has changed. `--force` does not bypass it.
+Previews, reads and other vaults go on working. `detail.cause` in the JSON error
+says why, and the message gives the remedy:
+
+| `cause` | Class | Exit | What to do |
+|---|---|---|---|
+| `busy` | `unavailable` | 24 | Let whatever holds the history finish. A recovery of it can be what holds it. |
+| `no_space` | `operator` | 25 | Free space on the disk that holds Norn's data directory. |
+| `not_permitted` | `operator` | 25 | Give the history's directory, and the `audit` directory that holds it, mode 0700, and the history's files mode 0600. |
+| `io` | `operator` | 25 | Correct the cause the message names. |
+| `damaged` | `operator` | 25 | [Recover the history](#recover-an-audit-history) from a backup, or start a new one. |
+| `lost` | `operator` | 25 | Mount the data directory's volume if it is not mounted. Otherwise treat it as `damaged`. |
+| `newer_format` | `operator` | 25 | Use the Norn build that wrote the history. |
+
+After one of the first four, repeat the command once the cause is gone. The
+others stay until the history is [recovered](#recover-an-audit-history) or the
+right build runs. Do not delete any of the history's files. `norn vault status
+--vault NAME` and `norn doctor` show that a vault's writes are refused, with the
+cause the host last met, what a look at the history's files finds now, and the
+remedy.
+
 ### Numbers in JSON field values
 
 For `new`, `set`, `--condition` and `apply`, a JSON number without a fraction
@@ -1281,7 +1372,8 @@ registry's health as the running host sees it. The installation half checks
 that the config directory and the token file are present, whether the private
 host log of an auto-launched host could be opened, and that a verified host
 answers at the endpoint. The registry report counts vaults in each
-state, lists vaults needing attention, and shows each vault's search engine
+state, lists vaults needing attention, such as one whose audit history refuses
+its writes, and shows each vault's search engine
 health. It also flags problems such as a missing root or two names sharing
 one root.
 
@@ -1317,7 +1409,8 @@ quoted for a shell. A path that a terminal would rewrite, such as one holding
 a control character, gets the instruction to restrict it to its owner and no
 command.
 
-`doctor` never starts a host, changes nothing and takes no `--vault`. With no
+Without `--recover-audit`, `doctor` never starts a host, changes nothing and
+takes no `--vault`. With no
 host running, it still reports the installation, says why the registry report
 is unavailable and exits 24. A lost connection after verification keeps the
 installation results and reports why the registry check failed. A reported
@@ -1344,7 +1437,9 @@ finding names its path. Each registration names the build the ledger records
 as the last to open it, as `activated` in the JSON report. For every registration it reads the
 root, the schema source, including an external one, the vault's
 `.norn/config.toml` and the engine settings, and it judges the derived store
-and semantic sidecar by their metadata. It reads no notes, computes no
+and semantic sidecar by their metadata. It judges every
+[audit history](audit.md) the same way, live and archived, but none whose
+[purge](#purge-an-archive) has begun. It reads no notes, computes no
 embeddings, starts no host, binds no port, writes no token and changes no
 file or database.
 
@@ -1358,8 +1453,22 @@ Each registration gets one class:
 - `offline`: nothing stands at the root's path.
 - `blocked`: a control file or schema cannot be read or parsed, the schema
   states a version this build cannot read, the root is not a readable
-  directory, or derived state cannot be read. Each finding names the path and
-  the remedy.
+  directory, derived state cannot be read, or this build cannot use the vault's
+  audit history. Each finding names the path and the remedy.
+
+An audit history that is newer than this build, damaged, lost or open to other
+users blocks, because this build would refuse every write to the vault. One the
+check cannot read blocks too, because the check cannot judge it, though it may
+still open. For example, the check cannot read a vault's history whose filled
+`-wal` file has lost its `-shm` file, but the next change, query, export or
+[recovery](#recover-an-audit-history) can. Delete none of the history's files.
+An older one is a `warning` finding and leaves the class as it is: the first
+write, query, export or recovery migrates it without loss, and the build you are replacing could then no longer write to the
+vault. An archived history, which no registration names, blocks nothing. One
+this build cannot read is a `warning` finding beside the machine files. The
+check reads what an open reads, so damage deeper in a history is found only
+when Norn uses it or by a recovery. When the registry is refused, no history is
+judged, since nothing says which are live.
 
 A host can stop while the check runs. The check then judges the closed
 databases. If the host closes a database while the check is reading it, SQLite
@@ -1475,7 +1584,9 @@ selection rule and exit.
 The host records which build last opened each vault safely, in
 `transitions.toml` beside the registry. When a different build first opens a
 vault, or a build opens a vault whose index an earlier build wrote, the host
-runs the check's own judgment over that vault before it opens anything:
+runs the check's own judgment over that vault before it opens anything. The
+audit history is left out: a vault opens and answers reads whatever its history
+holds.
 
 - A `compatible` or `lossless_work` vault opens. `norn vault status --vault
   NAME` shows a `version_transition` warning naming both builds and the work,
@@ -1553,6 +1664,357 @@ unavailable root is `vault/root-unavailable`. A regeneration that fails
 after the rebuild started leaves the old embeddings in place and the vault
 serving its index; `vault status` shows the engine's failure, and the same
 approved rebuild runs it again.
+
+## Recover an audit history
+
+When a vault's [audit history](audit.md) cannot take a record, Norn refuses the
+vault's writes with `host/audit-unavailable`. Reading goes on. To accept writes
+again, correct the cause, and then recover the history:
+
+```sh
+norn doctor --recover-audit --vault notes
+```
+
+The recovery goes through the host. It works whether or not the vault is
+attached, and it keeps the vault's reads available. In this order, it:
+
+1. Reads the whole history and checks it, without changing a file.
+2. Saves each outcome the host still knows, and settles each record that a
+   stopped host left as `unknown`.
+3. Saves a recovery mark in the history, which shows that a record can be saved.
+4. Accepts writes again.
+
+If a step fails, writes stay refused and the answer gives the cause. Run the
+recovery again once that is corrected. You can also recover a history that has
+nothing wrong with it.
+
+First find the cause with `norn doctor`. Then:
+
+| Cause | Before you recover |
+|---|---|
+| `busy` | Close whatever holds the history's database, such as a database browser or a backup tool. |
+| `no_space` | Free space on the disk that holds Norn's data directory. |
+| `not_permitted` | Give the history's directory, and the `audit` directory that holds it, mode 0700, and each file in the history's directory mode 0600. The user Norn runs as must own them all. |
+| `io` | Correct what the message names. Delete none of the history's files. |
+| `damaged` | [Put a backup back](#put-a-backup-of-a-history-back). Without a backup, [start a new history](#start-a-new-audit-history). |
+| `lost` | If Norn's data directory is on a volume that is not mounted, mount it. Otherwise treat it as `damaged`. |
+| `newer_format` | Use the Norn build that wrote the history. A recovery by this build cannot help, and a new history is not offered. |
+
+For the first four, a write tries again by itself, so repeating the command is
+enough. A recovery shows that it works before you change a note.
+
+The recovery reports two signs that entries are missing, and keeps both in its
+mark:
+
+- `log_missing`: the history's `-wal` file was gone, cut short or damaged.
+  Entries saved last may be missing. Norn learns of a missing or shortened file
+  from the `-shm` file beside it. A copy that left out both leaves no sign.
+- `missing_records`: changes the host made whose records this history does not
+  hold, as after an older backup is put back.
+
+A recovery waits up to five seconds for a change that is being written, and then
+stops with `host/entry-held` (exit 24). Changes, previews and other recoveries of
+the same vault that arrive meanwhile wait until the recovery ends. Reading a
+history of a million records takes several seconds. Other vaults do not wait for
+that.
+
+### Put a backup of a history back
+
+A history is the whole directory `audit/<history ID>/` in Norn's data directory.
+`norn vault status --vault NAME` shows the ID, and the refused recovery names the
+directory.
+
+1. Stop the host, so nothing holds the files.
+2. Move the damaged directory aside. Keep it: it is the only copy of what was
+   saved after the backup.
+3. Copy the whole directory back from one backup, with every file that is in it.
+   A `-wal` file holds saved entries. Never combine files of two backups.
+4. Give the directory mode 0700 and each file in it mode 0600.
+5. Recover the history.
+
+Leave the files beside the directory, whose names start with the same ID, as
+they are. `.anchor` says that a history was put there, and always stays.
+`.damaged` and `.lost` keep writes refused, and `.log-missing` keeps the sign
+that entries may be missing. Only a recovery clears those three. Norn cannot tell how old a backup is, so changes recorded
+after it are missing from the history without a further sign than the mark.
+
+### Start a new audit history
+
+Do this only when a `damaged` or `lost` history has no backup. The vault's
+records then start over in a new history. First see what that would mean:
+
+```sh
+norn doctor --recover-audit --vault notes --start-new
+```
+
+This changes none of the history's files, starts nothing and exits 22. If it
+finds damage or a loss, writes stay refused from then on. The message names the
+vault, the cause, the history that would stop, the directory its files stay in,
+and a token. To approve exactly that, give the token back:
+
+```sh
+norn doctor --recover-audit --vault notes --start-new --approve new-history-0123456789abcdef
+```
+
+The token covers the vault and every field of its registration, the history, the
+cause, and the name, size and content of each file in the history's directory. If
+any of them changes, the token no longer matches. The command then exits 22,
+changes nothing and gives the token for what stands. `--force` and `--yes` are
+no options of this command, and it never prompts.
+
+The new history begins with a gap mark: the earlier history's ID, the cause and
+its directory. The gap mark also names each change whose outcome the host still
+knew and could not save. The vault keeps its detail level and age limit. The
+earlier history's files stay as they are, and no note changes.
+
+If the new history cannot be made, for example because the disk is full, the
+answer gives that cause. Correct it and repeat the command. The same token works
+while nothing it covers has changed.
+
+If Norn stops before the new history is in use, the vault still has its earlier
+one and still refuses writes. Run the command again without `--approve` to see
+the token. Each attempt that stops part-way can leave one unused directory under
+`audit/`, which no vault uses. The earlier history becomes an
+[archive](#archived-audit-histories).
+
+### Read a recovery as JSON
+
+With `--format json`, a recovery answers one object. `outcome` is `recovered`,
+with `history`, `writable`, the `cause` it was refused for, the counts `saved`
+and `settled`, `log_missing` and `missing_records`. For a new history it is
+`started_new`, with `history`, `writable` and `replaced`, which holds the earlier
+`history`, `cause`, `detail`, `directory`, `files` and `unsaved_outcomes`.
+`writable` is `false` only when the change of the registry file could not be
+confirmed on the disk. Each write then confirms it first.
+
+A refusal is `vault/audit-recovery-refused`, with the reason in
+`detail.refused.kind`:
+
+| `kind` | Exit | Meaning |
+|---|---|---|
+| `unusable` | 24 for `busy`, otherwise 25 | The history cannot be used, for `trouble.cause`. `directory` is where its files are. Without `history` and `directory`, the cause kept an approved new history from being made, or the registry file from being read. |
+| `new_history_unapproved` | 22 | `replaced` is what would stop, and `approval` is the token. |
+| `approval_stale` | 22 | The token given does not match. `replaced` and `approval` are what stands now. |
+| `recovery_is_enough` | 22 | The history can be used. Recover it instead. |
+| `no_history` | 22 | The vault has no history yet. Its next change makes one. |
+
+`host/maintainer-contended` (exit 24) means that another host maintains the
+vault. Recover it through that host.
+
+## Read the audit history
+
+`norn audit` lists what Norn did to a vault, newest first. Each **record** is
+one change that Norn made or refused. A **mark** is an event such as a gap in
+the history. [Audit history](audit.md) says what is recorded and what is not:
+an edit made outside Norn never is.
+
+```sh
+norn audit --vault notes
+norn audit --vault notes --path projects/plan.md --since 2026-12-01
+norn audit --vault notes --outcome failed --outcome interrupted --format json
+```
+
+It reads the history alone. So it answers while the vault is still being indexed
+and while its writes are refused, and no write waits for it. A vault Norn has not
+changed yet has no history, and the command says so.
+
+A record shows when it started, its outcome, the command, its ID and its files
+with the names of the changed fields. `unknown` means that the host stopped
+before it saved the outcome: read the files to learn what they hold now.
+
+### Select records
+
+| Option | Selects |
+|---|---|
+| `--since`, `--until` | What started from and up to a day or a time. |
+| `--path` | Changes to this vault path or to anything in this folder. It is no pattern. A moved file matches by either name. A schema outside the vault matches by its own path. |
+| `--record` | One record by its ID, which each answer to a write names. |
+| `--outcome` | `complete`, `unchanged`, `refused`, `failed`, `interrupted`, `unknown` or `pending`. Repeat it for any of several. |
+| `--history` | The [archive](#archived-audit-histories) with this ID, in place of a registered vault. |
+
+Different options must all match. A gap mark and a recovery mark are shown
+whenever the time range includes them, whatever the other options are, so a hole
+in the history is never hidden.
+
+**A day or a time without an offset is in the host's time zone.** `--since` a day
+starts at its first moment, and `--until` a day includes all of it, however long
+daylight saving makes it. Write a time as `2026-12-21T10:30`. With an offset, as
+in `2026-12-21T10:30Z` or `2026-12-21T10:30+01:00`, it is taken as written. A
+time that the clock shows twice, or skips, is read so that the range is the wider
+one. Every time in an answer is in UTC, and you can pass it back as it stands.
+
+A page holds 100 entries unless `--limit` says otherwise, up to 1024. Continue
+with the `--cursor` the page prints and the same options. A cursor belongs to its
+query and its history, and is refused with any other. Records added later do not
+move the page. A page shows each record as it stands when that page is read.
+
+### Read one record
+
+```sh
+norn audit --vault notes --record 00112233445566778899aabbccddeeff
+```
+
+A list never shows stored text. It says when a record holds some, which is so
+only for changes made under
+[`--audit-detail full`](#set-what-the-audit-history-stores). Naming the record
+shows that text. A text longer than 64 KiB is cut, and so is what goes past 8 MiB
+in all. `byte_length` is always the full size. Text that is not UTF-8 is given as
+base64, with `encoding` saying so.
+
+A list shows up to 20 targets of a record, those that `--path` names first, and a
+named record up to 1,000. `target_count` says how many there are. It also shows at
+most 20 of the folders a record made and 20 of those it removed, and a named
+record shows all of them. An export writes every target and every folder.
+
+### JSON output
+
+In JSON, `entries` holds objects whose `type` is `record` or `mark`, and `next` is
+the cursor. `history` is null for a vault that has none yet. `position` is the
+entry's place in the history's order. JSON Lines gives one `row` line for each
+entry and a `meta` line.
+
+A record holds `id`, `position`, `started`, `ended`, `command`, `forced`,
+`outcome`, `cause`, `settled`, `root`, `build`, `detail`, `skipped`,
+`folders_made`, `folders_removed`, `holds_text`, `target_count` and `targets`. A
+target holds `path`, `outside_path`, `earlier_path`, `change`, `fields`,
+`before_hash`, `after_hash`, `result` and `observed`, and `before` and `after`
+where text was asked for. What does not apply is left out. A mark holds
+`position`, `at`, `mark` and its `facts`. A `command`, `outcome`, `mark` or reason
+this build does not know was written by a later one and is shown as it is stored.
+
+A refusal is `host/audit-read-refused`, with the reason in `detail.refused.kind`:
+
+| `kind` | Exit | Meaning |
+|---|---|---|
+| `unknown` | 21 | No archive has this ID. One that was purged is among these. |
+| `live` | 22 | The history belongs to the registered `vaults`. Read it with `--vault`. |
+| `unreadable` | 24 for `busy`, otherwise 25 | The history could not be read, for `cause`. The message says what to do. |
+| `expired` | 22 | An [export](#export-the-audit-history) had selected a record that is gone since: the age limit deleted it, or a backup without it was put back. |
+
+## Export the audit history
+
+`norn audit export` writes the same selection as JSON Lines, oldest first, with
+every target and the whole text a record holds.
+
+```sh
+norn audit export --vault notes --output notes-audit.jsonl
+norn audit export --vault notes --since 2026-12-01 --outcome failed
+norn audit export --history 00112233445566778899aabbccddeeff --output archive.jsonl
+```
+
+| Line | `type` | Holds |
+|---|---|---|
+| First | `export` | `version` (1), `history`, `vault`, `root`, `archived`, `exported`, `max_age_days` and the `selection` with its times in UTC. |
+| Each after it | `record` or `mark` | One entry, as a list gives it in JSON. |
+| Last | `end` | `entries`, the number of records and marks. |
+
+**An export without its last line is incomplete.** With `--output` the file
+appears under its name only when it is complete. Until then it stands beside it,
+under a name that ends in `.partial`. A command that is killed leaves that file,
+which you can delete. Only the file's owner can open an export. One that exists
+is never replaced unless you add `--replace`. `--output` cannot name a file in a
+registered vault or among Norn's own files, with or without `--replace`: the
+command exits 2 and writes nothing. Without `--output` the export goes to
+standard output. There, check for the last line or for exit 0.
+
+The selection is fixed when the export starts. Entries added later are not in it.
+A record that was pending then is written as it stands when the export reaches
+it. If a selected record is gone first, because the age limit deleted it or a
+backup without it was put back, the export fails and says so, and you can start
+it again. An export changes no record, and no write waits for it. The host keeps
+nothing of an export that is stopped.
+
+MCP has no export. Its `audit` tool pages through the same selection.
+
+## Archived audit histories
+
+`norn vault unregister` keeps the vault's [audit history](audit.md) as an
+archive, with or without `--keep-state`. The answer names the archive's history
+ID. That ID is the only way to reach it: a vault registered under the same name
+later starts a history of its own.
+
+Norn first saves in the history what an archive must still say: each outcome the
+host knows, what it sees of a change that was left open, the vault's name and
+root, and the age limit. If the history cannot take that for a cause that can
+pass, such as a full disk, the vault stays registered and the command stops with
+`host/audit-unavailable` (exit 25, or 24 while something holds the history).
+Correct the cause and unregister again. A damaged, lost or newer history does
+not hold the vault. The answer then warns what the archive lacks, and no age
+limit applies to it.
+
+### List the archives
+
+```sh
+norn audit archives
+norn audit archives --limit 20 --format json
+```
+
+Each archive is shown with its history ID, its vault's last name and root, the
+number of records, when the oldest and the newest started, and how long it keeps
+them. A record past the age limit is not counted, also while it is not deleted
+yet. `Records: none` marks an archive that holds no change, such as a history
+that was made and never used. An archive that cannot be read is listed with the
+cause. The list changes no file.
+
+To read what an archive holds, pass its ID to
+[`norn audit --history`](#read-the-audit-history) or to
+[`norn audit export --history`](#export-the-audit-history).
+
+Archives are listed by ID, 100 to a page unless `--limit` says otherwise. When
+there are more, continue with the `--cursor` the page prints. In JSON it is
+`next`. `contents.state` is `readable` or `unreadable`, and the times are
+milliseconds since 1970 in UTC.
+
+An archive goes by the age limit it had when the vault was unregistered. That
+limit cannot be changed, and an archive with none is kept until you purge it.
+
+### Purge an archive
+
+A purge deletes one archive for good. No other command deletes a whole history,
+and nothing can build it again. First see what it would delete:
+
+```sh
+norn audit purge 00112233445566778899aabbccddeeff
+```
+
+This deletes nothing and exits 22. It shows the archive, its directory, every
+file that would go and a token. To delete exactly that, give the token back:
+
+```sh
+norn audit purge 00112233445566778899aabbccddeeff --approve purge-0123456789abcdef
+```
+
+`--force` and `--yes` are no options of this command, and it never prompts. MCP
+does not offer it.
+
+The token covers that archive alone: its ID, the vault's last name and root, its
+age limit and the last entry it was given. A record that expires meanwhile leaves
+the token good. The token no longer matches when the archive gets another entry,
+when it can no longer be read, or when another file is put in its directory. For
+an archive that cannot be read, the token covers the cause and the name and size
+of each file.
+
+A purge first marks the archive, which hides it from every list and from `norn
+serve --check`. Then it deletes the archive's directory and the files beside it
+that have the same ID. If it stops part-way, run the same command again, without
+a token, or start the host: either finishes it. A purge follows no link, and it
+refuses an archive whose directory holds a folder.
+
+A purge waits while a page, a part of an export or the archive list reads the
+archive, and not for the rest of a query or an export. If new reads keep
+starting, it keeps waiting. An export that has more parts to read then fails and
+says so.
+
+A refusal is `host/audit-purge-refused`, with the reason in
+`detail.refused.kind`:
+
+| `kind` | Exit | Meaning |
+|---|---|---|
+| `unapproved` | 22 | `would_delete` is what would go, and `approval` is the token. |
+| `approval_stale` | 22 | The token given does not match. `would_delete` and `approval` are what stands now. |
+| `live` | 22 | The history belongs to the registered `vaults`. Unregister first. |
+| `unknown` | 21 | No archive has this ID. One that was purged is among these. |
+| `failed` | 24 for `busy`, otherwise 25 | The files refused, for `cause`. With `begun` true the archive is hidden for good: correct the cause and run the command again. With `begun` false nothing was deleted. |
 
 ## Command aliases
 

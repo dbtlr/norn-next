@@ -83,9 +83,12 @@ use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 
 use crate::address::VaultRoot;
+use crate::archive::AuditPurgeRefusal;
+use crate::audit::{AuditFault, ChangeRecord, HistoryId};
 use crate::cursor::{CursorOrderChanged, PagedRows};
 use crate::document::DocumentPath;
 use crate::finding_row::{CandidateHead, Hint};
+use crate::history::AuditReadRefusal;
 use crate::name::VaultName;
 use crate::plan::document::ResolvedPlan;
 use crate::plan::forecast::Forecast;
@@ -104,6 +107,7 @@ use crate::transition::TransitionWithheld;
 use crate::trust::{NotReady, UntrustedReason};
 use crate::vault::migrate::MigrationRefusal;
 use crate::vault::rebuild::RebuildRefusal;
+use crate::vault::recover_audit::AuditRecoveryRefusal;
 
 /// Who holds a contended maintainer lock, as far as its diagnostic says.
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
@@ -578,8 +582,8 @@ pub enum ReasonCode {
     /// detail is the key and the value.
     #[serde(rename = "vault/unreadable-bound")]
     VaultUnreadableBound,
-    /// `vault/plan-refused` — a check refused the apply before anything was
-    /// published, so nothing was written: a target drifted, a condition does
+    /// `vault/plan-refused` — a check refused the apply before any target was
+    /// published, so no target was written: a target drifted, a condition does
     /// not hold, a result would violate the vault schema, or a create's name
     /// is taken. The detail is the plan resolved afresh against what the vault
     /// holds now, its forecast, each check that refused, and each operation
@@ -802,6 +806,27 @@ pub enum ReasonCode {
     /// detail is the document's path and why.
     #[serde(rename = "vault/source-refused")]
     VaultSourceRefused,
+    /// `host/audit-unavailable` — the vault's audit history could not save
+    /// what has to be saved before the change, so the change was not made. The
+    /// detail is the vault and why.
+    #[serde(rename = "host/audit-unavailable")]
+    HostAuditUnavailable,
+    /// `vault/audit-recovery-refused` — the vault's audit history could not be
+    /// made usable, or a new one was not started: the history still refuses,
+    /// a new one was not approved or is not needed, or there is none. The
+    /// detail is the vault and why.
+    #[serde(rename = "vault/audit-recovery-refused")]
+    VaultAuditRecoveryRefused,
+    /// `host/audit-purge-refused` — an archived audit history was not deleted:
+    /// no archive has the ID, a registered vault uses the history, the purge
+    /// was not approved, or the files refused. The detail is the ID and why.
+    #[serde(rename = "host/audit-purge-refused")]
+    HostAuditPurgeRefused,
+    /// `host/audit-read-refused` — an audit history was not read: no archive
+    /// has the ID, a registered vault uses the history, the history refused,
+    /// or a record that an export had selected is gone. The detail is why.
+    #[serde(rename = "host/audit-read-refused")]
+    HostAuditReadRefused,
 }
 
 impl ReasonCode {
@@ -811,7 +836,7 @@ impl ReasonCode {
     /// table, an exit-code table — walks this list in its tests, so a code
     /// minted without a row there fails a test rather than falling through a
     /// wildcard. The error suite holds it equal to the enum itself.
-    pub const ALL: [ReasonCode; 59] = [
+    pub const ALL: [ReasonCode; 63] = [
         ReasonCode::HostDuplicateRoot,
         ReasonCode::HostSharedSchema,
         ReasonCode::HostEntryUntrusted,
@@ -871,6 +896,10 @@ impl ReasonCode {
         ReasonCode::ServeHostUnprepared,
         ReasonCode::VaultRebuildRefused,
         ReasonCode::VaultSourceRefused,
+        ReasonCode::HostAuditUnavailable,
+        ReasonCode::VaultAuditRecoveryRefused,
+        ReasonCode::HostAuditPurgeRefused,
+        ReasonCode::HostAuditReadRefused,
     ];
 }
 
@@ -1449,6 +1478,46 @@ pub enum ErrorDetail {
         /// What the operator does to make the file readable, in words.
         remedy: String,
     },
+    /// The detail of `host/audit-unavailable`: the vault, and why its audit
+    /// history could not save what the change needs saved first.
+    #[serde(rename = "host/audit-unavailable")]
+    #[non_exhaustive]
+    AuditUnavailable {
+        /// The registration, echoed back as the typed name.
+        name: VaultName,
+        /// Why the history could not save it.
+        cause: AuditFault,
+        /// What the host met, in words, for a person reading a message or a
+        /// log. Clients never match on it.
+        detail: String,
+    },
+    /// The detail of `vault/audit-recovery-refused`: the vault, and why its
+    /// audit history was not recovered or replaced.
+    #[serde(rename = "vault/audit-recovery-refused")]
+    #[non_exhaustive]
+    AuditRecoveryRefused {
+        /// The registration, echoed back as the typed name.
+        name: VaultName,
+        /// Why the recovery was refused.
+        refused: AuditRecoveryRefusal,
+    },
+    /// The detail of `host/audit-purge-refused`: the history asked for, and
+    /// why it was not deleted.
+    #[serde(rename = "host/audit-purge-refused")]
+    #[non_exhaustive]
+    AuditPurgeRefused {
+        /// The history, echoed back.
+        history: HistoryId,
+        /// Why the purge was refused.
+        refused: AuditPurgeRefusal,
+    },
+    /// The detail of `host/audit-read-refused`: why the history was not read.
+    #[serde(rename = "host/audit-read-refused")]
+    #[non_exhaustive]
+    AuditReadRefused {
+        /// Why the read was refused.
+        refused: AuditReadRefusal,
+    },
     /// The detail of `vault/transition-withheld`: the registration and why
     /// the attach withheld it.
     #[serde(rename = "vault/transition-withheld")]
@@ -1878,6 +1947,38 @@ impl ErrorDetail {
         }
     }
 
+    /// The detail of `host/audit-unavailable`, for the vault `name` whose
+    /// history refused for `cause`, described by `detail`.
+    pub fn audit_unavailable(
+        name: VaultName,
+        cause: AuditFault,
+        detail: impl Into<String>,
+    ) -> Self {
+        ErrorDetail::AuditUnavailable {
+            name,
+            cause,
+            detail: detail.into(),
+        }
+    }
+
+    /// The detail of `vault/audit-recovery-refused`, for the vault `name`
+    /// whose recovery was refused for `refused`.
+    pub const fn audit_recovery_refused(name: VaultName, refused: AuditRecoveryRefusal) -> Self {
+        ErrorDetail::AuditRecoveryRefused { name, refused }
+    }
+
+    /// The detail of `host/audit-purge-refused`, for the history `history`
+    /// that was not deleted for `refused`.
+    pub const fn audit_purge_refused(history: HistoryId, refused: AuditPurgeRefusal) -> Self {
+        ErrorDetail::AuditPurgeRefused { history, refused }
+    }
+
+    /// The detail of `host/audit-read-refused`, for a history that was not
+    /// read for `refused`.
+    pub const fn audit_read_refused(refused: AuditReadRefusal) -> Self {
+        ErrorDetail::AuditReadRefused { refused }
+    }
+
     /// The detail of `vault/transition-withheld`, for the registration `name`
     /// withheld for `withheld`.
     pub const fn transition_withheld(name: VaultName, withheld: TransitionWithheld) -> Self {
@@ -1972,6 +2073,10 @@ impl ErrorDetail {
             ErrorDetail::TokenLastToken { .. } => ReasonCode::TokenLastToken,
             ErrorDetail::TokenFileUnwritable { .. } => ReasonCode::TokenFileUnwritable,
             ErrorDetail::TransitionLedgerRefused { .. } => ReasonCode::HostTransitionLedgerRefused,
+            ErrorDetail::AuditUnavailable { .. } => ReasonCode::HostAuditUnavailable,
+            ErrorDetail::AuditRecoveryRefused { .. } => ReasonCode::VaultAuditRecoveryRefused,
+            ErrorDetail::AuditPurgeRefused { .. } => ReasonCode::HostAuditPurgeRefused,
+            ErrorDetail::AuditReadRefused { .. } => ReasonCode::HostAuditReadRefused,
             ErrorDetail::TransitionWithheld { .. } => ReasonCode::VaultTransitionWithheld,
             ErrorDetail::TransitionUnapproved { .. } => ReasonCode::HostTransitionUnapproved,
             ErrorDetail::ReportStale { .. } => ReasonCode::ServeReportStale,
@@ -1984,16 +2089,21 @@ impl ErrorDetail {
 
 /// A refusal, in the one shape every refusal takes.
 ///
-/// Three fields and no others: the `code` a program switches on, the `message`
-/// a person reads, and the `detail` the code pairs with. The code and the
-/// detail name the same refusal: an envelope whose `code` is not the code its
-/// `detail` carries does not parse.
+/// The `code` a program switches on, the `message` a person reads, and the
+/// `detail` the code pairs with. The code and the detail name the same
+/// refusal: an envelope whose `code` is not the code its `detail` carries does
+/// not parse. An answer to a write also carries the `record` the vault's audit
+/// history holds of it, whatever its code.
 #[derive(Clone, Debug, Eq, JsonSchema, PartialEq, Serialize)]
 #[non_exhaustive]
 pub struct ErrorEnvelope {
     code: ReasonCode,
     message: String,
     detail: Box<ErrorDetail>,
+    /// What the vault's audit history holds of the change this answers.
+    /// Absent where the request reached no record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    record: Option<Box<ChangeRecord>>,
 }
 
 impl ErrorEnvelope {
@@ -2006,7 +2116,21 @@ impl ErrorEnvelope {
             code: detail.code(),
             message: message.into(),
             detail: Box::new(detail),
+            record: None,
         }
+    }
+
+    /// The envelope naming `record` as what the audit history holds of the
+    /// change it answers.
+    #[must_use]
+    pub fn with_record(mut self, record: ChangeRecord) -> Self {
+        self.record = Some(Box::new(record));
+        self
+    }
+
+    /// What the audit history holds of the change this answers.
+    pub fn record(&self) -> Option<&ChangeRecord> {
+        self.record.as_deref()
     }
 
     /// What was refused.
@@ -2033,6 +2157,8 @@ struct EnvelopeFields {
     code: ReasonCode,
     message: String,
     detail: Box<ErrorDetail>,
+    #[serde(default)]
+    record: Option<Box<ChangeRecord>>,
 }
 
 impl<'de> Deserialize<'de> for ErrorEnvelope {
@@ -2052,6 +2178,7 @@ impl<'de> Deserialize<'de> for ErrorEnvelope {
             code: fields.code,
             message: fields.message,
             detail: fields.detail,
+            record: fields.record,
         })
     }
 }
@@ -2182,6 +2309,10 @@ pub(crate) mod tests {
             ReasonCode::TokenLastToken => "token/last-token",
             ReasonCode::TokenFileUnwritable => "token/file-unwritable",
             ReasonCode::HostTransitionLedgerRefused => "host/transition-ledger-refused",
+            ReasonCode::HostAuditUnavailable => "host/audit-unavailable",
+            ReasonCode::VaultAuditRecoveryRefused => "vault/audit-recovery-refused",
+            ReasonCode::HostAuditPurgeRefused => "host/audit-purge-refused",
+            ReasonCode::HostAuditReadRefused => "host/audit-read-refused",
             ReasonCode::VaultTransitionWithheld => "vault/transition-withheld",
             ReasonCode::HostTransitionUnapproved => "host/transition-unapproved",
             ReasonCode::ServeReportStale => "serve/report-stale",
@@ -2333,6 +2464,21 @@ pub(crate) mod tests {
             ReasonCode::TokenFileUnwritable => {
                 ErrorDetail::token_file_unwritable("the config directory is read-only")
             }
+            ReasonCode::HostAuditUnavailable => ErrorDetail::audit_unavailable(
+                a_name(),
+                AuditFault::NoSpace,
+                "saving the mark failed: database or disk is full",
+            ),
+            ReasonCode::VaultAuditRecoveryRefused => {
+                ErrorDetail::audit_recovery_refused(a_name(), AuditRecoveryRefusal::no_history())
+            }
+            ReasonCode::HostAuditPurgeRefused => ErrorDetail::audit_purge_refused(
+                HistoryId::from_bytes([1; 16]),
+                AuditPurgeRefusal::unknown(),
+            ),
+            ReasonCode::HostAuditReadRefused => ErrorDetail::audit_read_refused(
+                AuditReadRefusal::unknown(HistoryId::from_bytes([1; 16])),
+            ),
             ReasonCode::HostTransitionLedgerRefused => ErrorDetail::transition_ledger_refused(
                 "/config/transitions.toml",
                 "remove the file or restore a readable one, then ask again",

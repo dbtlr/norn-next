@@ -61,6 +61,14 @@ pub(crate) enum ApplyOutcome {
         /// Original targets to reconcile if confirmed progress did not commit.
         healing: Vec<DocumentPath>,
     },
+    /// The vault's audit history could not save the change, so nothing was
+    /// published.
+    Unrecorded {
+        /// The vault, as the plan names it.
+        vault: norn_wire::VaultName,
+        /// Why the history could not.
+        refusal: norn_store::audit::DurableRefusal,
+    },
     /// The snapshot the plan's resolution change set is judged on could not
     /// be read, so nothing was published. A caller answers it as a read
     /// meeting the same refusal is answered: a damaged store is published as
@@ -307,6 +315,9 @@ impl ApplyOutcome {
                 "the store refused a statement this apply ran",
                 ErrorDetail::read_failed(norn_wire::ReadFailure::statement(), detail),
             )),
+            ApplyOutcome::Unrecorded { vault, refusal } => {
+                Err(crate::refusal::audit_unavailable(&vault, &refusal))
+            }
             ApplyOutcome::StoodDown => return None,
         })
     }

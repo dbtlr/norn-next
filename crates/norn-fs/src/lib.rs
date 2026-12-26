@@ -150,5 +150,5 @@ pub use watch::{
 pub use write::{
     Act, AfterState, Confirmed, Content, Durability, Landed, Publication, Published,
     RemovedFolders, Staged, Staging, Transition, confirm_landed, confirm_staged, discard, judge,
-    publish, remove_empty_folders, stage,
+    publish, remove_empty_folders, stage, staged_content,
 };

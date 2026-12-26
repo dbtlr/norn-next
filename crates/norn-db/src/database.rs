@@ -55,7 +55,7 @@ use crate::plan::ColumnRead;
 /// Serialization is the caller's job, so contention here means two processes
 /// have one database open. The timeout is the backstop that turns a race into
 /// a wait rather than an error.
-const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The flags every connection is opened with.
 ///
@@ -88,7 +88,7 @@ const NOT_A_FILE: &[&str] = &[":memory:", ""];
 /// a changeset that writes a row per table takes more than the driver's default
 /// of sixteen — rather than left where the next statement to join one would
 /// take that client over.
-const PREPARED_STATEMENT_CACHE: usize = 128;
+pub(crate) const PREPARED_STATEMENT_CACHE: usize = 128;
 
 /// What connecting to a path produced.
 pub enum Attempt {
@@ -998,6 +998,21 @@ fn refuse_everything_but_reading(context: AuthContext<'_>) -> Authorization {
     }
 }
 
+/// What an at-rest connection is sealed with.
+type Seal = fn(AuthContext<'_>) -> Authorization;
+
+/// [`refuse_everything_but_reading`], admitting the two pragmas that read the
+/// whole database for a check. Neither sets anything.
+fn refuse_everything_but_checking(context: AuthContext<'_>) -> Authorization {
+    match context.action {
+        AuthAction::Pragma {
+            pragma_name: "integrity_check" | "foreign_key_check",
+            ..
+        } => Authorization::Allow,
+        _ => refuse_everything_but_reading(context),
+    }
+}
+
 /// Mint an epoch for a database being created.
 ///
 /// **128 random bits, drawn through the connection the create already holds.**
@@ -1136,11 +1151,34 @@ fn at_rest(path: &Path, message: impl Into<String>) -> DbError {
 /// The connection is sealed as every read-only connection is: it can only
 /// read rows.
 pub(crate) fn connect_at_rest(path: &Path) -> Result<Option<Connection>, DbError> {
+    connect_at_rest_sealed(path, refuse_everything_but_reading)
+}
+
+/// [`connect_at_rest`], for a check of the whole database: the two pragmas
+/// that read every page and every reference run on it too.
+pub(crate) fn connect_at_rest_to_check(path: &Path) -> Result<Option<Connection>, DbError> {
+    connect_at_rest_sealed(path, refuse_everything_but_checking)
+}
+
+/// Read the main file at `path` alone, as [`connect_at_rest`] reads one no
+/// connection is writing, though a shared-memory file stands beside it
+/// without its log.
+pub(crate) fn connect_without_the_log(path: &Path) -> Result<Option<Connection>, DbError> {
+    let main = standing(path)?.main;
+    let alone = Standing {
+        main,
+        log: FileStanding::Absent,
+        shared: FileStanding::Absent,
+    };
+    open_standing(path, alone, refuse_everything_but_checking)
+}
+
+fn connect_at_rest_sealed(path: &Path, seal: Seal) -> Result<Option<Connection>, DbError> {
     refuse_a_name_that_is_not_a_file(AT_REST, path)?;
     let mut seen = standing(path)?;
     let mut looks = 1;
     loop {
-        let refusal = match open_standing(path, seen) {
+        let refusal = match open_standing(path, seen, seal) {
             Ok(connection) => return Ok(connection),
             Err(refusal) => refusal,
         };
@@ -1168,7 +1206,7 @@ pub(crate) fn connect_at_rest(path: &Path) -> Result<Option<Connection>, DbError
 /// without a log has lost whatever the log held, and an empty main file says
 /// nothing about the log beside it.
 #[allow(clippy::disallowed_methods)] // The substrate seam: this is the one place a SQLite connection is opened.
-fn open_standing(path: &Path, seen: Standing) -> Result<Option<Connection>, DbError> {
+fn open_standing(path: &Path, seen: Standing, seal: Seal) -> Result<Option<Connection>, DbError> {
     use FileStanding::{Absent, Empty, Filled};
     let parameter = match (seen.main, seen.shared, seen.log) {
         (Absent, _, _) => return Ok(None),
@@ -1216,7 +1254,7 @@ fn open_standing(path: &Path, seen: Standing) -> Result<Option<Connection>, DbEr
         .pragma_update(None, "query_only", true)
         .map_err(|error| error::sql("making the connection read-only", error))?;
     connection
-        .authorizer(Some(refuse_everything_but_reading))
+        .authorizer(Some(seal))
         .map_err(|error| error::sql("sealing the read-only connection", error))?;
     match connection.query_row("SELECT count(*) FROM sqlite_schema", [], |_| Ok(())) {
         Ok(()) => Ok(Some(connection)),
