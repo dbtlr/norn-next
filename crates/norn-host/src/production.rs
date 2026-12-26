@@ -3792,6 +3792,8 @@ impl EntryOps for ProductionEntryOps {
         const BOUND: Duration = Duration::from_secs(5);
         let name = &registration.name;
         let maintained = self.maintained_here(name);
+        let settle = std::cell::RefCell::new(settle);
+        let settle = |take| (settle.borrow_mut())(take);
         // An attach that comes meanwhile waits for the guard, and so for the
         // recovery to let go of the lock. Whoever has the lock now is waited
         // for, bounded, with no other vault's registration held back.
@@ -3815,8 +3817,14 @@ impl EntryOps for ProductionEntryOps {
         let answered = match recovery {
             AuditRecovery::Recover { .. } => {
                 let root = norn_fs::canonical_spelling(registration.root.as_path());
+                // A change of many files takes long to read, so no other
+                // vault's registration waits for that. The maintainer lock
+                // keeps this one from going or moving meanwhile.
                 let look = |record: &norn_store::audit::PendingRecord| {
-                    crate::applier::observed(record, &root)
+                    settle(false);
+                    let seen = crate::applier::observed(record, &root);
+                    settle(true);
+                    seen
                 };
                 self.audit.recover(registration, &look, claim)
             }
