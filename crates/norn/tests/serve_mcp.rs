@@ -265,7 +265,11 @@ fn resolved_plan(value: &Value) -> Option<Value> {
 
 /// Pass the actual preview back through both tools. The client checks the
 /// envelope, while malformed transitions still reach the native parser.
-fn return_preview(client: &mut Client, verb: &str, arguments: Value) {
+///
+/// A control plan pins its registration in `vault`, the form discovery does
+/// not advertise. `pinned` sends that vault beside the plan, and otherwise
+/// the preview's own vault goes with it: the host takes both.
+fn return_preview(client: &mut Client, verb: &str, arguments: Value, pinned: bool) {
     let tools = client.tools();
     let schema = |name: &str| {
         let tool = tools.iter().find(|tool| tool["name"] == name).unwrap();
@@ -273,19 +277,25 @@ fn return_preview(client: &mut Client, verb: &str, arguments: Value) {
     };
     let preview = format!("{verb}_preview");
     schema(&preview).validate(&arguments).unwrap();
-    let shown = client.call(&preview, arguments);
+    let shown = client.call(&preview, arguments.clone());
     let plan = &shown["structuredContent"]["report"]["plan"];
     assert_eq!(plan["plan"], "resolved", "{shown}");
     let (key, args) = if verb == "apply" {
         ("plan", json!({"plan":plan}))
     } else {
-        ("expected", json!({"expected":plan,"vault":plan["vault"]}))
+        assert_eq!(plan["vault"]["by"], "resolved", "{shown}");
+        let vault = if pinned {
+            &plan["vault"]
+        } else {
+            &arguments["vault"]
+        };
+        ("expected", json!({"expected":plan,"vault":vault}))
     };
     for (tool, outcome) in [(preview.as_str(), "previewed"), (verb, "applied")] {
         let advertised = schema(tool);
         let mut malformed = args.clone();
         malformed[key]["transitions"][0] = json!({"invalid":true});
-        advertised.validate(&malformed).unwrap();
+        assert_eq!(advertised.is_valid(&malformed), !pinned, "{tool}");
         let refused = client.call(tool, malformed);
         assert_eq!(refused["isError"], true, "{tool}: {refused}");
         assert_eq!(
@@ -293,7 +303,7 @@ fn return_preview(client: &mut Client, verb: &str, arguments: Value) {
             "{refused}"
         );
 
-        advertised.validate(&args).unwrap();
+        assert_eq!(advertised.is_valid(&args), !pinned, "{tool}");
         let answer = client.call(tool, args.clone());
         let report = &answer["structuredContent"]["report"];
         assert_eq!(report["outcome"], outcome, "{tool}: {answer}");
@@ -322,8 +332,17 @@ fn authored_operations_and_reviewed_plans_round_trip() {
                     "kind":"create_document", "fields":{"path":"created.md","content":"# Created\n"}
                 }]
             }}),
+            false,
         );
-        return_preview(&mut client, "init", json!({"vault":vault}));
+        return_preview(&mut client, "init", json!({"vault":vault}), false);
+        let pinned = format!("{name}-pinned");
+        let root = a_vault(&fixture, &pinned);
+        client.call(
+            "vault_register",
+            json!({"registration":{"name":pinned,"root":root}}),
+        );
+        let vault = json!({"by":"name","name":pinned});
+        return_preview(&mut client, "init", json!({"vault":vault}), true);
     }
     assert_eq!(served.terminate().0.code(), Some(0));
 }
@@ -426,9 +445,11 @@ fn reviewed_migration_round_trips() {
     });
     assert_eq!(served.listening_port(), port);
     let bearer = fixture.default_bearer();
-    for (name, mut client) in [
-        ("legacy", Client::legacy(port, &bearer)),
-        ("modern", Client::modern(port, &bearer)),
+    for (name, mut client, pinned) in [
+        ("legacy", Client::legacy(port, &bearer), false),
+        ("legacy-pinned", Client::legacy(port, &bearer), true),
+        ("modern", Client::modern(port, &bearer), false),
+        ("modern-pinned", Client::modern(port, &bearer), true),
     ] {
         let root = a_vault(&fixture, name);
         std::fs::create_dir(root.join(".norn")).unwrap();
@@ -445,6 +466,7 @@ fn reviewed_migration_round_trips() {
             &mut client,
             "vault_migrate",
             json!({"vault":{"by":"name","name":name}}),
+            pinned,
         );
     }
     assert_eq!(served.terminate().0.code(), Some(0));

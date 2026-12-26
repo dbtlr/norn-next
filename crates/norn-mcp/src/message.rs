@@ -661,17 +661,24 @@ fn modern_fields(out: &mut Vec<u8>, server_info: &str) {
 fn initialize_result(server_info: &str) -> Vec<u8> {
     // The requested version is answered when it is 2025-11-25, and otherwise
     // countered with it: either way the answer names 2025-11-25.
+    let instructions = instructions();
     format!(
-        r#"{{"protocolVersion":"{LEGACY_VERSION}","capabilities":{{"tools":{{}}}},"serverInfo":{server_info}}}"#
+        r#"{{"protocolVersion":"{LEGACY_VERSION}","capabilities":{{"tools":{{}}}},"serverInfo":{server_info},"instructions":{instructions}}}"#
     )
     .into_bytes()
 }
 
 fn discover_result() -> Vec<u8> {
+    let instructions = instructions();
     format!(
-        r#"{{"supportedVersions":["{MODERN_VERSION}","{LEGACY_VERSION}"],"capabilities":{{"tools":{{}}}},"ttlMs":{TTL_MS},"cacheScope":"public"}}"#
+        r#"{{"supportedVersions":["{MODERN_VERSION}","{LEGACY_VERSION}"],"capabilities":{{"tools":{{}}}},"ttlMs":{TTL_MS},"cacheScope":"public","instructions":{instructions}}}"#
     )
     .into_bytes()
+}
+
+/// The server's guidance as a JSON string.
+fn instructions() -> String {
+    serde_json::to_string(help::INSTRUCTIONS).expect("a string serializes")
 }
 
 /// A failure carried in band: the envelope and its class beside it, since a

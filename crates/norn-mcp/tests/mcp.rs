@@ -21,8 +21,8 @@ fn wire_tools(list: &ToolList) -> impl Iterator<Item = (&Tool, Verb, Option<Appl
 mod messages {
     use super::fixtures::assert_valid;
     use norn_mcp::{
-        Answer, Headers, LEGACY_VERSION, MODERN_VERSION, Message, PreparedToolLists, Revision,
-        ToolList, handle,
+        Answer, Headers, INSTRUCTIONS, LEGACY_VERSION, MODERN_VERSION, Message, PreparedToolLists,
+        Revision, ToolList, handle,
     };
     use norn_wire::{ApplyMode, ErrorDetail, ErrorEnvelope, FaultClass, UntrustedReason, Verb};
     use serde_json::{Value, json};
@@ -40,8 +40,9 @@ mod messages {
     }
 
     // Measure every tool together before transport compression, including
-    // future additions. The 35-tool legacy result was 184,774 bytes before
-    // compaction. With help and the revised guidance it is 161,791 bytes.
+    // future additions. Joining like branches and naming a vault one way took
+    // the 37-tool legacy result from 194,131 bytes to 159,125, and from 48,430
+    // o200k_base tokens to 39,416.
     #[test]
     fn legacy_discovery_fits_in_200_000_bytes() {
         let bytes = prepared().legacy_body.len();
@@ -49,8 +50,8 @@ mod messages {
         assert!(bytes <= 200_000, "2025-11-25 tools/list: {bytes} bytes");
     }
 
-    // Including serverInfo, the modern result went from 184,921 bytes to
-    // 161,938 bytes with help and the revised guidance.
+    // Including serverInfo, the modern result went from 194,278 bytes to
+    // 159,272, and from 48,472 tokens to 39,458.
     #[test]
     fn modern_discovery_fits_in_200_000_bytes() {
         let bytes = prepared().modern_body.len();
@@ -557,8 +558,66 @@ mod messages {
                     "protocolVersion": LEGACY,
                     "capabilities": {"tools": {}},
                     "serverInfo": {"name": "norn", "version": "0.0.0+test"},
+                    "instructions": INSTRUCTIONS,
                 })
             );
+        }
+    }
+
+    /// Some clients keep only the first 512 characters and some cut at 4,096,
+    /// so the way to change a vault safely comes whole within the first.
+    #[test]
+    fn instructions_open_with_the_reviewed_write_path_and_name_only_served_tools() {
+        assert!(INSTRUCTIONS.chars().count() <= 4_096);
+        let opening: String = INSTRUCTIONS.chars().take(512).collect();
+        let mut rest = opening.as_str();
+        for step in [
+            "`vault_list`",
+            "`find`",
+            "`get`",
+            "`_preview`",
+            "writes nothing",
+            "approval",
+            "`structuredContent.report.plan`",
+            "unchanged",
+            "`apply`",
+            "`expected`",
+            "immediately",
+        ] {
+            let at = rest
+                .find(step)
+                .unwrap_or_else(|| panic!("{step} is missing or out of order: {opening}"));
+            rest = &rest[at + step.len()..];
+        }
+        // The opening paragraph is the path, and none of it is cut.
+        let path = INSTRUCTIONS.split("\n\n").next().unwrap();
+        assert!(opening.starts_with(path), "{opening}");
+
+        let list = ToolList::derive(Verb::ALL).unwrap();
+        let fields = [
+            "vault",
+            "plan",
+            "expected",
+            "dry_run",
+            "isError",
+            "_preview",
+            "structuredContent.report.plan",
+            "structuredContent.unsatisfied",
+        ];
+        for word in INSTRUCTIONS.split('`').skip(1).step_by(2) {
+            assert!(
+                fields.contains(&word) || list.tools.iter().any(|tool| tool.name == word),
+                "`{word}` is no tool or field a client meets"
+            );
+        }
+        for tool in &list.tools {
+            for sentence in tool.description.split(". ").filter(|s| s.len() > 20) {
+                assert!(
+                    !INSTRUCTIONS.contains(sentence),
+                    "{} already says: {sentence}",
+                    tool.name
+                );
+            }
         }
     }
 
@@ -582,6 +641,7 @@ mod messages {
         assert_eq!(result["capabilities"], json!({"tools": {}}));
         assert_eq!(result["ttlMs"], 300_000);
         assert_eq!(result["cacheScope"], "public");
+        assert_eq!(result["instructions"], INSTRUCTIONS);
 
         let result = assert_result(
             &answered(
@@ -1111,6 +1171,8 @@ mod tools {
                 }
             }
             assert_eq!(guidance.contains("`expected`"), control, "{}", tool.name);
+            // The plan pins its vault in a form the schema does not offer.
+            assert!(!guidance.contains("plan's `vault`"), "{}", tool.name);
             if !control {
                 assert!(guidance.contains("`plan`"), "{}", tool.name);
             }
@@ -1242,16 +1304,257 @@ mod tools {
             }
             normalize_constraints(&mut native);
             normalize_constraints(&mut original);
-            expand_omitted(&mut original, &mut native);
+            expand_omitted(&mut original, &native);
+            drop_pinned_addresses(&mut original);
+            if let Some(defs) = original.get_mut("$defs").and_then(Value::as_object_mut) {
+                defs.retain(|name, _| advertised["$defs"].get(name).is_some());
+            }
             normalize_constraints(&mut advertised);
-            assert_eq!(advertised, original, "{}", tool.name);
+            assert_eq!(
+                one_by_one(advertised),
+                one_by_one(original),
+                "{}",
+                tool.name
+            );
         }
     }
 
-    fn expand_omitted(value: &mut Value, native: &mut Value) {
+    /// Take the pinned form out of every vault address, the one shape
+    /// discovery leaves out.
+    fn drop_pinned_addresses(value: &mut Value) {
+        if let Some(branches) = value.get_mut("oneOf").and_then(Value::as_array_mut) {
+            branches.retain(|branch| {
+                branch["properties"]["by"]["const"] != "resolved"
+                    || branch["properties"].get("registration").is_none()
+            });
+        }
+        match value {
+            Value::Object(map) => map.values_mut().for_each(drop_pinned_addresses),
+            Value::Array(items) => items.iter_mut().for_each(drop_pinned_addresses),
+            _ => {}
+        }
+    }
+
+    /// A schema spelled with one `oneOf` branch per admitted constant, in one
+    /// order, whichever way its choices were grouped. A choice is split by a
+    /// constant or by a required property that holds one, which is exclusive.
+    ///
+    /// Two schemas with the same spelling admit the same values, unless one
+    /// holds a `oneOf` as a direct branch of another with overlapping branches:
+    /// those are lifted into the parent as they stand. No tool's schema nests
+    /// them so.
+    fn one_by_one(value: Value) -> Value {
+        let mut map = match value {
+            Value::Object(map) => map,
+            Value::Array(items) => {
+                return Value::Array(items.into_iter().map(one_by_one).collect());
+            }
+            other => return other,
+        };
+        map = map.into_iter().map(|(k, v)| (k, one_by_one(v))).collect();
+        map.sort_keys();
+        let mut branches = choices(Value::Object(map));
+        if branches.len() == 1 {
+            return branches.remove(0);
+        }
+        branches.sort_by_key(Value::to_string);
+        json!({"oneOf": branches})
+    }
+
+    fn choices(schema: Value) -> Vec<Value> {
+        let Some(map) = schema.as_object() else {
+            return vec![schema];
+        };
+        if let (1, Some(branches)) = (map.len(), map.get("oneOf").and_then(Value::as_array)) {
+            return branches.iter().cloned().flat_map(choices).collect();
+        }
+        if let Some(listed) = map.get("enum").and_then(Value::as_array)
+            && map.keys().all(|key| key == "enum" || key == "type")
+            && listed.iter().all(Value::is_string)
+        {
+            return listed
+                .iter()
+                .map(|text| json!({"const":text,"type":"string"}))
+                .collect();
+        }
+        let is_constant = |schema: &Value| schema.get("const").is_some();
+        let tag = map
+            .get("required")
+            .and_then(Value::as_array)
+            .filter(|_| map.get("type") == Some(&json!("object")))
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .find_map(|key| {
+                let held = map.get("properties")?.get(key)?.get("oneOf")?.as_array()?;
+                held.iter().all(is_constant).then(|| (key.to_owned(), held))
+            });
+        let Some((key, constants)) = tag else {
+            return vec![schema];
+        };
+        constants
+            .iter()
+            .flat_map(|constant| {
+                let mut branch = schema.clone();
+                branch["properties"][&key] = constant.clone();
+                choices(branch)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn branches_that_differ_only_in_their_tag_become_one() {
+        let branch = |op: &str, rest: Value| {
+            let mut branch = json!({"type":"object","properties":{
+                "op":{"type":"string","const":op},"key":{"type":"string"}},"required":["op","key"]});
+            for (key, value) in rest.as_object().unwrap() {
+                branch[key] = value.clone();
+            }
+            branch
+        };
+        let choice = |branches: Vec<Value>| {
+            let native = json!({"properties":{"filter":{"oneOf":branches}}});
+            input_schema(Verb::Find, native).unwrap().0["properties"]["filter"].take()
+        };
+        let with_day = json!({"properties":{"op":{"const":"on"},"day":{"type":"string"}},
+            "required":["op","day"]});
+        let merged = choice(vec![
+            branch("has", json!({})),
+            branch("on", with_day.clone()),
+            branch("missing", json!({})),
+        ]);
+        assert_eq!(merged["oneOf"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            merged["oneOf"][0]["properties"]["op"],
+            json!({"enum":["has","missing"]})
+        );
+        let schema = validator(&merged);
+        for (call, valid) in [
+            (json!({"op":"has","key":"a"}), true),
+            (json!({"op":"missing","key":"a"}), true),
+            (json!({"op":"on","day":"today"}), true),
+            (json!({"op":"on","key":"a"}), false),
+            (json!({"op":"other","key":"a"}), false),
+            (json!({"op":["has"],"key":"a"}), false),
+            (json!({"key":"a"}), false),
+        ] {
+            assert_eq!(schema.is_valid(&call), valid, "{call}");
+        }
+        // Nothing is left to choose between, so the choice itself goes.
+        let all = choice(vec![branch("has", json!({})), branch("missing", json!({}))]);
+        assert_eq!(all["properties"]["op"], json!({"enum":["has","missing"]}));
+        assert!(all.get("oneOf").is_none());
+
+        // A value matching both of these is refused, and one branch would take it.
+        for held_apart in [
+            // An optional tag, or a branch that takes any other type of value.
+            json!({"required":["key"]}),
+            json!({"type":["object","null"]}),
+        ] {
+            let kept = choice(vec![
+                branch("has", held_apart.clone()),
+                branch("missing", held_apart.clone()),
+            ]);
+            assert_eq!(kept["oneOf"].as_array().unwrap().len(), 2, "{held_apart}");
+        }
+        let twice = choice(vec![branch("has", json!({})), branch("has", json!({}))]);
+        assert_eq!(twice["oneOf"].as_array().unwrap().len(), 2);
+        // More than the tag differs.
+        let two = choice(vec![
+            branch("has", json!({})),
+            branch("missing", json!({"additionalProperties":false})),
+        ]);
+        assert_eq!(two["oneOf"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_choice_of_bare_constants_becomes_an_enum() {
+        let field = |schema: Value| {
+            input_schema(Verb::Find, json!({"properties":{"field":schema}}))
+                .unwrap()
+                .0["properties"]["field"]
+                .take()
+        };
+        let constant = |text: &str| json!({"type":"string","const":text});
+        assert_eq!(
+            field(json!({"oneOf":[constant("a"), constant("b")],"description":"Which."})),
+            json!({"enum":["a","b"],"description":"Which."})
+        );
+        assert_eq!(
+            field(json!({"oneOf":[constant("a")]})),
+            json!({"const":"a"})
+        );
+        // A rule beside the choice stays beside it.
+        assert_eq!(
+            field(json!({"oneOf":[constant("a"), constant("b")],"not":{"const":"a"}})),
+            json!({"oneOf":[{"enum":["a","b"]}],"not":{"const":"a"}})
+        );
+        // Both descriptions say something, so neither replaces the other.
+        let nested =
+            json!({"oneOf":[{"const":"a","description":"The first."}],"description":"Which."});
+        assert_eq!(field(nested.clone()), nested);
+        let explained = json!({"oneOf":[
+            {"const":"a","description":"The first."}, {"const":"b","description":"The second."}]});
+        assert_eq!(field(explained.clone()), explained);
+        assert_eq!(
+            field(json!({"oneOf":[constant("a"), {"const":1}, constant("a")]})),
+            json!({"oneOf":[{"const":"a"}, {"const":1}, {"const":"a"}]})
+        );
+    }
+
+    /// Operations explain themselves branch by branch, so they stay apart.
+    #[test]
+    fn authored_operations_keep_a_branch_and_guidance_each() {
+        let native = Verb::Apply.params_schema().to_value();
+        let native = native["$defs"]["Operation"]["oneOf"].as_array().unwrap();
+        for (tool, _, _) in super::wire_tools(&ToolList::derive([Verb::Apply]).unwrap()) {
+            let text = tool.input_schema.to_string();
+            for operation in native {
+                let description = &operation["description"];
+                assert!(description.is_string(), "{operation}");
+                assert!(text.contains(&description.to_string()), "{description}");
+            }
+        }
+    }
+
+    /// The host also takes the registration `vault_resolve` returns, which
+    /// would double every tool's address to say.
+    #[test]
+    fn a_vault_address_is_advertised_by_name_alone() {
+        let list = ToolList::derive(Verb::ALL).unwrap();
+        let registration = json!({"name":"notes","root":"/example/notes"});
+        for (tool, verb, _) in super::wire_tools(&list) {
+            let schema = validator(&tool.input_schema);
+            let mut arguments = representative(verb);
+            let address = if verb == Verb::Apply {
+                "/plan/vault"
+            } else {
+                "/vault"
+            };
+            let Some(address) = arguments.pointer_mut(address) else {
+                continue;
+            };
+            assert_eq!(*address, json!({"by":"name","name":"notes"}));
+            *address = json!({"by":"resolved","registration":registration});
+            assert!(!schema.is_valid(&arguments), "{}", tool.name);
+            assert!(
+                !tool.input_schema.to_string().contains(r#""poll_backend""#),
+                "{} still describes a registration",
+                tool.name
+            );
+            assert!(
+                !tool.input_schema.to_string().contains("precondition"),
+                "{} offers a precondition its schema refuses",
+                tool.name
+            );
+        }
+    }
+
+    fn expand_omitted(value: &mut Value, native: &Value) {
         if let Some(reference) = value.get("$ref").and_then(Value::as_str) {
             let name = reference.strip_prefix("#/$defs/").unwrap();
-            if let Some(definition) = native.as_object_mut().unwrap().remove(name) {
+            // Branches discovery joins each hold a reference of their own here.
+            if let Some(definition) = native.get(name).cloned() {
                 assert_eq!(
                     value.as_object().unwrap().len(),
                     1,

@@ -164,14 +164,11 @@ fn review_edit(
 }
 
 fn confirm_setup(call: &mut impl FnMut(&str, Value) -> Value, init: Value, migrate: Value) {
-    let shown = call("init_preview", init);
+    let shown = call("init_preview", init.clone());
     assert_eq!(shown["outcome"], "scaffolded");
     let expected = &shown["report"]["plan"];
     assert_eq!(expected["transitions"][0]["path"], ".norn/schema.yaml");
-    let setup = call(
-        "init",
-        json!({"vault":expected["vault"],"expected":expected}),
-    );
+    let setup = call("init", json!({"vault":init["vault"],"expected":expected}));
     assert_eq!(&setup["report"]["plan"], expected);
     assert_eq!(setup["report"]["outcome"], "applied");
     assert!(setup["reload_refused"].is_null());

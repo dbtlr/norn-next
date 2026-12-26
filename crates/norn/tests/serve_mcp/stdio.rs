@@ -385,6 +385,101 @@ fn discovery_examples_work_over_http_and_stdio() {
     assert_eq!(served.terminate().0.code(), Some(0));
 }
 
+/// **A resolved vault address is accepted and not advertised.** In both
+/// revisions, over HTTP and stdio, a read, a write preview and an authored
+/// plan take the registration `vault_resolve` returned, though the listed
+/// schemas offer the name alone, and each is refused once the name serves
+/// another root.
+#[test]
+fn an_unadvertised_resolved_address_still_pins_its_registration() {
+    let (fixture, served, port, bearer) = host("mcp-resolved-address");
+    let root = a_vault(&fixture, "notes");
+    let other = a_vault(&fixture, "other");
+    let mut client = Client::legacy(port, &bearer);
+    let register = |client: &mut Client, root: &std::path::Path| {
+        let result = client.call(
+            "vault_register",
+            json!({"registration":{"name":"notes","root":root}}),
+        );
+        assert!(result.get("isError").is_none(), "{result}");
+    };
+    register(&mut client, &root);
+    wait_for_ready(&mut client);
+    let found = client.call("vault_resolve", json!({"directory":root}));
+    let registration = &found["structuredContent"]["registration"];
+    assert_eq!(registration["name"], "notes", "{found}");
+    let calls = |vault: &Value| {
+        [
+            ("find", json!({"vault":vault,"predicates":[],"columns":[]})),
+            (
+                "set_preview",
+                json!({"vault":vault,"path":"beta.md",
+                "changes":[{"change":"set","field":"status","value":"done"}]}),
+            ),
+            (
+                "apply_preview",
+                json!({"plan":{"plan":"operations","vault":vault,"operations":[{
+                "kind":"create_document","fields":{"path":"new.md","content":"text"}}]}}),
+            ),
+        ]
+    };
+    let named = calls(&notes());
+    let resolved = calls(&json!({"by":"resolved","registration":registration}));
+
+    let mut bridge = Bridge::start(&fixture, port);
+    bridge.ask(&legacy_init(1));
+    bridge.send(&json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
+    let mut id = 1;
+    let mut answers = |tool: &str, arguments: &Value| {
+        [request as fn(u64, &str, Value) -> Value, modern].map(|rpc| {
+            id += 1;
+            let message = rpc(id, "tools/call", json!({"name":tool,"arguments":arguments}));
+            let over_http = direct(port, &bearer, message.to_string().as_bytes());
+            let over_stdio = bridge.ask(&message);
+            for answer in [&over_http, &over_stdio] {
+                assert!(answer.get("error").is_none(), "{tool}: {answer}");
+            }
+            [over_http, over_stdio].map(|answer| answer["result"].clone())
+        })
+    };
+    let listed = client.tools();
+    for ((tool, by_name), (_, pinned)) in named.iter().zip(&resolved) {
+        let schema = &listed.iter().find(|t| t["name"] == *tool).unwrap()["inputSchema"];
+        let schema = validator(schema);
+        schema.validate(by_name).unwrap();
+        assert!(
+            !schema.is_valid(pinned),
+            "{tool} advertises the pinned form"
+        );
+        for result in answers(tool, pinned).into_iter().flatten() {
+            assert!(result.get("isError").is_none(), "{tool}: {result}");
+        }
+    }
+
+    // The same name now serves another root, which only the pin can tell.
+    let gone = client.call(
+        "vault_unregister",
+        json!({"name":"notes","keep_state":false}),
+    );
+    assert!(gone.get("isError").is_none(), "{gone}");
+    register(&mut client, &other);
+    wait_for_ready(&mut client);
+    for ((tool, by_name), (_, pinned)) in named.iter().zip(&resolved) {
+        for result in answers(tool, pinned).into_iter().flatten() {
+            assert_eq!(
+                result["structuredContent"]["error"]["code"], "host/registration-changed",
+                "{tool}: {result}"
+            );
+        }
+        for result in answers(tool, by_name).into_iter().flatten() {
+            assert!(result.get("isError").is_none(), "{tool}: {result}");
+        }
+    }
+    bridge.close_stdin();
+    assert!(bridge.wait().success());
+    assert_eq!(served.terminate().0.code(), Some(0));
+}
+
 /// **Both revisions, through the bridge, answer exactly as `/mcp` does.**
 /// Initialization, the notification that gets no frame, tool discovery, a
 /// successful call, a refused call and the token commands' unknown-tool

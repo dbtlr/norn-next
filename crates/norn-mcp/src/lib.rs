@@ -11,6 +11,7 @@ mod discovery;
 mod help;
 pub mod message;
 
+pub use help::INSTRUCTIONS;
 pub use message::{
     Answer, Call, Headers, LEGACY_VERSION, MODERN_VERSION, Message, ModeGiven, ModeSplice, Reply,
     Revision, ToolRoute, handle, wire_body,
@@ -202,6 +203,12 @@ pub fn input_schema(verb: Verb, mut schema: Value) -> Result<(Value, bool), Sche
                 .and_then(Value::as_object_mut)
             {
                 guard.remove("description");
+            }
+            // This native prose offers the pinned address discovery leaves out.
+            if verb == Verb::VaultMigrate
+                && let Some(vault) = properties.get_mut("vault").and_then(Value::as_object_mut)
+            {
+                vault.remove("description");
             }
         }
         if let Some(required) = root.get_mut("required").and_then(Value::as_array_mut) {

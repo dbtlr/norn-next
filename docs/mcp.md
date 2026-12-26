@@ -215,13 +215,14 @@ exits with status 0.
 `/mcp` serves two revisions, and it tells them apart message by message:
 
 - **2025-11-25.** The client sends `initialize` first. The host answers with this
-  revision's version, its capabilities (tools only) and its name and build. The
-  client then sends `MCP-Protocol-Version: 2025-11-25` on every later request. A
-  request without that header is refused with a `400`.
+  revision's version, its capabilities (tools only), its name and build and its
+  [instructions](#instructions-for-the-model). The client then sends
+  `MCP-Protocol-Version: 2025-11-25` on every later request. A request without
+  that header is refused with a `400`.
 - **2026-07-28.** There is no `initialize`. Every request carries the protocol
   version and the client's capabilities in `params._meta`, plus the
   `MCP-Protocol-Version` and `Mcp-Method` headers (and `Mcp-Name` on a tool call).
-  `server/discover` answers the supported versions.
+  `server/discover` answers the supported versions and the same instructions.
 
 Neither revision has a session. The host never issues an `Mcp-Session-Id`, keeps
 nothing between requests, and sends no message of its own. Every answer is plain
@@ -235,6 +236,15 @@ Also:
 - A notification, such as `notifications/initialized`, is accepted with `202` and
   has no effect.
 
+### Instructions for the model
+
+Both opening answers carry `instructions`, a short text a client can give its
+model before it loads any tool. It says how to choose a vault, read it, preview
+a change, get approval and apply the reviewed plan, and how to check for a
+failed or partial answer. Clients shorten this text, some to 512 characters, so
+the whole path to a safe write comes before that point. The text is the same for
+every caller. Each tool's description covers its own use.
+
 ## The tools
 
 `tools/list` returns all 37 tools in one page. Every served verb has a tool
@@ -244,6 +254,26 @@ the same for every caller and changes only when the host restarts. Under
 2026-07-28 it carries `ttlMs: 300000`, which tells a client it may reuse
 the list for five minutes.
 After a restart onto a new build, a client may see the old list for up to that long.
+
+### Name the vault
+
+Tools that work on one vault take its registered name:
+
+```json
+"vault": {"by":"name","name":"notes"}
+```
+
+This is the only form the input schemas describe, because every client pays
+for the list in model context. The host also accepts
+`{"by":"resolved","registration":{…}}` with the full `registration` a
+`vault_resolve` or `vault_status` answer returned. That form pins the call: if
+the name now serves a different registration, the host refuses with
+`host/registration-changed`. A client that checks arguments against the listed
+schema before it sends them refuses this form itself. Use it only from a client
+that sends arguments as given.
+
+A resolved plan carries its own `vault`, in either form. Leave it as the preview
+returned it.
 
 ### Ask for one guide
 
@@ -553,17 +583,18 @@ types: `types` lists them as far as the row's bound goes, and `total` counts
 them all. See [how to write the rule](cli.md#check-the-type-of-the-note-a-field-links-to).
 
 To confirm a `vault_migrate_preview` that returns `migrated`, pass its
-`report.plan` intact as `expected` to `vault_migrate`, with the plan's
-`vault` as the request's `vault`. The host refuses if the migration has
-changed. Omitting `expected` asks for a new migration. Check
-`reload_refused` beside an applied report before assuming activation.
+`report.plan` intact as `expected` to `vault_migrate`, with the same `vault`
+you previewed. The plan pins that vault's registration. The host refuses if
+the registration or the migration has changed. Omitting `expected` asks for a
+new migration. Check `reload_refused` beside an applied report before assuming
+activation.
 An `already_current` answer needs no confirmation.
 
 To confirm an `init_preview` that returns `scaffolded`, pass its
-`report.plan` intact as `expected` to `init`, with the plan's `vault` or the
-same vault name as the request's `vault`. A changed registration causes a
-refusal. If the vault still needs a starter, the host compares the plan and
-refuses a mismatch. If the host finds a readable default schema,
+`report.plan` intact as `expected` to `init`, with the same `vault` you
+previewed. The plan pins that vault's registration, so a changed registration
+causes a refusal. If the vault still needs a starter, the host compares the plan
+and refuses a mismatch. If the host finds a readable default schema,
 `already_set_up` reports that nothing was written. If the host cannot read
 that schema, it refuses the request. A registration with a separate schema
 source returns `schema_elsewhere`. Both `already_set_up` and `schema_elsewhere`
@@ -591,11 +622,12 @@ it finished: follow it with the verb `observe` names, `vault_status`.
 registration whose root is missing or cannot be reached with `vault/root-unavailable` (class
 `operator`), naming the registration and root, rather than answering `none`.
 
-To use a `vault_resolve` result, pass its full `registration` in
-`"vault": {"by":"resolved","registration":{…}}`. For `vault_set` and
-`vault_unregister`, pass the registration object as `name`. If the name
-now serves a different registration, the host refuses the call with
-`host/registration-changed`. Bare names still select the current registration.
+To use a `vault_resolve` result, pass its registration's `name` in `vault`. For
+`vault_set` and `vault_unregister`, pass the full `registration` object as
+`name` to change only that registration. If the name now serves a different one,
+the host refuses the call with `host/registration-changed`. Bare names still
+select the current registration. [Name the vault](#name-the-vault) says how to
+pin other calls.
 
 A successful call returns the same JSON in `structuredContent` and in one
 text block. A failed call returns `isError: true` and carries the error and
