@@ -590,11 +590,14 @@ impl AuditHistories {
     #[allow(clippy::disallowed_methods)] // The registry surface is this crate's.
     fn create(&self, registration: &Registration) -> Result<HistoryId, AuditError> {
         let mut unnamed = lock(&self.unnamed);
-        let left = unnamed
-            .take()
-            .filter(|(of, _)| of == registration)
-            .map(|(_, history)| history)
-            .filter(|history| self.with(history, |_| Ok(())).is_ok());
+        let left = unnamed.take().and_then(|(of, history)| {
+            let usable = of == *registration && self.with(&history, |_| Ok(())).is_ok();
+            if !usable {
+                // Nothing takes it up again, and no vault's rest closes it.
+                self.release(&history);
+            }
+            usable.then_some(history)
+        });
         let history = match left {
             Some(history) => history,
             None => self.create_database(registration)?,
