@@ -1336,9 +1336,13 @@ mod tools {
     }
 
     /// A schema spelled with one `oneOf` branch per admitted constant, in one
-    /// order, whichever way its choices were grouped. Two schemas with the same
-    /// spelling admit the same values: only an exclusive choice is split, by a
-    /// constant or by a required property that holds one.
+    /// order, whichever way its choices were grouped. A choice is split by a
+    /// constant or by a required property that holds one, which is exclusive.
+    ///
+    /// Two schemas with the same spelling admit the same values, unless one
+    /// holds a `oneOf` as a direct branch of another with overlapping branches:
+    /// those are lifted into the parent as they stand. No tool's schema nests
+    /// them so.
     fn one_by_one(value: Value) -> Value {
         let mut map = match value {
             Value::Object(map) => map,
