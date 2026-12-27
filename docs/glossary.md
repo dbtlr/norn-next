@@ -84,7 +84,7 @@ _Avoid_: Step, op
 One file's resolved change within a plan: the state the file must hold before the write and the state it holds after, each either absent or a content hash.
 
 **Resolved plan**:
-A plan whose operations have been resolved into transitions, together with the conditions its resolution depended on. It is what a preview returns and what an apply can re-send.
+A plan whose operations have been resolved into transitions, together with the conditions its resolution depended on. It is what a full preview returns and what an apply can re-send.
 
 **Condition**:
 A fact a plan depends on, recorded with the plan and checked before any target is published. An author condition is one the operation's author observed, and on a file the plan writes it becomes that target's before-state; a plan condition is one the planning read: what a file the plan does not write holds, what one link resolves to before the plan and after it, what one address resolves to once the plan has been applied, or which vault documents a match set holds.
@@ -111,6 +111,14 @@ _Avoid_: Stale document, drift (which names where authored control files stand a
 
 **Forecast**:
 A report of what a plan would do against a particular observed vault state.
+
+**Review**:
+The short answer to a preview: every change and every warning of one plan, with the note text the caller sent left out, and each field value and what Norn worked out shown.
+_Avoid_: Summary, diff
+
+**Approval**:
+A short value, new for each preview, that stands for the plan and the warnings that preview reviewed. A write that carries it goes ahead only if planning the request again gives that same plan. It is neither a permission nor a secret. The approvals of a purge, of a new audit history and of discarding embeddings are separate things.
+_Avoid_: Token (a client's credential), fingerprint, confirmation
 
 **Interrupted apply**:
 An apply attempt that published part of the requested mutation before stopping short of the whole plan. Confirming a target another writer completed is not publication by this attempt.
