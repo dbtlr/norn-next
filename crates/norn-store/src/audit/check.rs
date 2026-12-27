@@ -12,8 +12,8 @@
 
 use std::collections::BTreeMap;
 
-use norn_db::DurableRefusal;
 use norn_db::rusqlite::{self, Connection};
+use norn_db::{DurableRefusal, DurableStanding};
 use norn_wire::{AuditDetail, AuthoredValue, RootIdentity, ValueMap, VaultName, VaultRoot};
 
 use super::{
@@ -26,7 +26,13 @@ const CHECKING: &str = "checking the entries";
 
 /// Refuse as damaged a history that breaks a rule its readers rely on. The
 /// work follows the length of the history, and one row is held at a time.
-pub(super) fn hold_to_the_rules(connection: &Connection) -> Result<(), DurableRefusal> {
+///
+/// One of an older format, as `standing` says, is held to every rule of what it
+/// holds: a migration changes no record, so a reader meets the same rows.
+pub(super) fn hold_to_the_rules(
+    connection: &Connection,
+    standing: DurableStanding,
+) -> Result<(), DurableRefusal> {
     for (broken, sql) in rules() {
         let found = connection
             .prepare(&sql)
@@ -38,7 +44,7 @@ pub(super) fn hold_to_the_rules(connection: &Connection) -> Result<(), DurableRe
     }
     known_scalars(connection)
         .and_then(|()| readable_marks(connection))
-        .and_then(|()| readable_records(connection))
+        .and_then(|()| readable_records(connection, standing))
         .and_then(|()| each_row(connection, TARGETS_SQL, |row| read_target(row).map(|_| ())))
         .map_err(|error| DurableRefusal::of(CHECKING, &error))
 }
@@ -181,11 +187,17 @@ fn readable_marks(connection: &Connection) -> rusqlite::Result<()> {
     })
 }
 
-fn readable_records(connection: &Connection) -> rusqlite::Result<()> {
-    let sql = "SELECT root, cause, skipped, folders_made, folders_removed, build,
-                      approval
-                 FROM records";
-    each_row(connection, sql, |row| {
+fn readable_records(connection: &Connection, standing: DurableStanding) -> rusqlite::Result<()> {
+    // Format 1 has no approvals.
+    let approvals = match standing {
+        DurableStanding::Older { found: 1 } => "NULL",
+        _ => "approval",
+    };
+    let sql = format!(
+        "SELECT root, cause, skipped, folders_made, folders_removed, build, {approvals}
+           FROM records"
+    );
+    each_row(connection, &sql, |row| {
         from_word::<RootIdentity>(0, &row.get::<_, String>(0)?)?;
         row.get::<_, String>(5)?;
         if let Some(cause) = shown::<ValueMap>(row, 1)? {

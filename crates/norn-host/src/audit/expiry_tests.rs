@@ -68,7 +68,7 @@ fn records(file: &Path) -> i64 {
 }
 
 /// Run a whole pass, without its pauses.
-fn pass(host: &AuditHistories) {
+pub(in crate::audit) fn pass(host: &AuditHistories) {
     assert!(lock(&host.expiry.pass).is_none(), "a pass is running");
     let mut steps = 0;
     host.expire_step();

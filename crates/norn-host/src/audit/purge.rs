@@ -122,9 +122,7 @@ impl AuditHistories {
             let Some(held) = super::try_lock(&slot) else {
                 return Ok(None);
             };
-            let told = self.look_at_held_archive(&held, &params.history, |reader| {
-                reader.summary(SystemTime::now())
-            });
+            let told = self.summary_of_held(&held, &params.history, SystemTime::now());
             // Held until the mark is made, so no read begins in between and
             // is cut off by it.
             Ok(Some(self.mark_approved(registry, params, told)))

@@ -9,8 +9,8 @@ use norn_wire::{AuditMaxAge, HistoryId, VaultName, VaultRoot};
 
 use super::age::saved_limit;
 use super::{
-    AgeCutoff, AuditError, CREATED, History, MAX_AGE, PAST_THE_LIMIT, Reader, VAULT_NAME,
-    VAULT_ROOT, put, run, unreadable,
+    AgeCutoff, AuditError, CREATED, DurableStanding, History, MAX_AGE, PAST_THE_LIMIT, Reader,
+    VAULT_NAME, VAULT_ROOT, put, run, unreadable,
 };
 
 /// What a history says of itself, without a record of it being read.
@@ -52,6 +52,49 @@ impl History {
                     None => forget_the_limit(transaction),
                 }
             })
+    }
+
+    /// Judge the archive at `path` without changing a file
+    /// ([`norn_db::inspect_durable_unused`]).
+    pub fn inspect_archive(path: &Path, id: &HistoryId) -> Result<DurableStanding, DurableRefusal> {
+        norn_db::inspect_durable_unused(path, &super::schema(), id.as_str())
+    }
+
+    /// What the archive at `path` says of itself at `now`. It changes no file,
+    /// and an older format says it as it stands. `found_whole` is as
+    /// [`History::read_archive`] takes it.
+    pub fn archive_summary(
+        path: &Path,
+        id: &HistoryId,
+        found_whole: bool,
+        now: std::time::SystemTime,
+    ) -> Result<ArchiveSummary, DurableRefusal> {
+        let known = norn_db::Formats::Known;
+        let read = super::read::in_one_snapshot(|reader| reader.summary(now));
+        norn_db::read_durable_unused(
+            path,
+            &super::schema(),
+            id.as_str(),
+            found_whole,
+            known,
+            read,
+        )
+    }
+
+    /// Bring the archive at `path` to this build's format, whole or not at all,
+    /// and close it. It opens the archive to write, so the caller keeps every
+    /// reader of it away. `found_whole` is as [`History::read_archive`] takes
+    /// it.
+    pub fn migrate_archive(
+        path: &Path,
+        id: &HistoryId,
+        found_whole: bool,
+    ) -> Result<(), DurableRefusal> {
+        match found_whole {
+            true => History::open_past_the_refusal(path, id),
+            false => History::open(path, id),
+        }
+        .map(drop)
     }
 
     /// What is left of the history at `path` on the disk
@@ -100,7 +143,7 @@ impl History {
 
 impl Reader<'_> {
     /// What the history says of itself at `now`. It reads no record beyond
-    /// those past the limit.
+    /// those past the limit, and nothing that a format after the first added.
     pub fn summary(&self, now: std::time::SystemTime) -> Result<ArchiveSummary, DurableRefusal> {
         summary(self.connection(), now)
             .map_err(|error| DurableRefusal::of("reading what the history says", &error))

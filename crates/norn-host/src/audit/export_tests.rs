@@ -65,7 +65,7 @@ fn lines(text: &str) -> (Value, Vec<AuditEntry>, Value) {
     (head, entries.collect(), last)
 }
 
-fn whole(
+pub(in crate::audit) fn whole(
     host: &AuditHistories,
     vault: Option<&Registration>,
     selection: &AuditSelection,

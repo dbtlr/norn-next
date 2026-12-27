@@ -269,11 +269,15 @@ impl History {
         id: &HistoryId,
         read: impl FnOnce(&Reader<'_>) -> Result<T, DurableRefusal>,
     ) -> Result<T, DurableRefusal> {
-        norn_db::read_durable_at_rest(path, &schema(), id.as_str(), in_one_snapshot(read))
+        let current = norn_db::Formats::Current;
+        let read = in_one_snapshot(read);
+        norn_db::read_durable_at_rest(path, &schema(), id.as_str(), current, read)
     }
 
-    /// Read the archive at `path`, which nothing writes to, as
-    /// [`History::read_at_rest`] does ([`norn_db::read_durable_unused`]).
+    /// Read the archive at `path`, which no writer keeps open, as
+    /// [`History::read_at_rest`] does ([`norn_db::read_durable_unused`]). One of
+    /// an older format is refused as [`DurableRefusal::Older`] until
+    /// [`History::migrate_archive`] has run.
     ///
     /// `found_whole` says that a check has read all of it, so nothing
     /// remembered against it counts.
@@ -284,12 +288,13 @@ impl History {
         read: impl FnOnce(&Reader<'_>) -> Result<T, DurableRefusal>,
     ) -> Result<T, DurableRefusal> {
         let read = in_one_snapshot(read);
-        norn_db::read_durable_unused(path, &schema(), id.as_str(), found_whole, read)
+        let current = norn_db::Formats::Current;
+        norn_db::read_durable_unused(path, &schema(), id.as_str(), found_whole, current, read)
     }
 }
 
 /// `read`, over a connection that answers it from one snapshot.
-fn in_one_snapshot<T>(
+pub(super) fn in_one_snapshot<T>(
     read: impl FnOnce(&Reader<'_>) -> Result<T, DurableRefusal>,
 ) -> impl FnOnce(&Connection) -> Result<T, DurableRefusal> {
     |connection| {
