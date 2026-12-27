@@ -443,7 +443,8 @@ in the timing record and job summary.
 The same process and build also serve `/mcp`. The MCP client initializes once
 per connection, then sends `MCP-Protocol-Version: 2025-11-25` on subsequent
 requests. Each `tools/call` uses the wire workload's parameters with `mode`
-removed; the `set`, `new` and `move` tools apply their writes.
+removed; the `set`, `new` and `move` tools apply their writes. A write asks for
+the `full` answer, which the wire route gives by default.
 
 Routes run in alternating whole ABBA blocks: wire, MCP, MCP, wire, then MCP,
 wire, wire, MCP. The combined-call discard is rounded up to a block boundary;

@@ -2,7 +2,7 @@
 //! filtered, cascading, folder-wide or stale in either direction — alters a
 //! file the schema keeps out of the vault, and nothing is created or moved
 //! into such a place.
-use super::super::read_cli::mcp;
+use super::super::read_cli::{mcp, mcp_preview};
 use super::*;
 use norn_testkit::process::RunStatus;
 
@@ -101,8 +101,9 @@ fn refused_everywhere(
         let said = format!("{}{}", out.stdout_text(), out.stderr_text());
         assert!(said.contains("paths.exclude"), "{cli:?} {flag}: {said}");
     }
-    for tool in [format!("{tool}_preview"), tool.to_string()] {
-        let answer = mcp(port, bearer, &tool, arguments).to_string();
+    let asked = json!({"action":tool,"arguments":arguments});
+    for (tool, arguments) in [("preview", &asked), (tool, arguments)] {
+        let answer = mcp(port, bearer, tool, arguments).to_string();
         assert!(answer.contains("paths.exclude"), "{tool}: {answer}");
     }
 }
@@ -186,7 +187,7 @@ fn no_plan_alters_an_excluded_file_or_lands_in_an_excluded_place() {
         "move",
         &json!({"vault":notes,"from":"target.md","to":"renamed.md"}),
     );
-    assert_eq!(moved["report"]["outcome"], "applied", "{moved}");
+    assert_eq!(moved["report"]["outcome"], "written", "{moved}");
     assert!(
         std::fs::read_to_string(root.join("hub.md"))
             .unwrap()
@@ -208,10 +209,10 @@ fn no_plan_alters_an_excluded_file_or_lands_in_an_excluded_place() {
 
     // A plan made under the exclusion, applied after a reload drops it,
     // writes only what it was approved for.
-    let preview = mcp(
+    let preview = mcp_preview(
         port,
         &bearer,
-        "set_preview",
+        "set",
         &json!({"vault":notes,"where":[{"op":"eq","key":"status","value":"done"}],
             "changes":[{"change":"set","field":"status","value":"review"}]}),
     );
@@ -224,17 +225,17 @@ fn no_plan_alters_an_excluded_file_or_lands_in_an_excluded_place() {
 
     // Plans made while the place was in the vault, applied after a reload
     // excludes it again, are refused and write nothing.
-    let set = mcp(
+    let set = mcp_preview(
         port,
         &bearer,
-        "set_preview",
+        "set",
         &json!({"vault":notes,"path":"archive/target.md",
             "changes":[{"change":"set","field":"status","value":"done"}]}),
     );
-    let into = mcp(
+    let into = mcp_preview(
         port,
         &bearer,
-        "move_preview",
+        "move",
         &json!({"vault":notes,"from":"hub.md","to":"archive/hub.md"}),
     );
     let (set, into) = (
@@ -254,7 +255,7 @@ fn no_plan_alters_an_excluded_file_or_lands_in_an_excluded_place() {
             out.stdout_text()
         );
         let answer = mcp(port, &bearer, "apply", &json!({"plan":plan})).to_string();
-        assert!(!answer.contains("\"applied\""), "{answer}");
+        assert!(answer.contains("\"error\""), "{answer}");
     }
     assert!(!root.join("archive/hub.md").exists());
     assert!(root.join("hub.md").exists());

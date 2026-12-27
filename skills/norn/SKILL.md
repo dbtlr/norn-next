@@ -16,13 +16,13 @@ MCP · `get`
 {"vault":{"by":"name","name":"notes"},"target":"projects/plan","columns":[{"col":"field","key":"status"}]}
 ```
 
-Check MCP `isError`/`structuredContent` or CLI exit and JSON. Read `report.document.fields.value` when known. Check `unsatisfied`, advisories, truncation and pagination first.
+Check MCP `isError`/`structuredContent` or CLI exit and JSON, then `unsatisfied`, advisories, truncation and paging. Read `report.document.fields.value` when known.
 
-Preview with MCP `_preview` tools (omit `mode`) or CLI `--dry-run --format json`. Direct operations like MCP `repair` or CLI `set --yes` replan and write immediately.
+MCP `preview` takes a write tool as `action` and its `arguments`. Review every change and warning in `report.review`. After approval call that tool with the same arguments and `approval` as `approve`. Without it writes are immediate, like CLI `--yes`.
 
-Review paths and `report.forecast.links` warnings. After approval submit `report.plan` unchanged to `apply`. MCP control files use `approve`. Check `report.targets`, `report.links` and `incomplete_link_holders`. After a lost reply inspect state. Never retry blindly.
+CLI: preview with `--dry-run --format json`, review `forecast.links`, `apply` the approved `report.plan` unchanged. Check `links` and `incomplete_link_holders`. After a lost reply inspect state. Never retry blindly.
 
-MCP `help` `{}` lists `topic` values.
+MCP `help` `{}` lists topics.
 
 - [Find, page, sections](references/read.md)
 - [Whole file](references/source.md), [several notes](references/several.md)

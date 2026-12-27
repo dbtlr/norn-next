@@ -133,14 +133,14 @@ It can create a note, update frontmatter, edit a section, or repair broken
 links without direct filesystem access.
 
 For this request, an agent can use `search` and `get` to bring just the
-relevant text into the conversation. It can then call `move_preview` to
-show you the proposed move and link edits. After approval, it can pass
-[the reviewed plan](docs/mcp.md#preview-a-move-and-apply-the-reviewed-plan)
-to `apply`, then run `validate` to check the result.
+relevant text into the conversation. It can then call `preview` to
+show you the proposed move and link edits. After approval, it can
+[call `move` with the approval](docs/mcp.md#preview-a-move-and-approve-it),
+which writes only what you reviewed, then run `validate` to check the result.
 
-Choose a client you trust with write access. The `_preview` tools leave
-files alone. Their counterparts, including `move` and `repair`, can write
-immediately. For agents working in a shell, use `--format json` for
+Choose a client you trust with write access. The `preview` tool leaves
+files alone. The write tools, including `move` and `repair`, write
+immediately when they are called without an approval. For agents working in a shell, use `--format json` for
 structured results and `--dry-run` to preview changes.
 
 ## Try it on your vault

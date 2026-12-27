@@ -246,21 +246,21 @@ Also:
 
 Both opening answers carry `instructions`, a short text a client can give its
 model before it loads any tool. It says how to choose a vault, read it, preview
-a change, get approval and apply the reviewed plan, and how to check for a
+a change, get approval and write what was reviewed, and how to check for a
 failed or partial answer. Clients shorten this text, some to 512 characters, so
 the whole path to a safe write comes before that point. The text is the same for
 every caller. Each tool's description covers its own use.
 
 ## The tools
 
-`tools/list` returns all 39 tools in one page. Every served verb has a tool
-except the eight native-only verbs `token_add`, `token_list`, `token_revoke`,
-`transition_prepare`, `vault_set_audit`, `vault_recover_audit`, `audit_export` and
-`audit_purge`. The host prepares the list once at startup. It is
-the same for every caller and changes only when the host restarts. Under
-2026-07-28 it carries `ttlMs: 300000`, which tells a client it may reuse
-the list for five minutes.
-After a restart onto a new build, a client may see the old list for up to that long.
+`tools/list` returns all 30 tools in one page. Two of them, `preview` and `help`,
+belong to MCP alone. Every served verb has a tool of its own except the eight
+native-only verbs `token_add`, `token_list`, `token_revoke`, `transition_prepare`,
+`vault_set_audit`, `vault_recover_audit`, `audit_export` and `audit_purge`. The
+host prepares the list once at startup. It is the same for every caller and
+changes only when the host restarts. Under 2026-07-28 it carries `ttlMs: 300000`,
+which tells a client it may reuse the list for five minutes. After a restart onto
+a new build, a client may see the old list for up to that long.
 
 ### Name the vault
 
@@ -279,7 +279,7 @@ the name now serves a different registration, the host refuses with
 schema before it sends them refuses this form itself. Use it only from a client
 that sends arguments as given.
 
-A resolved plan carries its own `vault`, in either form. Leave it as the preview
+A resolved plan carries its own `vault`, in either form. Leave it as Norn
 returned it.
 
 ### Ask for one guide
@@ -297,7 +297,7 @@ The input schema lists the same choices. Pick one topic for the job.
 | `select` | Identify a registered vault and use its name |
 | `read` | Read one field, a section, several notes or a whole file and detect truncation |
 | `filter` | Filter documents, check for partial answers and continue a page |
-| `repair` | Validate, preview a batch and submit an approved plan |
+| `repair` | Validate, preview a batch and write the approved fixes |
 | `edit` | Preview text or field changes and use `validate` to check links after applying |
 | `control` | Confirm a starter schema or migration with the preview's approval |
 | `recover` | Inspect a failed or interrupted write before continuing |
@@ -310,42 +310,71 @@ as JSON to get the same object.
 
 ### Preview and apply
 
-Ten verbs have separate planning and writing tools.
+One read-only tool, `preview`, reviews any change before it is written. Ten tools
+write: `apply`, `set`, `edit`, `new`, `move`, `delete`, `rewrite_wikilink`,
+`repair`, `init` and `vault_migrate`.
 
-- `<verb>` applies the change.
-- `<verb>_preview` plans it and writes nothing. When there is a plan,
-  the answer includes its forecast.
+1. Call `preview`. Name the write tool in `action` and give that tool's own
+   arguments in `arguments`. Nothing is written.
+2. Read every change and every warning in `structuredContent.report.review`, and
+   get approval for them.
+3. Call the write tool with the same arguments, and the review's `approval` as
+   `approve`. Norn plans the change again and writes only if it is the one that
+   was reviewed.
 
-The verbs are `apply`, `set`, `edit`, `new`, `move`, `delete`, `rewrite_wikilink`,
-`repair`, `init` and `vault_migrate`. The tool's name decides the mode, so the tools
-take no `mode` argument. A call that supplies one is refused.
+Without `approve`, a write tool plans the change and writes it immediately.
 
-For `apply` and `apply_preview`, the `plan` argument takes either of two objects.
+`preview` does not repeat what each action takes. The input schema of the write
+tool describes the arguments. `mode` is not one of them, because the tool you call
+decides whether anything is written. `approve` has no place in a preview. A
+call that holds either is refused, naming the write tool, and so is a call whose
+arguments the write tool would refuse.
+
+**A review without an `approval` cannot be applied.** Change the request and
+preview again. If the vault changed after the preview, the write is refused as
+`vault/approval-refused` and writes nothing. Its `error.detail.fresh` says what
+planning the request gives now: usually a new review with an approval of its own.
+[Reviews and approvals](approvals.md) is the full contract.
+
+**Answers are short.** A preview answers with a review, and a write that lands
+says which files it wrote, its warnings and its audit record. A review shows the
+value a field gets, and neither repeats the note text you sent. For the resolved plan and its forecast, set `answer` to `full`:
+
+```json
+{
+  "action": "set",
+  "answer": "full",
+  "arguments": {
+    "vault": {"by": "name", "name": "notes"},
+    "path": "projects/plan.md",
+    "changes": [{"change": "set", "field": "status", "value": "done"}]
+  }
+}
+```
+
+The approval of a full preview is in `structuredContent.report.approval`. A write
+tool takes `answer` among its own arguments. So does a preview, inside `arguments`,
+but give it in one place only. A write that is interrupted or fails holds the full
+plan in either form, because finishing it needs the plan.
+
+For `apply`, the `plan` argument takes either of two objects.
 
 - **Write a plan** with `"plan": "operations"`. The input schema describes
   each operation kind, its fields and the conditions you can supply.
-- **Return a reviewed plan** with `"plan": "resolved"`. Pass the entire
-  `structuredContent.report.plan` object from the preview unchanged. The
-  input schema lists its allowed and required keys. The host checks every
-  nested value, including the transitions and conditions.
-
-For `init` and `vault_migrate`, repeat the previewed call with the preview's
-`structuredContent.report.approval` as `approve`. Norn plans the change again and
-writes only if it is the one you reviewed. To request a fresh plan without that
-guard, omit `approve`. A preview tool refuses it.
-
-Every write tool takes `approve`, and `answer`, which is `full` or `short`. See
-[reviews and approvals](approvals.md).
+- **Return a resolved plan** with `"plan": "resolved"`, such as the
+  `error.detail.plan` of an interrupted write or the `report.plan` of a full
+  preview. Pass the entire object unchanged. The input schema lists its allowed
+  and required keys. The host checks every nested value, including the
+  transitions and conditions.
 
 When sending [JSON field values](cli.md#numbers-in-json-field-values),
 quote numeric identifiers to preserve their digits. Integers must fit the
 signed 64-bit range, including in conditions and plans. Preserve number
-spellings when passing a preview back to `apply`. For example, if a
-preview sets a field to `1.0` and you change it to `1`, the operation
-no longer matches the previewed transition. Norn refuses the plan and
-writes nothing.
+spellings when you repeat a previewed call or return a resolved plan. For
+example, if a preview sets a field to `1.0` and you then send `1`, the change is
+no longer the one that was reviewed. Norn refuses it and writes nothing.
 
-An applied report names the change's audit record in `report.record.id`, and an
+A write names the change's audit record in `report.record.id`, and an
 error that answers a write names it in `error.record.id`. `record.unsaved` means
 that the history could not take the outcome. It does not mean that the change
 failed. If the history cannot take the change itself, the call is refused as
@@ -498,51 +527,76 @@ at the limit made only of control characters, the costliest text to spell in
 JSON, is about 104 MiB as a tool result. Your client may set a lower limit of
 its own. Compare the text’s hash with `content_hash` if it could.
 
-### Preview a move and apply the reviewed plan
+### Preview a move and approve it
 
 For the [reading list example](../README.md#what-else-changes-when-i-move-an-article),
-call `move_preview` with these arguments.
+call `preview` with these arguments.
 
 ```json
 {
-  "vault": {"by": "name", "name": "notes"},
-  "from": "articles/night-trains.md",
-  "to": "archive/night-trains.md"
+  "action": "move",
+  "arguments": {
+    "vault": {"by": "name", "name": "notes"},
+    "from": "articles/night-trains.md",
+    "to": "archive/night-trains.md"
+  }
 }
 ```
 
-Review the move in `structuredContent.report.plan.operations`. Each
-operation’s `cascade` lists the planned link rewrites. Before asking for
-approval, report every warning in `structuredContent.report.forecast.links`.
-Use each warning’s `link` to identify the document and address, and its
-`advisory` to explain the effect.
+`structuredContent.report.review` lists the move, each rewritten link with every
+note that holds it, and any folder that the move makes or removes:
 
-| Advisory | What to tell the user |
+```json
+{
+  "approval": "a1_…",
+  "changes": [
+    {"change": "move_document",
+     "moves": [{"from": "articles/night-trains.md", "to": "archive/night-trains.md"}]},
+    {"change": "rewrite_link", "syntax": "markdown", "from": "articles/night-trains.md",
+     "to": "archive/night-trains.md", "paths": ["reading.md"]},
+    {"change": "rewrite_link", "syntax": "wikilink", "from": "articles/night-trains",
+     "to": "archive/night-trains", "paths": ["reading.md"]}
+  ],
+  "folders_made": ["archive"]
+}
+```
+
+Before asking for approval, report every entry of `warnings`, which is left out
+when there is none. A warning about a link names its `address`, the notes that
+hold it in `paths`, and its `outcome`:
+
+| Outcome | What to tell the user |
 | --- | --- |
 | `skipped_*` | Norn will leave a link unchanged. Explain why it skipped the rewrite. |
 | `made_ambiguous` | The link will match several documents. |
 | `retargeted` | The link text stays the same. Its possible destinations may change, and the link may remain ambiguous. Verify the matches before reporting a specific change. |
 | `left_broken` | The link will have no target after the change. |
 
-In this example, the cascade lists both rewrites and the forecast has no
-link warnings. If the same wikilink also appears in frontmatter, Norn can
-rewrite the body link while leaving the frontmatter link unchanged. In
-that case, the same address appears in both lists.
+A `links_unchecked` warning names files whose links could not be checked in full.
+Tell the user that other warnings about them may be missing. If a wikilink that
+Norn rewrites in a note's body also stands in its frontmatter, Norn can leave the
+frontmatter link unchanged. The same address then appears in a change and in a
+warning.
 
-To apply the exact change you reviewed, pass `structuredContent.report.plan`
-intact as the `plan` argument to `apply`. Calling `move` with the original
-arguments plans a new move and writes it immediately.
+To make the change you reviewed, call `move` with the same arguments and the
+approval:
 
-For either write, check `structuredContent.report.links` alongside
-`report.targets`. The applied report groups verified warnings by holder,
-syntax and address just as the preview does. One warning can cover several
-links, including a skipped link in a document that changed. Older hosts
-omit `links` on applied reports, so absence leaves coverage unknown.
+```json
+{
+  "vault": {"by": "name", "name": "notes"},
+  "from": "articles/night-trains.md",
+  "to": "archive/night-trains.md",
+  "approve": "a1_…"
+}
+```
 
-When retrying a resolved plan, check `incomplete_link_holders` beside
-`links` in the forecast or applied report. These files already landed and
-their original text was unavailable. Report any verified warnings and
-identify the files where others may be missing.
+The answer lists the files in `report.wrote`, and in `report.warnings` the
+warnings that held when the change was written.
+
+To finish an interrupted write, preview `apply` with `error.detail.plan` as its
+`plan`. An `already_landed` warning lists the files that were already written. For
+a file under `links_unchecked`, the original text is gone, so check the original
+review for its other warnings.
 
 ### Groups and hints
 
@@ -552,26 +606,26 @@ which tools a caller may see.
 
 | Group | Tools | `readOnlyHint` | `destructiveHint` |
 |---|---|---|---|
-| `read` | `help`, `find`, `search`, `get`, `cat`, `count`, `validate`, `describe`, `vault_list`, `vault_resolve`, `vault_status`, `audit`, `audit_archives`, `doctor_registry`, and every `_preview` tool | true | not set |
+| `read` | `help`, `find`, `search`, `get`, `cat`, `count`, `validate`, `describe`, `vault_list`, `vault_resolve`, `vault_status`, `audit`, `audit_archives`, `doctor_registry`, `preview` | true | not set |
 | `write` | `new` | false | false (it only creates) |
 | `write` | `apply`, `set`, `edit`, `move`, `delete`, `rewrite_wikilink`, `repair` | false | true |
 | `admin` | `vault_register`, `vault_reload`, `init` | false | false |
 | `admin` | `vault_unregister`, `vault_set`, `vault_migrate`, `vault_rebuild` | false | true |
 
-Every tool sets `openWorldHint: false`. No tool sets `idempotentHint`. A preview
-tool is in the `read` group even when its verb writes, because it writes nothing.
+Every tool sets `openWorldHint: false`. No tool sets `idempotentHint`. `preview`
+is in the `read` group whatever its `action`, because it writes nothing. A client
+can therefore allow every preview and still ask a person before each write.
 
 ### Calling a tool
 
-For tools with a native verb, `arguments` are its parameters without `mode`. Each
-tool's `inputSchema` describes them. Where a verb accepts one of several shapes,
-the schema lists all the properties and the tool's description says which
-combination is required, for example "Give exactly one of `path` or `where`." The
-host enforces the rule when it reads the call.
+For tools with a native verb, `arguments` are its parameters without `mode`, and
+an absent `answer` means `short`. Each tool's `inputSchema` describes them. Where
+a verb accepts one of several shapes, the schema lists all the properties and the
+tool's description says which combination is required, for example "Give exactly
+one of `path` or `where`." The host enforces the rule when it reads the call.
 
-Select findings with `kinds` on `validate`, `repair` and `repair_preview`, or
-with a `has_finding` predicate wherever a tool takes `predicates`, or `where` on
-`set` and `set_preview`. Both take a
+Select findings with `kinds` on `validate` and `repair`, or with a `has_finding`
+predicate wherever a tool takes `predicates`, or `where` on `set`. Both take a
 finding kind, a family or `link/missing-anchor`, which selects
 `link/missing-heading` and `link/missing-block` together. A family is
 `directory/*`, `document/*`, `field/*` or `link/*` and selects every kind under
@@ -583,20 +637,21 @@ either finding once. Results name the kind itself, never the shorthand or a
 family. See
 [what each kind means](cli.md#validate-documents).
 
-`validate`, `repair` and `repair_preview` also take `fields` and `targets`,
-optional lists beside `kinds`. `"fields":["owner"]` selects the findings about
-that frontmatter field, while the predicate `{"op":"missing","key":"owner"}`
-selects every finding of the documents without it. `"targets":["old plan"]`
-selects the findings about links written to that text, with any heading or
-block, even when no document has that name. `"targets":["old plan#Goals"]`
-selects only that address. A finding matches a list when it matches any of its
-values, and must match every filter given. An unknown field is refused as
-`vault/unknown-field`, whose detail holds `did_you_mean`, and text that names no
-link as `request/unreadable-target`. See
+`validate` and `repair` also take `fields` and `targets`, optional lists beside
+`kinds`. `"fields":["owner"]` selects the findings about that frontmatter field,
+while the predicate `{"op":"missing","key":"owner"}` selects every finding of the
+documents without it. `"targets":["old plan"]` selects the findings about links
+written to that text, with any heading or block, even when no document has that
+name. `"targets":["old plan#Goals"]` selects only that address. A finding matches
+a list when it matches any of its values, and must match every filter given. An
+unknown field is refused as `vault/unknown-field`, whose detail holds
+`did_you_mean`, and text that names no link as `request/unreadable-target`. See
 [how the text is compared](cli.md#select-findings-about-one-field-or-link).
 
-`repair` and `repair_preview` list each finding they skipped in
-`report.plan.provenance.skipped`, so you need no second call to identify it:
+The review of a `repair` counts the findings it skipped by reason, in
+`review.repair.skipped`, and gives the `cursor` of the next batch, to pass as
+`after`. To identify each skipped finding, preview with `"answer": "full"` and read
+`report.plan.provenance.skipped`:
 
 ```json
 {"finding":7,"reason":"no_declared_fix","path":"tasks/a.md","kind":"field/required-missing","field":"owner"}
@@ -622,8 +677,8 @@ linked note. Its `target_type` holds the `link` as written and the `allowed`
 types: `types` lists them as far as the row's bound goes, and `total` counts
 them all. See [how to write the rule](cli.md#check-the-type-of-the-note-a-field-links-to).
 
-To confirm a `vault_migrate_preview` that returns `migrated`, pass its
-`report.approval` as `approve` to `vault_migrate`, with the same `vault`
+To confirm a preview of `vault_migrate` that returns `migrated`, pass
+`report.review.approval` as `approve` to `vault_migrate`, with the same `vault`
 you previewed. The approval covers that vault's registration. If the
 registration or the migration has changed, the host refuses with
 `vault/approval-refused`, and `error.detail.fresh` holds the migration it would
@@ -632,8 +687,8 @@ new migration. Check `reload_refused` beside an applied report before assuming
 activation.
 An `already_current` answer needs no confirmation.
 
-To confirm an `init_preview` that returns `scaffolded`, pass its
-`report.approval` as `approve` to `init`, with the same `vault` you
+To confirm a preview of `init` that returns `scaffolded`, pass
+`report.review.approval` as `approve` to `init`, with the same `vault` you
 previewed. The approval covers that vault's registration and the starter's text,
 so a changed registration, or a note that brings a new field, causes a refusal
 with `vault/approval-refused`. So does a schema that stands by then, or a

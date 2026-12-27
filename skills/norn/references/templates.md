@@ -46,10 +46,10 @@ Run `norn vault reload` (MCP `vault_reload`), then preview:
 norn new --vault notes --as note --var title=release_plan --dry-run --format json
 ```
 
-MCP · `new_preview`
+MCP · `preview`
 
 ```json
-{"vault":{"by":"name","name":"notes"},"as":"note","variables":{"title":"release_plan"}}
+{"action":"new","arguments":{"vault":{"by":"name","name":"notes"},"as":"note","variables":{"title":"release_plan"}}}
 ```
 
 Check the path and content. To write, follow [create](create.md).

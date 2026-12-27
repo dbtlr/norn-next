@@ -24,6 +24,14 @@ fn help_examples_match_the_paired_skill_examples() {
     assert_eq!(served.terminate().0.code(), Some(0));
 }
 
+/// What an example is found by: its tool, and what a preview reviews.
+fn key_of(name: &str, arguments: &Value) -> String {
+    match arguments["action"].as_str() {
+        Some(action) if name == "preview" => format!("preview {action}"),
+        _ => name.to_owned(),
+    }
+}
+
 /// The caller receives only tools/list and a way to call listed tools.
 /// The setup and the independent check of the files stay outside it.
 fn workflow(tools: &[Value], mut call: impl FnMut(&str, Value) -> Value) {
@@ -39,6 +47,12 @@ fn workflow(tools: &[Value], mut call: impl FnMut(&str, Value) -> Value) {
         validator(&tool(name)["inputSchema"])
             .validate(&args)
             .unwrap_or_else(|err| panic!("{name}: {err}"));
+        if name == "preview" {
+            let action = args["action"].as_str().unwrap();
+            validator(&tool(action)["inputSchema"])
+                .validate(&args["arguments"])
+                .unwrap_or_else(|err| panic!("{action}: {err}"));
+        }
         call(name, args)
     };
     let mut examples = std::collections::BTreeMap::new();
@@ -47,7 +61,10 @@ fn workflow(tools: &[Value], mut call: impl FnMut(&str, Value) -> Value) {
         for example in guide["examples"].as_array().unwrap() {
             let name = example["name"].as_str().unwrap();
             assert_eq!(tool(name)["annotations"]["readOnlyHint"], true);
-            examples.insert(name.to_owned(), example["arguments"].clone());
+            examples.insert(
+                key_of(name, &example["arguments"]),
+                example["arguments"].clone(),
+            );
         }
     }
     let listed = call("vault_list", examples["vault_list"].clone());
@@ -55,6 +72,9 @@ fn workflow(tools: &[Value], mut call: impl FnMut(&str, Value) -> Value) {
     assert_eq!(name, "projects");
     let args = |tool: &str| {
         let mut args = examples[tool].clone();
+        if tool.starts_with("preview ") {
+            args = args["arguments"].take();
+        }
         args["vault"]["name"] = name.clone();
         args
     };
@@ -64,16 +84,16 @@ fn workflow(tools: &[Value], mut call: impl FnMut(&str, Value) -> Value) {
     assert!(document.get("body").is_none());
 
     check_pages(&mut call, args("find"));
-    review_repairs(&mut call, args("validate"), args("repair_preview"));
+    review_repairs(&mut call, args("validate"), args("preview repair"));
     review_edit(
         &mut call,
-        args("set_preview"),
-        args("edit_preview"),
+        args("preview set"),
+        args("preview edit"),
         args("vault_status"),
     );
-    let mut init = args("init_preview");
+    let mut init = args("preview init");
     init["vault"]["name"] = listed["registrations"][1]["name"].clone();
-    confirm_setup(&mut call, init, args("vault_migrate_preview"));
+    confirm_setup(&mut call, init, args("preview vault_migrate"));
 }
 
 fn check_pages(call: &mut impl FnMut(&str, Value) -> Value, mut find: Value) {
@@ -103,44 +123,46 @@ fn review_repairs(call: &mut impl FnMut(&str, Value) -> Value, validate: Value, 
         .find(|t| t["severity"] == "error")
         .unwrap();
     assert_eq!(issue["kind"], "field/required-missing");
-    let skipped = call("repair_preview", repair.clone());
-    assert_eq!(skipped["report"]["plan"]["operations"], json!([]));
+    let skipped = call("preview", preview_of("repair", &repair));
+    let review = &skipped["report"]["review"];
+    assert!(review.get("changes").is_none(), "{skipped}");
     assert_eq!(
-        skipped["report"]["plan"]["provenance"]["skipped"][0]["reason"],
+        review["repair"]["skipped"],
+        json!([{"reason":"no_declared_fix","count":1}])
+    );
+    let listed = call("preview", full_preview_of("repair", &repair));
+    assert_eq!(
+        listed["report"]["plan"]["provenance"]["skipped"][0]["reason"],
         "no_declared_fix"
     );
     repair["kinds"] = json!([issue["kind"]]);
-    let proposal = call("repair_preview", repair);
-    let report = &proposal["report"];
-    assert_eq!(report["outcome"], "previewed");
-    assert_eq!(report["forecast"]["links"], json!([]));
-    let plan = &report["plan"];
-    assert_eq!(plan["transitions"][0]["path"], "retro.md");
-    assert_eq!(plan["operations"].as_array().unwrap().len(), 1);
-    assert_eq!(plan["operations"][0]["fields"]["field"], "status");
-    assert_eq!(plan["operations"][0]["fields"]["value"], "todo");
-    assert_eq!(plan["provenance"]["skipped"], json!([]));
+    let proposal = call("preview", preview_of("repair", &repair));
+    let review = &proposal["report"]["review"];
+    // A repair shows the value it writes, which no caller sent.
+    let changes = review["changes"].as_array().unwrap();
+    assert_eq!(changes.len(), 1, "{proposal}");
+    assert_eq!(changes[0]["change"], "set_frontmatter");
+    assert_eq!(changes[0]["field"], "status");
+    assert_eq!(changes[0]["value"], "todo");
+    assert_eq!(changes[0]["paths"], json!(["retro.md"]));
+    assert!(review.get("warnings").is_none(), "{proposal}");
     assert_eq!(
         call("validate", validate.clone())["report"],
         findings["report"]
     );
 
-    // Approve just this fixture's one declared fix and return its whole plan.
-    let applied = call("apply", json!({"plan":plan}));
-    assert_eq!(&applied["report"]["plan"], plan);
-    assert_eq!(
-        applied["report"]["targets"],
-        json!([{"path":"retro.md","result":"wrote"}])
-    );
-    assert_eq!(applied["report"]["links"], json!([]));
+    // Approve just this fixture's one declared fix.
+    let written = call("repair", with(&repair, "approve", &review["approval"]));
+    let report = &written["report"];
+    assert_eq!(report["outcome"], "written", "{written}");
+    assert_eq!(report["wrote"], json!(["retro.md"]));
+    assert!(report.get("warnings").is_none(), "{written}");
     let checked = call("validate", validate);
     assert_eq!(checked["report"]["has_errors"], false);
     assert_eq!(
         checked["report"]["by_kind"],
         json!([{"kind":"link/broken","severity":"warning","count":1}])
     );
-    let check = call("apply_preview", json!({"plan":plan}));
-    assert_eq!(check["report"]["forecast"]["landed"], json!(["retro.md"]));
 }
 
 fn review_edit(
@@ -149,31 +171,34 @@ fn review_edit(
     edit: Value,
     status: Value,
 ) {
-    let stale = call("set_preview", set);
-    let edit = call("edit_preview", edit);
-    let reviewed = &edit["report"]["plan"];
-    assert_eq!(reviewed["transitions"][0]["path"], "projects/plan.md");
-    assert_eq!(edit["report"]["forecast"]["links"], json!([]));
+    let stale = call("preview", preview_of("set", &set));
+    let shown = call("preview", preview_of("edit", &edit));
+    let review = &shown["report"]["review"];
     assert_eq!(
-        &call("apply", json!({"plan":reviewed}))["report"]["plan"],
-        reviewed
+        review["changes"],
+        json!([{"change":"str_replace","paths":["projects/plan.md"]}])
     );
-    let refused = call("apply", json!({"plan":stale["report"]["plan"]}));
-    assert_eq!(refused["error"]["code"], "vault/plan-refused");
+    assert!(review.get("warnings").is_none(), "{shown}");
+    let written = call("edit", with(&edit, "approve", &review["approval"]));
+    assert_eq!(written["report"]["wrote"], json!(["projects/plan.md"]));
+    let approval = &stale["report"]["review"]["approval"];
+    let refused = call("set", with(&set, "approve", approval));
+    assert_eq!(refused["error"]["code"], "vault/approval-refused");
+    let fresh = &refused["error"]["detail"]["fresh"];
+    assert!(fresh["review"]["approval"].is_string(), "{refused}");
     assert_eq!(call("vault_status", status)["shape"], "vault");
 }
 
 fn confirm_setup(call: &mut impl FnMut(&str, Value) -> Value, init: Value, migrate: Value) {
-    let shown = call("init_preview", init.clone());
+    let shown = call("preview", preview_of("init", &init));
     assert_eq!(shown["outcome"], "scaffolded");
-    let reviewed = &shown["report"]["plan"];
-    assert_eq!(reviewed["transitions"][0]["path"], ".norn/schema.yaml");
-    let approval = &shown["report"]["approval"];
-    let setup = call("init", json!({"vault":init["vault"],"approve":approval}));
-    assert_eq!(&setup["report"]["plan"], reviewed);
-    assert_eq!(setup["report"]["outcome"], "applied");
+    let review = &shown["report"]["review"];
+    assert_eq!(review["changes"][0]["lands_in"], ".norn/schema.yaml");
+    let setup = call("init", with(&init, "approve", &review["approval"]));
+    assert_eq!(setup["report"]["outcome"], "written");
+    assert_eq!(setup["report"]["wrote"], json!([".norn/schema.yaml"]));
     assert!(setup["reload_refused"].is_null());
-    let migration = call("vault_migrate_preview", migrate);
+    let migration = call("preview", preview_of("vault_migrate", &migrate));
     assert_eq!(migration["outcome"], "already_current");
 }
 
@@ -211,6 +236,8 @@ fn a_tool_only_caller_can_follow_help_over_http_and_text_only_stdio() {
                 );
                 assert!(result.get("isError").is_none(), "{result}");
             }
+            // A page taken while the vault settles can say that it moved.
+            wait_for_ready_of(&mut client, &json!({"by":"name","name":"projects"}));
             if stdio {
                 let mut bridge = Bridge::start(&fixture, port);
                 let rpc = if revision == LEGACY {

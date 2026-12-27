@@ -8,10 +8,10 @@ Name every note you expect. `[]` means none yet.
 norn set --vault notes projects/plan.md --set status=done --condition '{"condition":"match_set","match":{"by":"stem","stem":"plan"},"expected":["projects/plan.md"]}' --dry-run --format json
 ```
 
-MCP · `set_preview`
+MCP · `preview`
 
 ```json
-{"vault":{"by":"name","name":"notes"},"path":"projects/plan.md","changes":[{"change":"set","field":"status","value":"done"}],"conditions":[{"condition":"match_set","match":{"by":"stem","stem":"plan"},"expected":["projects/plan.md"]}]}
+{"action":"set","arguments":{"vault":{"by":"name","name":"notes"},"path":"projects/plan.md","changes":[{"change":"set","field":"status","value":"done"}],"conditions":[{"condition":"match_set","match":{"by":"stem","stem":"plan"},"expected":["projects/plan.md"]}]}}
 ```
 
 `match` is one of:
@@ -20,9 +20,9 @@ MCP · `set_preview`
 - `{"by":"stem","stem":"T-41"}`: notes with this filename, without `.md`, in any folder and letter case.
 - `{"by":"created_stem"}`: the name this `new` takes, `{{seq}}` filled. In an `apply` plan, `"operation":ID` names a create by its `id`.
 
-The set is judged before the plan writes, so leave out notes the plan creates. One condition guards the whole plan. Preview and apply both check it, then [apply the reviewed plan](change.md).
+The set is judged before the plan writes, so leave out notes the plan creates. One condition guards the whole plan. Preview and write both check it. Then [confirm](change.md).
 
-On `vault/plan-refused` read `error.detail.checks`:
+On `vault/plan-refused`, also inside `vault/approval-refused` as `error.detail.fresh.refusal`, read `detail.checks`:
 
 - `match_set_differs`: `missing` and `unexpected` list the first paths beside a true `total`. Read those notes and decide again. Do not just copy `found` into `expected`.
 - `match_set_unknown`: read `detail`. Fix a misspelled field or the notes it names, or send the plan again after files changed.

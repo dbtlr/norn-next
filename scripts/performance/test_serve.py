@@ -318,7 +318,7 @@ class VerifiedHello(unittest.TestCase):
                 self.assertEqual(subject.hellos, 0)
 
 class McpCalls(unittest.TestCase):
-    def test_mcp_uses_native_params_without_mode_and_preserves_report_byte_counter(self):
+    def test_mcp_asks_for_the_wire_answer_without_mode_and_preserves_report_byte_counter(self):
         subject = Serve.__new__(Serve)
         subject.route = "mcp"
         report = {"report": {"outcome": "applied"}}
@@ -332,6 +332,7 @@ class McpCalls(unittest.TestCase):
         self.assertEqual(envelope["params"]["name"], "set")
         expected = params({"op": "set", "value": "fresh"})[1]
         expected.pop("mode")
+        expected["answer"] = "full"
         self.assertEqual(envelope["params"]["arguments"], expected)
         self.assertEqual(response["answer"], report)
         self.assertEqual(response["report_bytes"], 30)

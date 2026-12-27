@@ -467,6 +467,17 @@ fn paired_examples_match_their_commands_and_advertised_input_schemas() {
         let pairs = cli_graph::paired_examples(&text);
         assert_eq!(pairs.len(), text.matches("```json\n").count(), "{file}");
         for (cli, name, args) in pairs {
+            let advertised = |name: &str, args: &Value| {
+                let tool = tools.iter().find(|tool| tool.name == name);
+                let tool = tool.unwrap_or_else(|| panic!("{file}: unknown tool {name}"));
+                jsonschema::validator_for(&tool.input_schema)
+                    .unwrap()
+                    .validate(args)
+                    .unwrap_or_else(|e| panic!("{file}: {name}: {e}"));
+            };
+            advertised(&name, &args);
+            let (name, args, previewed) = cli_graph::written(&name, &args);
+            advertised(&name, &args);
             let tool = tools
                 .iter()
                 .find(|tool| tool.name == name)
@@ -480,11 +491,7 @@ fn paired_examples_match_their_commands_and_advertised_input_schemas() {
                 Some(path),
                 "{file}: {name}"
             );
-            assert_eq!(
-                name.ends_with("_preview"),
-                verb.takes_mode(),
-                "{file}: {name}"
-            );
+            assert_eq!(previewed, verb.takes_mode(), "{file}: {name}");
             let dry_run = matches!(verb, Verb::VaultReload | Verb::VaultRebuild);
             if dry_run {
                 assert_eq!(args["dry_run"], true, "{file}: {name} acts immediately");
@@ -497,10 +504,6 @@ fn paired_examples_match_their_commands_and_advertised_input_schemas() {
                 );
             }
             assert!(args.get("mode").is_none(), "{file}: {name}");
-            jsonschema::validator_for(&tool.input_schema)
-                .unwrap()
-                .validate(&args)
-                .unwrap_or_else(|e| panic!("{file}: {name}: {e}"));
             seen.insert(verb.as_str());
         }
     }
@@ -611,6 +614,7 @@ fn advertised_and_native_schemas_agree_on_paired_examples_and_altered_copies() {
     let mut verdicts = [0usize; 2];
     for (file, text) in cli_graph::installed_skill(&fixture) {
         for (_, name, args) in cli_graph::paired_examples(&text) {
+            let (name, args, _) = cli_graph::written(&name, &args);
             let tool = tools.iter().find(|tool| tool.name == name).unwrap();
             let norn_mcp::Target::Wire { verb, .. } = tool.target else {
                 panic!("{file}: {name} has no native schema")

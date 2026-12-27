@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use norn_mcp::Target;
-use norn_wire::ReasonCode;
+use norn_wire::{ApplyMode, ReasonCode};
 use serde_json::{Value, json};
 
 use super::wire::{bearer, representatives};
@@ -345,9 +345,14 @@ fn both_routes_dispatch_only_verbs_with_wire_lanes() {
     for tool in &case.context.mcp_tools.tools {
         let before = dispatches(&case);
         let Target::Wire { verb, .. } = tool.target else {
-            assert_eq!(tool.name, "help");
+            // Help is answered in translation, and a preview that names no
+            // write is refused there.
             let result = tool_result(&case, legacy_call(&tool.name, json!({})));
-            assert!(result["structuredContent"]["topics"].is_array());
+            match tool.name.as_str() {
+                "help" => assert!(result["structuredContent"]["topics"].is_array()),
+                "preview" => assert_eq!(result["isError"], true),
+                name => panic!("{name} runs no verb"),
+            }
             assert_eq!(dispatches(&case), before);
             continue;
         };
@@ -529,7 +534,10 @@ fn a_mutation_without_a_readable_vault_is_a_bad_request_result() {
     let case = mcp_case("norn-serve-mcp-no-vault");
     for (tool, arguments) in [
         ("set", json!({})),
-        ("set_preview", json!({"vault": "notes"})),
+        (
+            "preview",
+            json!({"action": "set", "arguments": {"vault": "notes"}}),
+        ),
         (
             "vault_reload",
             json!({"vault": {"by": "name", "name": "Not A Name"}}),
@@ -548,13 +556,14 @@ fn a_mutation_without_a_readable_vault_is_a_bad_request_result() {
     assert_eq!(case.context.wire.admission.in_flight(), 0);
 }
 
-/// **The mode is the tool's.** A caller-supplied `mode` is refused for all
-/// ten mode tools and their previews, in either direction, and never reaches
-/// the host; without one, the host sees the tool's mode.
+/// **The mode is the tool's.** A caller-supplied `mode` is refused for all ten
+/// write tools and for the preview of each, in either direction, and never
+/// reaches the host; without one, the host sees the tool's mode and a short
+/// answer asked for.
 #[test]
-fn a_caller_supplied_mode_is_refused_for_every_mode_tool() {
+fn a_caller_supplied_mode_is_refused_for_every_write_and_its_preview() {
     let case = mcp_case("norn-serve-mcp-mode");
-    let mode_tools: Vec<_> = case
+    let writes: Vec<Verb> = case
         .context
         .mcp_tools
         .tools
@@ -562,18 +571,15 @@ fn a_caller_supplied_mode_is_refused_for_every_mode_tool() {
         .filter_map(|tool| match tool.target {
             Target::Wire {
                 verb,
-                mode: Some(mode),
-            } => Some((tool, verb, mode)),
+                mode: Some(_),
+            } => Some(verb),
             _ => None,
         })
         .collect();
-    assert_eq!(mode_tools.len(), 20);
-    let mut verbs: Vec<Verb> = mode_tools.iter().map(|(_, verb, _)| *verb).collect();
-    verbs.dedup();
-    assert_eq!(verbs.len(), 10, "every mode verb");
-    for (tool, expected_verb, expected_mode) in mode_tools {
-        let arguments = |mode: Option<&str>| {
-            let mut arguments = match expected_verb {
+    assert_eq!(writes.len(), 10);
+    for verb in writes {
+        let own = |mode: Option<&str>| {
+            let mut arguments = match verb {
                 Verb::Apply => json!({"plan": {"plan": "operations", "vault": vault()}}),
                 _ => json!({"vault": vault()}),
             };
@@ -582,44 +588,56 @@ fn a_caller_supplied_mode_is_refused_for_every_mode_tool() {
             }
             arguments
         };
-        let before = dispatches(&case);
-        for supplied in ["apply", "preview"] {
-            let result = tool_result(&case, legacy_call(&tool.name, arguments(Some(supplied))));
-            assert_eq!(result["isError"], true, "{} {supplied}", tool.name);
-            assert_eq!(
-                result["structuredContent"]["error"]["detail"]["code"],
-                "serve/bad-request"
+        for (mode, tool) in [("apply", verb.as_str()), ("preview", "preview")] {
+            let arguments = |supplied: Option<&str>| match mode {
+                "apply" => own(supplied),
+                _ => json!({"action": verb.as_str(), "arguments": own(supplied)}),
+            };
+            let before = dispatches(&case);
+            for supplied in ["apply", "preview"] {
+                let result = tool_result(&case, legacy_call(tool, arguments(Some(supplied))));
+                assert_eq!(result["isError"], true, "{verb} {mode} {supplied}");
+                assert_eq!(
+                    result["structuredContent"]["error"]["detail"]["code"],
+                    "serve/bad-request"
+                );
+            }
+            assert_eq!(dispatches(&case), before, "{verb} {mode}: no dispatch");
+            assert!(
+                case.answers.seen.lock().unwrap().is_empty(),
+                "{verb} {mode}: a refused mode reaches no host"
             );
+            tool_result(&case, modern_call(tool, arguments(None)));
+            let (ran, body) = case.answers.seen.lock().unwrap().pop().unwrap();
+            assert_eq!(ran, verb);
+            let mut body: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["mode"], mode, "{verb}");
+            assert_eq!(body["answer"], "short", "{verb}");
+            for key in ["mode", "answer"] {
+                body.as_object_mut().unwrap().remove(key);
+            }
+            assert_eq!(body, own(None), "{verb} {mode}: the rest as sent");
         }
-        assert_eq!(dispatches(&case), before, "{}: no dispatch", tool.name);
-        assert!(
-            case.answers.seen.lock().unwrap().is_empty(),
-            "{}: a refused mode reaches no host",
-            tool.name
-        );
-        tool_result(&case, modern_call(&tool.name, arguments(None)));
-        let (verb, body) = case.answers.seen.lock().unwrap().pop().unwrap();
-        assert_eq!(verb, expected_verb);
-        let mut body: Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(body["mode"], serde_json::to_value(expected_mode).unwrap());
-        body.as_object_mut().unwrap().remove("mode");
-        assert_eq!(body, arguments(None), "{}: the rest as sent", tool.name);
     }
 }
 
 /// **The drain-bound class of every tool is its wire call's**, read with the
-/// tool's mode standing in: `init_preview` and `vault_migrate_preview` close
-/// with the process, their apply tools are answered unknown, and
+/// call's mode standing in: a preview of `init` and `vault_migrate` closes
+/// with the process, their write tools are answered unknown, and
 /// `vault_reload` reads its own `dry_run` either way.
 #[test]
 fn every_tool_takes_its_wire_calls_drain_bound_class() {
     use crate::request::AtBound;
     let case = mcp_case("norn-serve-mcp-at-bound");
     let address = r#"{"by":"name","name":"notes"}"#;
-    for tool in &case.context.mcp_tools.tools {
+    let calls = case.context.mcp_tools.tools.iter().flat_map(|tool| {
         let Target::Wire { verb, mode } = tool.target else {
-            continue;
+            return Vec::new();
         };
+        let previewed = mode.map(|_| (verb, Some(ApplyMode::Preview)));
+        std::iter::once((verb, mode)).chain(previewed).collect()
+    });
+    for (verb, mode) in calls {
         let arguments = match verb {
             Verb::Apply => format!(r#"{{"plan":{{"plan":"operations","vault":{address}}}}}"#),
             Verb::VaultRegister => r#"{"registration":{"name":"notes","root":"/v"}}"#.into(),
@@ -633,16 +651,19 @@ fn every_tool_takes_its_wire_calls_drain_bound_class() {
         assert_eq!(
             at_bound,
             crate::wire::at_bound(verb, &wire_body),
-            "{}",
-            tool.name
+            "{verb} {mode:?}"
         );
-        let expected = match tool.name.as_str() {
-            "init_preview" | "vault_migrate_preview" => Some(AtBound::CloseWithProcess),
-            "init" | "vault_migrate" | "vault_reload" => Some(AtBound::OutcomeUnknown),
+        let expected = match (verb, mode) {
+            (Verb::Init | Verb::VaultMigrate, Some(ApplyMode::Preview)) => {
+                Some(AtBound::CloseWithProcess)
+            }
+            (Verb::Init | Verb::VaultMigrate | Verb::VaultReload, _) => {
+                Some(AtBound::OutcomeUnknown)
+            }
             _ => None,
         };
         if let Some(expected) = expected {
-            assert_eq!(at_bound, expected, "{}", tool.name);
+            assert_eq!(at_bound, expected, "{verb} {mode:?}");
         }
     }
     for (dry_run, expected) in [
@@ -704,7 +725,10 @@ fn a_call_refused_before_the_run_counts_its_translation() {
         json!({"vault": 5}),
     ] {
         let before = translated();
-        let (_, headers, _) = answer_of(&case, legacy_call("set_preview", arguments.clone()));
+        let (_, headers, _) = answer_of(
+            &case,
+            legacy_call("preview", json!({"action": "set", "arguments": arguments})),
+        );
         assert!(!headers.contains_key(TRANSLATE_HEADER), "{arguments}");
         assert!(
             translated() > before,
@@ -737,13 +761,22 @@ fn the_request_log_labels_mcp_and_its_calls() {
     assert!(logged.starts_with("request: mcp/find 200 ok "), "{logged}");
     let logged = line(
         &case,
-        legacy_call("set_preview", json!({"vault": vault(), "mode": "x"})),
+        legacy_call(
+            "preview",
+            json!({"action": "set", "arguments": {"vault": vault(), "mode": "x"}}),
+        ),
     );
     assert!(
         logged.starts_with("request: mcp/set 200 serve/bad-request "),
         "{logged}"
     );
-    let logged = line(&case, legacy_call("set_preview", json!({"vault": 5})));
+    let logged = line(
+        &case,
+        legacy_call(
+            "preview",
+            json!({"action": "set", "arguments": {"vault": 5}}),
+        ),
+    );
     assert!(
         logged.starts_with("request: mcp/set 200 serve/bad-request "),
         "{logged}"

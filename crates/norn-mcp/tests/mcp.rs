@@ -11,8 +11,8 @@ use norn_wire::{ApplyMode, Verb};
 fn wire_tools(list: &ToolList) -> impl Iterator<Item = (&Tool, Verb, Option<ApplyMode>)> {
     list.tools.iter().filter_map(|tool| match tool.target {
         Target::Wire { verb, mode } => Some((tool, verb, mode)),
-        Target::Help => {
-            assert_eq!(tool.name, "help");
+        Target::Preview | Target::Help => {
+            assert!(["preview", "help"].contains(&tool.name.as_str()));
             None
         }
     })
@@ -34,29 +34,38 @@ mod messages {
         static PREPARED: std::sync::OnceLock<PreparedToolLists> = std::sync::OnceLock::new();
         PREPARED.get_or_init(|| {
             let list = ToolList::derive(Verb::ALL).unwrap();
-            assert_eq!(list.tools.len(), 39);
+            assert_eq!(list.tools.len(), 30);
             list.prepare("0.0.0+test")
         })
     }
 
     // Measure every tool together before transport compression, including
-    // future additions. Joining like branches and naming a vault one way took
-    // the 37-tool legacy result from 194,131 bytes to 159,125, and from 48,430
-    // o200k_base tokens to 39,416.
+    // future additions. The limit leaves room for one more large tool. One
+    // `preview` in place of a second copy of ten write tools took the legacy
+    // result from 168,223 bytes to 105,204, and from 42,156 o200k_base tokens
+    // to 26,366.
+    const DISCOVERY_BYTES: usize = 112_000;
+
     #[test]
-    fn legacy_discovery_fits_in_200_000_bytes() {
+    fn legacy_discovery_fits_its_byte_limit() {
         let bytes = prepared().legacy_body.len();
         eprintln!("2025-11-25 tools/list: {bytes} bytes");
-        assert!(bytes <= 200_000, "2025-11-25 tools/list: {bytes} bytes");
+        assert!(
+            bytes <= DISCOVERY_BYTES,
+            "2025-11-25 tools/list: {bytes} bytes"
+        );
     }
 
-    // Including serverInfo, the modern result went from 194,278 bytes to
-    // 159,272, and from 48,472 tokens to 39,458.
+    // Including serverInfo, the modern result went from 168,374 bytes to
+    // 105,351, and from 42,203 tokens to 26,408.
     #[test]
-    fn modern_discovery_fits_in_200_000_bytes() {
+    fn modern_discovery_fits_its_byte_limit() {
         let bytes = prepared().modern_body.len();
         eprintln!("2026-07-28 tools/list: {bytes} bytes");
-        assert!(bytes <= 200_000, "2026-07-28 tools/list: {bytes} bytes");
+        assert!(
+            bytes <= DISCOVERY_BYTES,
+            "2026-07-28 tools/list: {bytes} bytes"
+        );
     }
 
     /// The header set a request is sent with.
@@ -580,15 +589,19 @@ mod messages {
             "`vault_list`",
             "`find`",
             "`get`",
-            "`_preview`",
+            "`preview`",
+            "`action`",
+            "`arguments`",
             "writes nothing",
-            "approval",
-            "`structuredContent.report.plan`",
-            "unchanged",
-            "`apply`",
-            "`structuredContent.report.approval`",
+            "every change and warning",
+            "`structuredContent.report.review`",
+            "After approval",
+            "same arguments",
+            "`approval`",
             "`approve`",
+            "Without `approve`",
             "immediately",
+            "After a lost reply",
         ] {
             let at = rest
                 .find(step)
@@ -601,14 +614,13 @@ mod messages {
 
         let list = ToolList::derive(Verb::ALL).unwrap();
         let fields = [
-            "vault",
-            "plan",
+            "action",
+            "arguments",
+            "approval",
             "approve",
             "dry_run",
             "isError",
-            "_preview",
-            "structuredContent.report.plan",
-            "structuredContent.report.approval",
+            "structuredContent.report.review",
             "structuredContent.unsatisfied",
         ];
         for word in INSTRUCTIONS.split('`').skip(1).step_by(2) {
@@ -658,7 +670,7 @@ mod messages {
             LEGACY,
             "ListToolsResult",
         );
-        assert_eq!(result["tools"].as_array().unwrap().len(), 39);
+        assert_eq!(result["tools"].as_array().unwrap().len(), 30);
         assert!(result.get("nextCursor").is_none());
         // `params` may be absent on a 2025-era request.
         let bare = br#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
@@ -671,7 +683,7 @@ mod messages {
             MODERN,
             "ListToolsResult",
         );
-        assert_eq!(result["tools"].as_array().unwrap().len(), 39);
+        assert_eq!(result["tools"].as_array().unwrap().len(), 30);
         assert_eq!(result["ttlMs"], 300_000);
         assert_eq!(result["cacheScope"], "public");
     }
@@ -770,7 +782,8 @@ mod messages {
             assert_error(&answer, 200, -32602, Some(json!(1)), &[LEGACY]);
         };
         refused(&list, "apply");
-        refused(&list, "repair_preview");
+        // With no write served there is nothing to preview.
+        refused(&list, "preview");
         list.tools.retain(|t| t.name != "help");
         refused(&list, "help");
     }
@@ -855,24 +868,36 @@ mod messages {
                 super::fixtures::validator(&listed["inputSchema"])
                     .validate(&example["arguments"])
                     .unwrap();
+                if example["name"] == "preview" {
+                    let write = tool(&example["arguments"]["action"]);
+                    super::fixtures::validator(&write["inputSchema"])
+                        .validate(&example["arguments"]["arguments"])
+                        .unwrap();
+                }
             }
             for word in match topic.as_str().unwrap() {
                 "repair" | "edit" => &[
                     "immediately",
-                    "structuredContent.report.plan",
-                    "unchanged",
-                    "apply",
-                    "approval",
-                    "forecast.links",
-                    "report.incomplete_link_holders",
-                    "original preview",
+                    "structuredContent.report.review",
+                    "same arguments",
+                    "approve",
+                    "links_unchecked",
+                    "vault/approval-refused",
+                    "error.detail.fresh",
                 ][..],
-                "control" => &["approve", "init", "vault_migrate", "report.approval"],
+                "control" => &[
+                    "approve",
+                    "init",
+                    "vault_migrate",
+                    "immediate",
+                    "reload_refused",
+                ],
                 "recover" => &[
                     "landed",
                     "unknown",
-                    "apply_preview",
-                    "report.forecast.incomplete_link_holders",
+                    "error.detail.plan",
+                    "already_landed",
+                    "links_unchecked",
                     "original preview",
                 ],
                 _ => &[],
@@ -932,21 +957,174 @@ mod messages {
         assert_eq!(call.arguments, b"{}");
     }
 
-    fn call_reply(revision: Revision) -> norn_mcp::Reply {
-        let (sent, body) = match revision {
-            Revision::Legacy => (
-                legacy_headers(),
-                request(json!("c"), "tools/call", json!({"name": "set_preview"})),
-            ),
-            Revision::Modern => (modern_headers("tools/call", Some("set_preview")), {
-                let mut params = json!({"name": "set_preview"});
-                params["_meta"] = meta();
-                request(json!("c"), "tools/call", params)
-            }),
+    /// `tools/call` of `tool` with `arguments` as written, in `revision`.
+    fn call_of(revision: Revision, tool: &str, arguments: &str) -> Vec<u8> {
+        let meta = match revision {
+            Revision::Legacy => String::new(),
+            Revision::Modern => format!(r#","_meta":{}"#, meta()),
         };
-        match handle(prepared(), sent.headers(), &body) {
+        format!(
+            r#"{{"jsonrpc":"2.0","id":"c","method":"tools/call","params":{{"name":"{tool}","arguments":{arguments}{meta}}}}}"#
+        )
+        .into_bytes()
+    }
+
+    /// The body the call reaches the wire with, or the refusal's message.
+    fn dispatched(tool: &str, arguments: &str) -> Result<(Verb, String), String> {
+        let answers = [Revision::Legacy, Revision::Modern].map(|revision| {
+            let sent = match revision {
+                Revision::Legacy => legacy_headers(),
+                Revision::Modern => modern_headers("tools/call", Some(tool)),
+            };
+            let body = call_of(revision, tool, arguments);
+            let refusal = match handle(prepared(), sent.headers(), &body) {
+                Message::Answered(answer) => answer,
+                Message::Call(call) => match call.splice() {
+                    Ok(splice) => {
+                        let body = splice.apply(call.arguments).into_owned();
+                        return Ok((call.verb, String::from_utf8(body).unwrap()));
+                    }
+                    Err(answer) => answer,
+                },
+            };
+            let result = assert_result(&refusal, revision_name(revision), "CallToolResult");
+            assert_eq!(result["isError"], true);
+            let failure = &result["structuredContent"];
+            assert_eq!(failure["class"], "request");
+            assert_eq!(failure["error"]["detail"]["code"], "serve/bad-request");
+            Err(failure["error"]["message"].as_str().unwrap().to_owned())
+        });
+        let [legacy, modern] = answers;
+        assert_eq!(legacy, modern, "one answer in both revisions");
+        legacy
+    }
+
+    /// **A preview is the write tool's own call in its preview mode**: every
+    /// verb that writes through a plan is an `action`, and its arguments reach
+    /// the wire as the caller wrote them.
+    #[test]
+    fn a_preview_runs_the_named_write_with_the_arguments_as_written() {
+        let writes: Vec<Verb> = Verb::ALL.into_iter().filter(Verb::takes_mode).collect();
+        assert_eq!(writes.len(), 10);
+        let list: Value = serde_json::from_slice(&prepared().legacy_body).unwrap();
+        let tools = list["tools"].as_array().unwrap();
+        let preview = tools.iter().find(|tool| tool["name"] == "preview").unwrap();
+        let names: Vec<_> = writes.iter().map(|verb| verb.as_str()).collect();
+        assert_eq!(
+            preview["inputSchema"]["properties"]["action"]["enum"],
+            json!(names)
+        );
+        for verb in writes {
+            // Neither the order nor a repeated key is lost on the way.
+            let sent = format!(r#"{{"action":"{verb}","arguments":{{"z":1,"a":[1.0],"z":2}}}}"#);
+            assert_eq!(
+                dispatched("preview", &sent).unwrap(),
+                (
+                    verb,
+                    r#"{"mode":"preview","answer":"short","z":1,"a":[1.0],"z":2}"#.to_owned()
+                )
+            );
+            let old = format!("{verb}_preview");
+            let answer = answered(legacy_headers(), &call_of(Revision::Legacy, &old, "{}"));
+            assert_error(&answer, 200, -32602, Some(json!("c")), &[LEGACY]);
+        }
+    }
+
+    /// **An answer over MCP is short unless the caller asks for the full one**,
+    /// beside a preview's arguments, among them, or among a write's own.
+    #[test]
+    fn an_answer_is_short_unless_the_full_one_is_asked_for() {
+        let set = |arguments: &str| dispatched("set", arguments).unwrap().1;
+        assert_eq!(set("{ }"), r#"{"mode":"apply","answer":"short" }"#);
+        assert_eq!(
+            set(r#"{"answer":"full"}"#),
+            r#"{"mode":"apply","answer":"full"}"#
+        );
+        let preview = |arguments: &str| dispatched("preview", arguments).unwrap().1;
+        assert_eq!(
+            preview(r#"{"answer":"full","action":"set","arguments":{"path":"a.md"}}"#),
+            r#"{"mode":"preview","answer":"full","path":"a.md"}"#
+        );
+        assert_eq!(
+            preview(r#"{"action":"set","arguments":{"answer":"full"}}"#),
+            r#"{"mode":"preview","answer":"full"}"#
+        );
+        // A verb that writes no plan has no such field.
+        assert_eq!(dispatched("find", "{}").unwrap().1, "{}");
+    }
+
+    /// **What is wrong with a preview's arguments is said with the write tool's
+    /// name**, and nothing is dispatched.
+    #[test]
+    fn a_misread_preview_names_the_write_tool_and_what_is_wrong() {
+        for (arguments, wrong) in [
+            (r#"{"action":"set"}"#, "`arguments` must be an object"),
+            (
+                r#"{"action":"set","arguments":[]}"#,
+                "`arguments` must be an object",
+            ),
+            (r#"{"action":"set","path":"a.md"}"#, "`path` is no field"),
+            (
+                r#"{"action":"set","arguments":{},"approve":"x"}"#,
+                "`approve` is no field",
+            ),
+            (
+                r#"{"action":"set","arguments":{},"arguments":{}}"#,
+                "`arguments` is given twice",
+            ),
+            (
+                r#"{"action":"set","arguments":{},"answer":"long"}"#,
+                "`short` or `full`",
+            ),
+            (
+                r#"{"action":"set","arguments":{},"answer":null}"#,
+                "`short` or `full`",
+            ),
+            (
+                r#"{"action":"set","answer":"full","arguments":{"answer":"full"}}"#,
+                "`answer` is given twice",
+            ),
+            (
+                r#"{"action":"set","arguments":{"mode":"preview"}}"#,
+                "without a `mode`",
+            ),
+            (
+                r#"{"action":"set","arguments":{"mod\u0065":"apply"}}"#,
+                "without a `mode`",
+            ),
+            (
+                r#"{"action":"set","arguments":{"approve":"x"}}"#,
+                "`approve` belongs on the call",
+            ),
+        ] {
+            let message = dispatched("preview", arguments).unwrap_err();
+            assert!(
+                message.starts_with("cannot preview `set`: ") && message.contains(wrong),
+                "{arguments}: {message}"
+            );
+            assert!(message.ends_with("nothing was dispatched"), "{message}");
+        }
+        // An action that names no write is answered with those that do.
+        for action in [r#""find""#, r#""set_preview""#, r#""preview""#, "7", "null"] {
+            let sent = format!(r#"{{"action":{action},"arguments":{{}}}}"#);
+            let message = dispatched("preview", &sent).unwrap_err();
+            assert!(message.contains("one of apply, set, edit"), "{message}");
+        }
+        assert!(
+            dispatched("preview", "{}")
+                .unwrap_err()
+                .contains("`action`")
+        );
+    }
+
+    fn call_reply(revision: Revision) -> norn_mcp::Reply {
+        let sent = match revision {
+            Revision::Legacy => legacy_headers(),
+            Revision::Modern => modern_headers("tools/call", Some("set")),
+        };
+        match handle(prepared(), sent.headers(), &call_of(revision, "set", "{}")) {
             Message::Call(call) => {
-                assert_eq!(call.mode, Some(ApplyMode::Preview));
+                assert_eq!(call.mode, Some(ApplyMode::Apply));
                 call.reply
             }
             Message::Answered(answer) => panic!("{}", String::from_utf8_lossy(&answer.body)),
@@ -1039,30 +1217,23 @@ mod messages {
     fn tool_argument_refusals_carry_their_status_and_guidance() {
         for revision in [Revision::Legacy, Revision::Modern] {
             let reply = call_reply(revision);
-            for (answer, message) in [
-                (
-                    reply.mode_given(Verb::Set),
-                    "`mode` is set by the tool's name: call `set` to apply or `set_preview` to preview, without a `mode` argument; nothing was dispatched",
-                ),
-                (
-                    reply.bad_arguments(Verb::Set, "no vault"),
-                    "the arguments are not `set`'s params: no vault; nothing was dispatched",
-                ),
-            ] {
-                assert_eq!(answer.status, 200);
-                assert_eq!(answer.error_code, None);
-                let result = assert_result(&answer, revision_name(revision), "CallToolResult");
-                assert_eq!(result["isError"], true);
-                let structured = &result["structuredContent"];
-                assert_eq!(structured["class"], "request");
-                assert_eq!(structured["error"]["detail"]["code"], "serve/bad-request");
-                assert_eq!(structured["error"]["message"], message);
-            }
+            let answer = reply.bad_arguments(Verb::Set, "no vault");
+            assert_eq!(answer.status, 200);
+            assert_eq!(answer.error_code, None);
+            let result = assert_result(&answer, revision_name(revision), "CallToolResult");
+            assert_eq!(result["isError"], true);
+            let structured = &result["structuredContent"];
+            assert_eq!(structured["class"], "request");
+            assert_eq!(structured["error"]["detail"]["code"], "serve/bad-request");
+            assert_eq!(
+                structured["error"]["message"],
+                "the arguments are not `set`'s params: no vault; nothing was dispatched"
+            );
         }
     }
 
-    /// The mode is the tool's: a caller-supplied `mode` is refused for every mode
-    /// tool, in either direction, and a tool that takes no mode passes its
+    /// The mode is the tool's: a caller-supplied `mode` is refused for every
+    /// tool that writes, in either direction, and a tool that takes no mode passes its
     /// arguments through untouched.
     #[test]
     fn a_caller_supplied_mode_is_refused_for_every_mode_tool() {
@@ -1070,7 +1241,7 @@ mod messages {
         let mode_tools: Vec<_> = super::wire_tools(&list)
             .filter(|(_, _, mode)| mode.is_some())
             .collect();
-        assert_eq!(mode_tools.len(), 20, "ten verbs, each with its preview");
+        assert_eq!(mode_tools.len(), 10);
         for (tool, _, mode) in mode_tools {
             for supplied in [r#""apply""#, r#""preview""#, "null", "{}"] {
                 let arguments =
@@ -1080,6 +1251,10 @@ mod messages {
                     "{} {supplied}",
                     tool.name
                 );
+                let message = dispatched(&tool.name, &arguments).unwrap_err();
+                for part in [&tool.name, "`preview`", "without a `mode` argument"] {
+                    assert!(message.contains(part), "{message}");
+                }
             }
             let spliced = norn_mcp::wire_body(br#"{ }"#, mode).unwrap();
             let spliced: Value = serde_json::from_slice(&spliced).unwrap();
@@ -1092,14 +1267,14 @@ mod messages {
 
 mod tools {
     use super::fixtures::{official, validator};
-    use norn_mcp::{ToolList, input_schema};
+    use norn_mcp::{Target, ToolList, input_schema};
     use norn_wire::*;
     use serde_json::{Value, json};
 
     #[test]
     fn both_prepared_results_validate_and_every_input_schema_compiles() {
         let list = ToolList::derive(Verb::ALL).unwrap();
-        assert_eq!(list.tools.len(), 39);
+        assert_eq!(list.tools.len(), 30);
         let prepared = list.prepare("0.0.0+test");
         for (revision, bytes) in [
             ("2025-11-25", prepared.legacy_body),
@@ -1122,69 +1297,69 @@ mod tools {
     }
 
     #[test]
-    fn discovery_leaves_mode_to_the_tool_name() {
+    fn discovery_leaves_mode_to_the_tool() {
         let list = ToolList::derive(Verb::ALL).unwrap();
-        for (direct, _, _) in
-            super::wire_tools(&list).filter(|(_, _, mode)| *mode == Some(ApplyMode::Apply))
-        {
-            let name = format!("{}_preview", direct.name);
-            let preview = list.tools.iter().find(|t| t.name == name).unwrap();
-            assert_eq!(direct.input_schema, preview.input_schema, "{name}");
-            for tool in [direct, preview] {
-                let advertised = serde_json::to_string(tool).unwrap();
-                assert!(
-                    !advertised
-                        .split(|c: char| !c.is_alphanumeric())
-                        .any(|word| word == "mode"),
-                    "{} advertises a native argument",
-                    tool.name
-                );
-            }
+        for tool in list.tools.iter().filter(|tool| match tool.target {
+            Target::Wire { mode, .. } => mode.is_some(),
+            Target::Preview => true,
+            Target::Help => false,
+        }) {
+            let advertised = serde_json::to_string(tool).unwrap();
+            assert!(
+                !advertised
+                    .split(|c: char| !c.is_alphanumeric())
+                    .any(|word| word == "mode"),
+                "{} advertises a native argument",
+                tool.name
+            );
         }
     }
 
+    /// A client may load one tool alone, so each says when it writes and how
+    /// its change is reviewed first.
     #[test]
-    fn write_guidance_distinguishes_replanning_from_approval() {
-        for (tool, verb, mode) in super::wire_tools(&ToolList::derive(Verb::ALL).unwrap()) {
-            let Some(mode) = mode else { continue };
+    fn write_guidance_states_the_immediate_write_and_the_approved_one() {
+        let list = ToolList::derive(Verb::ALL).unwrap();
+        for (tool, verb, mode) in super::wire_tools(&list) {
             let guidance = &tool.description;
+            if mode.is_none() {
+                assert!(!guidance.contains("`preview`"), "{}", tool.name);
+                continue;
+            }
+            assert!(
+                guidance.starts_with("Without `approve`, this writes immediately."),
+                "{}",
+                tool.name
+            );
+            for part in [
+                "same arguments",
+                "`preview`",
+                &format!("`action` `{verb}`"),
+                "After approval",
+                "`approval` as `approve`",
+            ] {
+                assert!(guidance.contains(part), "{}: {part}", tool.name);
+            }
             if verb == Verb::New {
                 assert!(guidance.contains("`validate`"), "{}", tool.name);
             }
-            let control = matches!(verb, Verb::Init | Verb::VaultMigrate);
-            match mode {
-                ApplyMode::Apply => {
-                    assert!(guidance.contains("immediately"), "{}", tool.name);
-                    assert!(
-                        guidance.contains(&format!("{}_preview", tool.name)),
-                        "{}",
-                        tool.name
-                    );
-                }
-                ApplyMode::Preview => {
-                    assert!(guidance.contains("writes nothing"), "{}", tool.name);
-                    let returned = if control { "approval" } else { "plan" };
-                    assert!(
-                        guidance.contains(&format!("structuredContent.report.{returned}")),
-                        "{}",
-                        tool.name
-                    );
-                    assert_eq!(guidance.contains("unchanged"), !control, "{}", tool.name);
-                    let destination = if control { verb.as_str() } else { "apply" };
-                    assert!(
-                        guidance.contains(&format!("`{destination}`")),
-                        "{}",
-                        tool.name
-                    );
-                }
-            }
-            assert_eq!(guidance.contains("`approve`"), control, "{}", tool.name);
-            // The plan pins its vault in a form the schema does not offer.
-            assert!(!guidance.contains("plan's `vault`"), "{}", tool.name);
-            if !control {
-                assert!(guidance.contains("`plan`"), "{}", tool.name);
-            }
+            let fields = &tool.input_schema["properties"];
+            assert_eq!(fields["answer"]["default"], "short", "{}", tool.name);
+            assert!(fields["approve"].is_object(), "{}", tool.name);
         }
+        let preview = list.tools.iter().find(|t| t.name == "preview").unwrap();
+        for part in [
+            "writes nothing",
+            "`structuredContent.report.review`",
+            "every change and warning",
+            "same arguments",
+            "`approve`",
+            "without an `approval`",
+        ] {
+            assert!(preview.description.contains(part), "{part}");
+        }
+        // It points to the write tool and repeats none of its schema.
+        assert!(serde_json::to_vec(preview).unwrap().len() < 2_048);
     }
 
     #[test]
@@ -1255,6 +1430,14 @@ mod tools {
                     .as_array_mut()
                     .unwrap()
                     .retain(|key| key != "mode");
+                // Over MCP an answer is short by default, and an absent
+                // approval is no `null`.
+                original["properties"]["answer"] =
+                    json!({"enum":["short","full"],"default":"short"});
+                original["properties"]["approve"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("default");
             }
             for key in ["oneOf", "anyOf", "allOf", "not", "$schema", "title"] {
                 original.as_object_mut().unwrap().remove(key);
@@ -1280,7 +1463,7 @@ mod tools {
                 tool.name
             );
 
-            // The reviewed envelope is the only intentionally opaque input.
+            // The resolved envelope is the only intentionally opaque input.
             if verb == Verb::Apply {
                 for (key, field) in native["ResolvedPlan"]["properties"]
                     .as_object_mut()
@@ -1292,7 +1475,8 @@ mod tools {
                 }
                 let guidance = tool.input_schema.to_string();
                 assert!(
-                    guidance.contains("preview unchanged") && guidance.contains("number spellings")
+                    guidance.contains("resolved plan unchanged")
+                        && guidance.contains("number spellings")
                 );
             }
 
@@ -1819,14 +2003,14 @@ mod tools {
                     .as_array()
                     .unwrap()
                     .len(),
-                39
+                30
             );
             assert_eq!(
                 serde_json::from_slice::<Value>(&prepared.modern_body).unwrap()["tools"]
                     .as_array()
                     .unwrap()
                     .len(),
-                39
+                30
             );
         }
     }
@@ -1839,21 +2023,13 @@ mod tools {
                 .iter()
                 .map(|t| t.name.as_str())
                 .collect::<Vec<_>>(),
-            [
-                "find",
-                "new",
-                "new_preview",
-                "init",
-                "init_preview",
-                "vault_set",
-                "help"
-            ]
+            ["find", "new", "init", "vault_set", "preview", "help"]
         );
         for (tool, group, destructive) in list
             .tools
             .iter()
-            .zip(["read", "write", "read", "admin", "read", "admin", "read"])
-            .zip([None, Some(false), None, Some(false), None, Some(true), None])
+            .zip(["read", "write", "admin", "admin", "read", "read"])
+            .zip([None, Some(false), Some(false), Some(true), None, None])
             .map(|((t, g), d)| (t, g, d))
         {
             assert_eq!(tool.meta, json!({"modgud/groups":[group]}));
@@ -2107,8 +2283,8 @@ mod tools {
     }
 
     /// The body the wire route parses for the same call: the caller's own
-    /// argument bytes with `mode` written in by hand, at the end, as a wire
-    /// caller would spell it. Independent of the splice under test, which writes
+    /// argument bytes with `answer` and `mode` written in by hand, at the end, as a wire
+    /// caller would spell them. Independent of the splice under test, which writes
     /// it at the front.
     fn native_bytes(arguments: &str, mode: Option<ApplyMode>) -> Vec<u8> {
         let Some(mode) = mode else {
@@ -2121,9 +2297,9 @@ mod tools {
             .and_then(|rest| rest.strip_suffix('}'))
             .unwrap();
         if inner.trim().is_empty() {
-            format!(r#"{{"mode":{mode}}}"#).into_bytes()
+            format!(r#"{{"answer":"short","mode":{mode}}}"#).into_bytes()
         } else {
-            format!(r#"{{{inner},"mode":{mode}}}"#).into_bytes()
+            format!(r#"{{{inner},"answer":"short","mode":{mode}}}"#).into_bytes()
         }
     }
 
@@ -2278,29 +2454,26 @@ mod tools {
             prepared.legacy_body.len(),
             prepared.modern_body.len()
         );
-        assert_eq!(list.tools.len(), 39);
+        assert_eq!(list.tools.len(), 30);
     }
 
     #[test]
     fn every_tool_has_the_contracted_effect_hints() {
         let list = ToolList::derive(Verb::ALL).unwrap();
         for tool in &list.tools {
-            let (group, destructive) = if tool.name.ends_with("_preview") {
-                ("read", None)
-            } else {
-                match tool.name.as_str() {
-                    "help" | "find" | "search" | "get" | "cat" | "count" | "validate"
-                    | "describe" | "vault_list" | "vault_resolve" | "vault_status" | "audit"
-                    | "audit_archives" | "doctor_registry" => ("read", None),
-                    "new" => ("write", Some(false)),
-                    "set" | "edit" | "move" | "delete" | "rewrite_wikilink" | "repair"
-                    | "apply" => ("write", Some(true)),
-                    "vault_register" | "vault_reload" | "init" => ("admin", Some(false)),
-                    "vault_unregister" | "vault_set" | "vault_migrate" | "vault_rebuild" => {
-                        ("admin", Some(true))
-                    }
-                    name => panic!("unclassified tool {name}"),
+            let (group, destructive) = match tool.name.as_str() {
+                "help" | "preview" | "find" | "search" | "get" | "cat" | "count" | "validate"
+                | "describe" | "vault_list" | "vault_resolve" | "vault_status" | "audit"
+                | "audit_archives" | "doctor_registry" => ("read", None),
+                "new" => ("write", Some(false)),
+                "set" | "edit" | "move" | "delete" | "rewrite_wikilink" | "repair" | "apply" => {
+                    ("write", Some(true))
                 }
+                "vault_register" | "vault_reload" | "init" => ("admin", Some(false)),
+                "vault_unregister" | "vault_set" | "vault_migrate" | "vault_rebuild" => {
+                    ("admin", Some(true))
+                }
+                name => panic!("unclassified tool {name}"),
             };
             assert_eq!(tool.meta["modgud/groups"], json!([group]), "{}", tool.name);
             assert_eq!(
@@ -2319,7 +2492,7 @@ mod tools {
     }
 
     #[test]
-    fn tool_names_fix_mode_and_other_arguments_are_preserved() {
+    fn tools_fix_mode_and_other_arguments_are_preserved() {
         for (tool, verb, mode) in super::wire_tools(&ToolList::derive(Verb::ALL).unwrap()) {
             if mode.is_none() {
                 continue;
@@ -2328,16 +2501,12 @@ mod tools {
             let body: Value =
                 serde_json::from_slice(&tool.wire_body(arguments.to_string().as_bytes()).unwrap())
                     .unwrap();
-            assert_eq!(
-                body["mode"],
-                if tool.name.ends_with("_preview") {
-                    "preview"
-                } else {
-                    "apply"
-                }
-            );
+            assert_eq!(body["mode"], "apply");
+            assert_eq!(body["answer"], "short");
             let mut restored = body;
-            restored.as_object_mut().unwrap().remove("mode");
+            for key in ["mode", "answer"] {
+                restored.as_object_mut().unwrap().remove(key);
+            }
             assert_eq!(restored, arguments);
             for supplied in [json!("apply"), json!("preview"), Value::Null, json!(false)] {
                 let mut override_attempt = arguments.clone();
@@ -2364,7 +2533,8 @@ mod tools {
     #[test]
     fn a_fields_map_keeps_its_order_and_a_duplicate_key_is_refused_as_on_the_wire() {
         let list = ToolList::derive(Verb::ALL).unwrap();
-        for name in ["new", "new_preview"] {
+        {
+            let name = "new";
             let (tool, _, mode) = super::wire_tools(&list)
                 .find(|(tool, _, _)| tool.name == name)
                 .unwrap();

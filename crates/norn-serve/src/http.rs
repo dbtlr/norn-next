@@ -478,10 +478,11 @@ fn settle(verb: Verb, ended: Ended, context: &Context) -> Settled {
 ///
 /// **After it**, `norn-mcp` reads the message. One it answers from constants
 /// and the prepared tool lists gives its slot back at once, and is written
-/// as `norn-mcp` composed it. For a resolved call, `norn-mcp` checks the mode
-/// before the route reads the lane and drain-bound class. An admitted call
-/// keeps its slot through the wire route's run, with [`McpCall`] adapting
-/// its arguments and outcome on the pool.
+/// as `norn-mcp` composed it. For a resolved call, `norn-mcp` checks for what
+/// the tool settles itself, such as the mode, before the route reads the lane
+/// and drain-bound class. An admitted call keeps its slot through the wire
+/// route's run, with [`McpCall`] adapting its arguments and outcome on the
+/// pool.
 async fn mcp_request<B>(request: Request<B>, context: &Context) -> Answer
 where
     B: Body<Data = Bytes>,
@@ -544,7 +545,7 @@ where
     };
     #[cfg(feature = "counters")]
     let mode_check_started = std::time::Instant::now();
-    let splice = match call.mode_splice() {
+    let splice = match call.splice() {
         Ok(splice) => splice,
         Err(answer) => {
             drop(slot);

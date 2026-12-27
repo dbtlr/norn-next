@@ -590,7 +590,7 @@ pub fn settle_token_file(path: &Path) {
     }
 }
 
-/// `answer`, a preview as JSON, without its approval, which every preview must
+/// `answer`, a preview or a review as JSON, without its approval, which every preview must
 /// carry and no two share. Two previews of one plan are equal without it.
 #[allow(dead_code)] // Not every suite compares two previews.
 pub fn unapproved(mut answer: serde_json::Value) -> serde_json::Value {
@@ -602,6 +602,10 @@ pub fn unapproved(mut answer: serde_json::Value) -> serde_json::Value {
             return approval.is_some_and(|approval| {
                 serde_json::from_value::<norn_wire::Approval>(approval).is_ok()
             });
+        }
+        if value["outcome"] == "reviewed" {
+            let review = value["review"].as_object_mut();
+            return review.is_some_and(|review| review.remove("approval").is_some());
         }
         value.get_mut("report").is_some_and(take)
     }

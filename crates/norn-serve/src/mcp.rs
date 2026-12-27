@@ -3,7 +3,7 @@
 //! arguments, and the per-request wrapper the call's dispatches pass through.
 //!
 //! **Translation only.** Every MCP decision is `norn-mcp`'s: the wrapper
-//! splices the tool's checked mode through [`ModeSplice`] and composes the
+//! splices what the tool settles through [`Splice`] and composes the
 //! outcome through the call's [`Reply`]. It returns a [`Dispatched`], so the
 //! readiness retry and the stop trigger see what they see on the wire route:
 //! a `Warming` refusal, a stopped worker and a body that did not parse pass
@@ -12,7 +12,7 @@
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
-use norn_mcp::{ModeSplice, Reply};
+use norn_mcp::{Reply, Splice};
 use norn_wire::{ApplyMode, Verb};
 
 use crate::request::{AtBound, Composed, Dispatch, Dispatched, Lane, is_warming};
@@ -28,8 +28,9 @@ pub(crate) struct McpCounters {
     pub(crate) tool_list_derivations: AtomicU64,
     /// Messages handed to `norn-mcp`: every `/mcp` POST whose body arrived.
     pub(crate) messages: AtomicU64,
-    /// Of those, the `tools/call`s that named a wire tool with object
-    /// arguments and went on toward dispatch. Help is answered in translation.
+    /// Of those, the `tools/call`s that named a wire tool, or a preview of
+    /// one, with object arguments and went on toward dispatch. Help is answered
+    /// in translation.
     pub(crate) calls: AtomicU64,
     /// Nanoseconds the wrappers spent splicing and composing, across every
     /// call: the clock `mcp.calls` pairs with.
@@ -70,7 +71,7 @@ pub(crate) fn pre_dispatch(
 /// reply.
 pub(crate) struct McpCall {
     inner: Arc<dyn Dispatch>,
-    splice: ModeSplice,
+    splice: Splice,
     reply: Reply,
     /// Nanoseconds this call's mode check, splices and compositions took, across its
     /// attempts.
@@ -79,7 +80,7 @@ pub(crate) struct McpCall {
 }
 
 impl McpCall {
-    pub(crate) fn new(inner: Arc<dyn Dispatch>, splice: ModeSplice, reply: Reply) -> Self {
+    pub(crate) fn new(inner: Arc<dyn Dispatch>, splice: Splice, reply: Reply) -> Self {
         McpCall {
             inner,
             splice,

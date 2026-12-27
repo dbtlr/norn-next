@@ -462,7 +462,10 @@ class Serve:
         op, body = params(command)
         if self.route == "mcp":
             self.initialize_mcp()
-            body.pop("mode", None)
+            if body.pop("mode", None):
+                # MCP answers a write in short. The wire route answers in full,
+                # so ask for the same answer on both.
+                body["answer"] = "full"
             path = "/mcp"
             body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": op, "arguments": body}}
         else:

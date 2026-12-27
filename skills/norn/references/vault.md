@@ -4,25 +4,25 @@
 norn init --vault notes --dry-run --format json
 ```
 
-MCP · `init_preview`
+MCP · `preview`
 
 ```json
-{"vault":{"by":"name","name":"notes"}}
+{"action":"init","arguments":{"vault":{"by":"name","name":"notes"}}}
 ```
 
-Init creates a starter at `.norn/schema.yaml` and preserves existing schemas. On an unregistered directory `norn -C notes init --dry-run` previews registration only. After explicit approval `--yes --name notes` registers and creates the starter. Check both after failure.
+Init creates `.norn/schema.yaml` and preserves existing schemas. On an unregistered directory `norn -C notes init --dry-run` previews registration only. After explicit approval `--yes --name notes` registers and creates the starter. Check both after failure.
 
 ```sh
 norn vault migrate --vault notes --dry-run --format json
 ```
 
-MCP · `vault_migrate_preview`
+MCP · `preview`
 
 ```json
-{"vault":{"by":"name","name":"notes"}}
+{"action":"vault_migrate","arguments":{"vault":{"by":"name","name":"notes"}}}
 ```
 
-For `scaffolded` or `migrated`, after approval call `init` or `vault_migrate` with the same `vault` and `report.approval` as `approve`. Omitting it requests a fresh write. `vault/approval-refused` writes nothing: review `error.detail.fresh`. `already_set_up`, `schema_elsewhere` and `already_current` need no confirmation. CLI interactive confirmation applies its own preview. Check `reload_refused` before assuming activation. If recovering control files through `apply`, reload separately.
+For `scaffolded` or `migrated`, after approval call `init` or `vault_migrate` with the same `vault` and `approval` as `approve`. Without it they write immediately. `vault/approval-refused` writes nothing: review `error.detail.fresh`. `already_set_up`, `schema_elsewhere` and `already_current` need no confirmation. CLI prompts apply their own preview. Check `reload_refused` before assuming activation. If recovering control files through `apply`, reload separately.
 
 # Check `vault status`
 
@@ -58,4 +58,4 @@ MCP · `vault_rebuild`
 {"vault":{"by":"name","name":"notes"},"dry_run":true}
 ```
 
-Without dry run these act immediately. Reload activates control files after a first read attaches the vault. Schema `paths.exclude` globs take paths out of the vault: Norn neither indexes nor writes them. `paths.validation_exempt` globs keep documents indexed without schema or link findings. Rebuild recreates the index even for `vault/transition-withheld`. Fix malformed control files first. Discard embeddings only with user consent and fresh `regeneration.approval` in `approve_regeneration` or `--approve-regeneration`. Follow with status.
+Without dry run these act immediately. Reload activates control files after a first read attaches the vault. `paths.exclude` globs take paths out of the vault: never indexed or written. `paths.validation_exempt` globs keep documents indexed without schema or link findings. Rebuild recreates the index even for `vault/transition-withheld`. Fix malformed control files first. Discard embeddings only with user consent and fresh `regeneration.approval` in `approve_regeneration` or `--approve-regeneration`. Follow with status.

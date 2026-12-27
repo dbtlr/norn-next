@@ -1,5 +1,5 @@
 //! Exercise the document commands over the same verified host as the native requests.
-use super::super::read_cli::mcp;
+use super::super::read_cli::{mcp, mcp_preview};
 use super::*;
 use std::fs;
 
@@ -608,7 +608,7 @@ creatable:
     let created = "---\ntitle: Straße {{var.title}}\nmeta:\n  shout:\n    - 2026-05-17-STRASSE_{{VAR.TITLE}}\n---\n# Straße {{var.title}}\n2026 05 17 straße {{var.title}}\n";
 
     let arguments = json!({"vault":address("notes"),"as":"note","variables":{"title":title}});
-    let previewed = mcp(port, &bearer, "new_preview", &arguments);
+    let previewed = mcp_preview(port, &bearer, "new", &arguments);
     let plan = previewed["report"]["plan"].clone();
     let operation = &plan["operations"][0]["fields"];
     let at = operation["path"].as_str().unwrap().to_string();
@@ -626,7 +626,7 @@ creatable:
     assert!(!root.join("notes").exists());
 
     let applied = mcp(port, &bearer, "apply", &json!({"plan":plan}));
-    assert_eq!(applied["report"]["outcome"], "applied", "{applied}");
+    assert_eq!(applied["report"]["outcome"], "written", "{applied}");
     let written = fs::read(root.join(&at)).unwrap();
     assert_eq!(written, content.as_bytes());
     assert_eq!(String::from_utf8(written).unwrap(), created);
@@ -659,7 +659,7 @@ creatable:
 
     let arguments =
         json!({"vault":address("notes"),"as":"task","variables":{"title":"Spring Launch"}});
-    let previewed = mcp(port, &bearer, "new_preview", &arguments);
+    let previewed = mcp_preview(port, &bearer, "new", &arguments);
     let plan = previewed["report"]["plan"].clone();
     let operation = &plan["operations"][0]["fields"];
     assert_eq!(operation["path"], "tasks/task-42.md", "{previewed}");
@@ -682,7 +682,7 @@ creatable:
     assert!(!root.join("tasks/task-42.md").exists());
 
     let applied = mcp(port, &bearer, "apply", &json!({"plan":plan}));
-    assert_eq!(applied["report"]["outcome"], "applied", "{applied}");
+    assert_eq!(applied["report"]["outcome"], "written", "{applied}");
     assert_eq!(
         fs::read(root.join("tasks/task-42.md")).unwrap(),
         created.as_bytes()
@@ -752,7 +752,7 @@ fn a_formatted_creation_previews_the_bytes_it_creates_in_its_locale() {
         assert_eq!(register(port, &bearer, "notes", &root).status, 200);
 
         let arguments = json!({"vault":address("notes"),"as":"log","variables":{"by":"mcp"}});
-        let by_mcp = mcp(port, &bearer, "new_preview", &arguments)["report"]["plan"].clone();
+        let by_mcp = mcp_preview(port, &bearer, "new", &arguments)["report"]["plan"].clone();
         let shown = piped(
             &fixture,
             port,
@@ -782,7 +782,7 @@ fn a_formatted_creation_previews_the_bytes_it_creates_in_its_locale() {
         let (served, port, bearer) = host_in(&fixture, "ja_JP.UTF-8");
         for (plan, (at, content)) in [by_mcp, by_cli].into_iter().zip(previews) {
             let applied = mcp(port, &bearer, "apply", &json!({"plan":plan}));
-            assert_eq!(applied["report"]["outcome"], "applied", "{applied}");
+            assert_eq!(applied["report"]["outcome"], "written", "{applied}");
             assert_eq!(fs::read(root.join(&at)).unwrap(), content.as_bytes());
         }
         assert_eq!(served.terminate().0.code(), Some(0));

@@ -206,13 +206,14 @@ fn typed_notes() -> VaultAddress {
 /// Attach the vault by a first read, which the readiness retry answers
 /// once it serves, then wait for its state to read ready.
 fn wait_for_ready(client: &mut Client) {
-    let counted = client.call(
-        "count",
-        serde_json::to_value(norn_wire::CountParams::new(typed_notes())).unwrap(),
-    );
+    wait_for_ready_of(client, &notes());
+}
+
+fn wait_for_ready_of(client: &mut Client, vault: &Value) {
+    let counted = client.call("count", json!({"vault": vault, "predicates": [], "by": []}));
     assert!(counted.get("isError").is_none(), "{counted}");
     support::eventually("the served vault ready", || {
-        let status = client.call("vault_status", json!({"vault": notes()}));
+        let status = client.call("vault_status", json!({"vault": vault}));
         status["structuredContent"]["status"]["published"]["state"]["state"] == "ready"
     });
 }
@@ -232,7 +233,7 @@ const NATIVE_ONLY: [&str; 8] = [
 ];
 
 /// The tool names the round-trip test walks: every served verb but the
-/// native-only verbs, each mode verb followed by its preview, then MCP help.
+/// native-only verbs, then the one preview and MCP help.
 fn expected_tools() -> Vec<String> {
     let mut names = Vec::new();
     for verb in Verb::ALL {
@@ -240,11 +241,8 @@ fn expected_tools() -> Vec<String> {
             continue;
         }
         names.push(verb.as_str().to_string());
-        if verb.takes_mode() {
-            names.push(format!("{}_preview", verb.as_str()));
-        }
     }
-    names.push("help".into());
+    names.extend(["preview".into(), "help".into()]);
     names
 }
 
@@ -252,6 +250,23 @@ fn expected_tools() -> Vec<String> {
 fn class_of(envelope: &Value) -> Value {
     let envelope: norn_wire::ErrorEnvelope = serde_json::from_value(envelope.clone()).unwrap();
     serde_json::to_value(envelope.fault_class()).unwrap()
+}
+
+/// A preview of the write `action`, in the short answer MCP gives by default.
+fn preview_of(action: &str, arguments: &Value) -> Value {
+    json!({"action": action, "arguments": arguments})
+}
+
+/// The same preview, asking for the resolved plan and its forecast.
+fn full_preview_of(action: &str, arguments: &Value) -> Value {
+    json!({"action": action, "arguments": arguments, "answer": "full"})
+}
+
+/// `arguments` with `key` set to `value`.
+fn with(arguments: &Value, key: &str, value: &Value) -> Value {
+    let mut arguments = arguments.clone();
+    arguments[key] = value.clone();
+    arguments
 }
 
 /// The first resolved plan anywhere in `value`.
@@ -268,64 +283,49 @@ fn resolved_plan(value: &Value) -> Option<Value> {
     }
 }
 
-/// Pass what the actual preview answered back through both tools: its plan to
-/// `apply`, and its approval to a control verb, whose preview refuses one. The
-/// client checks the envelope, while malformed transitions still reach the
-/// native parser.
+/// Preview `verb` in full and apply what the preview answered: its plan as it
+/// stands through `apply`, or its approval with the same arguments. A malformed
+/// transition still reaches the native parser, which the client's own check of
+/// the envelope lets through.
 ///
-/// A control plan pins its registration in `vault`, the form discovery does
-/// not advertise. `pinned` sends that vault beside the approval, and otherwise
-/// the preview's own vault goes with it: the host takes both.
+/// `pinned` sends the plan's own vault beside the approval, the form discovery
+/// does not advertise. The host takes both.
 fn return_preview(client: &mut Client, verb: &str, arguments: Value, pinned: bool) {
     let tools = client.tools();
-    let schema = |name: &str| {
-        let tool = tools.iter().find(|tool| tool["name"] == name).unwrap();
-        validator(&tool["inputSchema"])
-    };
-    let preview = format!("{verb}_preview");
-    schema(&preview).validate(&arguments).unwrap();
-    let shown = client.call(&preview, arguments.clone());
-    let plan = &shown["structuredContent"]["report"]["plan"];
+    let tool = tools.iter().find(|tool| tool["name"] == verb).unwrap();
+    let schema = validator(&tool["inputSchema"]);
+    schema.validate(&arguments).unwrap();
+    let shown = client.call("preview", full_preview_of(verb, &arguments));
+    let report = &shown["structuredContent"]["report"];
+    let plan = &report["plan"];
     assert_eq!(plan["plan"], "resolved", "{shown}");
-    let (key, args, malformed) = if verb == "apply" {
+    let (args, malformed) = if verb == "apply" {
         let mut malformed = plan.clone();
         malformed["transitions"][0] = json!({"invalid":true});
-        ("plan", json!({"plan":plan}), malformed)
+        (json!({"plan":plan}), json!({"plan":malformed}))
     } else {
         assert_eq!(plan["vault"]["by"], "resolved", "{shown}");
-        let vault = if pinned {
-            &plan["vault"]
+        let own = if pinned {
+            with(&arguments, "vault", &plan["vault"])
         } else {
-            &arguments["vault"]
+            arguments
         };
-        let approval = &shown["structuredContent"]["report"]["approval"];
-        let args = json!({"approve":approval,"vault":vault});
-        ("approve", args, json!("yes"))
+        let malformed = with(&own, "approve", &json!("yes"));
+        (with(&own, "approve", &report["approval"]), malformed)
     };
-    for (tool, outcome) in [(preview.as_str(), "previewed"), (verb, "applied")] {
-        let advertised = schema(tool);
-        let mut wrong = args.clone();
-        wrong[key] = malformed.clone();
-        // Only an approval's own pattern says what a client can check.
-        assert_eq!(advertised.is_valid(&wrong), key == "plan", "{tool}");
-        let refused = client.call(tool, wrong);
-        assert_eq!(refused["isError"], true, "{tool}: {refused}");
-        assert_eq!(
-            refused["structuredContent"]["error"]["detail"]["code"], "serve/bad-request",
-            "{refused}"
-        );
-
-        assert_eq!(advertised.is_valid(&args), !pinned, "{tool}");
-        let answer = client.call(tool, args.clone());
-        if key == "approve" && outcome == "previewed" {
-            let detail = &answer["structuredContent"]["error"]["detail"];
-            assert_eq!(detail["fault"]["kind"], "approval_on_preview", "{answer}");
-            continue;
-        }
-        let report = &answer["structuredContent"]["report"];
-        assert_eq!(report["outcome"], outcome, "{tool}: {answer}");
-        assert_eq!(&report["plan"], plan, "{tool}");
-    }
+    // Only an approval's own pattern says what a client can check.
+    assert_eq!(schema.is_valid(&malformed), verb == "apply", "{verb}");
+    let refused = client.call(verb, malformed);
+    assert_eq!(refused["isError"], true, "{verb}: {refused}");
+    assert_eq!(
+        refused["structuredContent"]["error"]["detail"]["code"], "serve/bad-request",
+        "{refused}"
+    );
+    assert_eq!(schema.is_valid(&args), !pinned, "{verb}");
+    let applied = client.call(verb, with(&args, "answer", &json!("full")));
+    let report = &applied["structuredContent"]["report"];
+    assert_eq!(report["outcome"], "applied", "{verb}: {applied}");
+    assert_eq!(&report["plan"], plan, "{verb}");
 }
 
 #[test]
@@ -364,6 +364,147 @@ fn authored_operations_and_reviewed_plans_round_trip() {
     assert_eq!(served.terminate().0.code(), Some(0));
 }
 
+/// **Every write takes the one path**: a preview that writes nothing, its
+/// review, then the same call with the approval, which writes that plan and
+/// answers in short. The approval sent once the vault has changed writes nothing.
+#[test]
+fn every_write_is_previewed_reviewed_and_approved_with_the_same_arguments() {
+    let (fixture, served, port, bearer) = host("serve-mcp-approve");
+    for (name, mut client) in [
+        ("legacy", Client::legacy(port, &bearer)),
+        ("modern", Client::modern(port, &bearer)),
+    ] {
+        let root = a_vault(&fixture, name);
+        std::fs::write(root.join("gap.md"), "---\ntype: task\n---\n").unwrap();
+        client.call(
+            "vault_register",
+            json!({"registration":{"name":name,"root":root}}),
+        );
+        let vault = json!({"by":"name","name":name});
+        let tools = client.tools();
+        let schema = |tool: &str| {
+            let tool = tools.iter().find(|held| held["name"] == tool).unwrap();
+            validator(&tool["inputSchema"])
+        };
+        let held = || {
+            let mut files = std::collections::BTreeMap::new();
+            let mut folders = vec![root.clone()];
+            while let Some(folder) = folders.pop() {
+                for entry in std::fs::read_dir(folder).unwrap() {
+                    let path = entry.unwrap().path();
+                    if path.is_dir() {
+                        folders.push(path);
+                    } else {
+                        files.insert(path.clone(), std::fs::read(path).unwrap());
+                    }
+                }
+            }
+            files
+        };
+        let edit = json!({"vault":vault,"path":"alpha.md","edits":[
+            {"edit":"str_replace","old_str":"alpha body","new_str":"alpha text"}]});
+        for (tool, arguments, change) in [
+            ("init", json!({"vault":vault}), "write_control_file"),
+            (
+                "set",
+                json!({"vault":vault,"path":"alpha.md",
+                    "changes":[{"change":"set","field":"status","value":"done"}]}),
+                "set_frontmatter",
+            ),
+            ("edit", edit.clone(), "str_replace"),
+            (
+                "new",
+                json!({"vault":vault,"path":"gamma.md","content":"# Gamma\n"}),
+                "create_document",
+            ),
+            (
+                "move",
+                json!({"vault":vault,"from":"beta.md","to":"archive/beta.md"}),
+                "move_document",
+            ),
+            (
+                "rewrite_wikilink",
+                json!({"vault":vault,"old":"beta","new":"gamma"}),
+                "rewrite_link",
+            ),
+            (
+                "delete",
+                json!({"vault":vault,"path":"archive/beta.md","allow_broken_links":true}),
+                "delete_document",
+            ),
+            (
+                "apply",
+                json!({"plan":{"plan":"operations","vault":vault,"operations":[{
+                    "kind":"create_document","fields":{"path":"made.md","content":"# Made\n"}}]}}),
+                "create_document",
+            ),
+        ] {
+            schema(tool).validate(&arguments).unwrap();
+            let asked = preview_of(tool, &arguments);
+            schema("preview").validate(&asked).unwrap();
+            let before = held();
+            let shown = client.call("preview", asked.clone());
+            assert_eq!(held(), before, "{tool}: a preview wrote");
+            let report = &shown["structuredContent"]["report"];
+            assert_eq!(report["outcome"], "reviewed", "{tool}: {shown}");
+            assert_eq!(
+                report["review"]["changes"][0]["change"], change,
+                "{tool}: {shown}"
+            );
+            let approved = with(&arguments, "approve", &report["review"]["approval"]);
+            schema(tool).validate(&approved).unwrap();
+            // The approval has no place in another preview.
+            let refused = client.call("preview", preview_of(tool, &approved));
+            assert_eq!(refused["isError"], true, "{tool}: {refused}");
+
+            // Nor does it count under the name the review gives it, which must not
+            // read as a write with no approval.
+            let misnamed = with(&arguments, "approval", &report["review"]["approval"]);
+            assert!(schema(tool).validate(&misnamed).is_err(), "{tool}");
+            let refused = client.call(tool, misnamed);
+            assert_eq!(refused["isError"], true, "{tool}: {refused}");
+            assert_eq!(held(), before, "{tool}: a misnamed approval wrote");
+
+            let written = client.call(tool, approved.clone());
+            let report = &written["structuredContent"]["report"];
+            assert_eq!(report["outcome"], "written", "{tool}: {written}");
+            assert!(report.get("plan").is_none(), "{tool}: {written}");
+            assert!(report["record"]["id"].is_string(), "{tool}: {written}");
+            assert_ne!(held(), before, "{tool} wrote nothing");
+        }
+
+        // A change after the review refuses the approval, and the answer holds
+        // a review of its own to approve.
+        let set = json!({"vault":vault,"path":"alpha.md",
+            "changes":[{"change":"set","field":"status","value":"late"}]});
+        let shown = client.call("preview", preview_of("set", &set));
+        let approval = &shown["structuredContent"]["report"]["review"]["approval"];
+        std::fs::write(root.join("alpha.md"), "someone else's\n").unwrap();
+        support::eventually("the other edit indexed", || {
+            let found = client.call(
+                "find",
+                json!({"vault":vault,"predicates":[
+                {"op":"has","key":"status"}],"columns":[]}),
+            );
+            found["structuredContent"]["report"]["page"]["rows"] == json!([])
+        });
+        let before = held();
+        let refused = client.call("set", with(&set, "approve", approval));
+        assert_eq!(held(), before);
+        let error = &refused["structuredContent"]["error"];
+        assert_eq!(error["code"], "vault/approval-refused", "{refused}");
+        let fresh = &error["detail"]["fresh"];
+        assert_eq!(fresh["gave"], "review", "{refused}");
+        let written = client.call("set", with(&set, "approve", &fresh["review"]["approval"]));
+        assert_eq!(
+            written["structuredContent"]["report"]["wrote"],
+            json!(["alpha.md"]),
+            "{written}"
+        );
+    }
+    assert_eq!(served.terminate().0.code(), Some(0));
+}
+
 /// **A match set guards a write over MCP as it does on the CLI**, in both
 /// revisions: the advertised schemas take the condition, a preview carries it
 /// into the resolved plan, a second claimant refuses the preview, the direct
@@ -394,7 +535,8 @@ fn a_match_set_guards_direct_and_reviewed_writes() {
                 .unwrap_or_else(|problem| panic!("{tool}: {problem}"));
             client.call(tool, arguments.clone())
         };
-        let shown = call("set_preview", &set);
+        let previewed = full_preview_of("set", &set);
+        let shown = call("preview", &previewed);
         let plan = &shown["structuredContent"]["report"]["plan"];
         assert_eq!(plan["conditions"], set["conditions"], "{shown}");
         let reviewed = json!({"plan":plan});
@@ -404,13 +546,13 @@ fn a_match_set_guards_direct_and_reviewed_writes() {
         // is waited on before a write is asked to meet it.
         std::fs::write(root.join("second.md"), "---\nstatus: draft\n---\n").unwrap();
         support::eventually("the second note indexed", || {
-            call("set_preview", &set)["isError"] == true
+            call("preview", &previewed)["isError"] == true
         });
         for (tool, arguments) in [
             ("set", &set),
             ("apply", &reviewed),
-            ("set_preview", &set),
-            ("apply_preview", &reviewed),
+            ("preview", &previewed),
+            ("preview", &preview_of("apply", &reviewed)),
         ] {
             let refused = call(tool, arguments);
             assert_eq!(refused["isError"], true, "{tool}: {refused}");
@@ -435,13 +577,13 @@ fn a_match_set_guards_direct_and_reviewed_writes() {
 
         std::fs::remove_file(root.join("second.md")).unwrap();
         support::eventually("the second note gone", || {
-            call("set_preview", &set)["isError"] != true
+            call("preview", &previewed)["isError"] != true
         });
         for result in ["wrote", "found"] {
             let applied = call("apply", &reviewed);
             assert_eq!(
-                applied["structuredContent"]["report"]["targets"],
-                json!([{"path":"alpha.md","result":result}]),
+                applied["structuredContent"]["report"][result],
+                json!(["alpha.md"]),
                 "{applied}"
             );
         }
@@ -514,10 +656,16 @@ fn every_served_mcp_tool_is_enrolled() {
     };
 
     let mut called: BTreeSet<String> = BTreeSet::new();
+    let mut previews: BTreeSet<String> = BTreeSet::new();
     let mut parity = 0usize;
     // Each tool once, alternating revisions, its arguments checked against
     // its advertised schema first.
     let mut answered = |tool: &str, arguments: Value| -> Value {
+        if tool == "preview" {
+            let action = arguments["action"].as_str().unwrap();
+            schema_of(action).validate(&arguments["arguments"]).unwrap();
+            previews.insert(action.to_string());
+        }
         if let Err(error) = schema_of(tool).validate(&arguments) {
             panic!("{tool}: this suite's arguments break the advertised schema: {error}");
         }
@@ -592,7 +740,7 @@ fn every_served_mcp_tool_is_enrolled() {
         json!({"vault": notes(), "path": path,
                "changes": [{"change": "set", "field": "status", "value": "done"}]})
     };
-    let previewed = answered("set_preview", set("beta.md"));
+    let previewed = answered("preview", full_preview_of("set", &set("beta.md")));
     answered("set", set("alpha.md"));
     assert!(
         std::fs::read_to_string(root.join("alpha.md"))
@@ -601,47 +749,32 @@ fn every_served_mcp_tool_is_enrolled() {
     );
     let edit = json!({"vault": notes(), "path": "alpha.md",
         "edits": [{"edit": "str_replace", "old_str": "alpha body", "new_str": "alpha text"}]});
-    answered("edit_preview", edit.clone());
+    answered("preview", preview_of("edit", &edit));
     answered("edit", edit);
-    answered(
-        "new_preview",
-        json!({"vault": notes(), "path": "gamma.md", "content": "# Gamma\n"}),
-    );
-    answered(
-        "new",
-        json!({"vault": notes(), "path": "gamma.md", "content": "# Gamma\n"}),
-    );
+    let new = json!({"vault": notes(), "path": "gamma.md", "content": "# Gamma\n"});
+    answered("preview", preview_of("new", &new));
+    answered("new", new);
     let movement = json!({"vault": notes(), "from": "gamma.md", "to": "archive/gamma.md"});
-    answered("move_preview", movement.clone());
+    answered("preview", preview_of("move", &movement));
     answered("move", movement);
     let rewrite = json!({"vault": notes(), "old": "beta", "new": "delta"});
-    answered("rewrite_wikilink_preview", rewrite.clone());
+    answered("preview", preview_of("rewrite_wikilink", &rewrite));
     answered("rewrite_wikilink", rewrite);
-    answered(
-        "delete_preview",
-        json!({"vault": notes(), "path": "archive/gamma.md"}),
-    );
-    answered(
-        "delete",
-        json!({"vault": notes(), "path": "archive/gamma.md"}),
-    );
+    let delete = json!({"vault": notes(), "path": "archive/gamma.md"});
+    answered("preview", preview_of("delete", &delete));
+    answered("delete", delete);
     let plan = resolved_plan(&previewed["structuredContent"]).expect("a preview carries its plan");
-    answered("apply_preview", json!({"plan": plan.clone()}));
+    answered("preview", preview_of("apply", &json!({"plan": plan})));
     answered("apply", json!({"plan": plan}));
     assert!(
         std::fs::read_to_string(root.join("beta.md"))
             .unwrap()
             .contains("status: done")
     );
-    for tool in [
-        "repair_preview",
-        "repair",
-        "init_preview",
-        "init",
-        "vault_migrate_preview",
-        "vault_migrate",
-    ] {
-        answered(tool, json!({"vault": notes()}));
+    for tool in ["repair", "init", "vault_migrate"] {
+        let own = json!({"vault": notes()});
+        answered("preview", preview_of(tool, &own));
+        answered(tool, own);
     }
     answered("vault_reload", json!({"vault": notes(), "dry_run": false}));
     answered("vault_rebuild", json!({"vault": notes(), "dry_run": true}));
@@ -690,6 +823,12 @@ fn every_served_mcp_tool_is_enrolled() {
         },
         "every tool is called"
     );
+    let writes = Verb::ALL.into_iter().filter(Verb::takes_mode);
+    assert_eq!(
+        previews,
+        writes.map(|verb| verb.as_str().to_string()).collect(),
+        "every write is previewed"
+    );
 
     // The failure channel, per tool: each argument a call can get wrong is
     // refused in band with its class. `vault_list` and `doctor_registry`
@@ -697,7 +836,7 @@ fn every_served_mcp_tool_is_enrolled() {
     // every code covers how their refusals compose.
     let absent = json!({"by": "name", "name": "absent"});
     for (index, name) in expected_tools().iter().enumerate() {
-        let arguments = match name.trim_end_matches("_preview") {
+        let arguments = match name.as_str() {
             "vault_list" | "doctor_registry" => continue,
             "vault_register" => {
                 json!({"registration": {"name": "absent", "root": "/nonexistent/absent"}})
@@ -707,6 +846,7 @@ fn every_served_mcp_tool_is_enrolled() {
             "audit_archives" => json!({"limit": 0}),
             "apply" => json!({"plan": {}}),
             "help" => json!({"topic":"unknown"}),
+            "preview" => json!({"action":"find","arguments":{}}),
             _ => json!({"vault": absent}),
         };
         let client = if index.is_multiple_of(2) {
@@ -857,13 +997,18 @@ fn authored_json_in_mcp_limits_field_integers_and_preserves_request_ids() {
     // Keep the numeric spelling all the way to tools/call, including an id
     // outside the authored range that JSON-RPC must echo unchanged.
     let send = |tool: &str, value: &str| {
+        let own = format!(
+            r#"{{"vault":{{"by":"name","name":"notes"}},"path":"alpha.md",
+                "changes":[{{"change":"set","field":"status","value":{value}}}]}}"#
+        );
+        let arguments = match tool {
+            "preview" => format!(r#"{{"action":"set","answer":"full","arguments":{own}}}"#),
+            _ => own,
+        };
         let body = format!(
             r#"{{
             "jsonrpc":"2.0","id":18446744073709551615,"method":"tools/call",
-            "params":{{"name":"{tool}","arguments":{{
-                "vault":{{"by":"name","name":"notes"}},"path":"alpha.md",
-                "changes":[{{"change":"set","field":"status","value":{value}}}]
-            }}}}
+            "params":{{"name":"{tool}","arguments":{arguments}}}
         }}"#
         );
         let reply = exchange_with(
@@ -886,7 +1031,7 @@ fn authored_json_in_mcp_limits_field_integers_and_preserves_request_ids() {
         assert_eq!(text, result["structuredContent"]);
         result.clone()
     };
-    for tool in ["set_preview", "set"] {
+    for tool in ["preview", "set"] {
         for invalid in [
             "18446744073709551617",
             r#"{"nested":[-9223372036854775809]}"#,
@@ -902,7 +1047,7 @@ fn authored_json_in_mcp_limits_field_integers_and_preserves_request_ids() {
             assert_eq!(std::fs::read(&path).unwrap(), original);
         }
     }
-    let result = send("set_preview", r#"[-0,-0.0,1e0,"18446744073709551617"]"#);
+    let result = send("preview", r#"[-0,-0.0,1e0,"18446744073709551617"]"#);
     let plan = resolved_plan(&result["structuredContent"]).unwrap();
     assert_eq!(
         plan["operations"][0]["fields"]["value"].to_string(),
@@ -918,8 +1063,8 @@ fn authored_json_in_mcp_limits_field_integers_and_preserves_request_ids() {
     assert_eq!(served.terminate().0.code(), Some(0));
 }
 
-/// **A forecast is labelled a forecast in both channels.** Every preview
-/// tool's result names its forecast as one, under the `forecast` key the wire
+/// **A forecast is labelled a forecast in both channels.** The full preview of
+/// every write names its forecast as one, under the `forecast` key the wire
 /// report carries, in `structuredContent` and in the text block alike, and
 /// no write that applied answers with a forecast.
 #[test]
@@ -933,37 +1078,34 @@ fn every_preview_labels_its_forecast_in_both_channels() {
     );
     let set = json!({"vault": notes(), "path": "alpha.md",
         "changes": [{"change": "set", "field": "status", "value": "done"}]});
-    let previewed = client.call("set_preview", set.clone());
+    let previewed = client.call("preview", full_preview_of("set", &set));
     let plan = resolved_plan(&previewed["structuredContent"]).unwrap();
     for (tool, arguments) in [
-        ("set_preview", set.clone()),
+        ("set", set.clone()),
         (
-            "edit_preview",
+            "edit",
             json!({"vault": notes(), "path": "alpha.md",
                 "edits": [{"edit": "str_replace", "old_str": "alpha body", "new_str": "x"}]}),
         ),
         (
-            "new_preview",
+            "new",
             json!({"vault": notes(), "path": "dir/gamma.md", "content": "# Gamma\n"}),
         ),
         (
-            "move_preview",
+            "move",
             json!({"vault": notes(), "from": "delta.md", "to": "archive/delta.md"}),
         ),
+        ("delete", json!({"vault": notes(), "path": "delta.md"})),
         (
-            "delete_preview",
-            json!({"vault": notes(), "path": "delta.md"}),
-        ),
-        (
-            "rewrite_wikilink_preview",
+            "rewrite_wikilink",
             json!({"vault": notes(), "old": "beta", "new": "delta"}),
         ),
-        ("apply_preview", json!({"plan": plan.clone()})),
-        ("repair_preview", json!({"vault": notes()})),
-        ("init_preview", json!({"vault": notes()})),
-        ("vault_migrate_preview", json!({"vault": notes()})),
+        ("apply", json!({"plan": plan.clone()})),
+        ("repair", json!({"vault": notes()})),
+        ("init", json!({"vault": notes()})),
+        ("vault_migrate", json!({"vault": notes()})),
     ] {
-        let result = client.call(tool, arguments);
+        let result = client.call("preview", full_preview_of(tool, &arguments));
         let structured = &result["structuredContent"];
         let text: Value =
             serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
@@ -981,7 +1123,7 @@ fn every_preview_labels_its_forecast_in_both_channels() {
         assert_eq!(forecasts(&text), labelled, "{tool}: the text labels it too");
         assert_eq!(text, *structured, "{tool}");
     }
-    let applied = client.call("set", set);
+    let applied = client.call("set", with(&set, "answer", &json!("full")));
     assert_ne!(applied["isError"], true, "{applied}");
     assert_eq!(
         applied["structuredContent"]["report"]["outcome"], "applied",
@@ -1073,12 +1215,16 @@ fn direct_and_reviewed_link_warnings_agree_across_clients() {
                 );
                 serde_json::from_slice(&output.stdout).unwrap()
             }
-            "direct" => client.call("rewrite_wikilink", args)["structuredContent"].take(),
+            "direct" => {
+                args["answer"] = json!("full");
+                client.call("rewrite_wikilink", args)["structuredContent"].take()
+            }
             _ => {
-                let preview = client.call("rewrite_wikilink_preview", args);
+                let preview = client.call("preview", full_preview_of("rewrite_wikilink", &args));
                 let report = &preview["structuredContent"]["report"];
                 assert_eq!(report["forecast"]["links"], expected);
-                client.call("apply", json!({"plan":report["plan"]}))["structuredContent"].take()
+                let plan = json!({"plan":report["plan"],"answer":"full"});
+                client.call("apply", plan)["structuredContent"].take()
             }
         };
         let report = &answer["report"];
@@ -1167,7 +1313,7 @@ mod counters {
         let (_fixture, served, port, bearer) = host("serve-mcp-mode-counter");
         let mut legacy = Client::legacy(port, &bearer);
         let mut modern = Client::modern(port, &bearer);
-        // These six native parameter examples used to appear on both tools.
+        // Each native parameter example, sent to the write and to its preview.
         let cases = [
             (
                 "set",
@@ -1188,10 +1334,14 @@ mod counters {
         for client in [&mut legacy, &mut modern] {
             let before = counters(port, &bearer);
             for (verb, args) in &cases {
-                for (suffix, supplied) in [("", "preview"), ("_preview", "apply")] {
-                    let mut arguments = args.clone();
-                    arguments["mode"] = json!(supplied);
-                    let result = client.call(&format!("{verb}{suffix}"), arguments);
+                for (tool, arguments) in [
+                    (*verb, with(args, "mode", &json!("preview"))),
+                    (
+                        "preview",
+                        preview_of(verb, &with(args, "mode", &json!("apply"))),
+                    ),
+                ] {
+                    let result = client.call(tool, arguments);
                     assert_eq!(result["isError"], true, "{result}");
                     let error = &result["structuredContent"]["error"];
                     assert_eq!(error["detail"]["code"], "serve/bad-request");
