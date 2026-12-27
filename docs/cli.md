@@ -85,6 +85,11 @@ An explicit `--vault NAME` selects the registration currently serving that name.
 
 ## Set up a vault
 
+**If the vault was used with legacy Norn, its `.norn/config.yaml` is not
+imported**, and no command says so. `init` creates a starter that declares no
+rules. [Move a vault from legacy Norn](migration.md) shows how to convert the
+rules and check the result on a copy before you register the vault.
+
 `norn init` gives a vault a starter schema at `.norn/schema.yaml`. The starter
 declares nothing and lists each frontmatter field the documents carry as a
 comment. Next, have your agent turn those commented hints into declarations.
@@ -295,9 +300,8 @@ finds `[[beta|B]]` and `[[beta#Plan]]`, and `--ends-with project:beta` finds
 `vault/unreadable-bound` (exit 2). A value in the note that is not a link never
 matches.
 
-These filters read frontmatter only. `--matches` finds whole words in a note's
-body, or words by how they begin with `--matches 'harb*'`. No filter finds the
-middle or the end of a word there.
+These filters read frontmatter only. To search a note's text, use
+[`--matches`](#search-for-words-and-prefixes).
 
 Use `--on FIELD:YYYY-MM-DD` to list the notes with a date in a field on one
 calendar day. The date can have any time of day, or none:
@@ -622,6 +626,47 @@ Use `--min-score` to set a score threshold, `--limit` to bound the page and
 method and native score. A combined ranking shows each method's rank and
 contribution to the score. Scores, order and cursors stay the same. Over
 MCP, set `explain` to `true` in the `search` arguments.
+
+### Search for words and prefixes
+
+`--matches` selects the notes whose text holds a word, on `find`, `search`,
+`count`, `validate`, `set` and `repair`. End the word with `*` to match every word
+that begins that way:
+
+```sh
+norn --vault notes find --matches needle
+norn --vault notes find --matches 'need*'
+```
+
+Take one note with the text "A needle in the text." and another with "Many
+needles here." The first command finds the first note, and the second finds
+both.
+
+**It matches words, not pieces of text.** `--matches need` finds neither note,
+because no word there is `need`. `--matches 'eedl*'` finds neither, because no
+word begins with `eedl`. Norn has no filter for the middle or the end of a word
+in the body. For part of a frontmatter value, use
+[`--contains`](#read-documents) and the filters beside it.
+
+- The text is the headings and the body, code blocks and comments included. It is
+  not the frontmatter or the file name.
+- Upper and lower case are the same. Accents on most Latin letters are ignored:
+  `cafe` finds `Café`. Accents in other scripts can count, and letters such as `ł`
+  and `ø` are letters of their own: `lodz` does not find `Łódź`. Search for such a
+  word as it is spelled.
+- A word is a run of letters and digits. Some symbols, including some emoji, count
+  as letters too. `foo_bar` is the two words `foo` and `bar`. Text written without
+  spaces, as in Japanese, is one word up to the next space or punctuation mark.
+- Several words must all be in the note, in any order. For a phrase, add double
+  quotes inside the shell's quotes: `--matches '"release plan"'`.
+- `OR` and `NOT` in capitals combine words: `--matches 'release NOT draft'`.
+- Put a term that holds punctuation in double quotes too, as in
+  `--matches '"e-mail"'`. Without them, the command can exit 3 and say that the
+  query is malformed.
+
+The text you give to `search` itself is plain text. There, `*`, `OR` and double
+quotes have no special meaning, so `norn search 'need*'` looks for the word
+`need`.
 
 ## Count documents
 

@@ -1077,3 +1077,6 @@ mod install_cli;
 
 #[path = "serve_wire/self_update_cli.rs"]
 mod self_update_cli;
+
+#[path = "serve_wire/migration_cli.rs"]
+mod migration_cli;

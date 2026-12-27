@@ -325,6 +325,13 @@ write: `apply`, `set`, `edit`, `new`, `move`, `delete`, `rewrite_wikilink`,
 
 Without `approve`, a write tool plans the change and writes it immediately.
 
+If your client called `vault.repair` in legacy Norn, do not only remove the
+prefix. That tool planned a repair and wrote nothing. Without `approve`, `repair`
+writes immediately, with no preview. With it, `repair` writes only if the plan is
+still the one that was reviewed. [Move agents and MCP
+clients](migration.md#move-agents-and-mcp-clients) maps the calls and the tool
+grants.
+
 `preview` does not repeat what each action takes. The input schema of the write
 tool describes the arguments. `mode` is not one of them, because the tool you call
 decides whether anything is written. `approve` has no place in a preview. A

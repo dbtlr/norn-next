@@ -227,8 +227,9 @@ fn control() -> (String, Value) {
     (
         "Preview init for a starter schema or vault_migrate to migrate control files. \
          Neither preview writes. Check isError and structuredContent.outcome. Only \
-         scaffolded or migrated has something to approve. Review the changes and warnings \
-         in structuredContent.report.review. After approval call init or vault_migrate \
+         scaffolded or migrated has something to approve. Neither reads a legacy \
+         .norn/config.yaml: its rules stay inactive until written in .norn/schema.yaml. \
+         Review the changes and warnings in structuredContent.report.review. After approval call init or vault_migrate \
          with the same arguments and review.approval as approve. Omitting approve requests \
          a fresh immediate write. vault/approval-refused writes nothing. Its \
          error.detail.fresh gives a new review to approve, a refusal or nothing_to_change. After a \
