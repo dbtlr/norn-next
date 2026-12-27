@@ -11,6 +11,7 @@
 //! | is a vault's, and can be opened | beside this host's open handle, joining the log | nobody |
 //! | is a vault's, and refuses to be opened | at rest, under its lock | a write, which the same cause refuses |
 //! | is an archive | at rest, under its lock | a purge of it, the archive list, and another read of it |
+//! | is an archive of an older format | the same, once it is migrated under that lock | the same |
 //!
 //! Each of those waits for one look, which is a page or a part of an export. A
 //! batch of an archive's expiry does not: it comes back later. Nobody waits for
@@ -19,12 +20,15 @@
 //!
 //! A read at rest takes no lock of the database's, so a writer beside it could
 //! hand it changed pages. That is why the history's own lock is held for each
-//! such look, and never from one page to the next.
+//! such look, and never from one page to the next. The one writer that an
+//! archive meets beside its expiry is the migration to this build's format,
+//! which the first read of its records runs, whole or not at all
+//! ([`History::migrate_archive`]).
 //!
 //! **A look beside the open handle that meets damage has later writes
 //! refused**, as a write that met it would: it has joined the log and reads one
 //! snapshot, so what it met is in the files. No other look does. One at rest
-//! can meet pages that change under it, and an archive takes no writes.
+//! can meet pages that change under it, and an archive takes no records.
 
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::SystemTime;
@@ -185,30 +189,27 @@ impl AuditHistories {
     /// that decides whether an archive may be read. One that something is
     /// remembered against is read whole first, once for as long as its files
     /// stand.
-    pub(super) fn look_at_archive<T>(
+    ///
+    /// **One of an older format is migrated first**, under the same lock. So of
+    /// two readers one migrates it and the other finds it done, a purge of it
+    /// begins before that or after it, and an expiry, which opens the archive
+    /// under this lock too, has either migrated it itself or finds it done.
+    fn look_at_archive<T>(
         &self,
         history: &HistoryId,
-        read: impl FnMut(&Reader<'_>) -> Result<T, DurableRefusal>,
+        mut read: impl FnMut(&Reader<'_>) -> Result<T, DurableRefusal>,
     ) -> Result<T, DurableRefusal> {
         let slot = self.slot(history);
-        let held = lock(&slot);
-        self.look_at_held_archive(&held, history, read)
-    }
-
-    /// [`AuditHistories::look_at_archive`], for a caller that has the
-    /// history's lock.
-    pub(super) fn look_at_held_archive<T>(
-        &self,
-        _held: &super::Held,
-        history: &HistoryId,
-        read: impl FnMut(&Reader<'_>) -> Result<T, DurableRefusal>,
-    ) -> Result<T, DurableRefusal> {
+        let _held = lock(&slot);
+        let found_whole = self.judged_if_remembered(history)?;
         let file = history_file(&self.dirs, history);
-        let remembered = History::remembered_refusal(&file)?.is_some();
-        if remembered {
-            self.judge_remembered(history)?;
+        match History::read_archive(&file, history, found_whole, &mut read) {
+            Err(DurableRefusal::Older { .. }) => {
+                History::migrate_archive(&file, history, found_whole)?;
+                History::read_archive(&file, history, found_whole, read)
+            }
+            answer => answer,
         }
-        History::read_archive(&file, history, remembered, read)
     }
 
     /// Read the history `history` of `vault` in one look, and make no write
@@ -226,6 +227,7 @@ impl AuditHistories {
         mut read: impl FnMut(&Reader<'_>) -> Result<T, DurableRefusal>,
     ) -> Result<T, DurableRefusal> {
         let file = history_file(&self.dirs, history);
+        let mut met = None;
         for _ in 0..LOOKS {
             let slot = self.slot(history);
             let mut held = lock(&slot);
@@ -239,8 +241,9 @@ impl AuditHistories {
                 self.remember_if_lasting(history, &mut held, &refusal);
                 match refusal.lasting() {
                     Some(_) => return Err(refusal),
-                    None => break,
+                    None => met = Some(refusal),
                 }
+                break;
             }
             // So that a handle left open is closed once the vault rests.
             held.vault = Some(vault.clone());
@@ -268,7 +271,11 @@ impl AuditHistories {
         // every write back, so the lock holds none back that could go on.
         let slot = self.slot(history);
         let _held = lock(&slot);
-        History::read_at_rest(&file, history, read)
+        match (History::read_at_rest(&file, history, read), met) {
+            // What kept it from being migrated is what there is to correct.
+            (Err(DurableRefusal::Older { .. }), Some(met)) => Err(met),
+            (answer, _) => answer,
+        }
     }
 
     /// Refuse later writes for the damage or the loss a look beside the open

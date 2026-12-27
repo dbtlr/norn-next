@@ -8,11 +8,11 @@ use std::path::{Path, PathBuf};
 use norn_db::rusqlite::Connection;
 use norn_db::{
     Absence, DurableCheck, DurableDatabase, DurableRefusal, DurableSchema, DurableStanding,
-    DurableStep, EnvironmentCause, LastingCause, check_durable, create_durable, files_left,
-    finish_purge, forget_refusal, inspect_durable_at_rest, inspect_past_the_refusal, is_purged,
-    log_is_missing, log_lacks_entries, mark_purged, mint_an_identity, open_durable,
-    open_past_the_refusal, purges_left, read_durable_at_rest, remember_refusal, remembered_refusal,
-    stamp_of_the_files,
+    DurableStep, EnvironmentCause, Formats, LastingCause, check_durable, create_durable,
+    files_left, finish_purge, forget_refusal, inspect_durable_at_rest, inspect_durable_unused,
+    inspect_past_the_refusal, is_purged, log_is_missing, log_lacks_entries, mark_purged,
+    mint_an_identity, open_durable, open_past_the_refusal, purges_left, read_durable_at_rest,
+    read_durable_unused, remember_refusal, remembered_refusal, stamp_of_the_files,
 };
 use norn_testkit::scratch::Scratch;
 
@@ -869,7 +869,7 @@ fn everything(path: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
 /// Check the database at `path`, whose files must stand as they stood.
 fn checked(path: &Path) -> Result<DurableCheck, DurableRefusal> {
     let before = everything(path);
-    let found = check_durable(path, &first(), IDENTITY, false, |connection| {
+    let found = check_durable(path, &first(), IDENTITY, false, |connection, _| {
         connection
             .query_row("SELECT count(*) FROM entries", [], |_| Ok(()))
             .map_err(|error| DurableRefusal::of("reading the entries", &error))
@@ -903,7 +903,7 @@ fn a_check_changes_no_file_however_the_database_was_left() {
     insert(&mut writer, "last").unwrap();
     // A reader in the writer's process marks its place in the shared memory.
     let before = content(&path);
-    let beside_its_writer = check_durable(&path, &first(), IDENTITY, true, |_| Ok(()));
+    let beside_its_writer = check_durable(&path, &first(), IDENTITY, true, |_, _| Ok(()));
     assert_eq!(beside_its_writer, whole(false));
     assert!(content(&path) == before, "a check changed the database");
 
@@ -963,7 +963,13 @@ fn a_check_finds_damage_an_open_does_not_see() {
     let refusal = DurableRefusal::Damaged {
         detail: "arranged".to_owned(),
     };
-    let by_rule = check_durable(&path, &first(), IDENTITY, false, |_| Err(refusal.clone()));
+    let by_rule = check_durable(
+        &path,
+        &first(),
+        IDENTITY,
+        false,
+        |_, _| Err(refusal.clone()),
+    );
     assert_eq!(by_rule, Err(refusal));
     tamper(
         &path,
@@ -1013,7 +1019,7 @@ fn a_recovery_opens_past_the_refusal_and_leaves_it() {
 
 /// Every note, read at rest.
 fn read_notes(path: &Path) -> Result<i64, DurableRefusal> {
-    read_durable_at_rest(path, &first(), IDENTITY, |connection| {
+    read_durable_at_rest(path, &first(), IDENTITY, Formats::Current, |connection| {
         connection
             .query_row("SELECT count(*) FROM entries", [], |row| row.get(0))
             .map_err(|error| DurableRefusal::of("counting", &error))
@@ -1042,7 +1048,7 @@ fn a_purged_database_is_refused_from_its_mark_on() {
         open_past_the_refusal(&path, &first(), IDENTITY).map(|_| ()),
         inspect_durable_at_rest(&path, &first(), IDENTITY).map(|_| ()),
         inspect_past_the_refusal(&path, &first(), IDENTITY).map(|_| ()),
-        check_durable(&path, &first(), IDENTITY, false, |_| Ok(())).map(|_| ()),
+        check_durable(&path, &first(), IDENTITY, false, |_, _| Ok(())).map(|_| ()),
         read_notes(&path).map(|_| ()),
     ];
     for refusal in refusals {
@@ -1168,17 +1174,18 @@ fn a_read_beside_a_purge_fails() {
         let scratch = Scratch::new("norn-db-durable-purge-read");
         let path = database(&scratch);
         drop(create(&path));
-        let answer = read_durable_at_rest(&path, &first(), IDENTITY, |connection| {
-            mark_purged(&path)?;
-            if finished {
-                finish_purge(&path, |_| ())?;
-            }
-            connection
-                .query_row("SELECT count(*) FROM entries", [], |row| {
-                    row.get::<_, i64>(0)
-                })
-                .map_err(|error| DurableRefusal::of("counting", &error))
-        });
+        let answer =
+            read_durable_at_rest(&path, &first(), IDENTITY, Formats::Current, |connection| {
+                mark_purged(&path)?;
+                if finished {
+                    finish_purge(&path, |_| ())?;
+                }
+                connection
+                    .query_row("SELECT count(*) FROM entries", [], |row| {
+                        row.get::<_, i64>(0)
+                    })
+                    .map_err(|error| DurableRefusal::of("counting", &error))
+            });
         assert!(
             matches!(answer, Err(DurableRefusal::Absent(_))),
             "{answer:?}"
@@ -1186,17 +1193,82 @@ fn a_read_beside_a_purge_fails() {
     }
 }
 
-/// An older format is migrated by an open, never by a read.
+/// **An older format is migrated by an open, never by a read.** A read that
+/// asks for this build's format is refused with both versions. One that asks
+/// for what every format holds is answered, and so is a judgment.
 #[test]
 fn a_read_at_rest_leaves_an_older_format_alone() {
     let scratch = Scratch::new("norn-db-durable-read-older");
     let path = database(&scratch);
-    drop(create(&path));
+    insert(&mut create(&path), "kept").unwrap();
     let before = content(&path);
-    let refusal =
-        read_durable_at_rest(&path, &second(), IDENTITY, |_| Ok(())).expect_err("an older format");
-    assert!(caused_by(EnvironmentCause::Io)(&refusal), "{refusal:?}");
+    let count = |connection: &Connection| {
+        connection
+            .query_row("SELECT count(*) FROM entries", [], |row| row.get(0))
+            .map_err(|error| DurableRefusal::of("counting", &error))
+    };
+    let older = Err(DurableRefusal::Older {
+        found: 1,
+        supported: 2,
+    });
+    for (formats, answer) in [(Formats::Current, older), (Formats::Known, Ok(1_i64))] {
+        let at_rest = read_durable_at_rest(&path, &second(), IDENTITY, formats, count);
+        assert_eq!(at_rest, answer);
+        let unused = read_durable_unused(&path, &second(), IDENTITY, false, formats, count);
+        assert_eq!(unused, answer);
+    }
+    assert_eq!(
+        inspect_durable_unused(&path, &second(), IDENTITY),
+        Ok(DurableStanding::Older { found: 1 })
+    );
     assert!(content(&path) == before);
+    // A later format is refused whichever way it is read.
+    drop(open_durable(&path, &second(), IDENTITY).unwrap());
+    for formats in [Formats::Current, Formats::Known] {
+        let refusal = read_durable_at_rest(&path, &first(), IDENTITY, formats, count);
+        assert!(matches!(refusal, Err(DurableRefusal::Newer { .. })));
+    }
+}
+
+/// **A migration that a stopped process left half-made is undone**, whichever
+/// part of it had reached the disk: the older format stands whole, and the next
+/// open migrates it.
+#[test]
+fn a_migration_cut_short_leaves_the_older_format_whole() {
+    let scratch = Scratch::new("norn-db-durable-migration-cut");
+    let path = database(&scratch);
+    let mut older = create(&path);
+    for index in 0..200 {
+        insert(&mut older, &format!("note {index}")).unwrap();
+    }
+    drop(older);
+    let half = Connection::open(&path).unwrap();
+    // A cache this small spills to the log, uncommitted.
+    half.execute_batch("PRAGMA cache_size = 1; BEGIN IMMEDIATE")
+        .unwrap();
+    for statement in &second().steps[0].statements {
+        half.execute_batch(statement).unwrap();
+    }
+    half.execute_batch("UPDATE entries SET note = note || 'x', kind = printf('%5000d', seq)")
+        .unwrap();
+    let copy = scratch.join("copy").join(IDENTITY).join("trial.sqlite3");
+    copy_as_a_power_cut_leaves(&path, &copy);
+    let log = std::fs::metadata(beside(&copy, "-wal")).unwrap();
+    assert!(log.len() > 100_000, "nothing of it reached the log");
+    drop(half);
+    assert_eq!(
+        inspect_durable_unused(&copy, &second(), IDENTITY),
+        Ok(DurableStanding::Older { found: 1 })
+    );
+    let expected: Vec<_> = (0..200).map(|index| format!("note {index}")).collect();
+    assert_eq!(
+        notes(&open_durable(&copy, &first(), IDENTITY).unwrap()),
+        expected
+    );
+    assert_eq!(
+        notes(&open_durable(&copy, &second(), IDENTITY).unwrap()),
+        expected
+    );
 }
 
 /// **A fold empties the log where nobody reads**, waits for nobody where
@@ -1426,7 +1498,7 @@ fn a_look_past_an_empty_log_notices_a_writer() {
     let log = std::fs::read(beside(&copy, "-wal")).unwrap();
     std::fs::write(beside(&copy, "-wal"), &log[..LOG_HEADER]).unwrap();
     let read = |begun: bool| {
-        read_durable_at_rest(&copy, &first(), IDENTITY, |_| {
+        read_durable_at_rest(&copy, &first(), IDENTITY, Formats::Current, |_| {
             if begun {
                 std::fs::write(beside(&copy, "-wal"), &log).unwrap();
             }

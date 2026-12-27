@@ -1044,3 +1044,45 @@ fn a_schema_write_outside_the_vault_is_recorded() {
         .expect("the file is named");
     assert_eq!(Path::new(&named), source);
 }
+
+/// **A status and a doctor's report leave a history of format 1 as it is**, so
+/// an earlier build can still use it. The first write migrates it.
+#[cfg(feature = "induced-failure")]
+#[test]
+fn a_status_and_a_doctors_report_leave_an_older_history() {
+    use norn_db::DurableStanding::{Current, Older};
+    use norn_store::audit::History;
+    let (_sandbox, vault) = a_vault("audit-doctor-older", &[("a.md", "---\nstatus: a\n---\n")]);
+    // The first host registers the vault.
+    drop(vault.host());
+    let history = norn_store::audit::mint_history_id().expect("an identifier");
+    let file = vault.dirs().history_dir(&history).join("history.sqlite3");
+    norn_config::registry::mutate(&vault.dirs(), |registry| {
+        let mut settings = registry.audit(vault.name()).expect("an entry");
+        settings.history = Some(history.clone());
+        registry.set_audit(vault.name(), settings);
+        Ok(())
+    })
+    .expect("the registry file");
+    norn_store::induced_failure::write_an_audit_history_of_format_1(
+        &file,
+        &history,
+        (
+            vault.name(),
+            &norn_wire::VaultRoot::new(vault.path()).expect("a root"),
+        ),
+        None,
+        &[1],
+    )
+    .expect("a history of format 1");
+    let host = vault.host();
+    drop(attach::attach_and_wait(&host, vault.name()));
+    let standing = || History::check(&file, &history, false).map(|check| check.standing);
+    host.doctor_registry(&norn_wire::DoctorRegistryParams::new());
+    host.vault_status(&norn_wire::StatusParams::new())
+        .expect("a status");
+    assert_eq!(standing(), Ok(Older { found: 1 }));
+    applied(host.set(setting(&vault, "a.md", "status", "b"))).expect("the change lands");
+    drop(host);
+    assert_eq!(standing(), Ok(Current));
+}

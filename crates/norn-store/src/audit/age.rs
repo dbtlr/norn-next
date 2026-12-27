@@ -179,14 +179,15 @@ impl History {
 
     /// Whether the history at `path` holds a record past the limit
     /// `governing` names, at `now`, or text of one that is deleted. It
-    /// changes no file.
+    /// changes no file, and answers for an older format as it stands.
     pub fn expirable_at_rest(
         path: &std::path::Path,
         id: &norn_wire::HistoryId,
         governing: Governing,
         now: SystemTime,
     ) -> Result<Expirable, DurableRefusal> {
-        norn_db::read_durable_at_rest(path, &super::schema(), id.as_str(), |connection| {
+        let known = norn_db::Formats::Known;
+        norn_db::read_durable_at_rest(path, &super::schema(), id.as_str(), known, |connection| {
             let limit = limit(connection, governing)?;
             let looking = |error| DurableRefusal::of("looking for old records", &error);
             if text_left(connection).map_err(looking)?.is_some() {

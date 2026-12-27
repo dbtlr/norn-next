@@ -103,11 +103,11 @@ pub use database::{
 };
 pub use durable::{
     Absence, DurableCheck, DurableDatabase, DurableRefusal, DurableSchema, DurableStanding,
-    DurableStep, EnvironmentCause, LastingCause, check_durable, create_durable, forget_refusal,
-    inspect_durable_at_rest, inspect_past_the_refusal, log_is_missing, log_lacks_entries,
-    mint_an_identity, open_durable, open_durable_beside, open_past_the_refusal,
-    read_durable_at_rest, read_durable_unused, read_each_file, remember_refusal,
-    remembered_refusal, stamp_of_the_files,
+    DurableStep, EnvironmentCause, Formats, LastingCause, check_durable, create_durable,
+    forget_refusal, inspect_durable_at_rest, inspect_durable_unused, inspect_past_the_refusal,
+    log_is_missing, log_lacks_entries, mint_an_identity, open_durable, open_durable_beside,
+    open_past_the_refusal, read_durable_at_rest, read_durable_unused, read_each_file,
+    remember_refusal, remembered_refusal, stamp_of_the_files,
 };
 pub use error::{DbError, damage_or_fail, is_damaged, sql, sql_at_statement};
 pub use plan::{ColumnRead, EmittedPlan, PlanStep};

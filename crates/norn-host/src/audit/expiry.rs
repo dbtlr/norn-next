@@ -424,4 +424,4 @@ impl Expiry {
 
 #[cfg(test)]
 #[path = "expiry_tests.rs"]
-mod tests;
+pub(super) mod tests;

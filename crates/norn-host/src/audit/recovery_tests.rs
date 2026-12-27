@@ -18,7 +18,7 @@ fn free() -> Result<(), RegistrationRefusal> {
     Ok(())
 }
 
-fn recover(host: &AuditHistories, of: &Registration) -> Result<Report, Unrecovered> {
+pub(crate) fn recover(host: &AuditHistories, of: &Registration) -> Result<Report, Unrecovered> {
     host.recover(of, &unseen, free)
 }
 
@@ -31,7 +31,7 @@ fn start_new(
 }
 
 /// The cause a recovery was refused for.
-fn cause_of(refused: Result<Report, Unrecovered>) -> AuditFault {
+pub(crate) fn cause_of(refused: Result<Report, Unrecovered>) -> AuditFault {
     match refused {
         Err(Unrecovered::Refused { refusal, .. }) => fault(&refusal),
         other => panic!("{other:?}"),

@@ -816,14 +816,18 @@ pub(crate) fn judge_at_rest(
 }
 
 /// Judge the history `history`, which no registration names, and change no
-/// file. No recovery takes back what is remembered against an archive, so one
+/// file. An older format is sound: a reader of its records migrates it. No
+/// recovery takes back what is remembered against an archive, so one
 /// found damaged or lost before is read whole: that alone tells a backup put
 /// back from the files that were refused.
-pub(crate) fn judge_archive(dirs: &ConfigDirs, history: &HistoryId) -> Result<(), DurableRefusal> {
+pub(crate) fn judge_archive(
+    dirs: &ConfigDirs,
+    history: &HistoryId,
+) -> Result<DurableStanding, DurableRefusal> {
     let file = history_file(dirs, history);
     match History::remembered_refusal(&file)? {
-        None => History::read_archive(&file, history, false, |_| Ok(())),
-        Some(_) => History::check(&file, history, false).map(|_| ()),
+        None => History::inspect_archive(&file, history),
+        Some(_) => History::check(&file, history, false).map(|checked| checked.standing),
     }
 }
 
@@ -835,6 +839,9 @@ pub(crate) fn fault(refusal: &DurableRefusal) -> AuditFault {
             AuditFault::Damaged
         }
         DurableRefusal::Newer { .. } => AuditFault::NewerFormat,
+        // Whoever reads the records migrates it first, so this is told only of
+        // one that could not be.
+        DurableRefusal::Older { .. } => AuditFault::Io,
         DurableRefusal::Environment { cause, .. } => match cause {
             EnvironmentCause::Busy => AuditFault::Busy,
             EnvironmentCause::NoSpace => AuditFault::NoSpace,
@@ -979,6 +986,9 @@ fn try_lock<T>(mutex: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
     }
 }
 
+#[cfg(test)]
+#[path = "audit/format_tests.rs"]
+mod format_tests;
 #[cfg(test)]
 #[path = "audit/tests.rs"]
 mod tests;

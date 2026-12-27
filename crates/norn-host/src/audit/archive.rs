@@ -138,7 +138,36 @@ impl AuditHistories {
         history: &HistoryId,
         now: SystemTime,
     ) -> Result<ArchiveSummary, DurableRefusal> {
-        self.look_at_archive(history, |reader| reader.summary(now))
+        let slot = self.slot(history);
+        let held = lock(&slot);
+        self.summary_of_held(&held, history, now)
+    }
+
+    /// [`AuditHistories::summary`], for a caller that has the history's lock.
+    ///
+    /// **It migrates nothing**: a list and a purge tell of an older format as
+    /// it stands.
+    pub(super) fn summary_of_held(
+        &self,
+        _held: &super::Held,
+        history: &HistoryId,
+        now: SystemTime,
+    ) -> Result<ArchiveSummary, DurableRefusal> {
+        let found_whole = self.judged_if_remembered(history)?;
+        let file = history_file(&self.dirs, history);
+        History::archive_summary(&file, history, found_whole, now)
+    }
+
+    /// Whether something is remembered against the archive `history` and all of
+    /// it was found whole since, or the refusal of one that is not. The caller
+    /// holds the history's lock.
+    pub(super) fn judged_if_remembered(&self, history: &HistoryId) -> Result<bool, DurableRefusal> {
+        let file = history_file(&self.dirs, history);
+        let remembered = History::remembered_refusal(&file)?.is_some();
+        if remembered {
+            self.judge_remembered(history)?;
+        }
+        Ok(remembered)
     }
 
     /// Whether the archive `history` is whole, though it was found damaged or
@@ -146,14 +175,14 @@ impl AuditHistories {
     /// told by reading all of it, as the installation check does
     /// ([`super::judge_archive`]). The answer stands for as long as the files
     /// do, so this can take seconds once. The caller holds the history's lock.
-    pub(super) fn judge_remembered(&self, history: &HistoryId) -> Result<(), DurableRefusal> {
+    fn judge_remembered(&self, history: &HistoryId) -> Result<(), DurableRefusal> {
         let stamp = History::stamp_of_the_files(&history_file(&self.dirs, history))?;
         if let Some((of, found)) = lock(&self.judged).get(history)
             && *of == stamp
         {
             return found.clone();
         }
-        let found = super::judge_archive(&self.dirs, history);
+        let found = super::judge_archive(&self.dirs, history).map(|_| ());
         // What can pass is asked again.
         if found
             .as_ref()

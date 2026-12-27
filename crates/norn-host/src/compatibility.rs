@@ -511,9 +511,10 @@ const ARCHIVE_SUBJECT: &str = "audit archive";
 ///
 /// One this build cannot use blocks: after the switch every write to the vault
 /// would be refused. So does one this look could not judge, though it may
-/// still open. An older format does not, since the first write migrates it
-/// without loss. It is a warning, because the installed build could not read
-/// the history after that. None of these is planned work: a history has no
+/// still open. An older format does not, since the first use of the history
+/// migrates it without loss: everything but a check, a status or a
+/// `norn doctor` without a recovery is one. It is a
+/// warning, because the installed build could not read the history after that. None of these is planned work: a history has no
 /// part in whether the vault opens, which is what the class and the work
 /// describe.
 fn judge_live_history(
@@ -547,14 +548,15 @@ fn live_history_finding(
             CheckLevel::Warning,
             HISTORY_SUBJECT,
             format!(
-                "the vault's audit history is format {found}: the first write by this build \
-                 migrates it without loss, and an earlier build can then no longer write to the \
-                 vault"
+                "the vault's audit history is format {found}: the first use of it by this build, \
+                 a read of its records included, migrates it without loss, and an earlier build \
+                 can then no longer write to the vault. Only this check, the vault's status and \
+                 `norn doctor` without a recovery leave it as it is"
             ),
         )
         .remedy("back up the history's directory first if you may return to an earlier build"),
-        // Only a change or a recovery opens a history to write: starting a
-        // host does not.
+        // Only a change, a recovery or a read of its records opens a history to
+        // write: starting a host does not.
         Err(refusal) if crate::audit::fault(&refusal) == AuditFault::Io => CheckFinding::new(
             CheckLevel::Refusal,
             HISTORY_SUBJECT,
@@ -581,7 +583,9 @@ fn live_history_finding(
 }
 
 /// Judge every history on disk that no registration names. No vault uses one,
-/// so whatever is wrong with it is reported and blocks nothing.
+/// so whatever is wrong with it is reported and blocks nothing. An older format
+/// is not wrong, and is reported as a live history's is: the build being
+/// replaced could not read the archive once this one has.
 fn judge_archives(
     dirs: &ConfigDirs,
     live: &BTreeMap<&norn_wire::VaultName, &HistoryId>,
@@ -606,19 +610,23 @@ fn judge_archives(
     let live: BTreeSet<&HistoryId> = live.values().copied().collect();
     for history in on_disk.iter().filter(|history| !live.contains(history)) {
         cost.databases_inspected += 1;
-        if let Err(refusal) = crate::audit::judge_archive(dirs, history)
+        let finding = match crate::audit::judge_archive(dirs, history) {
+            Ok(DurableStanding::Current) => continue,
             // One being purged is on its way out, by a person's approval.
-            && refusal != DurableRefusal::Absent(Absence::Purged)
-        {
-            findings.push(
-                warning(format!(
-                    "this build cannot read an archived audit history, which no vault uses: \
-                     {refusal}"
-                ))
-                .at(path_text(&dirs.history_dir(history)))
-                .remedy(history_remedy(&refusal, None)),
-            );
-        }
+            Err(DurableRefusal::Absent(Absence::Purged)) => continue,
+            Ok(DurableStanding::Older { found }) => warning(format!(
+                "an archived audit history, which no vault uses, is format {found}: the first \
+                 query or export of it by this build, or the deletion of its old records, \
+                 migrates it without loss, and an earlier build can then no longer read it. The \
+                 list of archives and this check leave it as it is"
+            ))
+            .remedy("back up the history's directory first if you may return to an earlier build"),
+            Err(refusal) => warning(format!(
+                "this build cannot read an archived audit history, which no vault uses: {refusal}"
+            ))
+            .remedy(history_remedy(&refusal, None)),
+        };
+        findings.push(finding.at(path_text(&dirs.history_dir(history))));
     }
 }
 
@@ -1609,15 +1617,88 @@ mod tests {
         );
     }
 
-    /// An older format is ready and is reported, since the build being
-    /// replaced could not write to the vault after the migration.
+    /// **An older format is ready and is reported, live and archived**, since
+    /// the build being replaced could use neither after the migration. The
+    /// finding names every use that migrates it, and the check does not. An
+    /// archive found damaged before and sound since is told of in the same way.
     #[test]
     fn an_older_history_is_reported_and_blocks_nothing() {
-        let name = VaultName::new("notes").unwrap();
-        let finding = live_history_finding(&name, Ok(DurableStanding::Older { found: 1 })).unwrap();
-        assert_eq!(finding.level, CheckLevel::Warning);
-        assert!(finding.message.contains("format 1"), "{finding:?}");
-        assert!(live_history_finding(&name, Ok(DurableStanding::Current)).is_none());
+        for remembered in [false, true] {
+            let installation = Installation::new("audit-older");
+            installation.vault("notes", 1, None, None);
+            installation.store("notes", crate::DERIVATION_VERSION);
+            let of_format_1 = || {
+                let id = norn_store::audit::mint_history_id().unwrap();
+                let registration = read_registration(&installation, "notes");
+                norn_store::induced_failure::write_an_audit_history_of_format_1(
+                    &history_file(&installation, &id),
+                    &id,
+                    (&registration.name, &registration.root),
+                    None,
+                    &[1],
+                )
+                .unwrap();
+                id
+            };
+            let (live, archived) = (of_format_1(), of_format_1());
+            norn_config::registry::mutate(&installation.dirs, |registry| {
+                let name = VaultName::new("notes").unwrap();
+                let mut settings = registry.audit(&name).unwrap();
+                settings.history = Some(live.clone());
+                registry.set_audit(&name, settings);
+                Ok(())
+            })
+            .unwrap();
+            if remembered {
+                norn_store::audit::History::remember_refusal(
+                    &history_file(&installation, &archived),
+                    norn_store::audit::LastingCause::Damaged,
+                    "met",
+                )
+                .unwrap();
+            }
+            let stood = [&live, &archived]
+                .map(|id| std::fs::read(history_file(&installation, id)).unwrap());
+            let report = installation.check();
+            assert_eq!(report.verdict, CheckVerdict::Ready);
+            assert_eq!(only(&report).compatibility, Compatibility::Compatible);
+            let ([of_live], [of_archive]) =
+                (&only(&report).findings[..], &report.machine.findings[..])
+            else {
+                panic!("{report:?}");
+            };
+            for (finding, id, subject, uses) in [
+                (
+                    of_live,
+                    &live,
+                    "audit history",
+                    &[
+                        "first use",
+                        "a read of its records included",
+                        "Only this check, the vault's status and `norn doctor` without a recovery",
+                    ][..],
+                ),
+                (
+                    of_archive,
+                    &archived,
+                    "audit archive",
+                    &["query", "export", "deletion"],
+                ),
+            ] {
+                assert_eq!(finding.level, CheckLevel::Warning);
+                assert_eq!(finding.subject, subject);
+                assert!(finding.message.contains("format 1"), "{finding:?}");
+                for used in uses {
+                    assert!(finding.message.contains(used), "{used}: {finding:?}");
+                }
+                assert!(finding.remedy.as_deref().unwrap().contains("back up"));
+                let directory = installation.dirs.history_dir(id);
+                assert_eq!(finding.path.as_deref(), directory.to_str());
+            }
+            let now = [&live, &archived]
+                .map(|id| std::fs::read(history_file(&installation, id)).unwrap());
+            assert!(now == stood, "the check changed a history");
+        }
     }
 
     /// A registry this build refuses names no history, so no history on disk

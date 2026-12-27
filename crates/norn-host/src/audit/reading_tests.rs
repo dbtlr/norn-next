@@ -1245,7 +1245,10 @@ fn an_archive_is_read_without_its_shared_memory_file() {
         };
         let stood = bytes();
         let host = machine.host();
-        assert_eq!(super::super::judge_archive(&machine.dirs, &history), Ok(()));
+        assert_eq!(
+            super::super::judge_archive(&machine.dirs, &history),
+            Ok(norn_store::audit::DurableStanding::Current)
+        );
         let listed = host.archives(&AuditArchivesParams::new()).unwrap();
         assert!(
             matches!(

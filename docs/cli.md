@@ -1469,13 +1469,17 @@ check cannot read blocks too, because the check cannot judge it, though it may
 still open. For example, the check cannot read a vault's history whose filled
 `-wal` file has lost its `-shm` file, but the next change, query, export or
 [recovery](#recover-an-audit-history) can. Delete none of the history's files.
-An older one is a `warning` finding and leaves the class as it is: the first
-write, query, export or recovery migrates it without loss, and the build you are replacing could then no longer write to the
-vault. An archived history, which no registration names, blocks nothing. One
-this build cannot read is a `warning` finding beside the machine files. The
-check reads what an open reads, so damage deeper in a history is found only
-when Norn uses it or by a recovery. When the registry is refused, no history is
-judged, since nothing says which are live.
+An older one is a `warning` finding and leaves the class as it is. The first use
+of it by the new build migrates it without loss, and the build you are replacing
+could then no longer write to the vault. Every use counts, a read of its records
+included. Only this check, the vault's status and
+`norn doctor` without a recovery leave it as it is. An archived
+history, which no registration names, blocks nothing. One this build cannot read
+is a `warning` finding beside the machine files. So is an older one: the first
+query or export of it, or the deletion of its old records, migrates it without
+loss, and the build you are replacing could then no longer read it. The check reads what an open reads, so damage deeper in a history is
+found only when Norn uses it or by a recovery. When the registry is refused, no
+history is judged, since nothing says which are live.
 
 A host can stop while the check runs. The check then judges the closed
 databases. If the host closes a database while the check is reading it, SQLite

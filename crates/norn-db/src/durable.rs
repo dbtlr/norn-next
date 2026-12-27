@@ -175,6 +175,9 @@ pub enum DurableRefusal {
     Damaged { detail: String },
     /// A later build wrote it.
     Newer { found: i64, supported: i64 },
+    /// An earlier build wrote it, and what was asked reads this build's format
+    /// alone. An open that writes migrates it.
+    Older { found: i64, supported: i64 },
     /// It is a sound database with another identity than the one asked for.
     WrongIdentity { found: Option<String> },
     /// The environment refused, which says nothing about the database.
@@ -203,6 +206,11 @@ impl fmt::Display for DurableRefusal {
             DurableRefusal::Newer { found, supported } => write!(
                 f,
                 "the database is format {found}, and this build reads up to format {supported}"
+            ),
+            DurableRefusal::Older { found, supported } => write!(
+                f,
+                "the database is format {found}, and it is read only once it is migrated to \
+                 format {supported}"
             ),
             DurableRefusal::WrongIdentity { found: Some(found) } => {
                 write!(
@@ -233,6 +241,7 @@ impl DurableRefusal {
             }
             DurableRefusal::Absent(Absence::Unanchored | Absence::Purged)
             | DurableRefusal::Newer { .. }
+            | DurableRefusal::Older { .. }
             | DurableRefusal::Environment { .. } => None,
         }
     }
@@ -674,9 +683,19 @@ fn connect_and_judge(
     Ok((standing?, connection, alone))
 }
 
+/// Which formats a read at rest takes. Every other is refused.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Formats {
+    /// This build's own. An older one is refused as [`DurableRefusal::Older`],
+    /// since only an open that writes migrates it.
+    Current,
+    /// Also every older one that an open would migrate, as it stands. The read
+    /// asks for nothing that a later format added.
+    Known,
+}
+
 /// Read the database at `path` as [`inspect_durable_at_rest`] judges it, and
-/// change no file. Only this build's own format is read: an older one is
-/// refused, since only an open that writes migrates it.
+/// change no file.
 ///
 /// **What `read` found is answered only while the database still stands.** A
 /// purge does not wait for a reader, whose open files outlive their names, so
@@ -688,17 +707,33 @@ pub fn read_durable_at_rest<T>(
     path: &Path,
     schema: &DurableSchema,
     identity: &str,
+    formats: Formats,
     read: impl FnOnce(&Connection) -> Result<T, DurableRefusal>,
 ) -> Result<T, DurableRefusal> {
     refuse_the_remembered(path)?;
-    read_in(path, schema, identity, Use::ByAWriter, read)
+    read_in(path, schema, identity, (Use::ByAWriter, formats), read)
 }
 
-/// Read a database that nothing opens to write, as [`read_durable_at_rest`]
-/// does.
+/// Judge a database that no writer keeps open, as [`inspect_durable_at_rest`]
+/// does, and read a filled log without its shared-memory file as
+/// [`read_durable_unused`] does.
+pub fn inspect_durable_unused(
+    path: &Path,
+    schema: &DurableSchema,
+    identity: &str,
+) -> Result<DurableStanding, DurableRefusal> {
+    refuse_the_remembered(path)?;
+    let (standing, ..) = connect_and_judge(path, schema, identity, Use::ByNobody)?;
+    refuse_the_purged(path)?;
+    Ok(standing)
+}
+
+/// Read a database that no writer keeps open, as [`read_durable_at_rest`]
+/// does. The caller keeps the opens that do write, which migrate it or delete
+/// from it, apart from this.
 ///
 /// **A filled log without its shared-memory file is read too**: no open that
-/// writes is still to come, which would make that file. `found_whole` says
+/// writes need come, which would make that file. `found_whole` says
 /// that [`check_durable`] has read all of it, so nothing remembered against it
 /// counts.
 pub fn read_durable_unused<T>(
@@ -706,29 +741,28 @@ pub fn read_durable_unused<T>(
     schema: &DurableSchema,
     identity: &str,
     found_whole: bool,
+    formats: Formats,
     read: impl FnOnce(&Connection) -> Result<T, DurableRefusal>,
 ) -> Result<T, DurableRefusal> {
     match found_whole {
         true => refuse_the_purged(path)?,
         false => refuse_the_remembered(path)?,
     }
-    read_in(path, schema, identity, Use::ByNobody, read)
+    read_in(path, schema, identity, (Use::ByNobody, formats), read)
 }
 
 fn read_in<T>(
     path: &Path,
     schema: &DurableSchema,
     identity: &str,
-    used: Use,
+    (used, formats): (Use, Formats),
     read: impl FnOnce(&Connection) -> Result<T, DurableRefusal>,
 ) -> Result<T, DurableRefusal> {
     let (standing, connection, alone) = connect_and_judge(path, schema, identity, used)?;
-    if let DurableStanding::Older { found } = standing {
-        return Err(DurableRefusal::Environment {
-            cause: EnvironmentCause::Io,
-            detail: format!(
-                "the database is format {found}, which is read only once a write has migrated it"
-            ),
+    if let (DurableStanding::Older { found }, Formats::Current) = (standing, formats) {
+        return Err(DurableRefusal::Older {
+            found,
+            supported: schema.version,
         });
     }
     let answer = read(&connection);
@@ -744,8 +778,9 @@ fn read_in<T>(
 /// database to write.
 ///
 /// Every page, index and reference is read, and then `rules` reads what the
-/// client's own readers rely on. An older format is held to the first two
-/// alone, since its rules are those of the build that wrote it.
+/// client's own readers rely on. They are told how the database stands, since
+/// an older format, which a migration keeps every row of, can lack what a newer
+/// one added.
 ///
 /// `held` says that this process holds an open handle whose files stand at
 /// their names ([`DurableDatabase::stands`]). It reads the log by the index it
@@ -756,7 +791,7 @@ pub fn check_durable(
     schema: &DurableSchema,
     identity: &str,
     held: bool,
-    rules: impl FnOnce(&Connection) -> Result<(), DurableRefusal>,
+    rules: impl FnOnce(&Connection, DurableStanding) -> Result<(), DurableRefusal>,
 ) -> Result<DurableCheck, DurableRefusal> {
     look(path)?;
     let [_, log, ..] = database_paths(path);
@@ -813,7 +848,7 @@ fn check_in(
     connection: &Connection,
     schema: &DurableSchema,
     identity: &str,
-    rules: impl FnOnce(&Connection) -> Result<(), DurableRefusal>,
+    rules: impl FnOnce(&Connection, DurableStanding) -> Result<(), DurableRefusal>,
 ) -> Result<DurableStanding, DurableRefusal> {
     const CHECKING: &str = "checking the database";
     let refused = |error| DurableRefusal::of(CHECKING, &error);
@@ -837,9 +872,7 @@ fn check_in(
             detail: "a row refers to one that is not there".to_owned(),
         });
     }
-    if standing == DurableStanding::Current {
-        rules(connection)?;
-    }
+    rules(connection, standing)?;
     Ok(standing)
 }
 

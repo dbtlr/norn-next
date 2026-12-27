@@ -417,4 +417,4 @@ fn time(at: SystemTime) -> UtcTime {
 
 #[cfg(test)]
 #[path = "export_tests.rs"]
-mod tests;
+pub(super) mod tests;
