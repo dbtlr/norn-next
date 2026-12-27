@@ -34,7 +34,7 @@ pub(super) fn compact(verb: Verb, schema: &mut Value) -> Result<(), SchemaError>
         }
         let value = defs.remove(&name).ok_or(SchemaError(verb))?;
         let mut definition = Schema::try_from(value).map_err(|_| SchemaError(verb))?;
-        if name == "ResolvedPlan" && matches!(verb, Verb::Apply | Verb::Init | Verb::VaultMigrate) {
+        if name == "ResolvedPlan" && verb == Verb::Apply {
             preview_envelope(verb, &mut definition)?;
         } else {
             trim_descriptions(&name, &mut definition);
@@ -286,7 +286,7 @@ fn write_description(verb: Verb, preview: bool) -> String {
     let mut text = if preview {
         let approval = if control {
             format!(
-                "If a plan is returned and approved, call `{verb}` with the same `vault` and unchanged `structuredContent.report.plan` as `expected`."
+                "If a plan is returned and approved, call `{verb}` with the same `vault` and `structuredContent.report.approval` as `approve`."
             )
         } else {
             "Review targets and forecast warnings. After approval, pass `structuredContent.report.plan` unchanged as `plan` to `apply`.".to_owned()
@@ -294,7 +294,7 @@ fn write_description(verb: Verb, preview: bool) -> String {
         format!("This preview writes nothing. {summary} {approval}")
     } else {
         let approval = if control {
-            "Pass the approved plan unchanged as `expected` or this replans."
+            "Pass the preview's `structuredContent.report.approval` as `approve` or this replans."
         } else if verb == Verb::Apply {
             "Pass the approved `structuredContent.report.plan` unchanged as `plan`. Check the vault before retrying an uncertain write."
         } else {

@@ -175,6 +175,14 @@
 //! let through in what landed, or the [`PlanFault`]
 //! of a plan whose own shape is wrong.
 //!
+//! Every write request can ask for a short answer ([`AnswerForm`]) and carry the
+//! [`Approval`] of a preview, which holds the [`ApprovedTime`] its plan read. A
+//! short preview answers a [`Review`]: each [`ReviewedChange`] of a
+//! [`ReviewedKind`], with the [`ReviewedFix`]es of a repair, each
+//! [`ReviewedWarning`], and what a repair left as its [`ReviewedRepair`]. A
+//! refused approval says what planning the request again gave
+//! ([`FreshPlanning`]).
+//!
 //! **A registry report and a lifecycle observation carry no answer reading.**
 //! A registration is not answered from a database, and neither a status nor a
 //! reload is a read: a status is taken off what an entry already publishes and
@@ -459,11 +467,11 @@
 //! breaking a caller that only reads; a plain enum makes that arrival break
 //! every caller that *composes*, which is what a vocabulary wants when no
 //! reader can carry on without deciding. [`EngineSection`],
-//! [`FindingScope`], [`RungSelection`], [`ApplyMode`], [`PlanDocument`],
+//! [`FindingScope`], [`RungSelection`], [`ApplyMode`], [`AnswerForm`], [`PlanDocument`],
 //! [`OperationKind`], [`WriteTarget`], [`Backlinks`], [`AuthoredValue`],
 //! [`FileState`], [`AuthorCondition`], [`AuthorMatch`], [`PlanMatch`],
 //! [`ExpectedField`], [`PlanCondition`]
-//! and [`Resolves`] are the sixteen members of that class: a section composes with an engine's
+//! and [`Resolves`] are the seventeen members of that class: a section composes with an engine's
 //! own refusal to say what a client should do, a scope decides whether a
 //! finding is withheld from a document row, a selection is resolved to the
 //! ladder a search runs, and the one applier must decide what every mode,
@@ -534,10 +542,11 @@
 //! refused previews again under the build it is talking to. An answer that
 //! carries a plan — a report, or a refusal's fresh plan — still drops a field
 //! it does not know at its own level, and the plan inside it still refuses one.
-//! The write requests — [`SetParams`], [`EditParams`], [`NewParams`],
-//! [`MoveParams`], [`DeleteParams`], [`RewriteWikilinkParams`] and
+//! The write requests — [`ApplyParams`], [`SetParams`], [`EditParams`],
+//! [`NewParams`], [`MoveParams`], [`DeleteParams`], [`RewriteWikilinkParams`] and
 //! [`RepairParams`], with their changes and edits — refuse one too, since each
-//! becomes a plan and a field dropped from it would be dropped from the plan. A
+//! carries or becomes a plan and a field dropped from it would be dropped from
+//! the plan. An approval under another name would leave the write unapproved. A
 //! [`LinkKey`] inside a [`LinkAdvisory`] refuses one as well: it is
 //! the key a plan's condition holds a link under, read as the plan reads it.
 //! A [`VaultAddress`], shared with every answer that names a vault, drops an
@@ -639,6 +648,7 @@
 
 mod address;
 mod apply;
+mod approval;
 mod archive;
 mod audit;
 mod base64url;
@@ -666,6 +676,7 @@ mod product;
 mod read;
 mod reading;
 mod reload;
+mod review;
 mod status;
 mod tag;
 mod target;
@@ -684,6 +695,7 @@ pub use address::{
 pub use apply::{
     AppliedTarget, ApplyMode, ApplyParams, ApplyReport, ChangesetOutcome, TargetResult,
 };
+pub use approval::{AnswerForm, Approval, ApprovedTime, IllegalApproval};
 pub use archive::{
     ArchiveContents, ArchiveFile, ArchiveToPurge, ArchivedHistory, ArchivedRecords, AuditArchive,
     AuditArchivesParams, AuditArchivesReport, AuditPurgeParams, AuditPurgeRefusal,
@@ -717,8 +729,8 @@ pub use document::{
 };
 pub use drain::{DrainAnswer, DrainReply, DrainRequest};
 pub use error::{
-    AnswerShape, ErrorDetail, ErrorEnvelope, MaintainerIdentity, NameSet, ReadFailure, ReasonCode,
-    RequestBound, RequestPart, TooFewNames,
+    AnswerShape, ErrorDetail, ErrorEnvelope, FreshPlanning, MaintainerIdentity, NameSet,
+    ReadFailure, ReasonCode, RequestBound, RequestPart, TooFewNames,
 };
 pub use fault::FaultClass;
 pub use finding::{FindingKind, FindingScope, Severity, UnknownFindingKind, UnknownSeverity};
@@ -797,6 +809,11 @@ pub use reading::{
     Rung, RungReport,
 };
 pub use reload::{ControlFile, ControlFileFailure, ReloadFailure, ReloadStage};
+pub use review::{
+    FilledDocument, FilledDocuments, LinkOutcome, Review, ReviewSources, ReviewedChange,
+    ReviewedFix, ReviewedKind, ReviewedMove, ReviewedRepair, ReviewedValue, ReviewedWarning,
+    SkippedCount,
+};
 pub use status::{
     Advisory, Attention, Drift, EmbeddingCoverage, EngineStatus, Fingerprints, Published,
     Registration, RollUp, RollingHealPhase, RollingHealProgress, RollingHealStatus, VaultStatus,

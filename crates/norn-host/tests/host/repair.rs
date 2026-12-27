@@ -1643,7 +1643,8 @@ fn apply_refused(
     let ErrorDetail::PlanRefused { plan, checks, .. } = refusal.detail() else {
         panic!("refused with {:?}", refusal.detail());
     };
-    let (plan, checks) = (plan.clone(), checks.clone());
+    let plan = plan.clone().expect("a full answer");
+    let checks = checks.clone();
     (refusal, plan, checks)
 }
 
@@ -3506,6 +3507,7 @@ fn a_reviewed_route_by_fields_refuses_a_changed_field_or_a_taken_place() {
         let ErrorDetail::PlanRefused { forecast, .. } = refusal.detail() else {
             panic!("{label}: {:?}", refusal.detail());
         };
+        let forecast = forecast.as_ref().expect("a full answer");
         assert!(
             forecast.drifted.contains(&at(edited)),
             "{label}: {forecast:?}"

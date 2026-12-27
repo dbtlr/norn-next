@@ -310,6 +310,7 @@ impl Fixture {
             publishing: &|| true,
             overtaken: &|| false,
             links: &links.index(),
+            approving: None,
         };
         let outcome = applier.apply(plan, &std::cell::RefCell::new(&mut self.store));
         self.assert_the_record_is_true(&outcome);
@@ -1046,6 +1047,7 @@ fn a_changeset_that_cannot_commit_answers_healing_for_applied_and_refused_progre
         publishing: &publishing,
         overtaken: &|| false,
         links: &links.index(),
+        approving: None,
     };
     let outcome = applier.apply(plan, &RefCell::new(&mut fixture.store));
     assert!(outcome.owes_a_heal());
@@ -1065,7 +1067,13 @@ fn a_changeset_that_cannot_commit_answers_healing_for_applied_and_refused_progre
     else {
         panic!("a refused attempt: {envelope:?}");
     };
-    assert!(fresh.transitions.is_empty());
+    assert!(
+        fresh
+            .as_ref()
+            .expect("a full answer")
+            .transitions
+            .is_empty()
+    );
     assert_eq!(*landed, vec![path("gone.md")]);
     assert_eq!(fixture.stored_paths(), vec!["e.md", "gone.md"]);
 }
@@ -1099,6 +1107,7 @@ fn an_interruption_finds_completed_suffix_and_excludes_drifted_or_unlanded_sourc
         publishing: &publishing,
         overtaken: &|| false,
         links: &links.index(),
+        approving: None,
     };
     let envelope = applier
         .apply(plan, &RefCell::new(&mut fixture.store))
@@ -1153,6 +1162,7 @@ fn an_interruption_finds_completed_suffix_and_excludes_drifted_or_unlanded_sourc
             publishing: &publishing,
             overtaken: &|| false,
             links: &links.index(),
+            approving: None,
         };
         let envelope = applier
             .apply(plan, &RefCell::new(&mut fixture.store))
@@ -1197,6 +1207,7 @@ fn an_interruption_finds_completed_suffix_and_excludes_drifted_or_unlanded_sourc
         publishing: &publishing,
         overtaken: &|| false,
         links: &links.index(),
+        approving: None,
     };
     let envelope = applier
         .apply(plan, &RefCell::new(&mut fixture.store))
@@ -1235,6 +1246,7 @@ fn an_interruption_finds_completed_suffix_and_excludes_drifted_or_unlanded_sourc
         publishing: &publishing,
         overtaken: &|| false,
         links: &links.index(),
+        approving: None,
     };
     let envelope = applier
         .apply(plan, &RefCell::new(&mut fixture.store))
@@ -1806,6 +1818,7 @@ impl Fixture {
             publishing: &|| true,
             overtaken: &|| false,
             links: &links.index(),
+            approving: None,
         };
         applier.apply(plan, &std::cell::RefCell::new(&mut self.store))
     }
@@ -2211,6 +2224,7 @@ fn an_apply_stood_down_before_publication_removes_its_shadows_and_publishes_noth
         publishing: &|| false,
         overtaken: &|| false,
         links: &links.index(),
+        approving: None,
     };
     let outcome = applier.apply(plan, &std::cell::RefCell::new(&mut fixture.store));
     assert!(matches!(outcome, ApplyOutcome::StoodDown), "{outcome:?}");
@@ -2694,6 +2708,7 @@ fn no_op_edits_and_absent_no_op_targets_honor_landed_and_occupation_guards() {
         publishing: &publishing,
         overtaken: &|| false,
         links: &links.index(),
+        approving: None,
     };
     assert!(matches!(
         applier.apply(plan, &RefCell::new(&mut fixture.store)),
@@ -2726,6 +2741,7 @@ fn no_op_edits_and_absent_no_op_targets_honor_landed_and_occupation_guards() {
         publishing: &publishing,
         overtaken: &|| false,
         links: &links.index(),
+        approving: None,
     };
     let error = applier
         .apply(plan, &RefCell::new(&mut fixture.store))
@@ -2856,6 +2872,7 @@ fn refresh_read_failures_preserve_observed_and_confirmed_progress() {
         publishing: &publishing,
         overtaken: &|| false,
         links: &index,
+        approving: None,
     };
     let outcome = applier.apply(plan, &RefCell::new(&mut fixture.store));
     assert!(outcome.owes_a_heal());

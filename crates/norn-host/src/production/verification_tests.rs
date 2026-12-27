@@ -102,7 +102,7 @@ fn apply_on_another_thread(
         let applied = applying
             .apply(norn_wire::ApplyParams::new(
                 norn_wire::ApplyMode::Apply,
-                PlanDocument::operations(plan),
+                norn_wire::PlanDocument::operations(plan),
             ))
             .expect("an apply over a ready vault is admitted")
             .wait();

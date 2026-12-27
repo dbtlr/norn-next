@@ -113,7 +113,7 @@ use norn_wire::{
     InterruptionCause, RefusedCheck, ResolvedPlan, RootIdentity, SchemaViolation, TargetResult,
 };
 
-pub(crate) use outcome::{Applied, ApplyOutcome, Interrupted};
+pub(crate) use outcome::{Applied, ApplyOutcome, Interrupted, Unapproved};
 pub(crate) use record::{ChangeEnding, ChangeRecorder, PlannedChange, TextOf, observed};
 
 use crate::derivation::Declared;
@@ -196,6 +196,40 @@ pub(crate) struct Applier<'a> {
     /// landed is answered while it is still held, or on one taken then, since
     /// nothing has committed since the job's intake.
     pub(crate) links: Links<'a>,
+    /// What an approved write is held to, and `None` for any other.
+    pub(crate) approving: Option<Approving<'a>>,
+}
+
+/// Whether a plan and its forecast are the ones approved, giving back the
+/// forecast of one that is not.
+pub(crate) type Matches<'a> =
+    dyn Fn(&ResolvedPlan, Box<Forecast>) -> Result<(), Box<Forecast>> + 'a;
+
+/// What an approved write is held to between its checks and its staging.
+///
+/// **The checks that judge an approved plan are the ones that give its
+/// forecast**, so the plan is judged once: the forecast is read off them as a
+/// preview reads it, handed to `matches`, and the same checked plan is staged
+/// where it matches.
+///
+/// **The plan is a change from its match on.** A stop before it is what the
+/// planning gave, and no record of it is saved. One after it, at staging or
+/// later, is answered and recorded as any write's is.
+///
+/// **The write kernel judges a plan that does not match, and not one that
+/// does.** A preview asks it to judge every target as staging would meet it.
+/// Staging asks the same of a plan that matched, and a plan that did not is
+/// about to be answered with an approval of its own, which only a plan that
+/// could be written may have.
+#[derive(Clone, Copy)]
+pub(crate) struct Approving<'a> {
+    /// The comparison with the approval.
+    pub(crate) matches: &'a Matches<'a>,
+    /// Where the judgment of the plan's schema is kept, for a repair to hold
+    /// to its claims before `matches` is asked.
+    pub(crate) judged: Option<&'a RefCell<Option<Whole>>>,
+    /// Set once the plan matched: from here on the write is one like any other.
+    pub(crate) accepted: &'a std::cell::Cell<bool>,
 }
 
 impl Applier<'_> {
@@ -221,10 +255,15 @@ impl Applier<'_> {
         store: &RefCell<&mut Store>,
         declared: Option<&Declared>,
     ) -> ApplyOutcome {
+        // A plan its approval has not been compared with is not yet a change.
+        let stopped = |change: &PlannedChange, outcome: ApplyOutcome| match self.approving {
+            Some(_) => outcome,
+            None => self.stopped(change, outcome),
+        };
         let found = self.root_identity();
         if plan.root != found {
             let change = PlannedChange::of(&plan, None, found.clone(), self.schema);
-            return self.stopped(
+            return stopped(
                 &change,
                 ApplyOutcome::RootChanged {
                     expected: plan.root,
@@ -238,7 +277,7 @@ impl Applier<'_> {
             Err(error) => {
                 let change = PlannedChange::of(&plan, None, found, self.schema);
                 let failed = write_failed(plan, error.to_string(), Vec::new());
-                return self.stopped(&change, failed);
+                return stopped(&change, failed);
             }
         };
         let mut change = PlannedChange::of(&plan, Some(view.normalizer()), found, self.schema);
@@ -252,33 +291,79 @@ impl Applier<'_> {
                 }
                 Err(failure) => {
                     let failed = write_failed(plan, format!("{failure:?}"), Vec::new());
-                    return self.stopped(&change, failed);
+                    return stopped(&change, failed);
                 }
             },
         };
         let stores_text = self.recorder.detail() == AuditDetail::Full;
         let mut citations = Citations::default();
-        let mut staged = match stage::check_and_stage(
-            (&self.ground(), self.shadows),
+        let refusing = |stop: Stop, plan: ResolvedPlan, citations: Citations| match stop {
+            Stop::Refused(checks) => self.refuse(plan, declared, checks, citations),
+            Stop::Invalid(fault) => ApplyOutcome::Invalid(fault),
+            Stop::RootReplaced => self.root_replaced(plan),
+            Stop::Failed(detail) => write_failed(plan, detail, Vec::new()),
+            Stop::Unread(refusal) => ApplyOutcome::Unread {
+                refusal,
+                healing: Vec::new(),
+            },
+        };
+        let mut judged = None;
+        let wants_judgment = self.approving.and_then(|approving| approving.judged);
+        let checked = stage::check_judging(
             &plan,
             &view,
             declared,
             self.links,
             &mut citations,
-            stores_text,
+            wants_judgment.is_some().then_some(&mut judged),
+            stage::Keeping {
+                for_apply: true,
+                texts: stores_text,
+            },
+        );
+        if let Some(keep) = wants_judgment {
+            *keep.borrow_mut() = judged;
+        }
+        let checked = match checked {
+            Ok(checked) => checked,
+            Err(unfit) => {
+                let outcome = refusing(Stop::from(unfit), plan, citations);
+                return stopped(&change, outcome);
+            }
+        };
+        if let Some(approving) = self.approving {
+            let matched = forecasted(&plan, &view, &checked, &citations).and_then(|forecast| {
+                let matched = (approving.matches)(&plan, Box::new(forecast));
+                if matched.is_err() {
+                    stage::judge(&self.ground(), &plan, view.normalizer(), &checked)?;
+                }
+                Ok(matched)
+            });
+            match matched {
+                Ok(Ok(())) => approving.accepted.set(true),
+                Ok(Err(forecast)) => {
+                    return ApplyOutcome::Unapproved(Box::new(Unapproved { plan, forecast }));
+                }
+                // The schema passed the plan, so its judgment is not what
+                // stops it, and is not answered.
+                Err(stop) => {
+                    if let Some(keep) = wants_judgment {
+                        *keep.borrow_mut() = None;
+                    }
+                    return refusing(stop, plan, citations);
+                }
+            }
+        }
+        let mut staged = match stage::stage(
+            &self.ground(),
+            self.shadows,
+            &plan,
+            view.normalizer(),
+            checked,
         ) {
             Ok(staged) => staged,
             Err(stop) => {
-                let outcome = match stop {
-                    Stop::Refused(checks) => self.refuse(plan, declared, checks, citations),
-                    Stop::Invalid(fault) => ApplyOutcome::Invalid(fault),
-                    Stop::RootReplaced => self.root_replaced(plan),
-                    Stop::Failed(detail) => write_failed(plan, detail, Vec::new()),
-                    Stop::Unread(refusal) => ApplyOutcome::Unread {
-                        refusal,
-                        healing: Vec::new(),
-                    },
-                };
+                let outcome = refusing(stop, plan, citations);
                 return self.stopped(&change, outcome);
             }
         };
@@ -712,39 +797,17 @@ fn previewing(
         stage::Keeping::default(),
     );
     let stop = match checked {
-        Ok(checked) => match stage::judge(&ground, &plan, view.normalizer(), &checked) {
-            Ok(()) => {
-                let cited = citations.cited_by(&checked.forced);
-                let forecasted =
-                    forecast(&plan.transitions, &view).map_err(|error| error.to_string());
-                #[cfg(test)]
-                let forecasted = match FORECAST_FAILS.with(std::cell::Cell::get) {
-                    true => Err("the forecast failed, as a case asked".to_string()),
-                    false => forecasted,
-                };
-                return match forecasted {
-                    // The judgment is answered only beside the answer it
-                    // judged: a forecast that fails answers the write that
-                    // failed, which the schema did not stop.
-                    Ok(mut forecast) => {
-                        forecast.landed = checked
-                            .landed
-                            .iter()
-                            .map(|&index| plan.transitions[index].path.clone())
-                            .collect();
-                        forecast.incomplete_link_holders = checked.links.incomplete_holders;
-                        if let Some(whole) = whole {
-                            *whole = judged;
-                        }
-                        Ok((
-                            plan,
-                            forecast
-                                .with_forced(checked.forced, cited)
-                                .with_links(checked.links.advisories),
-                        ))
-                    }
-                    Err(error) => Err(Box::new(write_failed(plan, error, Vec::new()))),
-                };
+        Ok(checked) => match stage::judge(&ground, &plan, view.normalizer(), &checked)
+            .and_then(|()| forecasted(&plan, &view, &checked, &citations))
+        {
+            Ok(forecast) => {
+                // The judgment is answered only beside the answer it judged: a
+                // forecast that fails answers the write that failed, which the
+                // schema did not stop.
+                if let Some(whole) = whole {
+                    *whole = judged;
+                }
+                return Ok((plan, forecast));
             }
             // The kernel stops the plan after the schema passed it: the
             // schema is not what stops it, so its judgment is not answered.
@@ -772,6 +835,33 @@ fn previewing(
             healing: Vec::new(),
         },
     }))
+}
+
+/// What `plan`, which `checked` passed, would do beyond its transitions. The one
+/// forecast there is: a preview answers it, and an approved write is held to
+/// it.
+fn forecasted(
+    plan: &ResolvedPlan,
+    view: &TreeView,
+    checked: &stage::Checked,
+    citations: &Citations,
+) -> Result<Forecast, Stop> {
+    let forecasted = forecast(&plan.transitions, view).map_err(|error| error.to_string());
+    #[cfg(test)]
+    let forecasted = match FORECAST_FAILS.with(std::cell::Cell::get) {
+        true => Err("the forecast failed, as a case asked".to_string()),
+        false => forecasted,
+    };
+    let mut forecast = forecasted.map_err(Stop::Failed)?;
+    forecast.landed = checked
+        .landed
+        .iter()
+        .map(|&index| plan.transitions[index].path.clone())
+        .collect();
+    forecast.incomplete_link_holders = checked.links.incomplete_holders.clone();
+    Ok(forecast
+        .with_forced(checked.forced.clone(), citations.cited_by(&checked.forced))
+        .with_links(checked.links.advisories.clone()))
 }
 
 #[cfg(test)]

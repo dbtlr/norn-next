@@ -710,7 +710,7 @@ impl LocalTimestamp {
     }
 
     /// The year, month and day of the month.
-    pub(super) fn parts(self) -> (i32, i32, i32) {
+    pub fn parts(self) -> (i32, i32, i32) {
         (
             self.year.into(),
             self.month.into(),
@@ -719,12 +719,12 @@ impl LocalTimestamp {
     }
 
     /// The hour, minute, second and millisecond.
-    pub(super) fn clock_parts(self) -> (u8, u8, u8, u16) {
+    pub fn clock_parts(self) -> (u8, u8, u8, u16) {
         (self.hour, self.minute, self.second, self.millisecond)
     }
 
     /// The offset in minutes east of UTC.
-    pub(super) fn offset_minutes(self) -> i16 {
+    pub fn offset_minutes(self) -> i16 {
         self.offset_minutes
     }
 

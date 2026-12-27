@@ -1269,7 +1269,9 @@ answers `already_current` without a prompt.
 
 When a migration is available, confirmation applies the exact preview.
 A changed registration, different rewrite or changed target set stops
-the migration. The host reloads the vault after a successful write. If
+the migration with `vault/approval-refused` and exit 22. Nothing is written. Run
+the command again to preview the current migration. `norn init` confirms its
+starter in the same way. The host reloads the vault after a successful write. If
 activation fails, the report keeps both the applied change and
 `reload_refused`. The exit code reflects the refusal. Check the files and
 use `norn --vault notes vault reload` to activate them.

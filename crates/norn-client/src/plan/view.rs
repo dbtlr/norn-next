@@ -5,10 +5,10 @@ use loomcli_core::{Error, ViewContext};
 use norn_console::literal;
 use norn_wire::{
     AmbiguousEnd, ApplyReport, Backlinks, ChangeRecord, ChangesetOutcome, ControlFile,
-    DocumentPath, DocumentPathHead, ErrorDetail, ErrorEnvelope, Forecast, InterruptionCause,
-    LinkAdvisory, LinkFamily, OperationKind, PlanCondition, PlanMatch, RefusedCheck,
-    RepairAdvisories, ResolvedPlan, Resolves, SchemaViolation, SkippedCandidates, SkippedFinding,
-    TargetResult, UnresolvedReason, ValueHead, VaultAddress, Verb,
+    DocumentPath, DocumentPathHead, ErrorDetail, ErrorEnvelope, Forecast, FreshPlanning,
+    InterruptionCause, LinkAdvisory, LinkFamily, OperationKind, PlanCondition, PlanMatch,
+    RefusedCheck, RepairAdvisories, ResolvedPlan, Resolves, SchemaViolation, SkippedCandidates,
+    SkippedFinding, TargetResult, UnresolvedReason, ValueHead, VaultAddress, Verb,
 };
 use serde::Serialize;
 
@@ -41,13 +41,10 @@ fn violation_text(violation: &SchemaViolation) -> String {
 /// refusal. Only the caller can decide to submit either.
 pub(crate) fn recovery(error: &ErrorEnvelope) -> Option<&ResolvedPlan> {
     match error.detail() {
-        ErrorDetail::PlanRefused { plan, .. }
-            if plan.operations.is_empty() && plan.transitions.is_empty() =>
-        {
-            None
-        }
-        ErrorDetail::PlanRefused { plan, .. }
-        | ErrorDetail::WriteFailed { plan, .. }
+        ErrorDetail::PlanRefused { plan, .. } => plan
+            .as_ref()
+            .filter(|plan| !plan.operations.is_empty() || !plan.transitions.is_empty()),
+        ErrorDetail::WriteFailed { plan, .. }
         | ErrorDetail::PlanInterrupted { plan, .. }
         | ErrorDetail::ApplyOutcomeUnknown { plan, .. } => Some(plan),
         ErrorDetail::ApplyNotRun { plan, .. } => plan.as_ref(),
@@ -139,6 +136,34 @@ fn applied_record_text(record: &ChangeRecord) -> String {
     text
 }
 
+/// Why the plan a person approved was not applied, and the next step.
+fn approval_text(verb: Verb, fresh: &FreshPlanning) -> String {
+    match fresh {
+        // The host says no more than that nothing is left: another schema than
+        // the one shown can stand by now.
+        FreshPlanning::NothingToChange { .. } if verb == Verb::Init => {
+            "A schema is already in place or configured for this vault, so nothing is left for \
+             this command to change."
+                .to_owned()
+        }
+        FreshPlanning::NothingToChange { .. } => {
+            "Nothing is left for this command to change.".to_owned()
+        }
+        FreshPlanning::Refusal {
+            refusal: refused, ..
+        } => {
+            let next = refusal(verb, refused).unwrap_or_default();
+            let message = refused.message().trim_end_matches('.');
+            format!("The vault changed after the preview. {message}. {next}")
+                .trim_end()
+                .to_owned()
+        }
+        _ => "The vault changed after the preview, so the plan you approved is not the one it \
+              needs now. Run the command again to preview the current plan."
+            .to_owned(),
+    }
+}
+
 pub(crate) fn refusal(verb: Verb, error: &ErrorEnvelope) -> Option<String> {
     match error.detail() {
         ErrorDetail::ApplyNotRun { cause, .. } => Some(format!(
@@ -173,6 +198,7 @@ pub(crate) fn refusal(verb: Verb, error: &ErrorEnvelope) -> Option<String> {
             Some(format!("Already landed: {}.", raw(landed)))
         }
         ErrorDetail::PlanInvalid { fault, .. } => Some(fault_text(fault)),
+        ErrorDetail::ApprovalRefused { fresh, .. } => Some(approval_text(verb, fresh)),
         ErrorDetail::PlanRefused {
             checks,
             unresolved,
@@ -934,6 +960,49 @@ pub(crate) fn apply_text(report: &ApplyReport, context: &ViewContext) -> Result<
 mod tests {
     use super::*;
     use norn_wire::{RootIdentity, VaultName};
+
+    /// A refused approval says why and what to do next: preview again where the
+    /// plan differs, nothing where the change already stands, and the refusal's
+    /// own step where the request no longer plans.
+    #[test]
+    fn a_refused_approval_says_what_to_do_next() {
+        let asked = |verb, fresh| {
+            let detail = ErrorDetail::approval_refused(fresh);
+            let error = ErrorEnvelope::new("not the plan approved", detail);
+            refusal(verb, &error).expect("a next step")
+        };
+        let told = |fresh| asked(Verb::Init, fresh);
+        let text = told(FreshPlanning::nothing_to_change());
+        assert!(
+            text.contains("A schema is already in place or configured"),
+            "{text}"
+        );
+        let text = asked(Verb::VaultMigrate, FreshPlanning::nothing_to_change());
+        assert_eq!(text, "Nothing is left for this command to change.");
+        let plan = ResolvedPlan::new(
+            VaultAddress::name(VaultName::new("notes").unwrap()),
+            RootIdentity::from_device_and_inode(1, 2),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+        let forecast = Forecast::new(Vec::new(), Vec::new(), Vec::new());
+        let text = told(FreshPlanning::previewed(ApplyReport::previewed(
+            plan, forecast,
+        )));
+        assert!(
+            text.contains("changed after the preview") && text.contains("Run the command again"),
+            "{text}"
+        );
+        let text = told(FreshPlanning::refused(ErrorEnvelope::new(
+            "the plan does not read",
+            ErrorDetail::plan_invalid(norn_wire::PlanFault::unexpanded_rule(vec![1])),
+        )));
+        assert!(
+            text.contains("the plan does not read. ") && text.ends_with('.'),
+            "{text}"
+        );
+    }
 
     /// A change is told with its record, and one whose outcome is not saved
     /// says that first of all it was made.

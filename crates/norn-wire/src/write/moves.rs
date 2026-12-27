@@ -36,11 +36,12 @@ use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 
 use crate::address::VaultAddress;
 use crate::apply::ApplyMode;
+use crate::approval::{AnswerForm, Approval};
 use crate::document::{DOCUMENT_EXTENSION, DocumentPath, is_document_extension};
 use crate::plan::document::AuthoredPlan;
 use crate::plan::document::is_false;
 use crate::plan::forecast::FolderPath;
-use crate::plan::operation::{AuthorCondition, Operation, OperationKind};
+use crate::plan::operation::{AuthorCondition, Operation, OperationKind, written};
 use crate::vault_path::leaf_extension;
 
 /// What a `move` moves: one document, or every document a folder holds.
@@ -184,6 +185,13 @@ pub struct MoveParams {
     /// Whether the write applies past the schema check. Absent is `false`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub force: bool,
+    /// How much the answer holds. Absent is `full`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<AnswerForm>,
+    /// Write only the plan this approval, from a preview of the same request,
+    /// stands for. Refused on a preview.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approve: Option<Approval>,
 }
 
 impl MoveParams {
@@ -196,6 +204,8 @@ impl MoveParams {
             subject,
             conditions: Vec::new(),
             force: false,
+            answer: None,
+            approve: None,
         }
     }
 
@@ -213,6 +223,20 @@ impl MoveParams {
         self
     }
 
+    /// The request answered in `form`.
+    #[must_use]
+    pub const fn answered(mut self, form: AnswerForm) -> Self {
+        self.answer = Some(form);
+        self
+    }
+
+    /// The request writing only the plan `approval` stands for.
+    #[must_use]
+    pub fn approving(mut self, approval: Approval) -> Self {
+        self.approve = Some(approval);
+        self
+    }
+
     /// The plan the request compiles to: one `move_document` or one
     /// `move_folder`, carrying the request's conditions, forced as the
     /// request is.
@@ -223,6 +247,8 @@ impl MoveParams {
             subject,
             conditions,
             force,
+            answer: _,
+            approve: _,
         } = self;
         let operation = Operation::new(subject.into_kind()).with_conditions(conditions);
         AuthoredPlan::new(vault, vec![operation]).with_force(force)
@@ -256,6 +282,15 @@ struct MoveKeys {
     /// Whether the write applies past the schema check. Absent is `false`.
     #[serde(default)]
     force: bool,
+    /// How much the answer holds. Absent is `full`.
+    #[serde(default, deserialize_with = "written")]
+    #[schemars(with = "AnswerForm")]
+    answer: Option<AnswerForm>,
+    /// Write only the plan this approval, from a preview of the same request,
+    /// stands for. Refused on a preview.
+    #[serde(default, deserialize_with = "written")]
+    #[schemars(with = "Approval")]
+    approve: Option<Approval>,
 }
 
 impl<'de> Deserialize<'de> for MoveParams {
@@ -272,6 +307,8 @@ impl<'de> Deserialize<'de> for MoveParams {
             to,
             conditions,
             force,
+            answer,
+            approve,
         } = MoveKeys::deserialize(deserializer)?;
         let subject = MoveSubject::new(from, to).map_err(D::Error::custom)?;
         Ok(MoveParams {
@@ -280,6 +317,8 @@ impl<'de> Deserialize<'de> for MoveParams {
             subject,
             conditions,
             force,
+            answer,
+            approve,
         })
     }
 }

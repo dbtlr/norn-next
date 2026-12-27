@@ -161,8 +161,9 @@ fn approval_in_an_alias_writes_exactly_as_typed_and_nothing_else_grants_it() {
             &[&set[..], &at, &["--format", format]].concat(),
             0,
         );
-        assert_eq!(aliased.stdout, typed.stdout, "{format}");
-        let report: Value = serde_json::from_slice(&aliased.stdout).unwrap();
+        let [report, typed] = [aliased, typed]
+            .map(|out| support::unapproved(serde_json::from_slice(&out.stdout).unwrap()));
+        assert_eq!(report, typed, "{format}");
         assert_eq!(report["report"]["outcome"], "previewed", "{report}");
     }
     cli(

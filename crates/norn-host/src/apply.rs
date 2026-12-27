@@ -26,9 +26,9 @@
 //!
 //! **The write verbs enter here.** [`Host::set`], [`Host::edit`],
 //! [`Host::new_document`], [`Host::move_path`] and [`Host::delete`] each
-//! compile their request to an authored plan and answer through
-//! [`Host::apply`], so a verb previews and applies exactly as the same
-//! operations sent as a plan do.
+//! compile their request to an authored plan and answer through the path that
+//! [`Host::apply`] takes (`Host::write`), so a verb previews and applies exactly
+//! as the same operations sent as a plan do.
 //!
 //! **A resolved plan previews as the apply's own judgment of it.** The
 //! applier's checks run over it, then the write kernel's judgment of each
@@ -39,6 +39,10 @@
 //! the apply does. So what a caller previewed is what applies,
 //! and a plan an interruption left part-landed previews as itself rather
 //! than as its operations resolved afresh.
+//!
+//! **Reviews and approvals enter here too.** Every preview carries an approval
+//! of the plan it shows, and a write that carries one is planned by the same
+//! function inside its job ([`resolved`], [`crate::approval`]).
 //!
 //! **A refusal is never a report.** An operation that does not resolve
 //! answers `vault/plan-refused` with the plan the rest resolved to, its
@@ -67,15 +71,16 @@ use norn_store::{
     ProbedLink, RepairSelection, Snapshot, StoreError, TargetNaming, Validation,
 };
 use norn_wire::{
-    AnswerReading, ApplyMode, ApplyParams, ApplyReport, AuthoredPlan, Citation, Confidence,
-    DeleteParams, DocumentPath, EditParams, ErrorDetail, ErrorEnvelope, FindParams, FindingKind,
-    FindingRow, Forecast, MoveParams, NewParams, PlanDocument, PlanMatch, Predicate, Provenance,
-    ReadFailure, RepairParams, ResolvedPlan, RewriteWikilinkParams, RootIdentity, RuleSet,
-    SetParams, SkippedFinding, TrustState, Unsatisfied, UntrustedReason, ValidateParams,
+    AnswerForm, AnswerReading, ApplyMode, ApplyParams, ApplyReport, AuthoredPlan, Citation,
+    Confidence, DeleteParams, DocumentPath, EditParams, ErrorDetail, ErrorEnvelope, FindParams,
+    FindingKind, FindingRow, Forecast, MoveParams, NewParams, PlanDocument, PlanMatch, Predicate,
+    Provenance, ReadFailure, RepairParams, ResolvedPlan, RewriteWikilinkParams, RootIdentity,
+    RuleSet, SetParams, SkippedFinding, TrustState, Unsatisfied, UntrustedReason, ValidateParams,
     VaultAddress, VaultAnswer, VaultName, Verb,
 };
 
 use crate::applier;
+use crate::approval::{self, Asked, Asking, Planning, Shaping, WorkedOut};
 use crate::clock::OneReading;
 use crate::derivation::Declared;
 use crate::evidence::{
@@ -225,6 +230,178 @@ pub(crate) struct Repaired {
     pub(crate) work: crate::evidence::RepairSuggestionsCost,
 }
 
+/// A request's plan, not yet judged by the applier's checks.
+#[derive(Debug)]
+pub(crate) struct Resolved {
+    pub(crate) plan: ResolvedPlan,
+    /// What the judgment of a repair's plan is held to.
+    pub(crate) claims: Option<Box<RepairClaims>>,
+}
+
+/// Why a request that writes one thing plans none.
+#[derive(Debug)]
+pub(crate) enum Nothing {
+    /// A schema already stands here.
+    SetUp(DocumentPath),
+    /// Every control file is current.
+    Current,
+}
+
+/// What planning a repair claims of its plan, which the applier's judgment of
+/// that plan is held to ([`RepairClaims::broken_by`]).
+#[derive(Debug)]
+pub(crate) struct RepairClaims {
+    pub(crate) plan: ResolvedPlan,
+    forecast: Forecast,
+    claims: Vec<repair::Claim>,
+    cited: Vec<Citation>,
+}
+
+/// What planning a repair cost, each part once it was run.
+#[derive(Debug, Default)]
+pub(crate) struct RepairWork {
+    batch: Option<RepairBatchCost>,
+    suggestions: Option<crate::evidence::RepairSuggestionsCost>,
+    advisories: Option<crate::evidence::RepairAdvisoryCost>,
+}
+
+/// Plan `planning` over `ground`: the one planning of every request, on a read
+/// hold and in a write's job alike, so that the two give one plan over one
+/// vault. The plan is not yet judged.
+///
+/// `worked_out` is told what a short answer needs beside the plan, and `work`
+/// what a repair cost, both as far as planning got.
+pub(crate) fn resolved(
+    planning: Planning,
+    (name, ground): (&VaultName, &PlanGround),
+    snapshot: &PlanSnapshot<'_>,
+    clock: &OneReading<'_>,
+    worked_out: &mut WorkedOut,
+    work: &mut RepairWork,
+) -> Result<Result<Resolved, Nothing>, PageRefused> {
+    let on = (name, ground);
+    match planning {
+        Planning::Document(PlanDocument::Resolved(plan)) => Ok(Ok(Resolved { plan, claims: None })),
+        Planning::Document(PlanDocument::Operations(authored)) => {
+            operations(authored, on, snapshot, clock, worked_out).map(Ok)
+        }
+        Planning::Repair(params) => repair_batch(&params, on, snapshot, clock, work).map(Ok),
+        Planning::Starter(vault) => crate::init::starter(vault, on, snapshot, clock, worked_out),
+        Planning::Migration(vault, ladders) => {
+            crate::migrate::migration(vault, &ladders, on, snapshot, clock, worked_out)
+        }
+    }
+}
+
+/// Plan the operations `authored`, refusing where one does not resolve.
+pub(crate) fn operations(
+    authored: AuthoredPlan,
+    (name, ground): (&VaultName, &PlanGround),
+    snapshot: &PlanSnapshot<'_>,
+    clock: &OneReading<'_>,
+    worked_out: &mut WorkedOut,
+) -> Result<Resolved, PageRefused> {
+    let mut resolution = resolve_on(authored, ground, name, snapshot, clock)?;
+    worked_out.filled = std::mem::take(&mut resolution.filled);
+    worked_out.left_behind = resolution.forecast.left_behind.clone();
+    let plan = fully_resolved(resolution)?.plan;
+    Ok(Resolved { plan, claims: None })
+}
+
+/// Plan the batch `params` selects, as one plan carrying its [`Provenance`].
+///
+/// One clock reading serves every route and default the plan fills, and the
+/// selection's `today` on a first page. A continuation selects by the day its
+/// cursor recorded.
+fn repair_batch(
+    params: &RepairParams,
+    (name, ground): (&VaultName, &PlanGround),
+    snapshot: &PlanSnapshot<'_>,
+    clock: &OneReading<'_>,
+    work: &mut RepairWork,
+) -> Result<Resolved, PageRefused> {
+    let dated = crate::today::dated(params, clock)?;
+    let params = dated.params.as_ref();
+    let selection = RepairSelection::from(params);
+    let batch = snapshot.reading(|held| held.repair_batch(&selection, snapshot.declared))?;
+    work.batch = Some(RepairBatchCost::of(
+        batch.as_ref().ok().map(|batch| &batch.work),
+    ));
+    let batch = batch.map_err(page_refusal)?;
+    // A read answers an unsatisfied part in-band and matches
+    // nothing; a write goes no further than that nothing
+    // (`planner::expand`), so the repair is refused, naming every
+    // part, before anything is planned.
+    if !batch.unsatisfied.is_empty() {
+        return Err(PageRefused::Answered(ErrorEnvelope::new(
+            "the repair's selection holds parts that could not be applied as \
+             asked, so nothing was planned",
+            ErrorDetail::unsatisfied(batch.unsatisfied),
+        )));
+    }
+    // The batch's `moved` is not carried: a repair cursor names a
+    // path and the batch reads the state that stands now, so
+    // nothing in it is the caller's to act on. Its read advisories
+    // (mixed-offset comparisons, not repair advisories) are dropped as
+    // a `where` target's are (`PlanSnapshot::matching` reads only the
+    // find's rows).
+    // One view of the vault serves the fixes and the planning
+    // they resolve through, so a document a fix is made to is read
+    // once and composed from the bytes its fix was judged on.
+    let view = planning_view(ground, name)?;
+    let view = Remembered::over(&view);
+    let repaired = repaired(
+        Findings {
+            rows: &batch.rows,
+            links: &batch.links,
+            rule_sets: &batch.rule_sets,
+            threshold: params.threshold(),
+        },
+        ground,
+        name,
+        snapshot,
+        &view,
+        clock,
+    )?;
+    work.suggestions = Some(repaired.work);
+    let mut provenance = Provenance::new(batch.snapshot.generation, repaired.skipped)
+        .with_citations(repaired.citations.clone());
+    if let Some(remaining) = batch.remaining {
+        provenance = provenance.with_remaining(remaining);
+    }
+    if let Some(next) = batch.next {
+        provenance = provenance.continued_by(dated.recorded(next));
+    }
+    if params.after.is_none() {
+        let advisories = if params.predicates.is_empty() {
+            let (advisories, cost) = snapshot
+                .reading(|held| {
+                    crate::repair_advisories::computed(
+                        held,
+                        ground.declared.schema(),
+                        snapshot.declared,
+                    )
+                })?
+                .map_err(page_refusal)?;
+            work.advisories = Some(cost);
+            advisories
+        } else {
+            norn_wire::RepairAdvisories::omitted_narrowed()
+        };
+        provenance = provenance.with_advisories(advisories);
+    }
+    let plan = repaired.plan.with_provenance(provenance);
+    Ok(Resolved {
+        claims: Some(Box::new(RepairClaims {
+            plan: plan.clone(),
+            forecast: repaired.forecast,
+            claims: repaired.claims,
+            cited: repaired.citations,
+        })),
+        plan,
+    })
+}
+
 /// The resolved plan of the repair of the batch `batch`, under
 /// `ground`'s declaration, with the findings it skips and the findings each
 /// operation fixes: each fix composed onto the bytes `view` reads, each
@@ -251,8 +428,7 @@ fn repaired<V: VaultView>(
     snapshot: &PlanSnapshot<'_>,
     view: &V,
     clock: &OneReading<'_>,
-    refused: &dyn Fn(PageRefused) -> ErrorEnvelope,
-) -> Result<Repaired, ErrorEnvelope>
+) -> Result<Repaired, PageRefused>
 where
     V::Error: std::fmt::Display,
 {
@@ -271,16 +447,15 @@ where
     };
     let planned = repair::plan(batch.rows, batch.links, &repairing, &reading).map_err(
         |unread| match unread {
-            repair::Unread::View(error) => unreadable(name, error),
-            repair::Unread::Index(refusal) => refused(refusal),
+            repair::Unread::View(error) => PageRefused::Answered(unreadable(name, error)),
+            repair::Unread::Index(refusal) => refusal,
         },
     )?;
     let authored = AuthoredPlan::new(snapshot.vault.clone(), planned.operations);
     // The resolution reads the clock through the plan's one reading: no
     // repair plan reaches a clock read in expansion today, and the shared
     // reading keeps the plan at one should a repair ever create by rule.
-    let mut resolution =
-        resolve_through(authored, ground, name, snapshot, view, clock).map_err(refused)?;
+    let mut resolution = resolve_through(authored, ground, name, snapshot, view, clock)?;
     resolution.unresolved.extend(planned.unresolved);
     // The address resolutions the fixes record are checked at the plan's
     // after-state; no operation resolves to them.
@@ -300,8 +475,7 @@ where
         batch.links,
         &landing,
         &mut types,
-    )
-    .map_err(refused)?;
+    )?;
     Ok(Repaired {
         plan: resolution.plan,
         forecast: resolution.forecast,
@@ -312,36 +486,69 @@ where
     })
 }
 
+impl RepairClaims {
+    /// The refusal of a repair plan whose judgment by the applier, `whole`,
+    /// breaks what its planning claims, as a repair defect.
+    ///
+    /// **The judgment of the whole plan is the backstop of each document's
+    /// own.** Planning judges each document where it ends, its fixes composed
+    /// and its route judged where it lands, and holds back each route whose
+    /// cascade may change another document's judgment; the resolved plan, every
+    /// cascade in it, is then judged whole, and where the two disagree the
+    /// planning was wrong, so the plan is refused as `vault/plan-refused` with a
+    /// note naming the repair defect: the plan introduces a violation; a finding
+    /// an operation cites, or that planning dropped, still holds where its
+    /// document lands; or a finding planning left standing on a document the plan
+    /// writes no longer holds there. The refusal carries the planning's forecast.
+    ///
+    /// **Only a judgment the schema alone could stop is held to the claims**: a
+    /// plan another check stops — drift since planning, a failed condition, a
+    /// vault that does not read, the kernel's judgment of its targets after the
+    /// schema passed it, or a forecast that does not read — gives no `whole`, and
+    /// answers as the applier answers it.
+    pub(crate) fn broken_by(&self, whole: &applier::Whole) -> Option<ErrorEnvelope> {
+        let written: BTreeSet<&DocumentPath> = self
+            .plan
+            .transitions
+            .iter()
+            .filter(|transition| {
+                transition.after.is_document() && !transition.after.same_content(&transition.before)
+            })
+            .map(|transition| &transition.path)
+            .collect();
+        let defect = defect(whole, &self.claims, &self.cited, &written)?;
+        let checks = whole
+            .introduced
+            .iter()
+            .cloned()
+            .map(norn_wire::RefusedCheck::violation)
+            .collect();
+        Some(ErrorEnvelope::new(
+            format!("repair defect: {defect}; nothing was written"),
+            ErrorDetail::plan_refused(
+                self.plan.clone(),
+                self.forecast.clone(),
+                checks,
+                whole.rule_sets.clone(),
+                Vec::new(),
+                Vec::new(),
+            ),
+        ))
+    }
+}
+
 /// The answer a preview of the repair plan `plan` gives, judged by the
 /// applier's own check on `ground`, its links on `snapshot`, once
 /// ([`applier::preview_judged`]); or the refusal of a plan whose judgment
-/// breaks what its planning claims, `claims`, as a repair defect.
-///
-/// **The judgment of the whole plan is the backstop of each document's
-/// own.** Planning judges each document where it ends, its fixes composed
-/// and its route judged where it lands, and holds back each route whose
-/// cascade may change another document's judgment; the resolved plan, every
-/// cascade in it, is then judged whole, and where the two disagree the
-/// planning was wrong, so the plan is refused as `vault/plan-refused` with a
-/// note naming the repair defect: the plan introduces a violation; a finding
-/// an operation cites, or that planning dropped, still holds where its
-/// document lands; or a finding planning left standing on a document the plan
-/// writes no longer holds there. `forecast` is the planning's, which the
-/// refusal carries, and `cited` the findings each operation fixes.
-///
-/// **Only a judgment the schema alone could stop is held to the claims**: a
-/// plan another check stops — drift since planning, a failed condition, a
-/// vault that does not read, the kernel's judgment of its targets after the
-/// schema passed it, or a forecast that does not read — answers as the
-/// applier answers it.
+/// breaks `claims`.
 fn guarded(
     plan: ResolvedPlan,
-    (forecast, claims, cited): (&Forecast, &[repair::Claim], &[Citation]),
+    claims: &RepairClaims,
     ground: &PlanGround,
     snapshot: &PlanSnapshot<'_>,
 ) -> Result<Result<ApplyReport, PageRefused>, ErrorEnvelope> {
     let (answer, whole) = applier::preview_judged(
-        plan.clone(),
+        plan,
         &ground.root,
         ground.identity,
         &ground.exclusions,
@@ -349,35 +556,10 @@ fn guarded(
         &ground.declared,
         snapshot,
     );
-    let written: BTreeSet<&DocumentPath> = plan
-        .transitions
-        .iter()
-        .filter(|transition| {
-            transition.after.is_document() && !transition.after.same_content(&transition.before)
-        })
-        .map(|transition| &transition.path)
-        .collect();
-    if let Some(whole) = whole
-        && let Some(defect) = defect(&whole, claims, cited, &written)
-    {
-        let checks = whole
-            .introduced
-            .into_iter()
-            .map(norn_wire::RefusedCheck::violation)
-            .collect();
-        return Err(ErrorEnvelope::new(
-            format!("repair defect: {defect}; nothing was written"),
-            ErrorDetail::plan_refused(
-                plan,
-                forecast.clone(),
-                checks,
-                whole.rule_sets,
-                Vec::new(),
-                Vec::new(),
-            ),
-        ));
+    match whole.and_then(|whole| claims.broken_by(&whole)) {
+        Some(defect) => Err(defect),
+        None => Ok(previewed(answer, Vec::new())),
     }
-    Ok(previewed(answer, Vec::new()))
 }
 
 /// Where the applier's judgment of a repair plan, `whole`, breaks what its
@@ -523,8 +705,8 @@ where
 /// what its planning and its check really ran. Similarity retrieval also keeps
 /// its logical rows and read count for the planning hold's read account.
 pub(crate) struct PlanSnapshot<'a> {
-    vault: VaultAddress,
-    declared: &'a ContentModel,
+    pub(crate) vault: VaultAddress,
+    pub(crate) declared: &'a ContentModel,
     on: ReadOn<'a>,
     judged: Cell<LinkJudgmentCost>,
     similar: Cell<SimilarStemsCost>,
@@ -618,7 +800,7 @@ impl<'a> PlanSnapshot<'a> {
     /// `read` over the snapshot. **A handle that cannot be minted refuses as
     /// a read over an unavailable read seam does**, `host/reader-unavailable`:
     /// a failed mint changes no trust label.
-    fn reading<T>(&self, read: impl FnOnce(&Snapshot) -> T) -> Result<T, PageRefused> {
+    pub(crate) fn reading<T>(&self, read: impl FnOnce(&Snapshot) -> T) -> Result<T, PageRefused> {
         match &self.on {
             ReadOn::Held(snapshot) => Ok(read(snapshot)),
             ReadOn::Job {
@@ -1141,43 +1323,56 @@ where
     /// the entry stands on a cause, and answered through the handle when the
     /// job that runs it ends.
     pub fn apply(&self, params: ApplyParams) -> Result<PendingApply, ErrorEnvelope> {
-        self.apply_for(params.recorded_command(), params)
+        let command = params.recorded_command();
+        let asking = Asking::of(params.mode, params.answer, params.approve);
+        self.write(command, asking, Planning::Document(params.plan))
     }
 
-    /// [`Host::apply`] for `command`, the verb the caller asked with, which the
-    /// change's audit record names.
-    fn apply_for(&self, command: Verb, params: ApplyParams) -> Result<PendingApply, ErrorEnvelope> {
-        let name = params.plan.vault().registered_name().clone();
-        let name = &name;
-        match params.mode {
-            ApplyMode::Preview => Ok(PendingApply::answered(self.preview(name, params.plan))),
-            ApplyMode::Apply => self.admit_apply(name, command, params.plan),
+    /// Answer the write verb `command`: preview `planning`, or admit it, held to
+    /// the approval it carries. The change's audit record names `command`.
+    fn write(
+        &self,
+        command: Verb,
+        asking: Asking,
+        planning: Planning,
+    ) -> Result<PendingApply, ErrorEnvelope> {
+        let Asking {
+            mode,
+            form,
+            approve,
+        } = asking.checked()?;
+        match mode {
+            ApplyMode::Preview => Ok(PendingApply::answered(self.preview(planning, form))),
+            ApplyMode::Apply => {
+                let name = planning.vault().registered_name().clone();
+                self.admit_apply(&name, command, Asked::to_write(planning, approve, form))
+            }
         }
     }
 
     /// Answer a `set`: the frontmatter changes `params` names, compiled to
-    /// operations and previewed or applied through [`Host::apply`].
-    pub fn set(&self, params: SetParams) -> Result<PendingApply, ErrorEnvelope> {
-        let mode = params.mode;
-        self.apply_operations(Verb::Set, mode, params.plan())
+    /// operations and previewed or applied through `Host::write`.
+    pub fn set(&self, mut params: SetParams) -> Result<PendingApply, ErrorEnvelope> {
+        let asking = Asking::of(params.mode, params.answer, params.approve.take());
+        self.write(Verb::Set, asking, authored(params.plan()))
     }
 
     /// Answer an `edit`: the edits `params` names to one document, compiled
-    /// to operations and previewed or applied through [`Host::apply`].
-    pub fn edit(&self, params: EditParams) -> Result<PendingApply, ErrorEnvelope> {
-        let mode = params.mode;
-        self.apply_operations(Verb::Edit, mode, params.plan())
+    /// to operations and previewed or applied through `Host::write`.
+    pub fn edit(&self, mut params: EditParams) -> Result<PendingApply, ErrorEnvelope> {
+        let asking = Asking::of(params.mode, params.answer, params.approve.take());
+        self.write(Verb::Edit, asking, authored(params.plan()))
     }
 
     /// Answer a `new`: the document `params` creates at its path, compiled
-    /// to an operation and previewed or applied through [`Host::apply`].
-    pub fn new_document(&self, params: NewParams) -> Result<PendingApply, ErrorEnvelope> {
-        let mode = params.mode;
-        self.apply_operations(Verb::New, mode, params.plan())
+    /// to an operation and previewed or applied through `Host::write`.
+    pub fn new_document(&self, mut params: NewParams) -> Result<PendingApply, ErrorEnvelope> {
+        let asking = Asking::of(params.mode, params.answer, params.approve.take());
+        self.write(Verb::New, asking, authored(params.plan()))
     }
 
     /// Answer a `move`: the document or folder `params` names, compiled to
-    /// one operation and previewed or applied through [`Host::apply`].
+    /// one operation and previewed or applied through `Host::write`.
     ///
     /// **The move carries its link cascade.** Planning respells every link
     /// that would stop naming a moved document, or leaves it as written with
@@ -1185,13 +1380,13 @@ where
     /// move per document the folder holds, its forecast naming every file it
     /// leaves behind. `move` is a Rust keyword, so the verb's method is
     /// named for what it moves.
-    pub fn move_path(&self, params: MoveParams) -> Result<PendingApply, ErrorEnvelope> {
-        let mode = params.mode;
-        self.apply_operations(Verb::Move, mode, params.plan())
+    pub fn move_path(&self, mut params: MoveParams) -> Result<PendingApply, ErrorEnvelope> {
+        let asking = Asking::of(params.mode, params.answer, params.approve.take());
+        self.write(Verb::Move, asking, authored(params.plan()))
     }
 
     /// Answer a `delete`: the document `params` removes, compiled to one
-    /// operation and previewed or applied through [`Host::apply`].
+    /// operation and previewed or applied through `Host::write`.
     ///
     /// **The delete says what becomes of the links naming its document.**
     /// Saying neither flag, it is refused while any link names the document,
@@ -1199,14 +1394,14 @@ where
     /// `rewrite_to` it carries the cascade respelling each of them to name
     /// that document; with `allow_broken_links` it lands, the forecast
     /// advising on each link it leaves broken.
-    pub fn delete(&self, params: DeleteParams) -> Result<PendingApply, ErrorEnvelope> {
-        let mode = params.mode;
-        self.apply_operations(Verb::Delete, mode, params.plan())
+    pub fn delete(&self, mut params: DeleteParams) -> Result<PendingApply, ErrorEnvelope> {
+        let asking = Asking::of(params.mode, params.answer, params.approve.take());
+        self.write(Verb::Delete, asking, authored(params.plan()))
     }
 
     /// Answer a `rewrite_wikilink`: every wikilink naming what `params`
     /// names `old`, compiled to one operation retargeting them to `new` and
-    /// previewed or applied through [`Host::apply`].
+    /// previewed or applied through `Host::write`.
     ///
     /// **The rewrite carries its link cascade.** Where `old` names one
     /// document before the plan, every wikilink resolving to it, whatever
@@ -1219,10 +1414,10 @@ where
     /// nothing are refused, the operation unresolved saying why.
     pub fn rewrite_wikilink(
         &self,
-        params: RewriteWikilinkParams,
+        mut params: RewriteWikilinkParams,
     ) -> Result<PendingApply, ErrorEnvelope> {
-        let mode = params.mode;
-        self.apply_operations(Verb::RewriteWikilink, mode, params.plan())
+        let asking = Asking::of(params.mode, params.answer, params.approve.take());
+        self.write(Verb::RewriteWikilink, asking, authored(params.plan()))
     }
 
     /// Answer a `repair`: the next batch of the findings `params` selects,
@@ -1242,8 +1437,8 @@ where
     /// a plan whose judgment breaks a claim is refused as a repair defect in
     /// both modes. A preview answers that one judgment, as a preview of the
     /// same resolved plan sent to [`Host::apply`] answers, and is not checked
-    /// twice; an apply then gives the hold back and enters [`Host::apply`],
-    /// which judges and writes the resolved plan as it judges any, the
+    /// twice; an apply then gives the hold back and enters
+    /// `Host::admit_apply`, which judges and writes the resolved plan as it judges any, the
     /// provenance it carries deciding nothing there.
     ///
     /// A request a read would refuse is refused as the read refuses it,
@@ -1252,128 +1447,23 @@ where
     /// vault does not hold, is refused as `request/unsatisfied` naming every
     /// part, in both modes: a read answers such a part in-band and matches
     /// nothing, and a write goes no further than that nothing.
-    pub fn repair(&self, params: RepairParams) -> Result<PendingApply, ErrorEnvelope> {
-        let mode = params.mode;
-        let (reading, (plan, previewed)) = self.repair_plan(&params)?;
-        match mode {
-            ApplyMode::Preview => {
-                Ok(PendingApply::answered(previewed.map(|report| {
-                    VaultAnswer::new(reading, Vec::new(), report)
-                })))
-            }
-            ApplyMode::Apply => self.apply_for(
-                Verb::Repair,
-                ApplyParams::new(mode, PlanDocument::resolved(plan)),
-            ),
+    ///
+    /// **A repair that carries an approval is planned in its job**, as every
+    /// approved write is, and this plans nothing before it is queued.
+    pub fn repair(&self, mut params: RepairParams) -> Result<PendingApply, ErrorEnvelope> {
+        let asking = Asking::of(params.mode, params.answer, params.approve.take());
+        let (mode, form, approved) = (asking.mode, asking.form, asking.approve.is_some());
+        let name = params.vault.registered_name().clone();
+        let planning = Planning::Repair(Box::new(params));
+        if mode == ApplyMode::Preview || approved {
+            return self.write(Verb::Repair, asking, planning);
         }
-    }
-
-    /// The resolved plan of the batch `params` selects, planned on one read
-    /// hold that is given back when this returns, with the answer its preview
-    /// gives on that hold.
-    #[allow(clippy::type_complexity)] // One plan and its preview's answer.
-    fn repair_plan(
-        &self,
-        params: &RepairParams,
-    ) -> Result<
-        (
-            AnswerReading,
-            (ResolvedPlan, Result<ApplyReport, ErrorEnvelope>),
-        ),
-        ErrorEnvelope,
-    > {
-        let name = params.vault.registered_name();
-        // One clock reading serves every route and default the plan fills, and
-        // the selection's `today` on a first page. A continuation selects by
-        // the day its cursor recorded.
-        let clock = || self.ops().local_now();
-        let locale = || self.ops().local_locale();
-        let reading = OneReading::new(&clock, &locale);
-        let dated = self.dated_by(params, &reading)?;
-        let params = dated.params.as_ref();
-        self.planning_on_hold(name, params.vault.clone(), |ground, snapshot, refused| {
-            let selection = RepairSelection::from(params);
-            let batch = snapshot
-                .reading(|held| held.repair_batch(&selection, snapshot.declared))
-                .map_err(refused)?;
-            self.count_repair_batch(RepairBatchCost::of(
-                batch.as_ref().ok().map(|batch| &batch.work),
-            ));
-            let batch = batch.map_err(|refusal| refused(page_refusal(refusal)))?;
-            // A read answers an unsatisfied part in-band and matches
-            // nothing; a write goes no further than that nothing
-            // (`planner::expand`), so the repair is refused, naming every
-            // part, before anything is planned.
-            if !batch.unsatisfied.is_empty() {
-                return Err(ErrorEnvelope::new(
-                    "the repair's selection holds parts that could not be applied as \
-                     asked, so nothing was planned",
-                    ErrorDetail::unsatisfied(batch.unsatisfied),
-                ));
-            }
-            // The batch's `moved` is not carried: a repair cursor names a
-            // path and the batch reads the state that stands now, so
-            // nothing in it is the caller's to act on. Its read advisories
-            // (mixed-offset comparisons, not repair advisories) are dropped as
-            // a `where` target's are (`PlanSnapshot::matching` reads only the
-            // find's rows).
-            // One view of the vault serves the fixes and the planning
-            // they resolve through, so a document a fix is made to is read
-            // once and composed from the bytes its fix was judged on.
-            let view = planning_view(ground, name)?;
-            let view = Remembered::over(&view);
-            let repaired = repaired(
-                Findings {
-                    rows: &batch.rows,
-                    links: &batch.links,
-                    rule_sets: &batch.rule_sets,
-                    threshold: params.threshold(),
-                },
-                ground,
-                name,
-                snapshot,
-                &view,
-                &reading,
-                refused,
-            )?;
-            self.count_repair_suggestions(repaired.work);
-            let mut provenance = Provenance::new(batch.snapshot.generation, repaired.skipped)
-                .with_citations(repaired.citations.clone());
-            if let Some(remaining) = batch.remaining {
-                provenance = provenance.with_remaining(remaining);
-            }
-            if let Some(next) = batch.next {
-                provenance = provenance.continued_by(dated.recorded(next));
-            }
-            if params.after.is_none() {
-                let advisories = if params.predicates.is_empty() {
-                    let (advisories, cost) = snapshot
-                        .reading(|held| {
-                            crate::repair_advisories::computed(
-                                held,
-                                ground.declared.schema(),
-                                snapshot.declared,
-                            )
-                        })
-                        .map_err(refused)?
-                        .map_err(|refusal| refused(page_refusal(refusal)))?;
-                    self.count_repair_advisories(cost);
-                    advisories
-                } else {
-                    norn_wire::RepairAdvisories::omitted_narrowed()
-                };
-                provenance = provenance.with_advisories(advisories);
-            }
-            let plan = repaired.plan.with_provenance(provenance);
-            let previewed = guarded(
-                plan.clone(),
-                (&repaired.forecast, &repaired.claims, &repaired.citations),
-                ground,
-                snapshot,
-            )?
-            .map_err(refused);
-            Ok((plan, previewed))
-        })
+        let (_, planned) = self.plan_on_hold(planning, form)?;
+        let claims = planned
+            .ok()
+            .and_then(|planned| planned.claims)
+            .expect("a repair plans a batch with its claims");
+        self.admit_apply(&name, Verb::Repair, Asked::planned_here(claims.plan, form))
     }
 
     /// Plan on one read hold over the vault `name`: the hold, the ground the
@@ -1419,21 +1509,7 @@ where
         Ok((reading, planned?))
     }
 
-    /// The `plan` the write verb `command` compiled to, entering the one
-    /// `apply` path.
-    fn apply_operations(
-        &self,
-        command: Verb,
-        mode: ApplyMode,
-        plan: AuthoredPlan,
-    ) -> Result<PendingApply, ErrorEnvelope> {
-        self.apply_for(
-            command,
-            ApplyParams::new(mode, PlanDocument::operations(plan)),
-        )
-    }
-
-    /// Preview `plan` over the vault `name`: one read hold, one snapshot,
+    /// Preview `planning`: one read hold, one snapshot,
     /// and nothing written. Operations are resolved through the one planner,
     /// and the plan they resolve to is judged by the applier's own checks,
     /// as a resolved plan sent directly is: the preview answers that plan or
@@ -1444,41 +1520,93 @@ where
     /// hold, so the preview takes the gate no more once its snapshot stands;
     /// whether its root still stands there is asked of the filesystem after
     /// the gate is given back, as an apply's planning asks it.
-    pub(crate) fn preview(&self, name: &VaultName, plan: PlanDocument) -> ApplyAnswer {
-        let clock = || self.ops().local_now();
-        let locale = || self.ops().local_locale();
-        let (reading, report) =
-            self.planning_on_hold(name, plan.vault().clone(), |ground, snapshot, answered| {
-                match plan {
-                    // Planned as an apply plans it, then judged as an apply
-                    // judges what it planned: resolving checks no schema, so
-                    // the plan it answers goes through the same checks a
-                    // resolved plan's does.
-                    PlanDocument::Operations(authored) => {
-                        let resolution = resolve_on(
-                            authored,
-                            ground,
-                            name,
-                            snapshot,
-                            &OneReading::new(&clock, &locale),
-                        )
-                        .map_err(answered)?;
-                        let resolution = fully_resolved(resolution)?;
-                        preview_resolved(
-                            resolution.plan,
-                            resolution.forecast.left_behind,
-                            ground,
-                            snapshot,
-                        )
-                        .map_err(answered)
-                    }
-                    PlanDocument::Resolved(resolved) => {
-                        preview_resolved(resolved, Vec::new(), ground, snapshot).map_err(answered)
-                    }
-                }
-            })?;
+    pub(crate) fn preview(&self, planning: Planning, form: AnswerForm) -> ApplyAnswer {
+        let (reading, planned) = self.plan_on_hold(planning, form)?;
+        let report = planned
+            .expect("a document and a repair always plan")
+            .previewed?;
         Ok(VaultAnswer::new(reading, Vec::new(), report))
     }
+
+    /// Plan `planning` and preview its plan on one read hold, given back when
+    /// this returns. A plan or a refusal is answered in `form`, and a preview
+    /// carries a new approval.
+    #[allow(clippy::type_complexity)] // A reading, and a plan or why there is none.
+    pub(crate) fn plan_on_hold(
+        &self,
+        planning: Planning,
+        form: AnswerForm,
+    ) -> Result<(AnswerReading, Result<PlannedOnHold, Nothing>), ErrorEnvelope> {
+        let clock = || self.ops().local_now();
+        let locale = || self.ops().local_locale();
+        let clock = OneReading::new(&clock, &locale);
+        let vault = planning.vault().clone();
+        let name = vault.registered_name().clone();
+        let sends_on = matches!(planning, Planning::Starter(_) | Planning::Migration(..));
+        let mut work = RepairWork::default();
+        let planned = self.planning_on_hold(&name, vault, |ground, snapshot, refused| {
+            let shaping = Shaping::of(&planning, form, ground);
+            let mut worked_out = WorkedOut::default();
+            let resolved = resolved(
+                planning,
+                (&name, ground),
+                snapshot,
+                &clock,
+                &mut worked_out,
+                &mut work,
+            );
+            let Resolved { plan, claims } = match resolved {
+                Ok(Ok(resolved)) => resolved,
+                Ok(Err(nothing)) => return Ok(Err(nothing)),
+                Err(refusal) => return Err(shaping.refusal(refused(refusal), &worked_out)),
+            };
+            let sent_on = sends_on.then(|| plan.clone());
+            let judged = match &claims {
+                Some(claims) => guarded(plan, claims, ground, snapshot)
+                    .map_err(|defect| shaping.refusal(defect, &worked_out))?,
+                None => preview_resolved(plan, worked_out.left_behind.clone(), ground, snapshot),
+            };
+            let previewed = match judged {
+                Ok(report) => {
+                    let report = approval::approvable(report, ground, clock.taken());
+                    Ok(shaping.report(report, &worked_out))
+                }
+                Err(refusal) => Err(shaping.refusal(refused(refusal), &worked_out)),
+            };
+            Ok(Ok(PlannedOnHold {
+                claims,
+                sent_on,
+                previewed,
+            }))
+        });
+        if let Some(batch) = work.batch {
+            self.count_repair_batch(batch);
+        }
+        if let Some(suggestions) = work.suggestions {
+            self.count_repair_suggestions(suggestions);
+        }
+        if let Some(advisories) = work.advisories {
+            self.count_repair_advisories(advisories);
+        }
+        planned
+    }
+}
+
+/// A plan made on a read hold.
+#[derive(Debug)]
+pub(crate) struct PlannedOnHold {
+    /// A repair's plan, with what its planning claims of it.
+    claims: Option<Box<RepairClaims>>,
+    /// The whole plan of a starter schema or a migration, which a direct apply
+    /// sends on whatever form it is answered in.
+    pub(crate) sent_on: Option<ResolvedPlan>,
+    /// What a preview of the plan answers.
+    pub(crate) previewed: Result<ApplyReport, ErrorEnvelope>,
+}
+
+/// The plan a write verb compiled to, as its host plans it.
+fn authored(plan: AuthoredPlan) -> Planning {
+    Planning::Document(PlanDocument::operations(plan))
 }
 
 #[cfg(test)]
@@ -1601,7 +1729,6 @@ mod tests {
             "created is missing",
             1,
         );
-        let refused = |_: PageRefused| -> ErrorEnvelope { panic!("the snapshot was asked") };
 
         let answered = repaired(
             Findings {
@@ -1615,10 +1742,11 @@ mod tests {
             &snapshot,
             &vault,
             &reading,
-            &refused,
         );
 
-        let envelope = answered.expect_err("a repair with no clock was refused");
+        let Err(PageRefused::Answered(envelope)) = answered else {
+            panic!("a repair with no clock answered {answered:?}");
+        };
         assert_eq!(envelope.code(), &ReasonCode::VaultPlanRefused);
         let ErrorDetail::PlanRefused {
             plan, unresolved, ..
@@ -1626,7 +1754,7 @@ mod tests {
         else {
             panic!("refused with {:?}", envelope.detail());
         };
-        assert!(plan.operations.is_empty());
+        assert!(plan.as_ref().expect("a full answer").operations.is_empty());
         let [left] = unresolved.as_slice() else {
             panic!("one unresolved: {unresolved:?}");
         };
@@ -1703,7 +1831,6 @@ mod tests {
         let view = Remembered::over(&view);
         let clock = || panic!("no route here reads the clock");
         let reading = OneReading::of(&clock);
-        let refused = |refused: PageRefused| -> ErrorEnvelope { panic!("refused: {refused:?}") };
         repaired(
             Findings {
                 rows: &[misplaced],
@@ -1716,8 +1843,11 @@ mod tests {
             snapshot,
             &view,
             &reading,
-            &refused,
         )
+        .map_err(|refused| match refused {
+            PageRefused::Answered(refused) => refused,
+            PageRefused::Damaged(detail) => panic!("damaged: {detail}"),
+        })
     }
 
     /// The repair plan of `repaired`, held to its claims by [`guarded`].
@@ -1726,12 +1856,13 @@ mod tests {
         ground: &PlanGround,
         snapshot: &PlanSnapshot<'_>,
     ) -> Result<Result<ApplyReport, PageRefused>, ErrorEnvelope> {
-        guarded(
-            repaired.plan,
-            (&repaired.forecast, &repaired.claims, &repaired.citations),
-            ground,
-            snapshot,
-        )
+        let claims = RepairClaims {
+            plan: repaired.plan.clone(),
+            forecast: repaired.forecast,
+            claims: repaired.claims,
+            cited: repaired.citations,
+        };
+        guarded(repaired.plan, &claims, ground, snapshot)
     }
 
     /// A rule routing a task into `tasks-all/`, whose longer folder name
@@ -1789,7 +1920,7 @@ mod tests {
         // The refusal carries the plan's forecast: the cascade's advisory on
         // the link it cannot respell included.
         assert_eq!(
-            forecast.links,
+            forecast.as_ref().expect("a full answer").links,
             [norn_wire::LinkAdvisory::skipped_unplaced(
                 norn_wire::LinkKey::new(
                     DocumentPath::new("h.md").unwrap(),

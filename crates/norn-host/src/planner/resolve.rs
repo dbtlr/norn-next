@@ -31,6 +31,8 @@ pub(crate) struct Resolution {
     pub(crate) forecast: Forecast,
     /// Each operation left out of the plan, and why, in plan order.
     pub(crate) unresolved: Vec<UnresolvedOperation>,
+    /// What templates and defaults filled in the documents it creates.
+    pub(crate) filled: super::rule::Filled,
 }
 
 /// Why a plan was not planned at all.
@@ -295,6 +297,7 @@ pub(crate) fn resolve_leaving_out<V: VaultView, I: LinkIndex + ?Sized>(
             .with_links(changed.advisories),
         plan,
         unresolved,
+        filled: super::rule::Filled::default(),
     })
 }
 

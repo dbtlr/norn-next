@@ -185,8 +185,15 @@ fn a_skipped_finding_names_its_note_kind_and_subject_alike_on_every_surface() {
         let preview = previewed();
         assert_eq!(about(&preview), expected, "{preview}");
         let lines = with(&["--dry-run", "--format", "jsonl"]);
-        assert_eq!(json_out(&lines), preview);
-        assert_eq!(mcp(port, &bearer, "repair_preview", &asked), preview);
+        for again in [
+            json_out(&lines),
+            mcp(port, &bearer, "repair_preview", &asked),
+        ] {
+            assert_eq!(
+                support::unapproved(again),
+                support::unapproved(preview.clone())
+            );
+        }
         assert_eq!(block(&with(&["--dry-run"]).stdout_text()), shown);
 
         // A saved plan answers with the bytes it was saved as.

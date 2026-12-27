@@ -358,7 +358,7 @@ fn authored_plan_refusals_unresolved_dot_led_and_dependency_cycle() {
     else {
         panic!("the refusal carries {:?}", refused.detail());
     };
-    assert!(plan.transitions.is_empty());
+    assert!(plan.as_ref().expect("a full answer").transitions.is_empty());
     assert_eq!(
         unresolved.iter().map(|l| &l.operation).collect::<Vec<_>>(),
         vec![&absent_text]
@@ -393,7 +393,7 @@ fn authored_plan_refusals_unresolved_dot_led_and_dependency_cycle() {
         else {
             panic!("the refusal carries {:?}", refused.detail());
         };
-        assert!(plan.transitions.is_empty());
+        assert!(plan.as_ref().expect("a full answer").transitions.is_empty());
         assert_eq!(
             unresolved.iter().map(|l| &l.operation).collect::<Vec<_>>(),
             vec![&operation]
@@ -597,6 +597,7 @@ fn resolved_plan_transitions_drift_and_interrupted_apply() {
     let ErrorDetail::PlanRefused { forecast, .. } = refused.detail() else {
         panic!("the refusal carries {:?}", refused.detail());
     };
+    let forecast = forecast.as_ref().expect("a full answer");
     assert_eq!(forecast.drifted, vec![DocumentPath::new(SUBJECT).unwrap()]);
     assert_eq!(
         std::fs::read_to_string(vault.path().join(SUBJECT)).unwrap(),
@@ -663,6 +664,7 @@ fn a_resolved_plan_aimed_through_a_folder_since_linked_out_previews_as_its_apply
             else {
                 panic!("{at}: the refusal carries {:?}", answered.detail());
             };
+            let forecast = forecast.as_ref().expect("a full answer");
             (checks.clone(), forecast.drifted.clone())
         };
         let prev = refusal(&prev);
@@ -1371,7 +1373,7 @@ fn quarantined_files_move_delete_and_repaired_drift() {
         let ErrorDetail::PlanRefused { plan: fresh, .. } = refused.detail() else {
             panic!("the refusal carries {:?}", refused.detail());
         };
-        assert!(reads_links(fresh));
+        assert!(reads_links(fresh.as_ref().expect("a full answer")));
         assert_eq!(
             std::fs::read_to_string(vault.path().join("apply-quarantined.md")).unwrap(),
             "# Repaired\n"

@@ -764,6 +764,10 @@ mod schema {
             schema_of::<FindingScope>(),
             schema_of::<Severity>(),
             schema_of::<MaintainerIdentity>(),
+            schema_of::<norn_wire::AnswerForm>(),
+            schema_of::<norn_wire::Approval>(),
+            schema_of::<norn_wire::FreshPlanning>(),
+            schema_of::<norn_wire::Review>(),
             schema_of::<ErrorDetail>(),
             schema_of::<NameSet>(),
             schema_of::<ErrorEnvelope>(),
@@ -1340,6 +1344,7 @@ mod schema {
                     "vault/cursor-order-changed",
                     "vault/unreadable-bound",
                     "vault/plan-refused",
+                    "vault/approval-refused",
                     "vault/root-changed",
                     "vault/plan-interrupted",
                     "vault/write-failed",
@@ -1419,6 +1424,7 @@ mod schema {
                     "vault/cursor-order-changed",
                     "vault/unreadable-bound",
                     "vault/plan-refused",
+                    "vault/approval-refused",
                     "vault/root-changed",
                     "vault/plan-interrupted",
                     "vault/write-failed",
@@ -2433,7 +2439,7 @@ mod schema {
             let schema = schema_of::<ApplyParams>();
             assert_eq!(
                 property_names(&schema),
-                ["mode", "plan"].into_iter().collect()
+                ["mode", "plan", "answer", "approve"].into_iter().collect()
             );
             assert_eq!(
                 required_names(&schema),
@@ -2615,7 +2621,16 @@ mod schema {
                     vec!["vault", "mode"],
                 ),
             ] {
-                assert_eq!(property_names(&schema), fields.into_iter().collect());
+                let mut fields: BTreeSet<&str> = fields.into_iter().collect();
+                fields.extend(["answer", "approve"]);
+                assert_eq!(property_names(&schema), fields);
+                for (field, held) in [("answer", "AnswerForm"), ("approve", "Approval")] {
+                    assert_eq!(
+                        schema["properties"][field]["$ref"].as_str(),
+                        Some(format!("#/$defs/{held}").as_str()),
+                        "{schema}"
+                    );
+                }
                 assert_eq!(required_names(&schema), required.into_iter().collect());
                 assert!(refuses_unknown_keys(&schema), "{schema} admits any key");
                 assert_eq!(
@@ -3152,45 +3167,46 @@ mod round_trip {
     use norn_wire::{
         Addressing, AdvisoriesOmitted, Advisory, AdvisoryValueType, AllowedTypes, AmbiguousEnd,
         Anchor, AnswerAdvisory, AnswerReading, AnswerShape, AppliedTarget, ApplyMode, ApplyParams,
-        ApplyReport, Attention, AuthorCondition, AuthorMatch, AuthoredPlan, AuthoredValue,
-        BlockRow, BodyText, BuildStep, CANDIDATE_HEAD, Candidate, CandidateHead, ChangesetOutcome,
-        CheckFinding, CheckLevel, Citation, CitedFinding, Collection, CollectionPage,
-        CollectionSelector, Column, ComparedBy, ComputedAdvisories, Confidence, ConflictingDefault,
-        ContainerKind, ContentHash, ControlFile, ControlFileFailure, CountParams, Cursor,
-        CursorKey, CursorOrderChanged, DefaultCandidate, DeleteParams, DescribeParams, Direction,
-        Directory, DoctorRegistryParams, DoctorRegistryReport, DocumentEdit, DocumentPath,
-        DocumentPathHead, DocumentRow, Drift, EditParams, ElsewhereNamesDocuments,
-        EmbeddingCoverage, EngineHealth, EngineSection, EngineStatus, ErrorDetail, ErrorEnvelope,
-        ExpectedField, Facet, FacetKind, FieldChange, FieldEquals, FieldShape, FieldType,
-        FieldValue, FilePath, FileState, FindParams, FindReport, FindingKind, FindingRow,
-        FindingScope, FindingSelector, Fingerprints, FolderPath, Forecast, Freshness, GetParams,
-        GetReport, GroupEntry, GroupKey, HeadingRow, Hint, Hit, HygieneConflict,
-        IllegalContentHash, IllegalOperationId, IllegalRuleSet, IllegalValueHead, InitParams,
-        InitReport, InterruptionCause, KindTally, LadderDeclaration, LinkAddress, LinkAdvisory,
-        LinkFamily, LinkHealth, LinkKey, LinkRewrite, LinkRow, ListParams, ListReport,
-        MaintainerIdentity, MalformedLadder, MigrateParams, MigrateReport, MigrationRefusal,
-        ModelIdentity, MoveParams, MoveSubject, Moved, NameSet, NewParams, NewSubject, NoProblems,
-        NoRetrievalRung, NonFiniteScore, NotReady, Operation, OperationId, OperationKind, Page,
-        PagedRows, PathProblem, PathRuleKind, PendingTransition, PlanCondition, PlanDocument,
-        PlanFault, PlanMatch, PlannedWork, PollBackend, Predicate, Provenance, Published,
-        ROOT_FOLDER, ReadFailure, ReasonCode, RefusedCheck, RegisterParams, RegisterReport,
-        Registration, RegistryProblem, RegistrySanity, ReloadFailure, ReloadOutcome, ReloadParams,
-        ReloadReport, ReloadStage, RepairAdvisories, RepairAdvisory, RepairParams, RequestBound,
-        RequestPart, RequestScope, RequiredField, RequiredFieldHead, ResolutionTarget,
-        ResolveParams, ResolveReport, ResolvedPlan, Resolves, RewriteWikilinkParams, RollUp,
-        RootIdentity, RuleAllowedPaths, RuleClosedSet, RuleExclude, RuleForbiddenFix, RuleMatch,
-        RuleSet, Rung, RungReport, RungSelection, RungSet, RungSkipReason, SchemaHygiene,
-        SchemaRule, SchemaSource, SchemaViolation, Score, SearchParams, SearchReport, SetParams,
-        Severity, ShapeUse, SidecarRevision, SkipReason, SkippedCandidates, SkippedFinding,
-        Snapshot, Sort, SortKey, Span, SpellingUse, StatusParams, StatusReport, TagRow, TagSource,
-        TagStance, Tally, TargetResult, TotalBelowHead, Transition, TransitionDirection,
-        TransitionWithheld, TrustState, TypeUse, UnknownPollBackend, UnregisterParams,
-        UnregisterReport, UnresolvedOperation, UnresolvedReason, Unsatisfied, UntrustedReason,
-        VALUE_HEAD_BYTES, ValidateParams, ValidateReport, ValueCandidate, ValueCandidateHead,
-        ValueHead, ValueMap, Variables, VaultAddress, VaultAnswer, VaultChange, VaultName,
-        VaultReplace, VaultRoot, VaultSetParams, VaultSetReport, VaultStatus, VaultTransition,
-        Verb, WarmingPhase, WatcherLossCause, WriteTarget, WrongTargetType, is_refused_character,
-        is_refused_segment, leaf_stem,
+        ApplyReport, Approval, ApprovedTime, Attention, AuthorCondition, AuthorMatch, AuthoredPlan,
+        AuthoredValue, BlockRow, BodyText, BuildStep, CANDIDATE_HEAD, Candidate, CandidateHead,
+        ChangesetOutcome, CheckFinding, CheckLevel, Citation, CitedFinding, Collection,
+        CollectionPage, CollectionSelector, Column, ComparedBy, ComputedAdvisories, Confidence,
+        ConflictingDefault, ContainerKind, ContentHash, ControlFile, ControlFileFailure,
+        CountParams, Cursor, CursorKey, CursorOrderChanged, DefaultCandidate, DeleteParams,
+        DescribeParams, Direction, Directory, DoctorRegistryParams, DoctorRegistryReport,
+        DocumentEdit, DocumentPath, DocumentPathHead, DocumentRow, Drift, EditParams,
+        ElsewhereNamesDocuments, EmbeddingCoverage, EngineHealth, EngineSection, EngineStatus,
+        ErrorDetail, ErrorEnvelope, ExpectedField, Facet, FacetKind, FieldChange, FieldEquals,
+        FieldShape, FieldType, FieldValue, FilePath, FileState, FilledDocument, FilledDocuments,
+        FindParams, FindReport, FindingKind, FindingRow, FindingScope, FindingSelector,
+        Fingerprints, FolderPath, Forecast, FreshPlanning, Freshness, GetParams, GetReport,
+        GroupEntry, GroupKey, HeadingRow, Hint, Hit, HygieneConflict, IllegalContentHash,
+        IllegalOperationId, IllegalRuleSet, IllegalValueHead, InitParams, InitReport,
+        InterruptionCause, KindTally, LadderDeclaration, LinkAddress, LinkAdvisory, LinkFamily,
+        LinkHealth, LinkKey, LinkRewrite, LinkRow, ListParams, ListReport, MaintainerIdentity,
+        MalformedLadder, MigrateParams, MigrateReport, MigrationRefusal, ModelIdentity, MoveParams,
+        MoveSubject, Moved, NameSet, NewParams, NewSubject, NoProblems, NoRetrievalRung,
+        NonFiniteScore, NotReady, Operation, OperationId, OperationKind, Page, PagedRows,
+        PathProblem, PathRuleKind, PendingTransition, PlanCondition, PlanDocument, PlanFault,
+        PlanMatch, PlannedWork, PollBackend, Predicate, Provenance, Published, ROOT_FOLDER,
+        ReadFailure, ReasonCode, RefusedCheck, RegisterParams, RegisterReport, Registration,
+        RegistryProblem, RegistrySanity, ReloadFailure, ReloadOutcome, ReloadParams, ReloadReport,
+        ReloadStage, RepairAdvisories, RepairAdvisory, RepairParams, RequestBound, RequestPart,
+        RequestScope, RequiredField, RequiredFieldHead, ResolutionTarget, ResolveParams,
+        ResolveReport, ResolvedPlan, Resolves, Review, ReviewSources, RewriteWikilinkParams,
+        RollUp, RootIdentity, RuleAllowedPaths, RuleClosedSet, RuleExclude, RuleForbiddenFix,
+        RuleMatch, RuleSet, Rung, RungReport, RungSelection, RungSet, RungSkipReason,
+        SchemaHygiene, SchemaRule, SchemaSource, SchemaViolation, Score, SearchParams,
+        SearchReport, SetParams, Severity, ShapeUse, SidecarRevision, SkipReason,
+        SkippedCandidates, SkippedFinding, Snapshot, Sort, SortKey, Span, SpellingUse,
+        StatusParams, StatusReport, TagRow, TagSource, TagStance, Tally, TargetResult,
+        TotalBelowHead, Transition, TransitionDirection, TransitionWithheld, TrustState, TypeUse,
+        UnknownPollBackend, UnregisterParams, UnregisterReport, UnresolvedOperation,
+        UnresolvedReason, Unsatisfied, UntrustedReason, VALUE_HEAD_BYTES, ValidateParams,
+        ValidateReport, ValueCandidate, ValueCandidateHead, ValueHead, ValueMap, Variables,
+        VaultAddress, VaultAnswer, VaultChange, VaultName, VaultReplace, VaultRoot, VaultSetParams,
+        VaultSetReport, VaultStatus, VaultTransition, Verb, WarmingPhase, WatcherLossCause,
+        WriteTarget, WrongTargetType, is_refused_character, is_refused_segment, leaf_stem,
     };
     use serde::de::value::{Error as ValueError, F64Deserializer};
     use serde::de::{DeserializeOwned, IntoDeserializer};
@@ -3304,6 +3320,7 @@ mod round_trip {
             ReasonCode::VaultCursorOrderChanged,
             ReasonCode::VaultUnreadableBound,
             ReasonCode::VaultPlanRefused,
+            ReasonCode::VaultApprovalRefused,
             ReasonCode::VaultRootChanged,
             ReasonCode::VaultPlanInterrupted,
             ReasonCode::VaultWriteFailed,
@@ -5669,8 +5686,7 @@ mod round_trip {
     /// Every fault a plan's own shape has.
     fn plan_faults() -> Vec<PlanFault> {
         vec![
-            PlanFault::NotMigration {},
-            PlanFault::NotInit {},
+            PlanFault::ApprovalOnPreview {},
             PlanFault::duplicate_id(operation_id("edit-a"), vec![0, 3]),
             PlanFault::unknown_requirement(2, operation_id("make-z")),
             PlanFault::requires_cycle(vec![1, 2]),
@@ -5700,7 +5716,7 @@ mod round_trip {
 
     /// Both outcomes an apply answers with.
     fn apply_reports() -> Vec<ApplyReport> {
-        vec![
+        let mut reports = vec![
             ApplyReport::previewed(a_resolved_plan(), a_forecast()),
             ApplyReport::applied(
                 a_resolved_plan(),
@@ -5719,7 +5735,171 @@ mod round_trip {
                 Vec::new(),
                 Vec::new(),
             ),
+            ApplyReport::previewed(a_resolved_plan(), a_forecast())
+                .with_approval(Some(an_approval())),
+        ];
+        let short = |report: &ApplyReport| {
+            report
+                .clone()
+                .shortened(&review_sources(), vec![file("notes/diagram.png")])
+        };
+        let shortened: Vec<ApplyReport> = reports.iter().map(short).collect();
+        reports.extend(shortened);
+        reports
+    }
+
+    fn an_approval() -> Approval {
+        let time = ApprovedTime::new(63_934_567_890_123, -330).expect("a time");
+        Approval::of([3; 16], [5; 32], Some(time))
+    }
+
+    /// Sources that fill every part of a review a plan here can fill.
+    fn review_sources() -> ReviewSources<'static> {
+        static FILLED: std::sync::LazyLock<FilledDocuments> = std::sync::LazyLock::new(|| {
+            let filled = FilledDocument {
+                fields: a_value_map(),
+                body: Some("# New\n".to_string()),
+            };
+            let mut all = FilledDocuments::default();
+            all.add(path("notes/new.md"), "# New\n".to_string(), filled);
+            all
+        });
+        ReviewSources {
+            worked_out: true,
+            filled: &FILLED,
+            schema_file: "/shared/schema.yaml",
+            config_file: ".norn/config.toml",
+        }
+    }
+
+    /// A review of every kind of operation and every warning.
+    fn a_review() -> Review {
+        let mut plan = a_resolved_plan();
+        plan.operations = operation_kinds().into_iter().map(Operation::new).collect();
+        plan.operations[3].cascade = a_cascade();
+        plan.operations[0].id = Some(operation_id("repair-1"));
+        let mut forecast =
+            a_forecast_of_links().with_forced(vec![a_rule_violation()], vec![rule_set_three()]);
+        forecast.landed = vec![path("notes/a.md")];
+        forecast.incomplete_link_holders = Some(vec![path("notes/a.md")].into());
+        Review::of(&plan, &forecast, &review_sources()).with_approval(Some(an_approval()))
+    }
+
+    /// Every answer a fresh planning of an approved request gives.
+    fn fresh_plannings() -> Vec<FreshPlanning> {
+        let previewed = ApplyReport::previewed(a_resolved_plan(), a_forecast())
+            .with_approval(Some(an_approval()));
+        let refusal = ErrorEnvelope::new(
+            "refused",
+            ErrorDetail::plan_invalid(PlanFault::unexpanded_rule(vec![1])),
+        );
+        vec![
+            FreshPlanning::previewed(previewed.clone()),
+            FreshPlanning::previewed(previewed.shortened(&review_sources(), Vec::new())),
+            FreshPlanning::refused(refusal),
+            FreshPlanning::nothing_to_change(),
         ]
+    }
+
+    /// **A review and every refusal that carries one read back whole**, and a
+    /// short refusal holds a review in place of its plan and forecast.
+    #[test]
+    fn reviews_and_the_refusals_that_carry_them_round_trip() {
+        round_trip(&a_review());
+        for fresh in fresh_plannings() {
+            round_trip(&ErrorEnvelope::new(
+                "not the plan approved",
+                ErrorDetail::approval_refused(fresh),
+            ));
+        }
+        let full = apply_details().remove(0);
+        let short = full.clone().shortened(&review_sources());
+        round_trip(&ErrorEnvelope::new("refused", short.clone()));
+        let (full, short) = (
+            serde_json::to_value(full).unwrap(),
+            serde_json::to_value(short).unwrap(),
+        );
+        assert!(short.get("plan").is_none() && short.get("forecast").is_none());
+        assert!(short["review"].get("approval").is_none(), "{short}");
+        for kept in ["code", "checks", "rule_sets", "unresolved", "landed"] {
+            assert_eq!(short[kept], full[kept], "{kept}");
+        }
+    }
+
+    /// **Every write request takes `answer` and `approve`, writes neither
+    /// where it was not given, and refuses null and any text that is no
+    /// approval** — a confirmation whose approval was lost must not read as a
+    /// direct write.
+    #[test]
+    fn every_write_request_takes_an_answer_form_and_an_approval() {
+        let plan = serde_json::to_value(a_bare_resolved_plan()).unwrap();
+        let requests = [
+            (Verb::Apply, serde_json::json!({"plan": plan})),
+            (
+                Verb::Set,
+                serde_json::json!({"path":"a.md","changes":[{"change":"remove","field":"due"}]}),
+            ),
+            (
+                Verb::Edit,
+                serde_json::json!({"path":"a.md","edits":[{"edit":"delete_section","heading":"Log"}]}),
+            ),
+            (Verb::New, serde_json::json!({"path":"a.md","content":"x"})),
+            (Verb::Move, serde_json::json!({"from":"a.md","to":"b.md"})),
+            (Verb::Delete, serde_json::json!({"path":"a.md"})),
+            (
+                Verb::RewriteWikilink,
+                serde_json::json!({"old":"a","new":"b"}),
+            ),
+            (Verb::Repair, serde_json::json!({})),
+            (Verb::Init, serde_json::json!({})),
+            (Verb::VaultMigrate, serde_json::json!({})),
+        ];
+        fn reread<P: DeserializeOwned + Serialize>(
+            request: &serde_json::Value,
+        ) -> Option<serde_json::Value> {
+            let params: P = serde_json::from_str(&request.to_string()).ok()?;
+            Some(serde_json::to_value(params).unwrap())
+        }
+        for (verb, mut request) in requests {
+            let read = match verb {
+                Verb::Apply => reread::<ApplyParams>,
+                Verb::Set => reread::<SetParams>,
+                Verb::Edit => reread::<EditParams>,
+                Verb::New => reread::<NewParams>,
+                Verb::Move => reread::<MoveParams>,
+                Verb::Delete => reread::<DeleteParams>,
+                Verb::RewriteWikilink => reread::<RewriteWikilinkParams>,
+                Verb::Repair => reread::<RepairParams>,
+                Verb::Init => reread::<InitParams>,
+                _ => reread::<MigrateParams>,
+            };
+            request["mode"] = "apply".into();
+            if verb != Verb::Apply {
+                request["vault"] = serde_json::json!({"by":"name","name":"notes"});
+            }
+            assert_eq!(read(&request).as_ref(), Some(&request), "{verb}");
+            let mut approved = request.clone();
+            approved["answer"] = "short".into();
+            approved["approve"] = an_approval().as_str().into();
+            assert_eq!(read(&approved).as_ref(), Some(&approved), "{verb}");
+            // Read under another name, an approval would be lost, and the
+            // request would write as one with none.
+            for misnamed in ["approval", "Approve", "dry_run"] {
+                let mut request = request.clone();
+                request[misnamed] = an_approval().as_str().into();
+                assert_eq!(read(&request), None, "{verb} dropped `{misnamed}`");
+            }
+            for (key, wrong) in [
+                ("answer", serde_json::Value::Null),
+                ("answer", "brief".into()),
+                ("approve", serde_json::Value::Null),
+                ("approve", "yes".into()),
+            ] {
+                let mut refused = request.clone();
+                refused[key] = wrong;
+                assert_eq!(read(&refused), None, "{verb} read {refused}");
+            }
+        }
     }
 
     /// **An answer to a write names its record, and one without a record is
@@ -5742,7 +5922,10 @@ mod round_trip {
             value.as_object_mut().unwrap().remove("record").unwrap();
             assert_eq!(value, bare);
 
-            let [previewed, applied, _] = apply_reports().try_into().unwrap();
+            let [previewed, applied, ..] = &apply_reports()[..] else {
+                panic!("a preview and a write")
+            };
+            let (previewed, applied) = (previewed.clone(), applied.clone());
             assert_eq!(previewed.clone().with_record(record.clone()), previewed);
             let bare = serde_json::to_value(&applied).unwrap();
             let named = applied.with_record(record);
@@ -5800,6 +5983,11 @@ mod round_trip {
             )
         }));
         details.extend(plan_faults().into_iter().map(ErrorDetail::plan_invalid));
+        details.extend(
+            fresh_plannings()
+                .into_iter()
+                .map(ErrorDetail::approval_refused),
+        );
         details
     }
 
@@ -7277,27 +7465,6 @@ mod round_trip {
                     "{refused} read as an init request"
                 );
             }
-            // The optional guard is a complete resolved plan. A null guard
-            // must not turn a confirmation into a direct apply.
-            let request = |expected| {
-                serde_json::json!({
-                    "vault":{"by":"name","name":"notes"}, "mode":"apply", "expected":expected
-                })
-            };
-            let guarded = request(serde_json::to_value(a_bare_resolved_plan()).unwrap());
-            let params: InitParams = serde_json::from_value(guarded.clone()).unwrap();
-            assert_eq!(
-                params,
-                InitParams::new(VaultAddress::name(name("notes")), ApplyMode::Apply)
-                    .with_expected(a_bare_resolved_plan())
-            );
-            assert_eq!(serde_json::to_value(params).unwrap(), guarded);
-            for invalid in [
-                serde_json::Value::Null,
-                serde_json::to_value(an_authored_plan()).unwrap(),
-            ] {
-                assert!(serde_json::from_value::<InitParams>(request(invalid)).is_err());
-            }
         }
         // an_init_report_is_one_of_three_outcomes
         {
@@ -7364,24 +7531,6 @@ mod round_trip {
                     serde_json::from_str::<MigrateParams>(refused).is_err(),
                     "{refused} read as a migrate request"
                 );
-            }
-        }
-        // The optional guard can only be a complete resolved plan. In
-        // particular, null must not turn confirmation into a direct apply.
-        {
-            let request = |expected| {
-                serde_json::json!({
-                    "vault":{"by":"name","name":"notes"}, "mode":"apply", "expected":expected
-                })
-            };
-            let guarded = request(serde_json::to_value(a_bare_resolved_plan()).unwrap());
-            let params: MigrateParams = serde_json::from_value(guarded.clone()).unwrap();
-            assert_eq!(serde_json::to_value(params).unwrap(), guarded);
-            for invalid in [
-                serde_json::Value::Null,
-                serde_json::to_value(an_authored_plan()).unwrap(),
-            ] {
-                assert!(serde_json::from_value::<MigrateParams>(request(invalid)).is_err());
             }
         }
         // a_migrate_report_is_migrated_or_already_current

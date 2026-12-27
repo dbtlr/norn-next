@@ -26,6 +26,7 @@ use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 
 use crate::address::VaultAddress;
 use crate::apply::ApplyMode;
+use crate::approval::{AnswerForm, Approval};
 use crate::document::DocumentPath;
 use crate::plan::document::AuthoredPlan;
 use crate::plan::document::is_false;
@@ -185,6 +186,15 @@ pub struct SetParams {
     /// Whether the write applies past the schema check. Absent is `false`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub force: bool,
+    /// How much the answer holds. Absent is `full`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "AnswerForm")]
+    pub answer: Option<AnswerForm>,
+    /// Write only the plan this approval, from a preview of the same request,
+    /// stands for. Refused on a preview.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Approval")]
+    pub approve: Option<Approval>,
 }
 
 impl SetParams {
@@ -203,6 +213,8 @@ impl SetParams {
             changes,
             conditions: Vec::new(),
             force: false,
+            answer: None,
+            approve: None,
         }
     }
 
@@ -220,6 +232,20 @@ impl SetParams {
         self
     }
 
+    /// The request answered in `form`.
+    #[must_use]
+    pub const fn answered(mut self, form: AnswerForm) -> Self {
+        self.answer = Some(form);
+        self
+    }
+
+    /// The request writing only the plan `approval` stands for.
+    #[must_use]
+    pub fn approving(mut self, approval: Approval) -> Self {
+        self.approve = Some(approval);
+        self
+    }
+
     /// The plan the request compiles to: one frontmatter operation per
     /// change, in the request's order, each with the request's target and
     /// carrying its conditions, forced as the request is.
@@ -231,6 +257,8 @@ impl SetParams {
             changes,
             conditions,
             force,
+            answer: _,
+            approve: _,
         } = self;
         let operations = changes
             .into_iter()
@@ -267,6 +295,10 @@ struct SetFieldsKeys {
     conditions: Vec<AuthorCondition>,
     #[serde(default)]
     force: bool,
+    #[serde(default, deserialize_with = "written")]
+    answer: Option<AnswerForm>,
+    #[serde(default, deserialize_with = "written")]
+    approve: Option<Approval>,
 }
 
 impl<'de> Deserialize<'de> for SetParams {
@@ -285,6 +317,8 @@ impl<'de> Deserialize<'de> for SetParams {
             changes,
             conditions,
             force,
+            answer,
+            approve,
         } = SetFieldsKeys::deserialize(deserializer)?;
         let target = WriteTarget::from_keys(path, predicates).map_err(|problem| {
             D::Error::custom(format_args!(
@@ -298,6 +332,8 @@ impl<'de> Deserialize<'de> for SetParams {
             changes,
             conditions,
             force,
+            answer,
+            approve,
         })
     }
 }

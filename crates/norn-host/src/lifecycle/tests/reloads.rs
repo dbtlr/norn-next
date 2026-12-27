@@ -53,8 +53,8 @@ fn a_ready_vault_settling_within(
 
 /// A resolved plan of no transitions for `name`: the fake applies it as it
 /// stands.
-fn a_plan(name: &VaultName) -> PlanDocument {
-    PlanDocument::resolved(norn_wire::ResolvedPlan::new(
+fn a_plan(name: &VaultName) -> norn_wire::PlanDocument {
+    norn_wire::PlanDocument::resolved(norn_wire::ResolvedPlan::new(
         norn_wire::VaultAddress::name(name.clone()),
         norn_wire::RootIdentity::from_device_and_inode(1, 1),
         Vec::new(),

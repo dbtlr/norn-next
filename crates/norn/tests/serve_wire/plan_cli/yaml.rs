@@ -103,11 +103,11 @@ fn a_file_ending_a_pipe_and_the_override_choose_the_format_of_one_change() {
     let raw = json.replace("kept:", "\u{1f600}\u{2028}:");
     fs::write(cwd.join("raw.yaml"), raw).unwrap();
     let previews = ["escaped.json", "escaped.yaml", "raw.yaml"]
-        .map(|file| report(&apply(&fixture, port, &[file], None, 0)));
+        .map(|file| support::unapproved(report(&apply(&fixture, port, &[file], None, 0))));
     assert_eq!(previews[1], previews[0]);
     assert_eq!(previews[2], previews[0]);
 
-    let expected = report(&apply(&fixture, port, &["change.json"], None, 0));
+    let expected = support::unapproved(report(&apply(&fixture, port, &["change.json"], None, 0)));
     assert_eq!(expected["outcome"], "previewed", "{expected}");
     for (args, stdin) in [
         (&["change.yaml"][..], None),
@@ -120,7 +120,7 @@ fn a_file_ending_a_pipe_and_the_override_choose_the_format_of_one_change() {
         (&["-", "--input-format", "yaml"], Some("change.yaml")),
         (&["-"], Some("change.json")),
     ] {
-        let previewed = report(&apply(&fixture, port, args, stdin, 0));
+        let previewed = support::unapproved(report(&apply(&fixture, port, args, stdin, 0)));
         assert_eq!(previewed, expected, "{args:?} {stdin:?}");
     }
     // What neither the ending nor the override calls YAML is JSON.

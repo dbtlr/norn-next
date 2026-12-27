@@ -8,6 +8,7 @@
 
 mod applier;
 mod apply;
+mod approval;
 mod audit;
 mod cat;
 #[cfg(test)]
@@ -83,6 +84,7 @@ pub fn copied_sources(
 ) -> Vec<norn_wire::DocumentPath> {
     applier::copied_sources(plan, &norn_fs::PathNormalizer::for_sensitivity(sensitivity))
 }
+pub use approval::Asked;
 #[cfg(any(test, feature = "induced-failure"))]
 pub use clock::SetClock;
 pub use lifecycle::{

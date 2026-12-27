@@ -268,11 +268,13 @@ fn resolved_plan(value: &Value) -> Option<Value> {
     }
 }
 
-/// Pass the actual preview back through both tools. The client checks the
-/// envelope, while malformed transitions still reach the native parser.
+/// Pass what the actual preview answered back through both tools: its plan to
+/// `apply`, and its approval to a control verb, whose preview refuses one. The
+/// client checks the envelope, while malformed transitions still reach the
+/// native parser.
 ///
 /// A control plan pins its registration in `vault`, the form discovery does
-/// not advertise. `pinned` sends that vault beside the plan, and otherwise
+/// not advertise. `pinned` sends that vault beside the approval, and otherwise
 /// the preview's own vault goes with it: the host takes both.
 fn return_preview(client: &mut Client, verb: &str, arguments: Value, pinned: bool) {
     let tools = client.tools();
@@ -285,8 +287,10 @@ fn return_preview(client: &mut Client, verb: &str, arguments: Value, pinned: boo
     let shown = client.call(&preview, arguments.clone());
     let plan = &shown["structuredContent"]["report"]["plan"];
     assert_eq!(plan["plan"], "resolved", "{shown}");
-    let (key, args) = if verb == "apply" {
-        ("plan", json!({"plan":plan}))
+    let (key, args, malformed) = if verb == "apply" {
+        let mut malformed = plan.clone();
+        malformed["transitions"][0] = json!({"invalid":true});
+        ("plan", json!({"plan":plan}), malformed)
     } else {
         assert_eq!(plan["vault"]["by"], "resolved", "{shown}");
         let vault = if pinned {
@@ -294,14 +298,17 @@ fn return_preview(client: &mut Client, verb: &str, arguments: Value, pinned: boo
         } else {
             &arguments["vault"]
         };
-        ("expected", json!({"expected":plan,"vault":vault}))
+        let approval = &shown["structuredContent"]["report"]["approval"];
+        let args = json!({"approve":approval,"vault":vault});
+        ("approve", args, json!("yes"))
     };
     for (tool, outcome) in [(preview.as_str(), "previewed"), (verb, "applied")] {
         let advertised = schema(tool);
-        let mut malformed = args.clone();
-        malformed[key]["transitions"][0] = json!({"invalid":true});
-        assert_eq!(advertised.is_valid(&malformed), !pinned, "{tool}");
-        let refused = client.call(tool, malformed);
+        let mut wrong = args.clone();
+        wrong[key] = malformed.clone();
+        // Only an approval's own pattern says what a client can check.
+        assert_eq!(advertised.is_valid(&wrong), key == "plan", "{tool}");
+        let refused = client.call(tool, wrong);
         assert_eq!(refused["isError"], true, "{tool}: {refused}");
         assert_eq!(
             refused["structuredContent"]["error"]["detail"]["code"], "serve/bad-request",
@@ -310,6 +317,11 @@ fn return_preview(client: &mut Client, verb: &str, arguments: Value, pinned: boo
 
         assert_eq!(advertised.is_valid(&args), !pinned, "{tool}");
         let answer = client.call(tool, args.clone());
+        if key == "approve" && outcome == "previewed" {
+            let detail = &answer["structuredContent"]["error"]["detail"];
+            assert_eq!(detail["fault"]["kind"], "approval_on_preview", "{answer}");
+            continue;
+        }
         let report = &answer["structuredContent"]["report"];
         assert_eq!(report["outcome"], outcome, "{tool}: {answer}");
         assert_eq!(&report["plan"], plan, "{tool}");

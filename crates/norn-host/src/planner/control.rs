@@ -94,6 +94,18 @@ impl SchemaPlace {
     }
 }
 
+impl SchemaPlace {
+    /// The file a schema write lands in: relative to the vault root beneath
+    /// it, and absolute outside it.
+    pub(crate) fn lands_in(&self) -> PathBuf {
+        match self {
+            SchemaPlace::InVault(relative) => relative.clone(),
+            SchemaPlace::Outside { folder, name, .. } => folder.join(name),
+            SchemaPlace::NoFile(source) => source.clone(),
+        }
+    }
+}
+
 /// Where a registration names its schema file, before any root is joined
 /// to it: the one reading of a `schema_source` against the registered root,
 /// which every resolution of the schema's file — the plan's

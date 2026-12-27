@@ -31,12 +31,13 @@ use norn_store::{
     SubjectScope,
 };
 use norn_wire::{
-    ArchivedHistory, AuditRecovery, FindingKind, FindingScope, MaintainerIdentity, PlanDocument,
-    UnsavedMark, UntrustedReason, VaultName, VaultRecoverAuditReport, Verb,
+    ArchivedHistory, AuditRecovery, FindingKind, FindingScope, MaintainerIdentity, UnsavedMark,
+    UntrustedReason, VaultName, VaultRecoverAuditReport, Verb,
 };
 
-use crate::applier::Applier;
+use crate::applier::{Applier, Approving};
 use crate::apply::PlanGround;
+use crate::approval::{Asked, Shaping, WorkedOut};
 use crate::clock::OneReading;
 use crate::derivation::{
     Cause, Decided, Declared, Plan, PlannedFinding, Quarantine, SIDES, UNREAD_BLOCK_KINDS,
@@ -526,7 +527,7 @@ impl Drop for VerificationRetirement {
 
 type WatchEntrypoint = fn(&Path, &Path, &[&Path]) -> Result<(Subscription, OwnWrites), WatchError>;
 
-/// Apply `plan` over `attachment`: the work of [`EntryOps::apply`].
+/// Apply `asked` over `attachment`: the work of [`EntryOps::apply`].
 ///
 /// **The one snapshot is the store as the apply's claim holds it.** The job
 /// holds the entry's claim and this attachment's store is the one writer to
@@ -549,7 +550,7 @@ fn apply_over(
     name: &VaultName,
     attachment: &mut ProductionAttachment,
     recording: Recording<'_>,
-    plan: PlanDocument,
+    asked: Asked,
     progress: &ApplyProgress,
     reporter: &ProgressReporter<ProductionAttachment>,
     evidence: &JobEvidence,
@@ -559,7 +560,7 @@ fn apply_over(
     let ended = applied_over(
         (name, attachment),
         recording,
-        plan,
+        asked,
         (progress, reporter),
         evidence,
         clock,
@@ -607,10 +608,15 @@ fn can_move_a_match(batch: &norn_fs::Batch, root: &Path) -> bool {
 
 /// [`apply_over`]'s work, leaving what the watcher observed meanwhile in
 /// `since_intake`.
+///
+/// **An approved write is held to its approval between the applier's checks and
+/// its staging** ([`crate::applier::Approving`]): until its plan matches, it is a
+/// planning, so whatever stops it is what the fresh planning gave, and no
+/// record is made of it. From the match on it is a write like any other.
 fn applied_over(
     (name, attachment): (&VaultName, &mut ProductionAttachment),
     (histories, build, command): Recording<'_>,
-    plan: PlanDocument,
+    asked: Asked,
     (progress, reporter): (&ApplyProgress, &ProgressReporter<ProductionAttachment>),
     evidence: &JobEvidence,
     clock: &OneReading<'_>,
@@ -653,7 +659,7 @@ fn applied_over(
         snapshot
     };
     let planned_on = crate::apply::PlanSnapshot::on_demand(
-        plan.vault().clone(),
+        asked.vault().clone(),
         &mint,
         ground.declared.content_model(),
     );
@@ -665,24 +671,59 @@ fn applied_over(
         evidence,
         progress,
     };
-    let resolved = match plan {
-        PlanDocument::Resolved(resolved) => resolved,
-        PlanDocument::Operations(authored) => {
-            match crate::apply::resolve_on(authored, &ground, name, &planned_on, clock) {
-                Ok(resolution) => match crate::apply::fully_resolved(resolution) {
-                    Ok(resolution) => resolution.plan,
-                    Err(refused) => return ApplyEnd::answered(Err(refused)),
-                },
-                Err(crate::refusal::PageRefused::Answered(refused)) => {
-                    return ApplyEnd::answered(Err(refused));
-                }
-                Err(crate::refusal::PageRefused::Damaged(detail)) => {
-                    return ApplyEnd::damaged(detail);
-                }
-            }
-        }
+    let shaping = Shaping::of_write(&asked, &ground);
+    let mut worked_out = WorkedOut::default();
+    let Asked {
+        planning, approval, ..
+    } = asked;
+    let answered = |refusal: norn_wire::ErrorEnvelope, worked_out: &WorkedOut| {
+        let refusal = shaping.refusal(refusal, worked_out);
+        let refusal = match approval {
+            Some(_) => crate::approval::refused_by(refusal),
+            None => refusal,
+        };
+        ApplyEnd::answered(Err(refusal))
     };
-    progress.planned(&resolved);
+    let crate::apply::Resolved { plan, claims } = match crate::apply::resolved(
+        planning,
+        (name, &ground),
+        &planned_on,
+        clock,
+        &mut worked_out,
+        &mut crate::apply::RepairWork::default(),
+    ) {
+        Ok(Ok(resolved)) => resolved,
+        // Only an approved starter or migration is planned here.
+        Ok(Err(_)) => {
+            return ApplyEnd::answered(Err(crate::approval::refused(
+                norn_wire::FreshPlanning::nothing_to_change(),
+            )));
+        }
+        Err(crate::refusal::PageRefused::Answered(refusal)) => {
+            return answered(refusal, &worked_out);
+        }
+        Err(crate::refusal::PageRefused::Damaged(detail)) => return ApplyEnd::damaged(detail),
+    };
+    let judged = std::cell::RefCell::new(None);
+    let broken_claims = || {
+        let judged = judged.borrow();
+        claims.as_ref()?.broken_by(judged.as_ref()?)
+    };
+    let accepted = std::cell::Cell::new(approval.is_none());
+    if accepted.get() {
+        progress.planned(&plan);
+    }
+    let matches = |plan: &norn_wire::ResolvedPlan, mut forecast: Box<norn_wire::Forecast>| {
+        forecast.left_behind = worked_out.left_behind.clone();
+        let stands = approval.as_ref().is_some_and(|approval| {
+            crate::approval::stands_for(approval, plan, &forecast, &ground)
+        });
+        if !stands || broken_claims().is_some() {
+            return Err(forecast);
+        }
+        progress.planned(plan);
+        Ok(())
+    };
     let registration = attachment.registration.clone();
     let look =
         |record: &norn_store::audit::PendingRecord| crate::applier::observed(record, &ground.root);
@@ -723,8 +764,13 @@ fn applied_over(
             overtaken
         },
         links: &planned_on,
+        approving: approval.as_ref().map(|_| Approving {
+            matches: &matches,
+            judged: claims.is_some().then_some(&judged),
+            accepted: &accepted,
+        }),
     }
-    .apply_with_declared(resolved, &store, Some(&ground.declared));
+    .apply_with_declared(plan, &store, Some(&ground.declared));
     drop(counted);
     drop(planned_on);
     if let crate::applier::ApplyOutcome::Unread {
@@ -733,6 +779,29 @@ fn applied_over(
     } = outcome
     {
         return ApplyEnd::damaged(detail);
+    }
+    if !accepted.get() {
+        // The one place a planning that is not the one approved is answered:
+        // nothing was staged, no record was made, and the claim is still held.
+        // What the audit history knows of an earlier attempt belongs here.
+        if let Some(defect) = broken_claims() {
+            return answered(defect, &worked_out);
+        }
+        return match outcome {
+            crate::applier::ApplyOutcome::Unapproved(fresh) => {
+                let report = norn_wire::ApplyReport::previewed(fresh.plan, *fresh.forecast);
+                let report = crate::approval::approvable(report, &ground, clock.taken());
+                ApplyEnd::answered(Err(crate::approval::refused(
+                    shaping.fresh(report, &worked_out),
+                )))
+            }
+            outcome => match outcome.into_wire() {
+                Some(Err(refusal)) => answered(refusal, &worked_out),
+                Some(Ok(_)) | None => {
+                    unreachable!("a write publishes nothing before its approval matches")
+                }
+            },
+        };
     }
     // The heal's paths are spelled as the vault's walk spells them, under
     // the case behaviour the root proved. A root that cannot be walked any
@@ -748,7 +817,8 @@ fn applied_over(
             Some(answer) => ApplyEnding::Answered(
                 progress
                     .naming_the_record(answer)
-                    .map(|report| (snapshot, report)),
+                    .map(|report| (snapshot, shaping.report(report, &worked_out)))
+                    .map_err(|refusal| shaping.refusal(refusal, &worked_out)),
             ),
             None => ApplyEnding::StoodDown,
         },
@@ -3121,7 +3191,7 @@ impl EntryOps for ProductionEntryOps {
         name: &VaultName,
         attachment: &mut Self::Attachment,
         command: Verb,
-        plan: PlanDocument,
+        asked: Asked,
         progress: &ApplyProgress,
         reporter: &ProgressReporter<Self::Attachment>,
     ) -> Result<ApplyEnd, JobFailure> {
@@ -3134,13 +3204,14 @@ impl EntryOps for ProductionEntryOps {
             return Err(JobFailure::LostMaintainership);
         }
         rolling::controls_changed(attachment)?;
-        let clock = || self.local_now();
+        let approved_time = asked.approved_time();
+        let clock = || approved_time.map_or_else(|| self.local_now(), Ok);
         let locale = || self.local_locale();
         let ended = apply_over(
             name,
             attachment,
             (&self.audit, &self.build, command),
-            plan,
+            asked,
             progress,
             reporter,
             &self.evidence,
@@ -9458,7 +9529,7 @@ mod tests {
             name: &VaultName,
             attachment: &mut Self::Attachment,
             command: norn_wire::Verb,
-            plan: PlanDocument,
+            plan: Asked,
             progress: &ApplyProgress,
             reporter: &ProgressReporter<Self::Attachment>,
         ) -> Result<ApplyEnd, JobFailure> {
@@ -9745,6 +9816,7 @@ mod tests {
             detail.contains("changed since the vault's index saw it") && detail.contains("re-send"),
             "the reason says nothing of the index: {detail}"
         );
+        let plan = plan.expect("a full answer");
         let written: Vec<&str> = plan.transitions.iter().map(|t| t.path.as_str()).collect();
         assert_eq!(written, ["wave/a.md", "wave/c.md"]);
         plan
@@ -9921,7 +9993,7 @@ mod tests {
             fn active_content_model(&self, attachment: &Self::Attachment) -> Arc<ContentModel>;
             fn control_root(&self, attachment: &Self::Attachment) -> Option<PathBuf>;
             fn plan_ground(&self, attachment: &Self::Attachment) -> Option<PlanGround>;
-            fn apply(&self, name: &VaultName, attachment: &mut Self::Attachment, command: norn_wire::Verb, plan: PlanDocument, apply: &ApplyProgress, progress: &ProgressReporter<Self::Attachment>) -> Result<ApplyEnd, JobFailure>;
+            fn apply(&self, name: &VaultName, attachment: &mut Self::Attachment, command: norn_wire::Verb, plan: Asked, apply: &ApplyProgress, progress: &ProgressReporter<Self::Attachment>) -> Result<ApplyEnd, JobFailure>;
             fn withheld_trust(&self, attachment: &Self::Attachment) -> Option<UntrustedReason>;
             fn advisories(&self, attachment: &Self::Attachment) -> Vec<AttachmentAdvisory>;
             fn count_leg_mint(&self, statements: u64);
@@ -11662,7 +11734,7 @@ rules:
             );
             host.apply(norn_wire::ApplyParams::new(
                 norn_wire::ApplyMode::Apply,
-                PlanDocument::operations(plan),
+                norn_wire::PlanDocument::operations(plan),
             ))
             .expect("an apply over a ready vault is admitted")
             .wait()
@@ -13084,7 +13156,7 @@ rules:
                     let applied = applying
                         .apply(norn_wire::ApplyParams::new(
                             norn_wire::ApplyMode::Apply,
-                            PlanDocument::operations(plan),
+                            norn_wire::PlanDocument::operations(plan),
                         ))
                         .expect("an apply over a ready vault is admitted")
                         .wait();
@@ -23659,7 +23731,7 @@ rules:
         let refused = host
             .apply(norn_wire::ApplyParams::new(
                 norn_wire::ApplyMode::Preview,
-                PlanDocument::operations(plan),
+                norn_wire::PlanDocument::operations(plan),
             ))
             .expect("a preview over a ready vault is answered")
             .wait()
@@ -24975,7 +25047,7 @@ rules:
             name: &VaultName,
             attachment: &mut Self::Attachment,
             command: norn_wire::Verb,
-            plan: PlanDocument,
+            plan: Asked,
             progress: &ApplyProgress,
             reporter: &ProgressReporter<Self::Attachment>,
         ) -> Result<ApplyEnd, JobFailure> {
@@ -25070,7 +25142,7 @@ rules:
             name: &VaultName,
             attachment: &mut Self::Attachment,
             command: norn_wire::Verb,
-            plan: PlanDocument,
+            plan: Asked,
             progress: &ApplyProgress,
             reporter: &ProgressReporter<Self::Attachment>,
         ) -> Result<ApplyEnd, JobFailure> {
@@ -25134,7 +25206,7 @@ rules:
         let answered = host
             .apply(norn_wire::ApplyParams::new(
                 norn_wire::ApplyMode::Apply,
-                PlanDocument::operations(plan),
+                norn_wire::PlanDocument::operations(plan),
             ))
             .expect("an apply over a ready vault is admitted")
             .wait();
@@ -25267,7 +25339,7 @@ rules:
             name: &VaultName,
             attachment: &mut Self::Attachment,
             command: norn_wire::Verb,
-            plan: PlanDocument,
+            plan: Asked,
             progress: &ApplyProgress,
             reporter: &ProgressReporter<Self::Attachment>,
         ) -> Result<ApplyEnd, JobFailure> {
@@ -25404,7 +25476,7 @@ rules:
         let answered = host
             .apply(norn_wire::ApplyParams::new(
                 norn_wire::ApplyMode::Apply,
-                PlanDocument::operations(plan),
+                norn_wire::PlanDocument::operations(plan),
             ))
             .expect("an apply over a ready vault is admitted")
             .wait()
@@ -25461,14 +25533,14 @@ rules:
         ProductionEntryOps,
         VaultName,
         ProductionAttachment,
-        PlanDocument,
+        norn_wire::PlanDocument,
     ) {
         fs::write(f.vault().join("note.md"), "status draft\n").unwrap();
         let (ops, name) = f.ops(64);
         let attachment = ops
             .attach(&f.registration(), &ProgressReporter::disconnected())
             .expect("the vault attaches");
-        let plan = PlanDocument::operations(norn_wire::AuthoredPlan::new(
+        let plan = norn_wire::PlanDocument::operations(norn_wire::AuthoredPlan::new(
             norn_wire::VaultAddress::name(name.clone()),
             vec![norn_wire::Operation::new(
                 norn_wire::OperationKind::str_replace(
@@ -25487,13 +25559,13 @@ rules:
         ops: &ProductionEntryOps,
         name: &VaultName,
         attachment: &mut ProductionAttachment,
-        plan: PlanDocument,
+        plan: norn_wire::PlanDocument,
     ) -> ApplyEnding {
         ops.apply(
             name,
             attachment,
             norn_wire::Verb::Apply,
-            plan,
+            plan.into(),
             &ApplyProgress::default(),
             &ProgressReporter::disconnected(),
         )

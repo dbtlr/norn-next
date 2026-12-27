@@ -1628,14 +1628,15 @@ pub struct ReadReading {
     /// What the previews this host answered spent judging their plans' links
     /// on the store's resolution door, over every judgment each ran.
     pub preview_link_judgments: LinkJudgmentCost,
-    /// What the batch reads of the repairs this host planned reported of
-    /// themselves, over every repair.
+    /// What the batch reads of the repairs this host planned on a read hold
+    /// reported of themselves. An approved repair is planned in its job, whose
+    /// statements the job's own counters hold.
     pub repair_batches: RepairBatchCost,
     /// Work reported by similarity candidate reads.
     pub similar_stems: SimilarStemsCost,
-    /// Logical candidates the repair suggestions read.
+    /// Logical candidates the suggestions of the same repairs read.
     pub repair_suggestions: RepairSuggestionsCost,
-    /// What repair advisory passes reported on the planning hold.
+    /// What the advisory passes of the same repairs reported.
     pub repair_advisories: RepairAdvisoryCost,
     /// What the read holds this host planned on ran on their snapshots, over
     /// every preview and repair.
@@ -1700,9 +1701,9 @@ pub struct ReadsSince {
     pub repair_batches: RepairBatchCost,
     /// Work reported by similarity candidate reads.
     pub similar_stems: SimilarStemsCost,
-    /// Logical candidates the repair suggestions read.
+    /// Logical candidates the suggestions of the same repairs read.
     pub repair_suggestions: RepairSuggestionsCost,
-    /// What repair advisory passes reported on the planning hold.
+    /// What the advisory passes of the same repairs reported.
     pub repair_advisories: RepairAdvisoryCost,
     /// What this window's planning holds ran on their snapshots.
     pub planning_holds: PlanningHoldCost,
@@ -2133,14 +2134,15 @@ impl LinkJudgmentAccount {
     }
 }
 
-/// What the batch reads of the repairs a host planned reported of
-/// themselves, summed.
+/// What the batch reads of the repairs a host planned on a read hold reported
+/// of themselves, summed. An approved repair, planned in its job, is not among
+/// them.
 ///
 /// The snapshot work of a repair's read hold, the batch read's among it, is
 /// the planning holds' ([`PlanningHoldCost`]).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct RepairBatchCost {
-    /// Batches read: one per repair that reached its read.
+    /// Batches read: one per such repair that reached its read.
     pub batches: u64,
     /// The statements the batches report running.
     pub validate_statements: u64,

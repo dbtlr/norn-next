@@ -629,6 +629,12 @@ pub(crate) enum PageRefused {
     Damaged(String),
 }
 
+impl From<ErrorEnvelope> for PageRefused {
+    fn from(refused: ErrorEnvelope) -> Self {
+        PageRefused::Answered(refused)
+    }
+}
+
 /// A store read refusal in the wire vocabulary.
 ///
 /// Total by its match, which reads only the variants and carries no wildcard:

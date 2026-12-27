@@ -12,12 +12,8 @@ use norn_wire::{DocumentPath, PlanFault};
 /// know is shown as data.
 pub(super) fn fault_text(fault: &PlanFault) -> String {
     match fault {
-        PlanFault::NotMigration {} => "The vault's control files or the plan changed after \
-             the preview, so this is not the migration the vault needs now. Run vault migrate \
-             again to preview the current migration."
-            .to_owned(),
-        PlanFault::NotInit {} => "The vault changed after the preview, so this plan is not \
-             the starter init would write now. Run init again to preview the current starter."
+        PlanFault::ApprovalOnPreview {} => "An approval belongs to a write. Preview again \
+             without it."
             .to_owned(),
         PlanFault::DuplicateId { id, positions, .. } => {
             let ops = Operations::at(positions);
@@ -172,8 +168,7 @@ mod tests {
     #[test]
     fn every_plan_fault_kind_is_a_sentence_naming_its_subject() {
         let cases = [
-            (json!({"kind": "not_migration"}), "vault migrate again"),
-            (json!({"kind": "not_init"}), "Run init again"),
+            (json!({"kind": "approval_on_preview"}), "Preview again"),
             (
                 json!({"kind": "duplicate_id", "id": "move-a", "positions": [0, 3]}),
                 "positions 0 and 3 (counting from 0) all carry the id \"move-a\"",
@@ -215,7 +210,7 @@ mod tests {
                 "position 0 (counting from 0) writes a control file",
             ),
         ];
-        assert_eq!(cases.len(), 12, "one case per kind");
+        assert_eq!(cases.len(), 11, "one case per kind");
         for (fault, subject) in cases {
             let text = text(fault.clone());
             assert!(text.contains(subject), "{fault}: {text}");
@@ -225,17 +220,6 @@ mod tests {
             );
             assert!(text.ends_with('.'), "{fault}: {text}");
         }
-    }
-
-    /// Init's stale preview says why and what to run.
-    #[test]
-    fn a_stale_init_plan_says_the_vault_changed_and_to_preview_init_again() {
-        let text = text(json!({"kind": "not_init"}));
-        assert!(
-            text.contains("The vault changed after the preview"),
-            "{text}"
-        );
-        assert!(text.contains("Run init again to preview"), "{text}");
     }
 
     /// A file disagreement with no file named still reads as a sentence.

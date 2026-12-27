@@ -93,8 +93,8 @@ fn one_repair_batch_keeps_whole_documents_and_the_native_continuation() {
             0,
         );
         assert_eq!(
-            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
-            native
+            support::unapproved(serde_json::from_slice(&output.stdout).unwrap()),
+            support::unapproved(native.clone())
         );
     }
     let cursor = plan["provenance"]["cursor"].as_str().unwrap();
@@ -412,7 +412,10 @@ fn a_repair_of_commented_fields_previews_and_applies_alike_on_every_surface() {
     };
 
     let preview = previewed();
-    assert_eq!(mcp(port, &bearer, "repair_preview", &asked), preview);
+    assert_eq!(
+        support::unapproved(mcp(port, &bearer, "repair_preview", &asked)),
+        support::unapproved(preview.clone())
+    );
     let shown = run(&["repair", "--dry-run"]).stdout_text();
     for said in [
         "Rename \"old\" to \"new\"",
@@ -481,7 +484,10 @@ fn a_route_by_fields_previews_and_applies_alike_on_every_surface() {
         answer
     };
     let preview = previewed();
-    assert_eq!(mcp(port, &bearer, "repair_preview", &asked), preview);
+    assert_eq!(
+        support::unapproved(mcp(port, &bearer, "repair_preview", &asked)),
+        support::unapproved(preview.clone())
+    );
     let shown = run(&["repair", "--dry-run"]).stdout_text();
     for said in [
         "projects/Rail/spring-launch.md",

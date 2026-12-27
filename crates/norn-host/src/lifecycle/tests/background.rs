@@ -164,7 +164,7 @@ fn held_claim_marks_entry_without_spinning_and_starts_at_release() {
             .admit_apply(
                 &name,
                 norn_wire::Verb::Apply,
-                PlanDocument::resolved(an_empty_plan(&name)),
+                norn_wire::PlanDocument::resolved(an_empty_plan(&name)),
             )
             .expect("admitted");
         wait_for_flag("apply_started", &ops.apply_started);
@@ -194,7 +194,7 @@ fn held_claim_marks_entry_without_spinning_and_starts_at_release() {
             .admit_apply(
                 &name,
                 norn_wire::Verb::Apply,
-                PlanDocument::resolved(an_empty_plan(&name)),
+                norn_wire::PlanDocument::resolved(an_empty_plan(&name)),
             )
             .expect("admitted");
         wait_for_flag("apply_started", &ops.apply_started);

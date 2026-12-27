@@ -131,6 +131,12 @@ impl<'c> OneReading<'c> {
         read
     }
 
+    /// The reading this request took, or `None` where nothing asked or the clock
+    /// gave none.
+    pub(crate) fn taken(&self) -> Option<LocalTimestamp> {
+        self.read.get()?.ok()
+    }
+
     /// The reading, taken now where none is yet.
     pub(crate) fn get(&self) -> Result<LocalTimestamp, NotALocalTimestamp> {
         if let Some(read) = self.read.get() {

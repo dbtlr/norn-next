@@ -34,8 +34,8 @@ fn set_without_input_returns_the_native_forecast_without_writing() {
         );
         assert!(output.stderr.is_empty(), "{}", output.stderr_text());
         assert_eq!(
-            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
-            native
+            support::unapproved(serde_json::from_slice(&output.stdout).unwrap()),
+            support::unapproved(native.clone())
         );
     }
     assert_eq!(std::fs::read(root.join("alpha.md")).unwrap(), before);

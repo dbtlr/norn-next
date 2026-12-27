@@ -324,8 +324,13 @@ fn discovery_examples_work_over_http_and_stdio() {
             let result = client.call(name, args);
             assert!(result.get("isError").is_none(), "{name}: {result}");
             let answer = &result["structuredContent"];
+            let previewed = |answer: &Value| match answer["report"]["outcome"].as_str() {
+                Some("previewed") => support::unapproved(answer.clone())["report"].clone(),
+                _ => answer["report"].clone(),
+            };
             assert_eq!(
-                frame["result"]["structuredContent"]["report"], answer["report"],
+                previewed(&frame["result"]["structuredContent"]),
+                previewed(answer),
                 "{name}"
             );
             assert_eq!(

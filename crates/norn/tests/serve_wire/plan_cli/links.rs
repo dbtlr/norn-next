@@ -32,7 +32,10 @@ fn move_previews_each_link_family_and_writes_only_the_named_targets() {
             "vault":address("notes"), "mode":"preview","from":"-draft.md","to":"-archive/final.md"
         }),
     ));
-    assert_eq!(preview, native);
+    assert_eq!(
+        support::unapproved(preview.clone()),
+        support::unapproved(native)
+    );
     let human = cli(
         &fixture,
         port,
@@ -272,7 +275,10 @@ fn delete_refuses_backlinks_until_the_caller_chooses_their_fate() {
             "vault":address("notes"), "mode":"preview", "path":"-old.md", "allow_broken_links":true
         }),
     ));
-    assert_eq!(preview, native);
+    assert_eq!(
+        support::unapproved(preview.clone()),
+        support::unapproved(native)
+    );
     let warnings = request(&["--allow-broken-links"], 0).stdout_text();
     assert!(
         warnings.contains("left_broken")
@@ -549,7 +555,10 @@ fn rewrite_repairs_a_broken_wikilink_without_changing_markdown_or_anchors() {
             "vault":address("notes"),"mode":"preview","old":"-lost","new":"-found"
         }),
     ));
-    assert_eq!(report(&fixture, port, &args), native);
+    assert_eq!(
+        support::unapproved(report(&fixture, port, &args)),
+        support::unapproved(native.clone())
+    );
     let preview = cli(
         &fixture,
         port,

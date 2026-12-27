@@ -546,7 +546,10 @@ fn a_registered_vault_applies_only_the_starter_it_previewed() {
         Verb::Init,
         &json!({"vault":address("notes"),"mode":"preview"}),
     ));
-    assert_eq!(preview, native);
+    assert_eq!(
+        support::unapproved(preview.clone()),
+        support::unapproved(native)
+    );
     assert_eq!(preview["report"]["outcome"], "previewed");
     let human = cli(&fixture, port, &["-C", "notes", "init"], 0).stdout_text();
     assert!(
@@ -568,30 +571,32 @@ fn a_registered_vault_applies_only_the_starter_it_previewed() {
             .unwrap_or_default()
             .to_owned()
     };
-    let (out, err) = terminal(&fixture, port, &args, false, 2, Some("y\r"), |_| {
+    let (out, err) = terminal(&fixture, port, &args, false, 22, Some("y\r"), |_| {
         std::fs::write(root.join("new.md"), "---\npriority: 1\n---\n").unwrap();
         support::eventually("the new key to reach the starter", || {
             starter(port, &bearer).contains("priority")
         });
     });
     assert!(out.is_empty(), "{out}");
-    assert!(err.contains("request/plan-invalid"), "{err}");
+    assert!(err.contains("vault/approval-refused"), "{err}");
     assert!(!root.join(".norn").exists());
 
     // At a terminal the same refusal says what changed and what to run, in
     // words rather than the fault's wire value.
-    let (_, err) = terminal(&fixture, port, &args[..3], false, 2, Some("y\r"), |_| {
+    let (_, err) = terminal(&fixture, port, &args[..3], false, 22, Some("y\r"), |_| {
         std::fs::write(root.join("newer.md"), "---\nowner: a\n---\n").unwrap();
         support::eventually("the second new key to reach the starter", || {
             starter(port, &bearer).contains("owner")
         });
     });
+    // The terminal wraps the sentences.
+    let said = err.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(
-        err.contains("The vault changed after the preview")
-            && err.contains("Run init again to preview the current starter."),
+        said.contains("The vault changed after the preview")
+            && said.contains("Run the command again to preview the current plan."),
         "{err}"
     );
-    assert!(!err.contains("not_init") && !err.contains("{\""), "{err}");
+    assert!(!err.contains("{\""), "{err}");
     assert!(!root.join(".norn").exists());
 
     // A registration moved to another root while the prompt waits.
@@ -609,7 +614,7 @@ fn a_registered_vault_applies_only_the_starter_it_previewed() {
         );
     });
     assert!(out.is_empty(), "{out}");
-    assert!(err.contains("host/registration-changed"), "{err}");
+    assert!(err.contains("vault/approval-refused"), "{err}");
     assert!(!root.join(".norn").exists() && !elsewhere.join(".norn").exists());
     let served = replacement.unwrap();
 
@@ -826,6 +831,52 @@ fn setup_timeout_keeps_the_registration_and_reports_uncertainty_once() {
         }
         assert_eq!(served.terminate().0.code(), Some(0));
     }
+}
+
+/// **A schema created after an approved starter matched is answered as the vault
+/// already set up**, with the record of the attempt and that schema untouched.
+#[cfg(feature = "induced-failure")]
+#[test]
+fn a_schema_created_while_an_approved_init_is_staged_stands() {
+    let (fixture, served, port, root) = super::loss::armed("cli-init-staging", "stage-sync=hold");
+    let bearer = fixture.default_bearer();
+    let ask = |approve: Option<&Value>| {
+        let mode = if approve.is_some() {
+            "apply"
+        } else {
+            "preview"
+        };
+        let mut body = json!({"vault": {"by": "name", "name": "notes"}, "mode": mode});
+        if let Some(approve) = approve {
+            body["approve"] = approve.clone();
+        }
+        json_of(&call::<norn_wire::InitParams>(
+            port,
+            &bearer,
+            Verb::Init,
+            &body,
+        ))
+    };
+    let previewed = ask(None);
+    let approval = &previewed["report"]["approval"];
+    assert!(approval.is_string(), "{previewed}");
+    let gate = support::hold_file_lock(&fixture.sandbox.work_dir().join("hold"));
+    let hits = fixture.sandbox.work_dir().join("hits");
+    let theirs = "version: 1\n# theirs\n";
+    let answered = std::thread::scope(|scope| {
+        let write = scope.spawn(|| ask(Some(approval)));
+        support::eventually("the starter to be staged", || {
+            text(&hits).is_some_and(|hits| hits.contains("stage-sync"))
+        });
+        std::fs::create_dir_all(root.join(".norn")).unwrap();
+        std::fs::write(root.join(SCHEMA), theirs).unwrap();
+        drop(gate);
+        write.join().unwrap()
+    });
+    assert_eq!(answered["outcome"], "already_set_up", "{answered}");
+    assert!(answered["record"]["id"].is_string(), "{answered}");
+    assert_eq!(text(&root.join(SCHEMA)).unwrap(), theirs);
+    assert_eq!(served.terminate().0.code(), Some(0));
 }
 
 #[cfg(feature = "induced-failure")]

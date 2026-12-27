@@ -15,8 +15,8 @@ use norn_testkit::isolation::{self, Lease};
 use norn_testkit::scratch::Scratch;
 use norn_testkit::wait::{Budget, Observed, wait_until};
 use norn_wire::{
-    FindParams, GetParams, PlanDocument, ResolutionTarget, RollingHealStatus, TrustState,
-    UntrustedReason, VaultAddress, VaultName,
+    FindParams, GetParams, ResolutionTarget, RollingHealStatus, TrustState, UntrustedReason,
+    VaultAddress, VaultName,
 };
 use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, atomic::AtomicBool};
@@ -95,7 +95,7 @@ impl EntryOps for PreHeld {
         fn active_content_model(&self, attachment: &Self::Attachment) -> Arc<ContentModel>;
         fn control_root(&self, attachment: &Self::Attachment) -> Option<std::path::PathBuf>;
         fn plan_ground(&self, attachment: &Self::Attachment) -> Option<PlanGround>;
-        fn apply(&self, name: &VaultName, attachment: &mut Self::Attachment, command: norn_wire::Verb, plan: PlanDocument, apply: &ApplyProgress, progress: &ProgressReporter<Self::Attachment>) -> Result<ApplyEnd, JobFailure>;
+        fn apply(&self, name: &VaultName, attachment: &mut Self::Attachment, command: norn_wire::Verb, plan: norn_host::Asked, apply: &ApplyProgress, progress: &ProgressReporter<Self::Attachment>) -> Result<ApplyEnd, JobFailure>;
         fn withheld_trust(&self, attachment: &Self::Attachment) -> Option<UntrustedReason>;
         fn advisories(&self, attachment: &Self::Attachment) -> Vec<AttachmentAdvisory>;
         fn count_leg_mint(&self, statements: u64);

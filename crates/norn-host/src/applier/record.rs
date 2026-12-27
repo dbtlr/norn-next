@@ -305,6 +305,7 @@ pub(super) fn unpublished(outcome: &ApplyOutcome) -> Option<(Unwritten, Cause)> 
     Some(match outcome {
         ApplyOutcome::Applied(_)
         | ApplyOutcome::Interrupted(_)
+        | ApplyOutcome::Unapproved(_)
         | ApplyOutcome::Unrecorded { .. } => return None,
         ApplyOutcome::Refused(refused) => (Unwritten::Refused, refused_by(&refused.checks)),
         ApplyOutcome::Invalid(_) => (Unwritten::Refused, Cause::of(CauseKind::PlanInvalid)),

@@ -3,7 +3,7 @@ use loomcli_core::{Command, Context, Error, Inputs, ValueResult, ViewContext};
 use norn_console::{HELP_COMMAND, exact_json, literal, report_views};
 use norn_wire::{
     ApplyMode, ErrorDetail, ErrorEnvelope, MaintainerIdentity, MigrateParams, MigrateReport,
-    ReloadFailure, VaultName, Verb,
+    ReloadFailure, ResolvedPlan, VaultName, Verb,
 };
 use serde::Serialize;
 
@@ -79,9 +79,11 @@ pub(super) fn command(client: Client) -> Command<Migrate, Output> {
                             return client.finish(&ctx, 5).await;
                         }
                         Decision::Apply(plan) => {
-                            let params = MigrateParams::new(vault, ApplyMode::Apply)
-                                .with_expected(plan.clone());
-                            answer.report = request(&mut link, params).await?;
+                            let approval = plan::approval_of(report)?;
+                            let params =
+                                MigrateParams::new(vault, ApplyMode::Apply).approving(approval);
+                            let landed = request_showing(&mut link, params, Some(plan)).await?;
+                            answer.report = landed;
                             answer.mode = ApplyMode::Apply;
                         }
                     }
@@ -102,12 +104,22 @@ pub(super) fn command(client: Client) -> Command<Migrate, Output> {
 }
 
 async fn request(link: &mut Link<Output>, params: MigrateParams) -> Result<MigrateReport, Error> {
+    request_showing(link, params, None).await
+}
+
+/// Send `params`. Where the outcome of the approved `plan` is never learned, it
+/// is shown for the caller to inspect the vault by.
+async fn request_showing(
+    link: &mut Link<Output>,
+    params: MigrateParams,
+    plan: Option<&ResolvedPlan>,
+) -> Result<MigrateReport, Error> {
     link.call_submitting(
         Verb::VaultMigrate,
         &params,
         Some(&params.vault),
         Effect::plan(params.mode),
-        params.expected.as_deref(),
+        plan,
         refusal,
     )
     .await

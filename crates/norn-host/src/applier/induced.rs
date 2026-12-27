@@ -253,6 +253,8 @@ fn a_foreign_edit_after_staging_refuses_before_anything_landed_and_interrupts_af
     );
     assert!(
         fresh
+            .as_ref()
+            .expect("a full answer")
             .operations
             .contains(&editing("e.md", "draft", "final"))
     );

@@ -68,6 +68,21 @@ pub(super) enum Decision<'a> {
     Apply(&'a ResolvedPlan),
 }
 
+/// The approval the preview `report` carries, for a command that sends its own
+/// request again rather than the plan it showed.
+pub(super) fn approval_of(report: &ApplyReport) -> Result<norn_wire::Approval, Error> {
+    match report {
+        ApplyReport::Previewed {
+            approval: Some(approval),
+            ..
+        } => Ok(approval.clone()),
+        _ => Err(super::dispatch::unavailable(
+            "The host previewed this without an approval, so it cannot be applied as shown. Run \
+             the command again.",
+        )),
+    }
+}
+
 impl Approval {
     pub(super) async fn decide<'a, I, R: 'static, T: Serialize + Sync + 'static>(
         &self,

@@ -141,6 +141,7 @@ impl Fixture {
             publishing,
             overtaken,
             links: &links.index(),
+            approving: None,
         };
         then(applier.apply(plan, &RefCell::new(&mut self.store)))
     }
@@ -417,6 +418,63 @@ fn every_way_of_writing_nothing_has_its_outcome() {
     );
 }
 
+/// **An approved plan is a change from its match on**: one that another writer
+/// stops before its files are staged is recorded as refused, and one that does
+/// not match its approval is no change and leaves no record.
+#[test]
+fn an_approved_change_is_recorded_from_its_match_on() {
+    let mut fixture = Fixture::new(&[("a.md", "a\n")]);
+    let plan = fixture.plan(vec![editing("a.md", "a", "x")]);
+    let vault = fixture.vault.clone();
+    let mut approving = |matches: &crate::applier::Matches<'_>| {
+        let accepted = std::cell::Cell::new(false);
+        let links = fixture.links();
+        let applier = Applier {
+            anchor: &fixture.vault,
+            root: fixture.root,
+            exclusions: &fixture.exclusions,
+            schema: &fixture.schema,
+            shadows: &fixture.shadows,
+            own_writes: &fixture.recorded,
+            recorder: &fixture.tape,
+            publishing: &|| true,
+            overtaken: &|| false,
+            links: &links.index(),
+            approving: Some(crate::applier::Approving {
+                matches,
+                judged: None,
+                accepted: &accepted,
+            }),
+        };
+        let outcome = applier.apply(plan.clone(), &RefCell::new(&mut fixture.store));
+        let told = fixture.tape.told.borrow_mut().drain(..).collect::<Vec<_>>();
+        (outcome, accepted.get(), told)
+    };
+
+    let (outcome, accepted, told) = approving(&|_, forecast| Err(forecast));
+    assert!(
+        matches!(outcome, ApplyOutcome::Unapproved(_)),
+        "{outcome:?}"
+    );
+    assert!(!accepted);
+    assert!(told.is_empty());
+
+    let (outcome, accepted, told) = approving(&|_, _| {
+        std::fs::write(vault.join("a.md"), "elsewhere\n").unwrap();
+        Ok(())
+    });
+    assert!(matches!(outcome, ApplyOutcome::Refused(_)), "{outcome:?}");
+    assert!(accepted);
+    assert!(matches!(
+        told.as_slice(),
+        [Told::Stopped {
+            why: Unwritten::Refused,
+            ..
+        }]
+    ));
+    assert_eq!(std::fs::read(vault.join("a.md")).unwrap(), b"elsewhere\n");
+}
+
 /// **A change another writer stops part-way says which files it wrote**, and
 /// which moved file still stands at its old path as well.
 #[test]
@@ -544,6 +602,7 @@ fn a_staging_file_rewritten_in_place_leaves_no_text() {
         publishing: &|| true,
         overtaken: &|| false,
         links: &links.index(),
+        approving: None,
     };
     let outcome = applier.apply(plan, &RefCell::new(&mut fixture.store));
     assert!(

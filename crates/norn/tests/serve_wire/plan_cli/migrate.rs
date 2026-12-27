@@ -134,8 +134,9 @@ mod rewrites {
             terminal::terminal(&fixture, port, &args, false, 0, Some("y\r"), |text| {
                 assert!(
                     text.lines()
-                        .any(|line| serde_json::from_str::<Value>(line).ok().as_ref()
-                            == Some(&shown)),
+                        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                        .any(|line| crate::support::unapproved(line)
+                            == crate::support::unapproved(shown.clone())),
                     "{text}"
                 );
             });
@@ -172,7 +173,7 @@ mod rewrites {
         });
         assert!(out.is_empty());
         assert!(
-            err.contains("vault/migration-refused") && err.contains("changed"),
+            err.contains("vault/approval-refused") && err.contains("# edited"),
             "{err}"
         );
         assert_eq!(std::fs::read_to_string(root.join(SCHEMA)).unwrap(), edited);
@@ -191,7 +192,10 @@ mod rewrites {
             );
         });
         assert!(out.is_empty());
-        assert!(err.contains("host/registration-changed"), "{err}");
+        assert!(
+            err.contains("vault/approval-refused") && err.contains("other.yaml"),
+            "{err}"
+        );
         assert_eq!(std::fs::read_to_string(root.join(SCHEMA)).unwrap(), edited);
         let fresh = cli(&fixture, port, &[ARGS, &["--dry-run"]].concat(), 0).stdout_text();
         assert!(fresh.contains("other.yaml"), "{fresh}");
@@ -349,6 +353,54 @@ mod rewrites {
             serde_json::from_slice::<Value>(&reload.stdout).unwrap()["activated"],
             true
         );
+        assert_eq!(served.terminate().0.code(), Some(0));
+    }
+
+    /// **A schema edited after an approved migration matched, while it is still
+    /// being staged, is refused as changed.** The refusal names its record and
+    /// holds no plan, whose whole text would replace the edit.
+    #[test]
+    fn a_schema_edited_while_an_approved_migration_is_staged_is_refused_as_changed() {
+        let (fixture, served, port, root) = start("cli-migrate-staging", Some("stage-sync=hold"));
+        std::fs::write(root.join(CONFIG), "# keep\n[engine.old]\nlimit = 4\n").unwrap();
+        let bearer = fixture.default_bearer();
+        let ask = |approve: Option<&Value>| {
+            let mode = if approve.is_some() {
+                "apply"
+            } else {
+                "preview"
+            };
+            let mut body = json!({"vault": {"by": "name", "name": "notes"}, "mode": mode,
+                                  "answer": "short"});
+            if let Some(approve) = approve {
+                body["approve"] = approve.clone();
+            }
+            json_of(&call::<norn_wire::MigrateParams>(
+                port,
+                &bearer,
+                Verb::VaultMigrate,
+                &body,
+            ))
+        };
+        let review = &ask(None)["report"]["review"];
+        assert!(review["approval"].is_string(), "{review}");
+        let gate = support::hold_file_lock(&fixture.sandbox.work_dir().join("hold"));
+        let hits = fixture.sandbox.work_dir().join("hits");
+        let edited = format!("{OLD}# edited meanwhile\n");
+        let refused = std::thread::scope(|scope| {
+            let write = scope.spawn(|| ask(Some(&review["approval"])));
+            support::eventually("the first file to be staged", || {
+                std::fs::read_to_string(&hits).is_ok_and(|hits| hits.contains("stage-sync"))
+            });
+            std::fs::write(root.join(SCHEMA), &edited).unwrap();
+            drop(gate);
+            write.join().unwrap()
+        });
+        assert_eq!(refused["code"], "vault/migration-refused", "{refused}");
+        assert_eq!(refused["detail"]["file"], "schema");
+        assert!(refused["record"]["id"].is_string(), "{refused}");
+        assert_eq!(resolved_plan(&refused), None);
+        assert_eq!(std::fs::read_to_string(root.join(SCHEMA)).unwrap(), edited);
         assert_eq!(served.terminate().0.code(), Some(0));
     }
 

@@ -136,8 +136,8 @@ use norn_config::schema::{
 use norn_fs::NormalizedPath;
 use norn_text::{LineEnding, Mapping, opens_frontmatter, render_document};
 use norn_wire::{
-    ConflictingDefault, DefaultCandidate, DocumentPath, Operation, OperationKind, UnresolvedReason,
-    ValueMap, Variables, WriteTarget,
+    ConflictingDefault, DefaultCandidate, DocumentPath, FilledDocument, FilledDocuments, Operation,
+    OperationKind, UnresolvedReason, ValueMap, Variables, WriteTarget,
 };
 
 use crate::clock::OneReading;
@@ -155,15 +155,21 @@ pub(crate) struct Rules<'a> {
     pub(crate) clock: &'a OneReading<'a>,
 }
 
+/// What a review shows of each document a plan creates: what a template or a
+/// default filled in it, which the created text alone does not tell from what the
+/// caller sent.
+pub(crate) type Filled = FilledDocuments;
+
 /// Expand every `create_by_rule` of `operations` in place into the
 /// `create_document` its rule makes, or leave it out of the plan in
-/// `left_out`, naming why.
+/// `left_out`, naming why. Answers what was filled.
 pub(crate) fn expand<V: VaultView>(
     operations: &mut [Operation],
     left_out: &mut BTreeMap<usize, UnresolvedReason>,
     rules: &Rules<'_>,
     view: &V,
-) -> Result<(), V::Error> {
+) -> Result<Filled, V::Error> {
+    let mut all_filled = Filled::default();
     let mut numbering = None;
     let case = crate::stored_path_order(view.normalizer().case_sensitivity()).glob_case();
     let defaults = states_rule_defaults(rules.schema);
@@ -183,8 +189,13 @@ pub(crate) fn expand<V: VaultView>(
                     body: body.as_deref(),
                 };
                 match made(&asked, rules, case, numbering, view)? {
-                    Ok((path, content)) => {
+                    Ok(Made {
+                        path,
+                        content,
+                        filled,
+                    }) => {
                         numbering.arrivals.push(path.as_str().to_string());
+                        all_filled.add(path.clone(), content.clone(), filled);
                         operations[position].kind = OperationKind::create_document(path, content);
                     }
                     Err(reason) => {
@@ -194,9 +205,11 @@ pub(crate) fn expand<V: VaultView>(
             }
             OperationKind::CreateDocument { path, content } if defaults => {
                 match defaulted(path, content, rules, case) {
-                    Ok(Some(filled)) => {
-                        operations[position].kind =
-                            OperationKind::create_document(path.clone(), filled);
+                    Ok(Some((content, fields))) => {
+                        let path = path.clone();
+                        let filled = FilledDocument { fields, body: None };
+                        all_filled.add(path.clone(), content.clone(), filled);
+                        operations[position].kind = OperationKind::create_document(path, content);
                     }
                     Ok(None) => {}
                     Err(reason) => {
@@ -207,7 +220,7 @@ pub(crate) fn expand<V: VaultView>(
             _ => {}
         }
     }
-    Ok(())
+    Ok(all_filled)
 }
 
 /// Whether some schema rule states a default, which a document created at a
@@ -218,7 +231,8 @@ fn states_rule_defaults(schema: &VaultSchema) -> bool {
         .any(|rule| rule.required().any(|(_, default)| default.is_some()))
 }
 
-/// The text `content` — a document a caller creates at `path` — takes once
+/// The text `content` — a document a caller creates at `path` — takes, and
+/// the fields it gains, once
 /// the rule defaults fill each required field its own frontmatter leaves out
 /// ([`VaultSchema::fill_rule_defaults`]), `clock` read only where a default
 /// reading it is proposed for a field or compared with a filled value;
@@ -239,7 +253,7 @@ fn defaulted(
     content: &str,
     rules: &Rules<'_>,
     case: CaseFold,
-) -> Result<Option<String>, UnresolvedReason> {
+) -> Result<Option<(String, ValueMap)>, UnresolvedReason> {
     let schema = rules.schema;
     // A document at a validation-exempt path is not judged by the rules, so
     // it takes none of their defaults either: a template is written as sent.
@@ -264,17 +278,19 @@ fn defaulted(
         return Ok(None);
     }
     let mut bytes: std::sync::Arc<[u8]> = std::sync::Arc::from(content.as_bytes());
-    for (field, value) in filled {
-        let set = OperationKind::set_frontmatter(WriteTarget::path(path.clone()), field, value);
+    for (field, value) in &filled {
+        let target = WriteTarget::path(path.clone());
+        let set = OperationKind::set_frontmatter(target, field.clone(), value.clone());
         bytes = edited(&set, &bytes).map_err(|detail| {
             UnresolvedReason::no_longer_resolves(format!(
                 "a rule default cannot be set into the document: {detail}"
             ))
         })?;
     }
-    Ok(Some(
+    Ok(Some((
         String::from_utf8(bytes.to_vec()).expect("a composed document is UTF-8 text"),
-    ))
+        ValueMap::new(filled).expect("each field is filled once"),
+    )))
 }
 
 /// The unresolved reason a defaults refusal is answered as.
@@ -457,6 +473,13 @@ struct Asked<'a> {
     body: Option<&'a str>,
 }
 
+/// A document a creation by rule makes, and what a review shows of it.
+struct Made {
+    path: DocumentPath,
+    content: String,
+    filled: FilledDocument,
+}
+
 /// The path and text of the document `asked` makes under `rules`, numbered by `numbering` past what `view` lists, the rule defaults
 /// filled beneath the caller's values and its creation rule's
 /// ([`defaulted`]), its rules' path globs comparing letters as `case` says;
@@ -467,16 +490,23 @@ fn made<V: VaultView>(
     case: CaseFold,
     numbering: &mut Numbering,
     view: &V,
-) -> Result<Result<(DocumentPath, String), UnresolvedReason>, V::Error> {
-    let (path, content) = match composed_by_rule(asked, rules, numbering, view)? {
+) -> Result<Result<Made, UnresolvedReason>, V::Error> {
+    let mut made = match composed_by_rule(asked, rules, numbering, view)? {
         Ok(made) => made,
         Err(detail) => return Ok(Err(UnresolvedReason::no_longer_resolves(detail))),
     };
-    Ok(match defaulted(&path, &content, rules, case) {
-        Ok(Some(filled)) => Ok((path, filled)),
-        Ok(None) => Ok((path, content)),
-        Err(reason) => Err(reason),
-    })
+    Ok(
+        defaulted(&made.path, &made.content, rules, case).map(|defaulted| {
+            if let Some((content, fields)) = defaulted {
+                made.content = content;
+                let templated = std::mem::take(&mut made.filled.fields).into_entries();
+                made.filled.fields =
+                    ValueMap::new(templated.into_iter().chain(fields.into_entries()))
+                        .expect("a default fills only a field the document lacks");
+            }
+            made
+        }),
+    )
 }
 
 /// The path and text of the document `asked` makes under `schema` before
@@ -492,7 +522,7 @@ fn composed_by_rule<V: VaultView>(
     rules: &Rules<'_>,
     numbering: &mut Numbering,
     view: &V,
-) -> Result<Result<(DocumentPath, String), String>, V::Error> {
+) -> Result<Result<Made, String>, V::Error> {
     let schema = rules.schema;
     let (target, rule, named) = match asked.rule {
         Some(name) => match schema.creation_rule(name) {
@@ -567,7 +597,11 @@ fn composed_by_rule<V: VaultView>(
     };
     let values = values.titled_by(&path);
     Ok(composed(rule, asked, &values)
-        .map(|content| (path, content))
+        .map(|(content, filled)| Made {
+            path,
+            content,
+            filled,
+        })
         .map_err(cannot))
 }
 
@@ -578,40 +612,52 @@ fn filled_path(target: &Target, values: &TemplateValues) -> Result<DocumentPath,
 }
 
 /// The text of the document `rule` — the inbox where it is `None` — makes for
-/// `asked`, filled under `values`, or why it makes none, in words.
+/// `asked`, filled under `values`, with its fields and the body the rule filled;
+/// or why it makes none, in words.
 fn composed(
     rule: Option<&CreationRule>,
     asked: &Asked<'_>,
     values: &TemplateValues,
-) -> Result<String, String> {
-    let mut frontmatter = Mapping::new();
+) -> Result<(String, FilledDocument), String> {
+    let sent = |key: &str| asked.fields.entries().iter().any(|(held, _)| held == key);
+    let mut filled = FilledDocument::default();
+    let mut fields = Vec::new();
     if let Some(rule) = rule {
         let defaults = rule
-            .fill_frontmatter_defaults(values, &|key| {
-                asked.fields.entries().iter().any(|(held, _)| held == key)
-            })
+            .fill_frontmatter_defaults(values, &sent)
             .map_err(|error| error.to_string())?;
-        for (key, value) in defaults.entries() {
-            frontmatter.insert(key.clone(), text_value(value));
-        }
+        fields = defaults.into_entries();
     }
     // A caller's field the defaults hold takes its value where the default
     // stands; one they do not hold follows them.
     for (key, value) in asked.fields.entries() {
+        match fields.iter_mut().find(|(held, _)| held == key) {
+            Some((_, held)) => *held = value.clone(),
+            None => fields.push((key.clone(), value.clone())),
+        }
+    }
+    let mut frontmatter = Mapping::new();
+    for (key, value) in &fields {
         frontmatter.insert(key.clone(), text_value(value));
     }
+    filled.fields = ValueMap::new(fields).expect("each field is held once");
     let body = match (asked.body, rule.and_then(CreationRule::body)) {
         (Some(body), _) => body.to_string(),
-        (None, Some(template)) => template.fill(values).map_err(|error| error.to_string())?,
+        (None, Some(template)) => {
+            let body = template.fill(values).map_err(|error| error.to_string())?;
+            filled.body = Some(body.clone());
+            body
+        }
         (None, None) => String::new(),
     };
     // A body laid down alone that the reader would take as opening a block
     // would read back as fields nobody sent, or as a block it refuses; under
     // an empty block it is body, as sent.
     if frontmatter.is_empty() && !opens_frontmatter(&body) {
-        return Ok(body);
+        return Ok((body, filled));
     }
     render_document(&frontmatter, &body, LineEnding::Lf)
+        .map(|content| (content, filled))
         .map_err(|error| format!("its document cannot be written: {error}"))
 }
 

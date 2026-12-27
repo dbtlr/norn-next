@@ -421,6 +421,7 @@ fn a_change_observed_before_publication_refuses_the_plan() {
                 true
             },
             links: &links.index(),
+            approving: None,
         };
         let outcome = applier.apply(plan, &std::cell::RefCell::new(&mut fixture.store));
         if asked {

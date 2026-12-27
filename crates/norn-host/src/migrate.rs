@@ -23,9 +23,11 @@
 //! file another writer changed between the migration's read and the preview
 //! is refused as changed rather than planned over: its rewrite was composed
 //! from bytes the file no longer holds. A direct apply sends that resolved
-//! plan. With an expected plan the host uses its own preview only to verify
-//! that the supplied plan is still the exact migration. A file changed
-//! after that, before anything landed, refuses the apply by drift, which a
+//! plan. One that carries an approval has the migration planned again inside
+//! its job and held to the approval ([`crate::approval`]). What stops it before
+//! it matches is answered `vault/approval-refused`, and a refusal in it holds
+//! the fresh plan where a full answer was asked for. A file changed after the
+//! match, before anything landed, refuses the apply by drift, which a
 //! migration answers as changed too, never with the refusal's fresh plan,
 //! whose whole-file content was composed from the bytes that drifted and
 //! would replace the other writer's edit with it. A file changed after the
@@ -48,27 +50,31 @@
 use norn_config::migration::Ladder;
 use norn_store::Snapshot;
 use norn_wire::{
-    ApplyMode, ApplyReport, AuthoredPlan, ContentHash, ControlFile, ErrorDetail, ErrorEnvelope,
-    MigrateParams, MigrateReport, MigrationRefusal, Operation, OperationKind, PlanDocument,
-    PlanFault, RefusedCheck, ResolvedPlan, VaultAddress, VaultName, Verb,
+    ApplyMode, AuthoredPlan, ContentHash, ControlFile, ErrorDetail, ErrorEnvelope, MigrateParams,
+    MigrateReport, MigrationRefusal, Operation, OperationKind, RefusedCheck, VaultAddress,
+    VaultName, Verb,
 };
 
-use crate::apply::{PlanGround, unreadable};
+use crate::apply::{Nothing, PlanGround, PlanSnapshot, Resolved, operations, unreadable};
+use crate::approval::{Asked, Asking, Planning, WorkedOut};
+use crate::clock::OneReading;
 use crate::lifecycle::{EntryOps, Host, ReadSource, SnapshotSource};
 use crate::planner::control::{SchemaPlace, control_path, role_at};
 use crate::planner::view::{Entry, TreeView, VaultView, identity_of, wire_hash};
+use crate::refusal::PageRefused;
 
 /// The ladder each control file is walked up.
-struct Ladders<'a> {
-    schema: &'a Ladder,
-    config: &'a Ladder,
+#[derive(Clone, Debug)]
+pub(crate) struct Ladders {
+    schema: Ladder,
+    config: Ladder,
 }
 
-impl Ladders<'_> {
+impl Ladders {
     fn of(&self, file: ControlFile) -> &Ladder {
         match file {
-            ControlFile::Schema => self.schema,
-            ControlFile::Config => self.config,
+            ControlFile::Schema => &self.schema,
+            ControlFile::Config => &self.config,
         }
     }
 }
@@ -88,57 +94,81 @@ struct Standing {
     hash: ContentHash,
 }
 
-/// Both files and the registration that determines where each role lands.
-struct Controls {
+/// Plan the migration of the vault `vault` pins: each control file
+/// read where the vault reads it and walked up its ladder, the rewrites
+/// of those behind made one plan, and the plan's before-states held to the
+/// bytes each rewrite was composed from.
+///
+/// The schema is read where a plan over that ground reads it
+/// ([`PlanGround::schema`]), never by the registry's record, which may
+/// name a file the coverage has not taken in yet: the bytes a rewrite is
+/// composed from and the before-state its plan names are one file's.
+/// The default schema and the config are read as the planner reads a
+/// control target ([`VaultView::control_entry`]); a `schema_source` is
+/// read as a reload reads it, which refuses a source naming nothing.
+/// Something at a control file's path that is no file reads as no
+/// version, which the migration refuses naming it.
+pub(crate) fn migration(
     vault: VaultAddress,
-    files: [(ControlFile, Option<Standing>); 2],
-}
-
-/// What planning a migration came to: its preview, or every file current.
-enum Planned {
-    Previewed(Box<(ResolvedPlan, norn_wire::Forecast)>),
-    Current,
-}
-
-fn not_migration() -> ErrorEnvelope {
-    ErrorEnvelope::new(
-        "the supplied plan does not match this vault's migration. Preview the migration again",
-        ErrorDetail::plan_invalid(PlanFault::NotMigration {}),
-    )
-}
-
-/// The submitted plan is a precondition, never authority to supply arbitrary
-/// control text. Compare the whole native plan, including roles that joined
-/// or left the migration, before admitting any write.
-fn verify_expected(expected: &ResolvedPlan, planned: &Planned) -> Result<(), ErrorEnvelope> {
-    let current = match planned {
-        Planned::Previewed(preview) => {
-            let (plan, _) = preview.as_ref();
-            if plan == expected {
-                return Ok(());
-            }
-            if plan.root != expected.root {
-                return Err(ErrorEnvelope::new(
-                    "the plan was resolved against another vault root",
-                    ErrorDetail::root_changed(expected.root.clone(), plan.root.clone()),
-                ));
-            }
-            Some(plan)
-        }
-        Planned::Current => None,
-    };
-    for file in [ControlFile::Schema, ControlFile::Config] {
-        let before = |plan: &ResolvedPlan| {
-            plan.transitions
-                .iter()
-                .find(|target| &target.path == control_path(file))
-                .map(|target| target.before.clone())
+    ladders: &Ladders,
+    (name, ground): (&VaultName, &PlanGround),
+    snapshot: &PlanSnapshot<'_>,
+    clock: &OneReading<'_>,
+    worked_out: &mut WorkedOut,
+) -> Result<Result<Resolved, Nothing>, PageRefused> {
+    #[cfg(feature = "induced-failure")]
+    let _timing = norn_store::profiling::span("write.migrate.plan");
+    let mut rewrites = Vec::new();
+    for (file, read) in [
+        (ControlFile::Schema, schema_standing(name, ground)?),
+        (
+            ControlFile::Config,
+            in_vault(name, ground, ControlFile::Config)?,
+        ),
+    ] {
+        let Some(standing) = read else {
+            continue;
         };
-        if before(expected) != current.and_then(before) {
-            return Err(refused(file, MigrationRefusal::changed()));
+        match ladders.of(file).migrate(&standing.bytes) {
+            Ok(None) => {}
+            Ok(Some(content)) => rewrites.push(Rewrite {
+                file,
+                read: standing.hash,
+                content,
+            }),
+            Err(reason) => return Err(PageRefused::Answered(refused(file, reason))),
         }
     }
-    Err(not_migration())
+    if rewrites.is_empty() {
+        return Ok(Err(Nothing::Current));
+    }
+    let writes = rewrites
+        .iter()
+        .map(|rewrite| {
+            Operation::new(OperationKind::write_control_file(
+                rewrite.file,
+                rewrite.content.clone(),
+            ))
+        })
+        .collect();
+    let authored = AuthoredPlan::new(vault, writes);
+    let resolved = operations(authored, (name, ground), snapshot, clock, worked_out)?;
+    // A file another writer changed since the migration read it makes
+    // the rewrite one composed from bytes it no longer holds.
+    for rewrite in &rewrites {
+        let path = control_path(rewrite.file);
+        let read_again = resolved
+            .plan
+            .transitions
+            .iter()
+            .find(|transition| transition.path == *path)
+            .and_then(|transition| transition.before.hash());
+        if read_again != Some(&rewrite.read) {
+            let changed = refused(rewrite.file, MigrationRefusal::changed());
+            return Err(PageRefused::Answered(changed));
+        }
+    }
+    Ok(Ok(resolved))
 }
 
 /// The refusal of `file`, for `reason`, with a message saying so.
@@ -185,8 +215,9 @@ where
     /// control file of the registered vault `params` names that is behind
     /// the version this build reads, or answer that none is.
     ///
-    /// An apply sends the verified expected plan, or its own resolved plan
-    /// on direct apply, then reloads the vault under what landed.
+    /// An apply sends its own resolved plan, or has the migration planned again
+    /// and held to the approval it carries, then reloads the vault under what
+    /// landed.
     /// A reload that refuses is answered beside the landing, the files on
     /// disk and reported as a reload pending.
     ///
@@ -195,9 +226,9 @@ where
     pub fn vault_migrate(&self, params: &MigrateParams) -> Result<MigrateReport, ErrorEnvelope> {
         self.migrate_up(
             params,
-            &Ladders {
-                schema: &Ladder::schema(),
-                config: &Ladder::config(),
+            Ladders {
+                schema: Ladder::schema(),
+                config: Ladder::config(),
             },
         )
     }
@@ -216,165 +247,56 @@ where
         schema: &Ladder,
         config: &Ladder,
     ) -> Result<MigrateReport, ErrorEnvelope> {
-        self.migrate_up(params, &Ladders { schema, config })
+        let (schema, config) = (schema.clone(), config.clone());
+        self.migrate_up(params, Ladders { schema, config })
     }
 
     fn migrate_up(
         &self,
         params: &MigrateParams,
-        ladders: &Ladders<'_>,
+        ladders: Ladders,
     ) -> Result<MigrateReport, ErrorEnvelope> {
-        // A caller can repeat its original name selection. The plan's
-        // stronger precondition must still govern the very first read.
-        let vault = match params.expected.as_deref() {
-            None => &params.vault,
-            Some(plan) => match &plan.vault {
-                VaultAddress::Resolved { registration, .. }
-                    if params.vault.matches(registration) =>
-                {
-                    &plan.vault
-                }
-                _ => return Err(not_migration()),
-            },
-        };
+        let Asking {
+            mode,
+            form,
+            approve,
+        } = Asking::of(params.mode, params.answer, params.approve.clone()).checked()?;
+        let vault = self.pinned(&params.vault)?;
         let name = vault.registered_name();
-        let planned = self.plan_migration(name, vault, ladders)?;
-        if let Some(expected) = &params.expected {
-            verify_expected(expected, &planned)?;
-        }
-        let (plan, forecast) = match planned {
-            Planned::Current => return Ok(MigrateReport::already_current()),
-            Planned::Previewed(preview) => *preview,
-        };
-        match params.mode {
-            ApplyMode::Preview => Ok(MigrateReport::migrated(ApplyReport::previewed(
-                plan, forecast,
-            ))),
-            ApplyMode::Apply => {
-                let plan = params.expected.as_deref().cloned().unwrap_or(plan);
-                let vault = plan.vault.clone();
-                let applied = self
-                    .admit_apply(name, Verb::VaultMigrate, PlanDocument::resolved(plan))?
-                    .wait()
-                    .map_err(changed_since)?;
-                // What landed stands whatever the reload answers, so a
-                // refused reload is answered beside the landing; a host gone
-                // before its reload ran answers the landing alone, since the
-                // next attach reads what the apply wrote. The apply's own
-                // writes, seen back by the watcher before this reload is
-                // admitted, can leave the entry warming over their reconcile;
-                // the reload is then refused not ready with nothing of it run,
-                // and the caller's `vault reload` is what activates them.
-                if let Ok(Err(refused)) = self.selected_reload(&vault, false) {
-                    return Ok(MigrateReport::migrated_reload_refused(
-                        applied.report,
-                        refused,
-                    ));
-                }
-                Ok(MigrateReport::migrated(applied.report))
-            }
-        }
-    }
-
-    /// Plan the migration of `name`, addressed as `vault`: each control file
-    /// read where the vault reads it and walked up its ladder, the rewrites
-    /// of those behind previewed as one plan through the one `apply` seam,
-    /// and the plan's before-states held to the bytes each rewrite was
-    /// composed from.
-    fn plan_migration(
-        &self,
-        name: &VaultName,
-        vault: &VaultAddress,
-        ladders: &Ladders<'_>,
-    ) -> Result<Planned, ErrorEnvelope> {
-        #[cfg(feature = "induced-failure")]
-        let _timing = norn_store::profiling::span("write.migrate.plan");
-        let mut rewrites = Vec::new();
-        let controls = self.control_files(vault)?;
-        for (file, read) in controls.files {
-            let Some(standing) = read else {
-                continue;
+        let planning = Planning::Migration(vault.clone(), Box::new(ladders));
+        let asked = if approve.is_some() {
+            Asked::to_write(planning, approve, form)
+        } else {
+            let planned = match self.plan_on_hold(planning, form)?.1 {
+                Ok(planned) => planned,
+                Err(Nothing::Current) => return Ok(MigrateReport::already_current()),
+                Err(Nothing::SetUp(_)) => unreachable!("only a starter finds a schema standing"),
             };
-            match ladders.of(file).migrate(&standing.bytes) {
-                Ok(None) => {}
-                Ok(Some(content)) => rewrites.push(Rewrite {
-                    file,
-                    read: standing.hash,
-                    content,
-                }),
-                Err(reason) => return Err(refused(file, reason)),
+            let report = planned.previewed?;
+            match planned.sent_on {
+                Some(plan) if mode == ApplyMode::Apply => Asked::planned_here(plan, form),
+                _ => return Ok(MigrateReport::migrated(report)),
             }
-        }
-        if rewrites.is_empty() {
-            return Ok(Planned::Current);
-        }
-        let authored = AuthoredPlan::new(
-            controls.vault,
-            rewrites
-                .iter()
-                .map(|rewrite| {
-                    Operation::new(OperationKind::write_control_file(
-                        rewrite.file,
-                        rewrite.content.clone(),
-                    ))
-                })
-                .collect(),
-        );
-        let ApplyReport::Previewed { plan, forecast, .. } = self
-            .preview(name, PlanDocument::operations(authored))?
-            .report
-        else {
-            unreachable!("a preview answers a previewed plan or a refusal");
         };
-        // A file another writer changed since the migration read it makes
-        // the rewrite one composed from bytes it no longer holds.
-        for rewrite in &rewrites {
-            let path = control_path(rewrite.file);
-            let read_again = plan
-                .transitions
-                .iter()
-                .find(|transition| transition.path == *path)
-                .and_then(|transition| transition.before.hash());
-            if read_again != Some(&rewrite.read) {
-                return Err(refused(rewrite.file, MigrationRefusal::changed()));
-            }
+        let applied = self
+            .admit_apply(name, Verb::VaultMigrate, asked)?
+            .wait()
+            .map_err(changed_since)?;
+        // What landed stands whatever the reload answers, so a
+        // refused reload is answered beside the landing; a host gone
+        // before its reload ran answers the landing alone, since the
+        // next attach reads what the apply wrote. The apply's own
+        // writes, seen back by the watcher before this reload is
+        // admitted, can leave the entry warming over their reconcile;
+        // the reload is then refused not ready with nothing of it run,
+        // and the caller's `vault reload` is what activates them.
+        if let Ok(Err(refused)) = self.selected_reload(&vault, false) {
+            return Ok(MigrateReport::migrated_reload_refused(
+                applied.report,
+                refused,
+            ));
         }
-        Ok(Planned::Previewed(Box::new((plan, forecast))))
-    }
-
-    /// Each control file of `name` as it stands now — its bytes and their
-    /// hash, or `None` where nothing stands — on a hold of the entry and the
-    /// ground its coverage stands on, as the gate hold that established the
-    /// hold read it, so the read takes the gate no second time.
-    ///
-    /// The schema is read where a plan over that ground reads it
-    /// ([`PlanGround::schema`]), never by the registry's record, which may
-    /// name a file the coverage has not taken in yet: the bytes a rewrite is
-    /// composed from and the before-state its plan names are one file's.
-    /// The default schema and the config are read as the planner reads a
-    /// control target ([`VaultView::control_entry`]); a `schema_source` is
-    /// read as a reload reads it, which refuses a source naming nothing.
-    /// Something at a control file's path that is no file reads as no
-    /// version, which the migration refuses naming it.
-    fn control_files(&self, vault: &VaultAddress) -> Result<Controls, ErrorEnvelope> {
-        let name = vault.registered_name();
-        let hold = self.selected_read(vault, norn_store::ReadNeed::Source)?;
-        hold.reading().answer_reading(name)?;
-        let ground = hold.plan_ground().ok_or_else(|| {
-            ErrorEnvelope::new(
-                "the entry records no ground to plan against, so the migration was not planned",
-                ErrorDetail::reader_unavailable(
-                    "the entry's ops record no plan ground over its coverage",
-                ),
-            )
-        })?;
-        ground.standing(name)?;
-        let schema = schema_standing(name, ground)?;
-        let config = in_vault(name, ground, ControlFile::Config)?;
-        Ok(Controls {
-            vault: VaultAddress::resolved(hold.registration().clone()),
-            files: [(ControlFile::Schema, schema), (ControlFile::Config, config)],
-        })
+        Ok(MigrateReport::migrated(applied.report))
     }
 }
 
@@ -442,7 +364,7 @@ fn schema_standing(
 
 #[cfg(test)]
 mod tests {
-    use norn_wire::{FileState, Forecast, RootIdentity};
+    use norn_wire::{FileState, Forecast, ResolvedPlan, RootIdentity};
 
     use super::*;
 
