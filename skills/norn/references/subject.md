@@ -6,10 +6,10 @@
 norn repair --vault notes --field owner --dry-run --format json
 ```
 
-MCP · `repair_preview`
+MCP · `preview`
 
 ```json
-{"vault":{"by":"name","name":"notes"},"fields":["owner"]}
+{"action":"repair","arguments":{"vault":{"by":"name","name":"notes"},"fields":["owner"]}}
 ```
 
 `--target` (`targets`) selects the findings about links written to a target, even when no note has that name:
@@ -28,4 +28,4 @@ MCP · `validate`
 
 Repeat a filter for any of several values. Different filters must all match. An unknown field is refused: check `did_you_mean`.
 
-Only selected findings are fixed, but a broken-link fix changes every link to that address in the note. Read `notes` in `report.plan.provenance.citations`: they count the other links. Then [approve and validate](repair.md) as for any batch.
+Only selected findings are fixed, but a broken-link fix changes every link to that address in the note. Before approving read `notes` in `report.plan.provenance.citations`: they count the other links. On MCP `report.plan` needs `"answer":"full"` beside `arguments`. Then [approve and validate](repair.md) as for any batch.

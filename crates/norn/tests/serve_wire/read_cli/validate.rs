@@ -1,6 +1,6 @@
 //! `validate` through the installed CLI: the filtered error verdict and the
 //! exit it decides, compared with the same host's native and MCP answers.
-use super::{from_lines, json_out, mcp};
+use super::{from_lines, json_out, mcp, mcp_preview};
 use crate::cli::cli;
 use crate::rebuild_cli::cli_past_held;
 use crate::*;
@@ -824,10 +824,10 @@ fn missing_headings_and_blocks_are_selected_apart_or_together_by_every_surface()
             .unwrap();
         assert_eq!(skipped.len(), expected.len(), "{kinds:?}: {preview}");
         assert!(!preview.to_string().contains("link/missing-anchor"));
-        let called = mcp(
+        let called = mcp_preview(
             port,
             &bearer,
-            "repair_preview",
+            "repair",
             &json!({"vault":address("notes"),"kinds":kinds}),
         );
         assert_eq!(
@@ -890,10 +890,10 @@ fn missing_headings_and_blocks_are_selected_apart_or_together_by_every_surface()
         assert_eq!(json_out(&run(&validate, 0)), native, "{kinds:?}");
         let summary = json_out(&run(&[&validate[..], &["--summary"]].concat(), 0));
         let preview = json_out(&run(&[&["repair"], &flags[..], &["--dry-run"]].concat(), 0));
-        let called = mcp(
+        let called = mcp_preview(
             port,
             &bearer,
-            "repair_preview",
+            "repair",
             &json!({"vault":address("notes"),"kinds":kinds}),
         );
         assert_eq!(
@@ -1382,10 +1382,10 @@ fn findings_are_selected_by_field_and_link_target_alike_on_every_surface() {
         assert_eq!(mcp(port, &bearer, "validate", &body), summary, "{flags:?}");
 
         let preview = json_out(&run(&[&["repair"], *flags, &["--dry-run"]].concat(), 0));
-        let called = mcp(
+        let called = mcp_preview(
             port,
             &bearer,
-            "repair_preview",
+            "repair",
             &json!({"vault":address("notes"),"predicates":predicates,"fields":fields,
                 "targets":targets}),
         );
@@ -1422,7 +1422,7 @@ fn findings_are_selected_by_field_and_link_target_alike_on_every_surface() {
             assert!(said.contains(says), "{args:?}: {said}");
         }
     }
-    let answered = mcp(port, &bearer, "repair_preview", &{
+    let answered = mcp_preview(port, &bearer, "repair", &{
         json!({"vault":address("notes"),"fields":["onwer"]})
     });
     assert!(answered.get("report").is_none(), "{answered}");
@@ -1562,10 +1562,10 @@ fn a_severity_selects_itself_alone_on_every_surface() {
             &[&["repair"], flags, &field, &["--dry-run"]].concat(),
             0,
         ));
-        let called = mcp(
+        let called = mcp_preview(
             port,
             &bearer,
-            "repair_preview",
+            "repair",
             &json!({"vault":address("notes"),"severity":severity,"kinds":["field/required-missing"]}),
         );
         assert_eq!(

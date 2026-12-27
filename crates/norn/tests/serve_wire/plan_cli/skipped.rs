@@ -1,5 +1,5 @@
 //! What each finding a repair skips says it is about, alike on every surface.
-use super::super::read_cli::{json_out, mcp};
+use super::super::read_cli::{json_out, mcp_in_full, mcp_preview};
 use super::*;
 
 const SCHEMA: &str = "version: 1\n\
@@ -187,7 +187,7 @@ fn a_skipped_finding_names_its_note_kind_and_subject_alike_on_every_surface() {
         let lines = with(&["--dry-run", "--format", "jsonl"]);
         for again in [
             json_out(&lines),
-            mcp(port, &bearer, "repair_preview", &asked),
+            mcp_preview(port, &bearer, "repair", &asked),
         ] {
             assert_eq!(
                 support::unapproved(again),
@@ -215,7 +215,7 @@ fn a_skipped_finding_names_its_note_kind_and_subject_alike_on_every_surface() {
 
         let preview = previewed();
         let plan = json!({"plan":preview["report"]["plan"]});
-        landed(&mcp(port, &bearer, "apply", &plan), &preview);
+        landed(&mcp_in_full(port, &bearer, "apply", &plan), &preview);
 
         let preview = previewed();
         landed(&json_out(&with(&json)), &preview);
@@ -224,7 +224,7 @@ fn a_skipped_finding_names_its_note_kind_and_subject_alike_on_every_surface() {
         landed(&json_out(&with(&["--yes", "--format", "jsonl"])), &preview);
 
         let preview = previewed();
-        landed(&mcp(port, &bearer, "repair", &asked), &preview);
+        landed(&mcp_in_full(port, &bearer, "repair", &asked), &preview);
 
         previewed();
         assert_eq!(block(&with(&["--yes"]).stdout_text()), shown);
@@ -267,12 +267,7 @@ fn a_plan_saved_without_the_new_keys_prints_and_applies_and_an_unknown_key_is_re
     let (fixture, served, port, bearer, root) = vault("cli-skipped-old-plan");
     let file = fixture.sandbox.work_dir().join("plan.json");
     support::eventually("a ready batch", || {
-        let answer = mcp(
-            port,
-            &bearer,
-            "repair_preview",
-            &json!({"vault":address("notes")}),
-        );
+        let answer = mcp_preview(port, &bearer, "repair", &json!({"vault":address("notes")}));
         skipped(&answer)
             .as_array()
             .is_some_and(|skips| skips.len() == 8)
@@ -457,7 +452,7 @@ fn a_terminal_bounds_the_columns_a_long_link_can_widen() {
     assert_eq!(register(port, &bearer, "notes", &root).status, 200);
     support::eventually("a ready batch", || {
         let args = &json!({"vault":address("notes")});
-        skipped(&mcp(port, &bearer, "repair_preview", args))
+        skipped(&mcp_preview(port, &bearer, "repair", args))
             .as_array()
             .is_some_and(|skips| skips.len() == 3)
     });

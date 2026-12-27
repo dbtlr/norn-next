@@ -22,7 +22,7 @@ norn token add laptop
 norn token revoke laptop
 ```
 
-Labels start with a lowercase letter or digit and can also contain dots, underscores and hyphens. The maximum length is 64 bytes. The last token cannot be revoked. Revocation takes effect on the next request.
+Labels start with a lowercase letter or digit and can also contain dots, underscores and hyphens, up to 64 bytes. The last token cannot be revoked. Revocation takes effect on the next request.
 
 The commands never print secrets. Configure the client with a bearer via its secret store or environment. The host stores tokens in `$XDG_CONFIG_HOME/norn/tokens.toml` (development uses `norn-dev`). Keep secrets out of chat and logs. MCP has no token management tools. A bearer also grants native token management and version preparation. Give it only to trusted clients.
 

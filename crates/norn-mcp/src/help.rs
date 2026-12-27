@@ -9,13 +9,12 @@ use serde_json::{Value, json};
 /// answer. Clients cut this short, some after 512 characters, so those hold
 /// the way to change a vault safely. Each tool's description says the rest.
 pub const INSTRUCTIONS: &str = "Norn reads and changes registered Markdown vaults. \
-    Choose one with `vault_list`. Read with `find` and `get`. To change documents, call a \
-    tool's `_preview` form, which writes nothing, and review its paths, changes and \
-    warnings. After approval, pass `structuredContent.report.plan` unchanged to `apply` as \
-    `plan`. `init` and `vault_migrate` instead take `structuredContent.report.approval` \
-    as `approve`. Other \
-    write calls plan again and write immediately. After a lost reply, check the vault \
-    before trying again.\n\n\
+    Choose one with `vault_list`. Read with `find` and `get`. To change files, call `preview` \
+    with a write tool's name as `action` and its own `arguments`. It writes nothing. Review \
+    every change and warning in `structuredContent.report.review`. After approval, call the \
+    write tool with the same arguments and the review's `approval` as `approve`. Without \
+    `approve`, it writes immediately. After a lost reply, check the vault before trying \
+    again.\n\n\
     `vault_reload` and `vault_rebuild` preview with `dry_run`. Registration changes have no \
     preview, so get approval first. Check `isError`, then `structuredContent.unsatisfied`: \
     if it lists anything, the answer is partial. Call `help` for guides to reading, \
@@ -152,13 +151,14 @@ fn filter() -> (String, Value) {
     (
         "All predicates must match. Use the in operator for alternatives and empty columns \
          for paths only. Use starts_with, ends_with or contains for part of a frontmatter \
-         value or list item. Case counts and there are no wildcards. The tag operator also finds nested tags: area finds \
-         area/work. Use tag_exact for the complete name only. Check isError and structuredContent.unsatisfied. Correct unknown \
-         fields even if report.page.rows is empty. Repeat the same find with report.page.next \
-         unchanged as after until null. Check report.page.moved before combining pages. \
-         Restart without after if the cursor is refused. To write only while the same notes \
-         match, add a match_set condition: match by stem, fields or created_stem, and expected \
-         as every matching path, or [] for none yet."
+         value or list item. Case counts and there are no wildcards. The tag operator also \
+         finds nested tags: area finds area/work. Use tag_exact for the complete name only. \
+         Check isError and structuredContent.unsatisfied. Correct unknown fields even if \
+         report.page.rows is empty. Repeat the same find with report.page.next unchanged as \
+         after until null. Check report.page.moved before combining pages. Restart without \
+         after if the cursor is refused. To write only while the same notes match, add a \
+         match_set condition: match by stem, fields or created_stem, and expected as every \
+         matching path, or [] for none yet."
             .into(),
         json!([{"name":"find","arguments":{
             "vault":{"by":"name","name":"notes"},
@@ -168,33 +168,33 @@ fn filter() -> (String, Value) {
     )
 }
 
-const APPROVAL: &str = "Review operations, transitions and rewrite warnings in report.forecast.links. \
-    Only after approval call apply with the entire structuredContent.report.plan unchanged \
-    as plan, preserving number spellings. Check report.targets and report.links. If links \
-    is absent, coverage is unknown. Otherwise report.incomplete_link_holders lists files \
-    that may lack warnings (omitted if none). Check the original preview for those files. \
-    For uncertain writes see help on recover.";
+const APPROVAL: &str = "Read every change, folder and warning in \
+    structuredContent.report.review. links_unchecked names files that may lack other link \
+    warnings. Only after approval call the write tool with the same arguments and \
+    review.approval as approve. Without approve it writes immediately. vault/approval-refused \
+    writes nothing: read the notes and error.detail.fresh, then get approval again. A review \
+    without an approval cannot be applied. Check report.wrote and report.warnings. After a \
+    lost reply see help on recover.";
 
 fn repair() -> (String, Value) {
     (
         format!(
-            "Check isError and structuredContent.unsatisfied before trusting validate. \
-             Read report.by_kind even if has_errors is false. Set summary false for rows. \
-             Choose kinds from the findings. link/missing-anchor selects missing headings \
-             and blocks. repair_preview writes nothing. Direct repair replans and writes \
-             immediately. tag also selects nested tags; tag_exact does not. Threshold \
-             declared admits schema fixes, default derived unique answers too. Use suggested \
-             only for guesses you will review. Check report.plan.provenance for unresolved \
-             skipped findings and advisories. {APPROVAL} Validate again. For another batch \
-             pass provenance.cursor as after to the same repair_preview."
+            "Check isError and structuredContent.unsatisfied before trusting validate. Read \
+             report.by_kind even if has_errors is false. Set summary false for rows. \
+             link/missing-anchor selects missing headings and blocks. Then preview the repair, \
+             which writes nothing. Threshold declared admits schema fixes, default derived \
+             unique answers too. Use suggested only for guesses you will review. {APPROVAL} \
+             review.repair counts skipped findings, which stay unresolved. answer full beside \
+             arguments lists each in report.plan.provenance.skipped. Validate again. For \
+             another batch add review.repair.cursor as after."
         ),
         json!([
             {"name":"validate","arguments":{
                 "vault":{"by":"name","name":"notes"},"predicates":[],"kinds":[],"summary":true
             }},
-            {"name":"repair_preview","arguments":{
+            {"name":"preview","arguments":{"action":"repair","arguments":{
                 "vault":{"by":"name","name":"notes"},"kinds":["link/broken"],"threshold":"declared"
-            }}
+            }}}
         ]),
     )
 }
@@ -202,42 +202,40 @@ fn repair() -> (String, Value) {
 fn edit() -> (String, Value) {
     (
         format!(
-            "Use edit_preview for text or set_preview for fields. Each writes nothing. \
-             Direct edit and set replan and write immediately. For str_replace, old_str \
-             must match exactly once. Read the current text and add context if needed. \
-             For set_preview give exactly one of path or where. In where, tag also selects \
-             nested tags and tag_exact only the complete name. Check isError before \
-             reading the preview. Neither preview checks for links added or broken by \
-             your changes. {APPROVAL} Run validate after applying to check links."
+            "Preview edit for text or set for fields. A preview writes nothing. new, move, \
+             delete, rewrite_wikilink and apply take the same path. For str_replace, old_str \
+             must match exactly once. For set give exactly one of path or where. In where, tag \
+             also selects nested tags and tag_exact only the complete name. Check isError \
+             first. A preview does not check for links added or broken by your new text. \
+             {APPROVAL} Run validate after applying to check links."
         ),
         json!([
-            {"name":"edit_preview","arguments":{
+            {"name":"preview","arguments":{"action":"edit","arguments":{
                 "vault":{"by":"name","name":"notes"},"path":"projects/plan.md",
                 "edits":[{"edit":"str_replace","old_str":"Ship the release plan.","new_str":"Ship tomorrow."}]
-            }},
-            {"name":"set_preview","arguments":{
+            }}},
+            {"name":"preview","arguments":{"action":"set","arguments":{
                 "vault":{"by":"name","name":"notes"},"path":"projects/plan.md",
                 "changes":[{"change":"set","field":"status","value":"done"}]
-            }}
+            }}}
         ]),
     )
 }
 
 fn control() -> (String, Value) {
     (
-        "Choose init_preview for a starter schema or vault_migrate_preview to migrate \
-         control files. Neither writes. Check isError and structuredContent.outcome. \
-         Only scaffolded or migrated offers a plan. Review the targets and forecast. \
-         After approval call init or vault_migrate respectively with the same vault \
-         and structuredContent.report.approval as approve. \
-         Omitting approve requests a fresh immediate write. vault/approval-refused writes \
-         nothing. Its error.detail.fresh gives the current plan and approval. Review it \
-         again. Check the actual outcome and reload_refused before assuming \
-         activation."
+        "Preview init for a starter schema or vault_migrate to migrate control files. \
+         Neither preview writes. Check isError and structuredContent.outcome. Only \
+         scaffolded or migrated has something to approve. Review the changes and warnings \
+         in structuredContent.report.review. After approval call init or vault_migrate \
+         with the same arguments and review.approval as approve. Omitting approve requests \
+         a fresh immediate write. vault/approval-refused writes nothing. Its \
+         error.detail.fresh gives a new review to approve, a refusal or nothing_to_change. Check \
+         the actual outcome and reload_refused before assuming activation."
             .into(),
         json!([
-            {"name":"init_preview","arguments":{"vault":{"by":"name","name":"notes"}}},
-            {"name":"vault_migrate_preview","arguments":{"vault":{"by":"name","name":"notes"}}}
+            {"name":"preview","arguments":{"action":"init","arguments":{"vault":{"by":"name","name":"notes"}}}},
+            {"name":"preview","arguments":{"action":"vault_migrate","arguments":{"vault":{"by":"name","name":"notes"}}}}
         ]),
     )
 }
@@ -248,12 +246,13 @@ fn recover() -> (String, Value) {
          error.detail. Correct bad arguments. Check vault_status for availability. Review \
          changed plans separately. For vault/plan-interrupted inspect error.detail.landed \
          and cause. A lost reply or unknown outcome can still finish. Never retry blindly. \
-         Inspect actual files and links. For document writes pass the submitted plan or \
-         error.detail.plan as plan to apply_preview. Review report.forecast.landed and \
-         warnings. Files in report.forecast.incomplete_link_holders may have missing \
-         warnings. Identify them and check the original preview. Continuing could redo \
-         a reversed edit. Confirm approval still holds \
-         before sending the unchanged plan to apply."
+         Inspect actual files and links. To finish an interrupted write call preview with \
+         action apply and error.detail.plan unchanged as plan in arguments, preserving \
+         number spellings. Its already_landed warning lists the files already written. \
+         Files under links_unchecked may have missing warnings. Identify them and check \
+         the original preview. Continuing could redo a reversed edit. After approval send \
+         the same arguments to apply with review.approval as approve. A plan that holds \
+         control files also needs vault_reload."
             .into(),
         json!([{"name":"vault_status","arguments":{"vault":{"by":"name","name":"notes"}}}]),
     )

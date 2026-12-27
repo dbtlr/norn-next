@@ -123,13 +123,14 @@ fn refused_everywhere(
             "{cli:?} {flag}: {said}"
         );
     }
-    for tool in [format!("{tool}_preview"), tool.to_string()] {
-        let answer = mcp(port, bearer, &tool, arguments).to_string();
+    let asked = json!({"action":tool,"arguments":arguments});
+    for (tool, arguments) in [("preview", &asked), (tool, arguments)] {
+        let answer = mcp(port, bearer, tool, arguments).to_string();
         assert!(
             answer.contains("vault/plan-refused") && answer.contains(kind),
             "{tool}: {answer}"
         );
-        assert!(!answer.contains("\"applied\""), "{tool}: {answer}");
+        assert!(!answer.contains("\"written\""), "{tool}: {answer}");
     }
     assert_eq!(files(root), before, "{cli:?} changed a file");
 }
@@ -192,7 +193,7 @@ fn an_exempt_template_is_written_freely_and_judged_where_it_moves() {
         "new",
         &json!({"vault":notes,"path":"templates/daily.md","content":TEMPLATE}),
     );
-    assert_eq!(made["report"]["outcome"], "applied", "{made}");
+    assert_eq!(made["report"]["outcome"], "written", "{made}");
 
     // Editing it keeps the exemption; a write that leaves its frontmatter
     // unread is still refused there.
@@ -216,7 +217,7 @@ fn an_exempt_template_is_written_freely_and_judged_where_it_moves() {
         &json!({"vault":notes,"path":"templates/daily.md",
             "changes":[{"change":"set","field":"owner","value":"{{owner}}"}]}),
     );
-    assert_eq!(edited["report"]["outcome"], "applied", "{edited}");
+    assert_eq!(edited["report"]["outcome"], "written", "{edited}");
     let out = run(
         &fixture,
         port,
@@ -312,7 +313,7 @@ fn an_exempt_template_is_written_freely_and_judged_where_it_moves() {
         "move",
         &json!({"vault":notes,"from":"templates","to":"meetings/drafts"}),
     );
-    assert_eq!(moved["report"]["outcome"], "applied", "{moved}");
+    assert_eq!(moved["report"]["outcome"], "written", "{moved}");
     assert!(root.join("meetings/drafts/daily.md").exists());
     // Judged where they stand now, the placeholder links are reported.
     assert_eq!(

@@ -12,8 +12,8 @@ use super::*;
 use crate::support::cli_graph::{Graph, LOCAL_COMMANDS, cli_path_of, expected_cli_paths};
 
 /// The tool names the pure derivation gives for every verb the registry
-/// lists: each served verb's tool but the native-only ones, a mode verb's
-/// preview twin after it, then MCP help.
+/// lists: each served verb's tool but the native-only ones, then the one
+/// preview and MCP help.
 fn derived_tool_names() -> Vec<String> {
     ToolList::derive(Verb::ALL)
         .expect("the registry derives its tools")
@@ -38,13 +38,13 @@ fn names(tools: &[Value]) -> Vec<String> {
 ///   (`mcp`, `completions` and `manpage`), with `doctor` the composite
 ///   whose registry half is the `doctor_registry` verb, and `serve` the host
 ///   entry whose `--prepare` is `transition_prepare`;
-/// - the tools are MCP help and the served verbs' tools and previews, less the
+/// - the tools are MCP help, `preview` and the served verbs' tools, less the
 ///   names `norn_mcp::NATIVE_ONLY` holds, which have commands
 ///   (`transition_prepare`'s is `serve --prepare`, `vault_set_audit`'s is
 ///   `vault set`, `vault_recover_audit`'s `doctor --recover-audit`,
 ///   `audit_export`'s `audit export` and `audit_purge`'s `audit purge`);
 /// - a verb that takes a mode has `--dry-run` and `--yes` on its command and
-///   a `_preview` twin as a tool, the two spellings of one choice; no other
+///   is an `action` of `preview`, the two spellings of one choice; no other
 ///   verb has either, except `vault reload`, whose `--dry-run` validates.
 #[test]
 fn the_cli_and_the_mcp_tools_follow_the_wire_registry_with_only_the_named_differences() {
@@ -77,13 +77,13 @@ fn the_cli_and_the_mcp_tools_follow_the_wire_registry_with_only_the_named_differ
             continue;
         }
         expected.push(verb.as_str().to_owned());
-        if verb.takes_mode() {
-            expected.push(format!("{}_preview", verb.as_str()));
-        }
     }
-    expected.push("help".into());
+    expected.extend(["preview".to_owned(), "help".to_owned()]);
     assert_eq!(derived_tool_names(), expected, "the derivation");
-    let legacy = names(&Client::legacy(port, &bearer).tools());
+    let listed = Client::legacy(port, &bearer).tools();
+    let preview = listed.iter().find(|tool| tool["name"] == "preview");
+    let actions = &preview.unwrap()["inputSchema"]["properties"]["action"]["enum"];
+    let legacy = names(&listed);
     let modern = names(&Client::modern(port, &bearer).tools());
     assert_eq!(legacy, expected, "the live list, 2025-11-25");
     assert_eq!(modern, expected, "the live list, 2026-07-28");
@@ -128,15 +128,15 @@ fn the_cli_and_the_mcp_tools_follow_the_wire_registry_with_only_the_named_differ
     for verb in Verb::ALL {
         let options = &graph.commands[&cli_path_of(verb)].options;
         let has = |name: &str| options.iter().any(|option| option == name);
-        let preview_twin = legacy.contains(&format!("{}_preview", verb.as_str()));
+        let previewed = actions.as_array().unwrap().contains(&json!(verb.as_str()));
         if verb.takes_mode() {
             assert!(
-                has("dry-run") && has("yes") && preview_twin,
-                "`{verb}` takes a mode: --dry-run, --yes and a preview tool: {options:?}"
+                has("dry-run") && has("yes") && previewed,
+                "`{verb}` takes a mode: --dry-run, --yes and a preview: {options:?}"
             );
         } else {
             assert!(
-                !has("yes") && !preview_twin,
+                !has("yes") && !previewed,
                 "`{verb}` takes no mode: {options:?}"
             );
             assert_eq!(

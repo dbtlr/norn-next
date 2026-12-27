@@ -168,7 +168,7 @@ pub(crate) fn at_bound(verb: Verb, body: &[u8]) -> AtBound {
 }
 
 /// [`at_bound`] for a body that carries no `mode` of its own, with `mode`
-/// standing in for it: an MCP tool's arguments, whose tool name fixes the
+/// standing in for it: an MCP call's arguments, whose tool fixes the
 /// mode. With `None` the body's own `mode` is read, as on the wire route.
 /// Everything else — the `dry_run` of `vault reload` and `vault rebuild`
 /// included — is read from the body either way.

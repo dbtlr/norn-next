@@ -785,12 +785,16 @@ fn route_within(
     if !mcp {
         return wire_within(port, bearer, verb, body, within);
     }
-    let preview = body.get("mode").and_then(serde_json::Value::as_str) == Some("preview");
-    body.as_object_mut().unwrap().remove("mode");
-    let name = if preview {
-        format!("{verb}_preview")
+    let mode = body.as_object_mut().unwrap().remove("mode");
+    if mode.is_some() {
+        // The wire route answers in full, so the two do the same work.
+        body["answer"] = "full".into();
+    }
+    let name = if mode.is_some_and(|mode| mode == "preview") {
+        body = serde_json::json!({"action":verb,"arguments":body});
+        "preview"
     } else {
-        verb.to_string()
+        verb
     };
     let mut reply = support::exchange_with(port, "POST", "/mcp", Some(bearer),
         &[("MCP-Protocol-Version", "2025-11-25")],

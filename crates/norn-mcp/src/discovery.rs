@@ -35,7 +35,7 @@ pub(super) fn compact(verb: Verb, schema: &mut Value) -> Result<(), SchemaError>
         let value = defs.remove(&name).ok_or(SchemaError(verb))?;
         let mut definition = Schema::try_from(value).map_err(|_| SchemaError(verb))?;
         if name == "ResolvedPlan" && verb == Verb::Apply {
-            preview_envelope(verb, &mut definition)?;
+            resolved_envelope(verb, &mut definition)?;
         } else {
             trim_descriptions(&name, &mut definition);
         }
@@ -204,7 +204,7 @@ fn references(schema: &mut Schema, pending: &mut Vec<(String, bool)>) {
 /// The client writes operations, but only ever returns a resolved plan. Keep
 /// its native tag, allowed and required keys, and closed object boundary.
 /// The native reader still checks every value behind that boundary.
-fn preview_envelope(verb: Verb, schema: &mut Schema) -> Result<(), SchemaError> {
+fn resolved_envelope(verb: Verb, schema: &mut Schema) -> Result<(), SchemaError> {
     let fields = schema
         .get_mut("properties")
         .and_then(Value::as_object_mut)
@@ -216,7 +216,7 @@ fn preview_envelope(verb: Verb, schema: &mut Schema) -> Result<(), SchemaError> 
     }
     schema.insert(
         "description".into(),
-        json!("Return the reviewed plan from the preview unchanged, including number spellings. The host validates every field."),
+        json!("Return a resolved plan unchanged, including number spellings. The host validates every field."),
     );
     Ok(())
 }
@@ -248,10 +248,10 @@ fn trim_descriptions(name: &str, schema: &mut Schema) {
 }
 
 /// Keep the effect and approval path visible even to clients that load
-/// only one tool. The two names share the same argument schema.
-pub(super) fn description(verb: Verb, preview: bool, removed: bool) -> Result<String, SchemaError> {
+/// only one tool.
+pub(super) fn description(verb: Verb, removed: bool) -> Result<String, SchemaError> {
     let mut text = if verb.takes_mode() {
-        write_description(verb, preview)
+        write_description(verb)
     } else {
         read_or_registry_description(verb)
     };
@@ -267,45 +267,28 @@ pub(super) fn description(verb: Verb, preview: bool, removed: bool) -> Result<St
     Ok(text)
 }
 
-fn write_description(verb: Verb, preview: bool) -> String {
+fn write_description(verb: Verb) -> String {
     let summary = match verb {
-        Verb::Apply => "Accepts authored operations or a resolved plan.",
+        Verb::Apply => {
+            r##"Write several changes as one, e.g. `{"plan":{"plan":"operations","vault":{"by":"name","name":"notes"},"operations":[{"kind":"set_frontmatter","fields":{"path":"alpha.md","field":"status","value":"done"}},{"kind":"create_document","fields":{"path":"beta.md","content":"# Beta"}}]}}`, or a resolved plan such as an interrupted write's `error.detail.plan`. Check the vault before retrying an uncertain write."##
+        }
         Verb::Set => "Change frontmatter.",
         Verb::Edit => "Edit text. For `str_replace`, `old_str` must match exactly once.",
         Verb::New => {
             "Create a document. Run `validate` after creation to catch broken links the preview can miss."
         }
         Verb::Move => "Move a document or folder. Check link rewrites and warnings.",
-        Verb::RewriteWikilink => "Retarget wikilinks, including broken ones. Check skipped links.",
+        Verb::RewriteWikilink => {
+            "Retarget every wikilink that names `old`, broken or not, to the document `new`. The review shows the address each link gets, which can be shorter than `new`. Check skipped links."
+        }
         Verb::Repair => {
-            "Fix one batch of findings. Check `report.plan.provenance` for `skipped` and pass `cursor` as `after` for more."
+            r#"Fix one batch of findings, e.g. `{"vault":{"by":"name","name":"notes"}}`. The answer's `repair` counts the `skipped` findings. Pass its `cursor` as `after` for more."#
         }
         _ => verb.summary(),
     };
-    let control = matches!(verb, Verb::Init | Verb::VaultMigrate);
-    let mut text = if preview {
-        let approval = if control {
-            format!(
-                "If a plan is returned and approved, call `{verb}` with the same `vault` and `structuredContent.report.approval` as `approve`."
-            )
-        } else {
-            "Review targets and forecast warnings. After approval, pass `structuredContent.report.plan` unchanged as `plan` to `apply`.".to_owned()
-        };
-        format!("This preview writes nothing. {summary} {approval}")
-    } else {
-        let approval = if control {
-            "Pass the preview's `structuredContent.report.approval` as `approve` or this replans."
-        } else if verb == Verb::Apply {
-            "Pass the approved `structuredContent.report.plan` unchanged as `plan`. Check the vault before retrying an uncertain write."
-        } else {
-            "This replans. For an approved preview, use `apply` with the unchanged `plan`."
-        };
-        format!("Writes immediately. {summary} Preview with `{verb}_preview`. {approval}")
-    };
-    if verb == Verb::Repair && preview {
-        text.push_str(r#" Try `{"vault":{"by":"name","name":"notes"}}`."#);
-    }
-    text
+    format!(
+        "Without `approve`, this writes immediately. {summary} To review first, send the same arguments to `preview` with `action` `{verb}`. After approval, repeat this call with the review's `approval` as `approve`."
+    )
 }
 
 fn read_or_registry_description(verb: Verb) -> String {
@@ -324,6 +307,9 @@ fn read_or_registry_description(verb: Verb) -> String {
         }
         Verb::Search => {
             r#"Rank hits with lexical search, e.g. `{"vault":{"by":"name","name":"notes"},"query":"alpha","predicates":[],"columns":[],"rungs":{"select":"exactly","rungs":["lexical"]}}`. Check `advisories`."#
+        }
+        Verb::Describe => {
+            r#"Report what a vault declares and what its documents carry, e.g. `{"vault":{"by":"name","name":"notes"},"facets":[]}`. An empty `facets` asks for all but the folders."#
         }
         Verb::Count => {
             "Count matches, optionally grouped. Set `summary` for the total and each `by` key's own largest groups, with the date range of a field the schema declares a date. `resolves` is unsatisfied here. Use `find` to resolve a target."

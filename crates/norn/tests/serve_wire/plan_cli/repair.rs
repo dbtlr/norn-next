@@ -388,7 +388,7 @@ fn an_interruption_keeps_the_repair_plan_for_explicit_recovery() {
 /// comment could not stay.
 #[test]
 fn a_repair_of_commented_fields_previews_and_applies_alike_on_every_surface() {
-    use super::super::read_cli::{json_out, mcp};
+    use super::super::read_cli::{json_out, mcp_in_full, mcp_preview};
     const BEFORE: &str = "---\ntype: task\nold: \"x\"  # agreed with Kim\nlabels: # ask Sam\n  - crimson # audit\n  - 'blue' # keep\n  - | # why\n    navy\n---\n";
     const AFTER: &str = "---\ntype: task\nnew: \"x\"  # agreed with Kim\nlabels: # ask Sam\n  - red # audit\n  - 'blue' # keep\n  - | # why\n    navy\n---\n";
     let (fixture, served, port, bearer) = host("cli-repair-comments", "");
@@ -413,7 +413,7 @@ fn a_repair_of_commented_fields_previews_and_applies_alike_on_every_surface() {
 
     let preview = previewed();
     assert_eq!(
-        support::unapproved(mcp(port, &bearer, "repair_preview", &asked)),
+        support::unapproved(mcp_preview(port, &bearer, "repair", &asked)),
         support::unapproved(preview.clone())
     );
     let shown = run(&["repair", "--dry-run"]).stdout_text();
@@ -435,9 +435,9 @@ fn a_repair_of_commented_fields_previews_and_applies_alike_on_every_surface() {
     };
     applied(&json_out(&run(&["repair", "--yes", "--format", "json"])));
     previewed();
-    applied(&mcp(port, &bearer, "repair", &asked));
+    applied(&mcp_in_full(port, &bearer, "repair", &asked));
     let preview = previewed();
-    applied(&mcp(
+    applied(&mcp_in_full(
         port,
         &bearer,
         "apply",
@@ -452,7 +452,7 @@ fn a_repair_of_commented_fields_previews_and_applies_alike_on_every_surface() {
 /// plan.
 #[test]
 fn a_route_by_fields_previews_and_applies_alike_on_every_surface() {
-    use super::super::read_cli::{json_out, mcp};
+    use super::super::read_cli::{json_out, mcp, mcp_in_full, mcp_preview};
     const NOTE: &str = "---\nproject: Rail\ntitle: Spring Launch\n---\n# Plan\n";
     const HOLDER: &str = "[[Untitled#Plan|plan]] [p](./inbox/Untitled.md#plan)\n";
     let (fixture, served, port, bearer) = host("cli-repair-fields", "");
@@ -485,7 +485,7 @@ fn a_route_by_fields_previews_and_applies_alike_on_every_surface() {
     };
     let preview = previewed();
     assert_eq!(
-        support::unapproved(mcp(port, &bearer, "repair_preview", &asked)),
+        support::unapproved(mcp_preview(port, &bearer, "repair", &asked)),
         support::unapproved(preview.clone())
     );
     let shown = run(&["repair", "--dry-run"]).stdout_text();
@@ -512,7 +512,7 @@ fn a_route_by_fields_previews_and_applies_alike_on_every_surface() {
     };
     applied(&json_out(&run(&["repair", "--yes", "--format", "json"])));
     previewed();
-    applied(&mcp(port, &bearer, "repair", &asked));
+    applied(&mcp_in_full(port, &bearer, "repair", &asked));
     let preview = previewed();
     let edited = NOTE.replace("Rail", "Sea");
     std::fs::write(&from, &edited).unwrap();

@@ -17,11 +17,12 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use norn_wire::{ApplyMode, ErrorDetail, ErrorEnvelope, FaultClass, ReasonCode, Verb};
+use norn_wire::{AnswerForm, ApplyMode, ErrorDetail, ErrorEnvelope, FaultClass, ReasonCode, Verb};
+use serde::de::{MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::value::RawValue;
 
-use crate::{PreparedToolLists, Target, help, tool_name};
+use crate::{PreparedToolLists, Target, help, preview};
 
 /// The revision every 2025-era message is served as.
 pub const LEGACY_VERSION: &str = "2025-11-25";
@@ -96,8 +97,10 @@ pub enum Message<'a> {
 pub struct Call<'a> {
     /// The verb the tool runs.
     pub verb: Verb,
-    /// The mode the tool's name fixes, for a mode tool.
+    /// The mode the tool fixes, for a verb that takes one.
     pub mode: Option<ApplyMode>,
+    /// The form a preview asked for beside the write tool's arguments.
+    answer: Option<AnswerForm>,
     /// The call's `arguments`: an object, as the bytes it arrived as, or `{}`
     /// where none was given.
     pub arguments: &'a [u8],
@@ -106,11 +109,11 @@ pub struct Call<'a> {
 }
 
 impl Call<'_> {
-    /// Check the caller's mode before dispatch. The splice can then run on
-    /// the pool without scanning the arguments for the key again.
-    pub fn mode_splice(&self) -> Result<ModeSplice, Answer> {
-        ModeSplice::check(self.arguments, self.mode)
-            .map_err(|ModeGiven| self.reply.mode_given(self.verb))
+    /// Check the arguments for what the tool settles itself, before dispatch.
+    /// The splice can then run on the pool without scanning them again.
+    pub fn splice(&self) -> Result<Splice, Answer> {
+        Splice::check(self.arguments, self.mode, self.answer)
+            .map_err(|misplaced| self.reply.misplaced(self.verb, self.mode, misplaced))
     }
 }
 
@@ -133,13 +136,21 @@ pub struct ToolRoute {
     pub target: Target,
 }
 
-/// A caller named `mode` in a mode tool's arguments: the tool's name fixes it.
-#[derive(Debug, Eq, PartialEq)]
-pub struct ModeGiven;
+/// What a write tool's arguments may not hold where a caller put it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Misplaced {
+    /// `mode`, which the tool called fixes.
+    Mode,
+    /// `approve` on a preview, which approves nothing.
+    Approve,
+    /// `answer` inside a preview's arguments and beside them.
+    AnswerTwice,
+}
 
-/// A mode splice checked against a call's original argument bytes.
+/// The members a verb that takes a mode gains in front of the caller's own,
+/// checked against the call's original argument bytes.
 #[derive(Clone, Copy, Debug)]
-pub struct ModeSplice(Option<ApplyMode>);
+pub struct Splice(Option<(ApplyMode, Option<AnswerForm>)>);
 
 /// Read one message and answer it, or resolve it to a call.
 pub fn handle<'a>(
@@ -265,8 +276,35 @@ fn string(raw: &RawValue) -> Option<String> {
     serde_json::from_str::<String>(raw.get()).ok()
 }
 
-fn is_object(raw: &RawValue) -> bool {
+pub(super) fn is_object(raw: &RawValue) -> bool {
     raw.get().starts_with('{')
+}
+
+/// Hand each member of the JSON object `object` to `member`, in order and
+/// repeats included, with its value unread. A key spelled with an escape is
+/// the key it spells.
+pub(super) fn members<'a>(
+    object: &'a [u8],
+    member: impl FnMut(&str, &'a RawValue),
+) -> serde_json::Result<()> {
+    struct Members<F>(F);
+    impl<'de, F: FnMut(&str, &'de RawValue)> Visitor<'de> for Members<F> {
+        type Value = ();
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("an object")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(mut self, mut map: A) -> Result<(), A::Error> {
+            while let Some(key) = map.next_key::<String>()? {
+                (self.0)(&key, map.next_value()?);
+            }
+            Ok(())
+        }
+    }
+    let mut reader = serde_json::Deserializer::from_slice(object);
+    reader.deserialize_map(Members(member))?;
+    reader.end()
 }
 
 impl<'a> Envelope<'a> {
@@ -520,9 +558,20 @@ impl<'a> Request<'_, 'a> {
         };
         match tool.target {
             Target::Help => answered(help::answer(&reply, arguments)),
+            Target::Preview => match preview::read(&reply, &prepared.tools, arguments) {
+                Ok(asked) => Message::Call(Call {
+                    verb: asked.verb,
+                    mode: Some(ApplyMode::Preview),
+                    answer: asked.answer,
+                    arguments: asked.arguments,
+                    reply,
+                }),
+                Err(refusal) => answered(refusal),
+            },
             Target::Wire { verb, mode } => Message::Call(Call {
                 verb,
                 mode,
+                answer: None,
                 arguments,
                 reply,
             }),
@@ -712,12 +761,30 @@ impl Reply {
         self.tool_result(&structured, Some(envelope.code().clone()))
     }
 
-    /// A caller supplied a mode the tool name already fixes.
-    pub fn mode_given(&self, verb: Verb) -> Answer {
-        let preview = tool_name(verb, true);
+    /// The arguments of `verb` hold something the tool settles itself.
+    fn misplaced(&self, verb: Verb, mode: Option<ApplyMode>, misplaced: Misplaced) -> Answer {
+        if mode != Some(ApplyMode::Preview) {
+            return self.bad_request(format!(
+                "call `{verb}` to write, or `preview` with `\"action\":\"{verb}\"` to review \
+                 first, without a `mode` argument; nothing was dispatched"
+            ));
+        }
+        self.bad_preview(
+            verb,
+            match misplaced {
+                Misplaced::Mode => "send `arguments` without a `mode` argument",
+                Misplaced::Approve => {
+                    "`approve` belongs on the call that writes, not in a preview's `arguments`"
+                }
+                Misplaced::AnswerTwice => "`answer` is given twice: leave it out of `arguments`",
+            },
+        )
+    }
+
+    /// A preview of `verb` was asked for in a way that cannot be read.
+    pub(super) fn bad_preview(&self, verb: Verb, problem: &str) -> Answer {
         self.bad_request(format!(
-            "`mode` is set by the tool's name: call `{verb}` to apply or \
-             `{preview}` to preview, without a `mode` argument; nothing was dispatched"
+            "cannot preview `{verb}`: {problem}; nothing was dispatched"
         ))
     }
 
@@ -761,40 +828,49 @@ impl Reply {
     }
 }
 
-/// A call's wire body: its arguments, with the tool's mode spliced in for a
-/// mode tool. A `mode` key the caller gave is refused, never overridden, in
-/// either direction.
-pub fn wire_body(arguments: &[u8], mode: Option<ApplyMode>) -> Result<Cow<'_, [u8]>, ModeGiven> {
-    Ok(ModeSplice::check(arguments, mode)?.apply(arguments))
+/// A call's wire body: its arguments, with the mode and the default form of the
+/// answer spliced in for a verb that takes them.
+pub fn wire_body(arguments: &[u8], mode: Option<ApplyMode>) -> Result<Cow<'_, [u8]>, Misplaced> {
+    Ok(Splice::check(arguments, mode, None)?.apply(arguments))
 }
 
-impl ModeSplice {
-    fn check(arguments: &[u8], mode: Option<ApplyMode>) -> Result<Self, ModeGiven> {
+impl Splice {
+    /// Check `arguments` for what the tool settles itself, `beside` being the
+    /// form a preview asked for outside them. Over MCP an answer is short
+    /// unless the caller asks for the full one.
+    fn check(
+        arguments: &[u8],
+        mode: Option<ApplyMode>,
+        beside: Option<AnswerForm>,
+    ) -> Result<Self, Misplaced> {
         let Some(mode) = mode else {
             return Ok(Self(None));
         };
-        #[derive(Deserialize)]
-        struct ModeKey<'a> {
-            #[serde(default, borrow, deserialize_with = "present")]
-            mode: Option<&'a RawValue>,
+        let (mut moded, mut approved, mut answered) = (false, false, false);
+        // Arguments that do not read as an object go on as they are, for the
+        // native reader to refuse.
+        let _ = members(arguments, |key, _| match key {
+            "mode" => moded = true,
+            "approve" => approved = true,
+            "answer" => answered = true,
+            _ => {}
+        });
+        if moded {
+            return Err(Misplaced::Mode);
         }
-        // Only the one key is read. Escaped spellings of `mode` also match,
-        // and a duplicate `mode` also refuses the call.
-        match serde_json::from_slice::<ModeKey<'_>>(arguments) {
-            Ok(ModeKey { mode: None }) => {}
-            _ => return Err(ModeGiven),
+        if approved && mode == ApplyMode::Preview {
+            return Err(Misplaced::Approve);
         }
-        // A mode tool's arguments must be an object: its opening brace is
-        // what `apply` finds.
-        if !arguments.contains(&b'{') {
-            return Err(ModeGiven);
+        if answered && beside.is_some() {
+            return Err(Misplaced::AnswerTwice);
         }
-        Ok(Self(Some(mode)))
+        let answer = (!answered).then(|| beside.unwrap_or(AnswerForm::Short));
+        Ok(Self(Some((mode, answer))))
     }
 
-    /// Splice the mode into the same argument bytes that were checked.
+    /// Splice the members into the same argument bytes that were checked.
     pub fn apply(self, arguments: &[u8]) -> Cow<'_, [u8]> {
-        let Some(mode) = self.0 else {
+        let Some((mode, answer)) = self.0 else {
             return Cow::Borrowed(arguments);
         };
         let Some(open) = arguments.iter().position(|byte| *byte == b'{') else {
@@ -805,13 +881,18 @@ impl ModeSplice {
             .iter()
             .find(|byte| !byte.is_ascii_whitespace())
             .is_some_and(|byte| *byte == b'}');
-        let spelled: &[u8] = match mode {
-            ApplyMode::Apply => br#""mode":"apply""#,
-            ApplyMode::Preview => br#""mode":"preview""#,
+        let mode: &[u8] = match mode {
+            ApplyMode::Apply => br#"{"mode":"apply""#,
+            ApplyMode::Preview => br#"{"mode":"preview""#,
         };
-        let mut body = Vec::with_capacity(arguments.len() + spelled.len() + 1);
-        body.push(b'{');
-        body.extend_from_slice(spelled);
+        let answer: &[u8] = match answer {
+            None => b"",
+            Some(AnswerForm::Full) => br#","answer":"full""#,
+            Some(AnswerForm::Short) => br#","answer":"short""#,
+        };
+        let mut body = Vec::with_capacity(arguments.len() + mode.len() + answer.len() + 1);
+        body.extend_from_slice(mode);
+        body.extend_from_slice(answer);
         if !empty {
             body.push(b',');
         }

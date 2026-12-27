@@ -1,5 +1,6 @@
 //! Pure MCP translation over the native wire vocabulary: the tool
-//! definitions derived from it and standalone help ([`ToolList`]), and every message `/mcp`
+//! definitions derived from it, one tool that previews any write and standalone help
+//! ([`ToolList`]), and every message `/mcp`
 //! reads and answers ([`message`]). No transport, no async and no I/O.
 use norn_wire::{ApplyMode, Verb, VerbEffect};
 use serde::Serialize;
@@ -10,11 +11,12 @@ use std::sync::Arc;
 mod discovery;
 mod help;
 pub mod message;
+mod preview;
 
 pub use help::INSTRUCTIONS;
 pub use message::{
-    Answer, Call, Headers, LEGACY_VERSION, MODERN_VERSION, Message, ModeGiven, ModeSplice, Reply,
-    Revision, ToolRoute, handle, wire_body,
+    Answer, Call, Headers, LEGACY_VERSION, MODERN_VERSION, Message, Misplaced, Reply, Revision,
+    Splice, ToolRoute, handle, wire_body,
 };
 
 /// A params schema cannot safely be translated for discovery.
@@ -37,10 +39,14 @@ pub struct Annotations {
     pub open_world_hint: bool,
 }
 
-/// Help is answered by the protocol layer and has no native operation.
+/// What a call to a tool runs.
 #[derive(Clone, Copy, Debug)]
 pub enum Target {
+    /// One verb, applying where the verb takes a mode.
     Wire { verb: Verb, mode: Option<ApplyMode> },
+    /// The verb that the call's `action` names, in its preview mode.
+    Preview,
+    /// Nothing native: the protocol layer answers it.
     Help,
 }
 
@@ -110,35 +116,33 @@ pub struct PreparedToolLists {
 
 impl ToolList {
     /// Derive the served verbs in vocabulary order, excluding [`NATIVE_ONLY`],
-    /// then append the protocol's own help tool.
+    /// then append the tool that previews the writes among them and the
+    /// protocol's own help tool.
     pub fn derive(served: impl IntoIterator<Item = Verb>) -> Result<Self, SchemaError> {
         let served: std::collections::BTreeSet<_> =
             served.into_iter().map(|verb| verb.as_str()).collect();
-        let mut tools = Vec::new();
+        let (mut tools, mut writers) = (Vec::new(), Vec::new());
         for verb in Verb::ALL {
             if !served.contains(verb.as_str()) || NATIVE_ONLY.contains(&verb) {
                 continue;
             }
             let schema = verb.params_schema().to_value();
             let (input_schema, removed) = input_schema(verb, schema)?;
-            for preview in [false, true] {
-                if preview && !verb.takes_mode() {
-                    continue;
-                }
-                tools.push(Tool::new(
-                    tool_name(verb, preview),
-                    discovery::description(verb, preview, removed)?,
-                    input_schema.clone(),
-                    Target::Wire {
-                        verb,
-                        mode: verb.takes_mode().then_some(if preview {
-                            ApplyMode::Preview
-                        } else {
-                            ApplyMode::Apply
-                        }),
-                    },
-                ));
+            if verb.takes_mode() {
+                writers.push(verb.as_str());
             }
+            tools.push(Tool::new(
+                verb.as_str().to_owned(),
+                discovery::description(verb, removed)?,
+                input_schema,
+                Target::Wire {
+                    verb,
+                    mode: verb.takes_mode().then_some(ApplyMode::Apply),
+                },
+            ));
+        }
+        if !writers.is_empty() {
+            tools.push(preview::tool(&writers));
         }
         tools.push(help::tool());
         Ok(Self { tools })
@@ -189,10 +193,6 @@ impl ToolList {
     }
 }
 
-fn tool_name(verb: Verb, preview: bool) -> String {
-    format!("{}{}", verb.as_str(), if preview { "_preview" } else { "" })
-}
-
 /// Adapt native params for discovery. The flag tells the tool description
 /// to explain presence or constant assertions removed from the root.
 pub fn input_schema(verb: Verb, mut schema: Value) -> Result<(Value, bool), SchemaError> {
@@ -204,6 +204,15 @@ pub fn input_schema(verb: Verb, mut schema: Value) -> Result<(Value, bool), Sche
     if verb.takes_mode() {
         if let Some(properties) = root.get_mut("properties").and_then(Value::as_object_mut) {
             properties.remove("mode");
+            properties.insert("answer".into(), answer_field());
+            if let Some(approve) = properties.get_mut("approve").and_then(Value::as_object_mut) {
+                // The native default is a `null` that the reader refuses.
+                approve.remove("default");
+                approve.insert(
+                    "description".into(),
+                    json!("The `approval` that `preview` answered for these arguments."),
+                );
+            }
             // This native prose offers the pinned address discovery leaves out.
             if verb == Verb::VaultMigrate
                 && let Some(vault) = properties.get_mut("vault").and_then(Value::as_object_mut)
@@ -239,6 +248,11 @@ pub fn input_schema(verb: Verb, mut schema: Value) -> Result<(Value, bool), Sche
     Ok((schema, removed))
 }
 
+/// How much an answer holds, which over MCP is little unless asked for.
+fn answer_field() -> Value {
+    json!({"enum": ["short", "full"], "default": "short"})
+}
+
 fn presence(value: &Value, properties: &Value) -> bool {
     value.as_object().is_some_and(|object| {
         object.iter().all(|(key, value)| match key.as_str() {
@@ -268,11 +282,7 @@ fn presence(value: &Value, properties: &Value) -> bool {
 impl Tool {
     fn new(name: String, description: String, input_schema: Value, target: Target) -> Self {
         let effect = match target {
-            Target::Help
-            | Target::Wire {
-                mode: Some(ApplyMode::Preview),
-                ..
-            } => VerbEffect::Reads,
+            Target::Help | Target::Preview => VerbEffect::Reads,
             Target::Wire { verb, .. } => verb.effect(),
         };
         let (group, destructive_hint) = match effect {
@@ -295,11 +305,10 @@ impl Tool {
     }
 
     /// The native params body for `arguments`, the raw JSON object a caller
-    /// sent: the bytes as they arrived, with the tool's mode spliced in for a
-    /// mode tool through [`wire_body`]. The arguments are never parsed and
-    /// re-serialized, so key order and a duplicate key reach the wire
-    /// parser exactly as sent. The tool name owns mode; a caller cannot
-    /// override it.
+    /// sent: the bytes as they arrived, with what the tool settles spliced in
+    /// through [`wire_body`]. The arguments are never parsed and re-serialized,
+    /// so key order and a duplicate key reach the wire parser exactly as sent.
+    /// The tool owns mode; a caller cannot override it.
     pub fn wire_body(&self, arguments: &[u8]) -> Result<Vec<u8>, &'static str> {
         let object = serde_json::from_slice::<&serde_json::value::RawValue>(arguments)
             .map_err(|_| "arguments must be JSON")?;
@@ -307,10 +316,10 @@ impl Tool {
             return Err("arguments must be an object");
         }
         let Target::Wire { mode, .. } = self.target else {
-            return Err("help has no native parameters");
+            return Err("this tool has no native parameters of its own");
         };
         wire_body(arguments, mode)
             .map(std::borrow::Cow::into_owned)
-            .map_err(|ModeGiven| "mode is fixed by the tool name")
+            .map_err(|_| "mode is fixed by the tool")
     }
 }

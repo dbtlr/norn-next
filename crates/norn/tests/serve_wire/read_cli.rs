@@ -78,6 +78,19 @@ pub(super) fn mcp(port: u16, bearer: &str, tool: &str, arguments: &Value) -> Val
     json_of(&reply)["result"]["structuredContent"].clone()
 }
 
+/// The full preview of `action` over MCP, which holds the plan a command shows.
+pub(super) fn mcp_preview(port: u16, bearer: &str, action: &str, arguments: &Value) -> Value {
+    let asked = json!({"action":action, "answer":"full", "arguments":arguments});
+    mcp(port, bearer, "preview", &asked)
+}
+
+/// A write over MCP that answers in full, as a command does.
+pub(super) fn mcp_in_full(port: u16, bearer: &str, tool: &str, arguments: &Value) -> Value {
+    let mut arguments = arguments.clone();
+    arguments["answer"] = json!("full");
+    mcp(port, bearer, tool, &arguments)
+}
+
 pub(super) fn json_out(out: &Outcome) -> Value {
     assert!(out.stderr.is_empty(), "{}", out.stderr_text());
     serde_json::from_slice(&out.stdout).unwrap()

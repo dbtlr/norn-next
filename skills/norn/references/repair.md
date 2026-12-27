@@ -4,26 +4,26 @@
 norn repair --vault notes --kind link/broken --threshold declared --dry-run --format json
 ```
 
-MCP · `repair_preview`
+MCP · `preview`
 
 ```json
-{"vault":{"by":"name","name":"notes"},"kinds":["link/broken"],"threshold":"declared"}
+{"action":"repair","arguments":{"vault":{"by":"name","name":"notes"},"kinds":["link/broken"],"threshold":"declared"}}
 ```
 
-`declared` selects schema fixes. Default `derived` includes unique answers. Opt into `suggested` only for guesses you will review. Inspect operations and `report.plan.provenance.skipped`. Skipped findings remain unresolved. Family `link/*` grows with upgrades; exact kinds pin it.
+`declared` selects schema fixes. Default `derived` includes unique answers. Opt into `suggested` only for guesses you will review. Skipped findings remain unresolved. List them in `report.plan.provenance.skipped` (MCP: `"answer":"full"` beside `arguments`). Family `link/*` grows with upgrades; exact kinds pin it.
 
-A missing heading may get a guess, a missing block or `field/wrong-target-type` never does. Preview both missing kinds with their shorthand:
+A missing heading may get a guess, a missing block or `field/wrong-target-type` never does. Preview both kinds:
 
 ```sh
 norn repair --vault notes --kind link/missing-anchor --threshold suggested --dry-run --format json
 ```
 
-MCP · `repair_preview`
+MCP · `preview`
 
 ```json
-{"vault":{"by":"name","name":"notes"},"kinds":["link/missing-anchor"],"threshold":"suggested"}
+{"action":"repair","arguments":{"vault":{"by":"name","name":"notes"},"kinds":["link/missing-anchor"],"threshold":"suggested"}}
 ```
 
-Direct MCP `repair` writes immediately. After approval pass `report.plan` unchanged to `apply` as `plan`, or save it privately and run `norn apply plan.json --yes`. [Validate](validate.md) again.
+After approval call MCP `repair` with the same `arguments` and `approval` as `approve`, or save `report.plan` privately and run `norn apply plan.json --yes`. [Validate](validate.md) again.
 
-A batch may exceed its finding limit to finish a document. Continue the same selection with `report.plan.provenance.cursor` as `after` or `--cursor`. Review each batch.
+Continue the same selection with its `cursor` as `after` or `--cursor`. Review each batch.

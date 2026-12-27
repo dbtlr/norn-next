@@ -514,6 +514,8 @@ pub fn installed_skill(fixture: &Fixture) -> Vec<(String, String)> {
 /// The preceding shell command and the MCP tool with its JSON arguments.
 /// Dynamic arguments (a cursor, a plan from a preview) come from real reports
 /// and are described in prose rather than as placeholder JSON.
+///
+/// A preview pairs with the command of the write it reviews: see [`written`].
 pub fn paired_examples(markdown: &str) -> Vec<(Example, String, serde_json::Value)> {
     let mut shell = examples(markdown).into_iter().peekable();
     let mut lines = markdown.lines().enumerate();
@@ -534,4 +536,14 @@ pub fn paired_examples(markdown: &str) -> Vec<(Example, String, serde_json::Valu
         pairs.push((example, name.to_owned(), args));
     }
     pairs
+}
+
+/// The tool an example teaches and that tool's own arguments: for a `preview`,
+/// the write it reviews, and `true`.
+pub fn written(name: &str, arguments: &serde_json::Value) -> (String, serde_json::Value, bool) {
+    if name != "preview" {
+        return (name.to_owned(), arguments.clone(), false);
+    }
+    let action = arguments["action"].as_str().expect("a preview's action");
+    (action.to_owned(), arguments["arguments"].clone(), true)
 }

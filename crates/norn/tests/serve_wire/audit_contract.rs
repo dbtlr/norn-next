@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 
 use super::cli::cli;
 use super::plan_cli::terminal::terminal;
-use super::read_cli::mcp;
+use super::read_cli::{mcp, mcp_preview};
 use super::*;
 
 /// One host over one vault, and the ways to ask it.
@@ -67,6 +67,10 @@ impl Case {
 
     fn mcp(&self, tool: &str, arguments: Value) -> Value {
         mcp(self.port, &self.bearer, tool, &arguments)
+    }
+
+    fn preview(&self, action: &str, arguments: &Value) -> Value {
+        mcp_preview(self.port, &self.bearer, action, arguments)
     }
 
     /// Every entry `filters` select, newest first, by pages of `limit`.
@@ -123,7 +127,7 @@ impl Case {
     /// and recorded, and put the file back.
     fn refused(&self, path: &str, old: &str) {
         let before = std::fs::read_to_string(self.root.join(path)).unwrap();
-        let preview = self.mcp("edit_preview", edit(path, old, "never written"));
+        let preview = self.preview("edit", &edit(path, old, "never written"));
         let plan = preview["report"]["plan"].clone();
         assert!(plan.is_object(), "{preview}");
         self.write(path, "someone else's\n");
@@ -227,9 +231,9 @@ fn each_outcome_agrees_with_the_actual_files() {
         record
     };
 
-    let plan = case.mcp(
-        "apply_preview",
-        replacing(&["a/one.md", "c/three.md"], "one", "two"),
+    let plan = case.preview(
+        "apply",
+        &replacing(&["a/one.md", "c/three.md"], "one", "two"),
     );
     let plan = json!({"plan": plan["report"]["plan"]});
     let applied = case.mcp("apply", plan.clone());
@@ -272,10 +276,29 @@ fn each_outcome_agrees_with_the_actual_files() {
     let record = last("failed", &["not_written"]);
     assert_eq!(record["cause"]["kind"], "io", "{record}");
     case.write("a/one.md", "one\n");
-    case.mcp("apply", replacing(&["a/one.md", "b/two.md"], "one", "two"));
+    let stopped = case.mcp("apply", replacing(&["a/one.md", "b/two.md"], "one", "two"));
     let record = last("interrupted", &["wrote", "not_written"]);
     assert_eq!(record["cause"]["kind"], "io", "{record}");
     chmod("b", 0o700);
+
+    // The interrupted answer holds the plan in full, though a short answer was
+    // asked for, and a preview and an approval of that plan finish it.
+    let mut rest = json!({"plan": stopped["error"]["detail"]["plan"]});
+    let shown = case.mcp("preview", json!({"action": "apply", "arguments": rest}));
+    let review = &shown["report"]["review"];
+    assert_eq!(
+        review["warnings"],
+        json!([{"warning": "already_landed", "paths": ["a/one.md"]}]),
+        "{shown}"
+    );
+    rest["approve"] = review["approval"].clone();
+    let finished = case.mcp("apply", rest);
+    assert_eq!(
+        finished["report"]["wrote"],
+        json!(["b/two.md"]),
+        "{finished}"
+    );
+    last("complete", &["already", "wrote"]);
 }
 
 /// **Every way to ask for a change is recorded as the command it was**, a
@@ -662,7 +685,7 @@ fn a_failed_export_leaves_the_history_and_no_file() {
         let body = json!({"vault": notes(), "path": "long.md",
             "edits": [{"edit": "replace_body", "content": next}]});
         let answer = case.mcp("edit", body);
-        assert_eq!(answer["report"]["outcome"], "applied", "{answer}");
+        assert_eq!(answer["report"]["outcome"], "written", "{answer}");
     }
     let work = case.fixture.sandbox.work_dir();
     let before = case.entries(&[], "1024");
@@ -1022,7 +1045,7 @@ fn a_history_outlives_its_index_its_host_and_its_vaults_name() {
     // The history needs no index, so it answers while that is built.
     assert_eq!(case.entries(&[], "3"), before);
     support::eventually("the rebuilt vault to let go", || {
-        case.mcp("edit", edit("a.md", "4", "5"))["report"]["outcome"] == "applied"
+        case.mcp("edit", edit("a.md", "4", "5"))["report"]["outcome"] == "written"
     });
     let before = case.entries(&[], "1024");
 

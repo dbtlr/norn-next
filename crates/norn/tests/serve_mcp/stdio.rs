@@ -325,7 +325,7 @@ fn discovery_examples_work_over_http_and_stdio() {
             assert!(result.get("isError").is_none(), "{name}: {result}");
             let answer = &result["structuredContent"];
             let previewed = |answer: &Value| match answer["report"]["outcome"].as_str() {
-                Some("previewed") => support::unapproved(answer.clone())["report"].clone(),
+                Some("reviewed") => support::unapproved(answer.clone())["report"].clone(),
                 _ => answer["report"].clone(),
             };
             assert_eq!(
@@ -375,11 +375,18 @@ fn discovery_examples_work_over_http_and_stdio() {
             hits["structuredContent"]["report"]["page"]["rows"][0]["path"],
             "alpha.md"
         );
-        let preview = call("repair_preview", example("repair_preview"));
+        // The example names a move of notes this vault does not hold.
+        let mut asked = example("preview");
+        assert_eq!(asked["action"], "move");
+        asked["arguments"]["from"] = json!("alpha.md");
+        let preview = call("preview", asked.clone());
         assert_eq!(
             preview["structuredContent"]["report"]["outcome"],
-            "previewed"
+            "reviewed"
         );
+        asked["action"] = json!("repair");
+        asked["arguments"] = example("repair");
+        call("preview", asked);
         assert_eq!(
             std::fs::read_to_string(root.join("alpha.md")).unwrap(),
             source
@@ -417,12 +424,12 @@ fn an_unadvertised_resolved_address_still_pins_its_registration() {
         [
             ("find", json!({"vault":vault,"predicates":[],"columns":[]})),
             (
-                "set_preview",
+                "set",
                 json!({"vault":vault,"path":"beta.md",
                 "changes":[{"change":"set","field":"status","value":"done"}]}),
             ),
             (
-                "apply_preview",
+                "apply",
                 json!({"plan":{"plan":"operations","vault":vault,"operations":[{
                 "kind":"create_document","fields":{"path":"new.md","content":"text"}}]}}),
             ),
@@ -435,7 +442,13 @@ fn an_unadvertised_resolved_address_still_pins_its_registration() {
     bridge.ask(&legacy_init(1));
     bridge.send(&json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
     let mut id = 1;
+    // Each write is asked for as a preview, so the vault stays as it is.
     let mut answers = |tool: &str, arguments: &Value| {
+        let previewed = json!({"action":tool,"arguments":arguments});
+        let (tool, arguments) = match tool {
+            "find" => (tool, arguments),
+            _ => ("preview", &previewed),
+        };
         [request as fn(u64, &str, Value) -> Value, modern].map(|rpc| {
             id += 1;
             let message = rpc(id, "tools/call", json!({"name":tool,"arguments":arguments}));
