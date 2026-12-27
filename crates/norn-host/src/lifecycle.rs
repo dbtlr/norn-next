@@ -7669,14 +7669,18 @@ impl<O: EntryOps> Host<O> {
     }
 
     /// Check the schema location and raise demand on the same entry. Init
-    /// never attaches a registration whose schema lives elsewhere.
+    /// attaches a registration whose schema lives elsewhere only for an
+    /// `approved` starter, whose job says what became of an earlier call.
     pub(crate) fn admit_init(
         &self,
         vault: &VaultAddress,
+        approved: bool,
     ) -> Result<crate::init::InitAdmission<O>, ErrorEnvelope> {
         use crate::init::InitAdmission;
         let entry = self.selected_entry(vault)?;
-        if let Some(source) = &entry.registration.schema_source {
+        if let Some(source) = &entry.registration.schema_source
+            && !approved
+        {
             return Ok(InitAdmission::Elsewhere(source.clone()));
         }
         let pinned = VaultAddress::resolved(entry.registration.clone());

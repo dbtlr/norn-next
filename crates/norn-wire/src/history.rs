@@ -28,6 +28,7 @@ use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
 
 use crate::address::{VaultAddress, VaultRoot};
+use crate::approval::Approval;
 use crate::audit::{AuditDetail, AuditFault, AuditMaxAge, HistoryId, RecordId};
 use crate::calendar::{CalendarDay, WrittenDate};
 use crate::cursor::Cursor;
@@ -438,6 +439,11 @@ pub struct AuditRecord {
     pub command: String,
     /// Whether it was forced.
     pub forced: bool,
+    /// The approval the request carried. The time that an approval can hold is
+    /// left out, so this can be the beginning of the one that was sent. Absent
+    /// where the request carried none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval: Option<Approval>,
     /// What it came to, as stored.
     pub outcome: String,
     /// Why it did not complete, as stored: a `kind`, and where it was met.
@@ -491,6 +497,7 @@ impl AuditRecord {
             ended: None,
             command: command.into(),
             forced: false,
+            approval: None,
             outcome: outcome.into(),
             cause: None,
             settled: None,

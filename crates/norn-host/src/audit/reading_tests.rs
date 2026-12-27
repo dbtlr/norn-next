@@ -63,6 +63,7 @@ pub(in crate::audit) fn change(
         forced: false,
         root: &RootIdentity::from_device_and_inode(1, 2),
         build: "0.0.0+test",
+        approval: None,
         skipped: &[],
         targets: &targets,
     };

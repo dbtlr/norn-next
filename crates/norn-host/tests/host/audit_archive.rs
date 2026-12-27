@@ -66,7 +66,7 @@ impl Site {
                    INSERT INTO entries (at_ms) SELECT 0 FROM c WHERE {more} > 0;
                  INSERT INTO records SELECT e.position, randomblob(16), r.ended_ms, r.command,
                         r.forced, r.root, r.build, r.detail, r.outcome, r.cause, r.skipped,
-                        r.folders_made, r.folders_removed, r.observed_ms
+                        r.folders_made, r.folders_removed, r.observed_ms, r.approval
                    FROM entries e, (SELECT * FROM records LIMIT 1) r
                   WHERE e.mark IS NULL AND e.position NOT IN (SELECT position FROM records);
                  UPDATE entries SET at_ms =

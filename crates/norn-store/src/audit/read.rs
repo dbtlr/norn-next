@@ -50,8 +50,8 @@ use std::path::Path;
 use norn_db::DurableRefusal;
 use norn_db::rusqlite::{self, Connection, OptionalExtension, StatementStatus, types::Value};
 use norn_wire::{
-    AuditEntry, AuditMark, AuditMaxAge, AuditOutcome, AuditRecord, AuditTarget, AuditText,
-    ContentHash, DocumentPath, HistoryId, RecordId, UtcTime, VaultName, VaultRoot,
+    Approval, AuditEntry, AuditMark, AuditMaxAge, AuditOutcome, AuditRecord, AuditTarget,
+    AuditText, ContentHash, DocumentPath, HistoryId, RecordId, UtcTime, VaultName, VaultRoot,
 };
 
 use super::{
@@ -241,6 +241,11 @@ pub struct Targets {
     /// The place in the plan of the first.
     pub from: u64,
     pub limit: usize,
+}
+
+impl Targets {
+    /// A limit that leaves none out.
+    pub const EVERY: usize = i64::MAX.unsigned_abs() as usize;
 }
 
 /// One look at a history, as it stood when the look began.
@@ -725,7 +730,7 @@ impl<'c> Reader<'c> {
 
     /// What `read_row` makes of every row `sql` answers, bound as
     /// [`Reader::positions_of`] binds it.
-    fn rows_of<T>(
+    pub(super) fn rows_of<T>(
         &self,
         sql: &str,
         bound: &Bound<'_>,
@@ -1159,7 +1164,8 @@ const ENTRY_SQL: &str =
             EXISTS (SELECT 1 FROM texts WHERE texts.position = entries.position
                        AND (before IS NOT NULL OR after IS NOT NULL)),
             coalesce((SELECT max(ordinal) + 1 FROM targets
-                       WHERE targets.position = entries.position), 0)
+                       WHERE targets.position = entries.position), 0),
+            approval
        FROM entries LEFT JOIN records USING (position) WHERE entries.position = ?1";
 
 /// The columns [`read_target`] reads, and the place of each target.
@@ -1226,7 +1232,18 @@ fn read_entry(position: i64, row: &rusqlite::Row<'_>) -> rusqlite::Result<AuditE
     record.folders_removed = shown(row, 15)?.unwrap_or_default();
     record.holds_text = row.get(16)?;
     record.target_count = row.get(17)?;
+    record.approval = approval(row, 18)?;
     Ok(AuditEntry::Record(Box::new(record)))
+}
+
+/// The approval `column` holds, of whichever version.
+pub(super) fn approval(
+    row: &rusqlite::Row<'_>,
+    column: usize,
+) -> rusqlite::Result<Option<Approval>> {
+    row.get::<_, Option<String>>(column)?
+        .map(|text| Approval::new(text).map_err(|error| unreadable(column, error)))
+        .transpose()
 }
 
 /// A column of JSON that is only shown.

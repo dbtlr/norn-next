@@ -189,6 +189,18 @@ pub mod induced_failure {
             .map_err(|error| error::sql("running SQL out of band", error))
     }
 
+    /// Make an audit history as the build that wrote format 1 left it
+    /// (`audit/format_1.rs`).
+    pub fn write_an_audit_history_of_format_1(
+        path: &std::path::Path,
+        id: &norn_wire::HistoryId,
+        of: (&norn_wire::VaultName, &norn_wire::VaultRoot),
+        limit: Option<norn_wire::AuditMaxAge>,
+        started: &[i64],
+    ) -> Result<(), norn_db::DurableRefusal> {
+        crate::audit::format_1::write(path, id, of, limit, started)
+    }
+
     /// Read WAL autocheckpoint, cache size and synchronous on the writer connection.
     /// Independent read-only connections do not share these connection settings.
     pub fn construction_pragmas(store: &Store) -> Result<[i64; 3], StoreError> {

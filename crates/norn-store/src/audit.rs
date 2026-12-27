@@ -11,6 +11,8 @@
 //! - **Store text at the `metadata` level.** The level of a record is the
 //!   [`Capture`] it is begun with, and [`Capture::Metadata`] has no place for
 //!   text. No filter decides it, and no read hides anything.
+//! - **Store the time of an approval.** A [`Change`] is handed the approval as
+//!   it was sent, and the record keeps its random number and digest alone.
 //! - **Store a value in a cause.** A [`Cause`] is a word from a closed
 //!   vocabulary, a path and an operating system error number.
 //! - **Lose an outcome quietly.** [`History::finish`] says when there is no
@@ -26,7 +28,8 @@
 //! filter reads a page that holds any.
 //!
 //! Times are UTC milliseconds from the Unix epoch. The indexes cover a time
-//! range, a record ID, an outcome, and every path a target is stored with.
+//! range, a record ID, an outcome, an approval, and every path a target is
+//! stored with.
 //!
 //! JSON columns (`fields`, the folder lists, `skipped`, `cause`, `facts`) hold
 //! what is shown and never filtered by, so they can gain a key without a
@@ -37,10 +40,10 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use norn_db::rusqlite::{self, Connection, OptionalExtension, Transaction, params};
-use norn_db::{DurableDatabase, DurableSchema};
+use norn_db::{DurableDatabase, DurableSchema, DurableStep};
 use norn_wire::{
-    AuditDetail, AuditFault, AuditSettings, ContentHash, DocumentPath, FolderPath, HistoryId,
-    RecordId, RootIdentity, SkipReason, VaultName, VaultRoot, Verb,
+    Approval, AuditDetail, AuditFault, AuditSettings, ContentHash, DocumentPath, FolderPath,
+    HistoryId, RecordId, RootIdentity, SkipReason, VaultName, VaultRoot, Verb,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -52,16 +55,20 @@ pub use norn_db::{
 
 mod age;
 mod archive;
+mod attempt;
 mod check;
+#[cfg(any(test, feature = "induced-failure"))]
+pub(crate) mod format_1;
 mod read;
 
 pub use age::{AgeCutoff, Expirable, Expired, Governing, PAST_THE_LIMIT};
 pub use archive::ArchiveSummary;
+pub use attempt::Attempt;
 pub use read::{Order, Reader, Selected, Span, Targets, TextBudget, Told};
 
 /// The format this build writes. It changes only with a step in
 /// [`schema`]'s list that brings the one before it here.
-const FORMAT: i64 = 1;
+const FORMAT: i64 = 2;
 
 /// The name the registration had when the history was archived, or created.
 const VAULT_NAME: &str = "vault_name";
@@ -72,6 +79,15 @@ const CREATED: &str = "created_ms";
 /// The age limit in force when the history was archived, in days. Absent where
 /// there was none, and in a history that is not archived.
 const MAX_AGE: &str = "max_age_days";
+
+/// Finds a record by its approval. One without an approval has no row here, and
+/// neither has one of a change that wrote nothing, which answers no repeat. A
+/// query uses the index only where it says [`MAY_HAVE_WRITTEN`] itself.
+const BY_APPROVAL: &str = "CREATE INDEX records_approval ON records (approval)
+    WHERE approval IS NOT NULL AND outcome <> 'refused' AND outcome <> 'failed'";
+
+/// What a record says that may have written a file, over `records`.
+const MAY_HAVE_WRITTEN: &str = "records.outcome <> 'refused' AND records.outcome <> 'failed'";
 
 const STATEMENTS: &[&str] = &[
     "CREATE TABLE entries (
@@ -96,9 +112,11 @@ const STATEMENTS: &[&str] = &[
     skipped         TEXT,
     folders_made    TEXT,
     folders_removed TEXT,
-    observed_ms     INTEGER
+    observed_ms     INTEGER,
+    approval        TEXT
 ) STRICT",
     "CREATE INDEX records_outcome ON records (outcome)",
+    BY_APPROVAL,
     "CREATE TABLE targets (
     position     INTEGER NOT NULL REFERENCES records (position) ON DELETE CASCADE,
     ordinal      INTEGER NOT NULL,
@@ -140,7 +158,13 @@ fn schema() -> DurableSchema {
             .into_iter()
             .chain(STATEMENTS.iter().map(|statement| (*statement).to_owned()))
             .collect(),
-        steps: Vec::new(),
+        steps: vec![DurableStep {
+            from: 1,
+            statements: vec![
+                "ALTER TABLE records ADD COLUMN approval TEXT".to_owned(),
+                BY_APPROVAL.to_owned(),
+            ],
+        }],
     }
 }
 
@@ -347,6 +371,8 @@ pub struct Change<'a> {
     pub forced: bool,
     pub root: &'a RootIdentity,
     pub build: &'a str,
+    /// The approval the request carried. Its time is not stored.
+    pub approval: Option<&'a Approval>,
     /// How many findings a repair skipped, by reason. Empty for anything else.
     pub skipped: &'a [(SkipReason, u64)],
     pub targets: &'a [Target],
@@ -917,8 +943,8 @@ fn insert_change(
         transaction,
         SAVING,
         "INSERT INTO records (position, id, ended_ms, command, forced, root, build, detail,
-                              outcome, cause, skipped)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                              outcome, cause, skipped, approval)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         params![
             position,
             change.id.to_bytes(),
@@ -931,6 +957,7 @@ fn insert_change(
             outcome,
             ended.map(|(_, cause)| json(cause)),
             (!skipped.is_empty()).then(|| json(&skipped)),
+            attempt::stored(change).as_ref().map(Approval::as_str),
         ],
     )?;
     for (ordinal, target) in change.targets.iter().enumerate() {

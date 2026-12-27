@@ -18,16 +18,16 @@ use super::read_cli::{mcp, mcp_preview};
 use super::*;
 
 /// One host over one vault, and the ways to ask it.
-struct Case {
-    fixture: Fixture,
-    served: Option<Served>,
-    port: u16,
-    bearer: String,
-    root: PathBuf,
+pub(super) struct Case {
+    pub(super) fixture: Fixture,
+    pub(super) served: Option<Served>,
+    pub(super) port: u16,
+    pub(super) bearer: String,
+    pub(super) root: PathBuf,
 }
 
 impl Case {
-    fn new(label: &str, files: &[(&str, &str)]) -> Case {
+    pub(super) fn new(label: &str, files: &[(&str, &str)]) -> Case {
         let (fixture, served, port, bearer) = host(label, "");
         let root = fixture.sandbox.work_dir().join("notes");
         std::fs::create_dir_all(&root).unwrap();
@@ -45,36 +45,36 @@ impl Case {
         case
     }
 
-    fn register(&self, name: &str, root: &Path) {
+    pub(super) fn register(&self, name: &str, root: &Path) {
         let reply = register(self.port, &self.bearer, name, root);
         assert_eq!(reply.status, 200, "{}", reply.body_text());
     }
 
-    fn write(&self, path: &str, text: &str) {
+    pub(super) fn write(&self, path: &str, text: &str) {
         let path = self.root.join(path);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, text).unwrap();
     }
 
-    fn cli(&self, args: &[&str], exit: i32) -> Outcome {
+    pub(super) fn cli(&self, args: &[&str], exit: i32) -> Outcome {
         cli(&self.fixture, self.port, args, exit)
     }
 
-    fn json(&self, args: &[&str]) -> Value {
+    pub(super) fn json(&self, args: &[&str]) -> Value {
         let out = self.cli(&[args, &["--format", "json"]].concat(), 0);
         serde_json::from_slice(&out.stdout).unwrap_or_else(|_| panic!("{}", out.stdout_text()))
     }
 
-    fn mcp(&self, tool: &str, arguments: Value) -> Value {
+    pub(super) fn mcp(&self, tool: &str, arguments: Value) -> Value {
         mcp(self.port, &self.bearer, tool, &arguments)
     }
 
-    fn preview(&self, action: &str, arguments: &Value) -> Value {
+    pub(super) fn preview(&self, action: &str, arguments: &Value) -> Value {
         mcp_preview(self.port, &self.bearer, action, arguments)
     }
 
     /// Every entry `filters` select, newest first, by pages of `limit`.
-    fn entries(&self, filters: &[&str], limit: &str) -> Vec<Value> {
+    pub(super) fn entries(&self, filters: &[&str], limit: &str) -> Vec<Value> {
         let (mut all, mut cursor) = (Vec::new(), None::<String>);
         loop {
             let mut args = vec!["audit", "--limit", limit];
@@ -95,11 +95,11 @@ impl Case {
     }
 
     /// The newest record.
-    fn last(&self) -> Value {
+    pub(super) fn last(&self) -> Value {
         self.entries(&[], "1024").remove(0)
     }
 
-    fn hash(&self, path: &str) -> Option<String> {
+    pub(super) fn hash(&self, path: &str) -> Option<String> {
         let bytes = std::fs::read(self.root.join(path)).ok()?;
         let digest: [u8; 32] = Sha256::digest(bytes).into();
         Some(format!("sha256:{}", norn_wire::hex::encode(&digest)))
@@ -107,7 +107,7 @@ impl Case {
 
     /// Hold each target of `record` whose result says what its file holds to
     /// the file itself.
-    fn agrees_with_the_files(&self, record: &Value) {
+    pub(super) fn agrees_with_the_files(&self, record: &Value) {
         for target in record["targets"].as_array().unwrap() {
             let path = target["path"].as_str().unwrap();
             let expected = match target["result"].as_str().unwrap() {
@@ -125,7 +125,7 @@ impl Case {
 
     /// Send a plan that another writer's edit has made stale, which is refused
     /// and recorded, and put the file back.
-    fn refused(&self, path: &str, old: &str) {
+    pub(super) fn refused(&self, path: &str, old: &str) {
         let before = std::fs::read_to_string(self.root.join(path)).unwrap();
         let preview = self.preview("edit", &edit(path, old, "never written"));
         let plan = preview["report"]["plan"].clone();
@@ -137,20 +137,20 @@ impl Case {
     }
 
     /// The registered vault's history, and its directory.
-    fn history(&self) -> (String, PathBuf) {
+    pub(super) fn history(&self) -> (String, PathBuf) {
         let status = self.json(&["vault", "status", "--vault", "notes"]);
         let id = status["status"]["audit"]["history"].as_str().unwrap();
         (id.to_owned(), self.fixture.dirs().audit_dir().join(id))
     }
 
-    fn stop(&mut self) -> Vec<String> {
+    pub(super) fn stop(&mut self) -> Vec<String> {
         let (code, log) = self.served.take().unwrap().terminate();
         assert_eq!(code.code(), Some(0));
         log
     }
 
     /// Start the host again, with `environment` beside its own.
-    fn start(&mut self, environment: &[(&str, &str)]) {
+    pub(super) fn start(&mut self, environment: &[(&str, &str)]) {
         let port = self.port.to_string();
         let mut served = self
             .fixture
@@ -161,12 +161,12 @@ impl Case {
         self.served = Some(served);
     }
 
-    fn kill(&mut self) {
+    pub(super) fn kill(&mut self) {
         self.served.take().unwrap().signal(libc::SIGKILL);
     }
 }
 
-fn notes() -> Value {
+pub(super) fn notes() -> Value {
     address("notes")
 }
 
@@ -176,7 +176,7 @@ fn edit(path: &str, old: &str, new: &str) -> Value {
 }
 
 /// The authored plan that replaces `old` with `new` in each of `paths`.
-fn replacing(paths: &[&str], old: &str, new: &str) -> Value {
+pub(super) fn replacing(paths: &[&str], old: &str, new: &str) -> Value {
     let operations: Vec<_> = paths
         .iter()
         .map(|path| {

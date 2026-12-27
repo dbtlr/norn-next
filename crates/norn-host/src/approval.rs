@@ -21,22 +21,31 @@
 //! gives one digest. One thing outside the vault enters: the host's locale, where
 //! a template writes a date in words under a schema that names no `locale`.
 //!
+//! **A plan that is not the one approved is explained, and never excused.** The
+//! audit history says what became of an earlier call with the same approval
+//! ([`answered`]). A call that finished answers for the repeat, and for no other
+//! request: an approval also tells the request it was given to ([`Request`]).
+//! Whatever the history says, nothing is written.
+//!
 //! **A short answer is cut from the full one** ([`Shaping`]), where the answer
 //! is made: only planning knows which text the host worked out and which the
 //! caller sent ([`WorkedOut`]).
 
+use std::collections::BTreeMap;
 use std::io::{self, BufWriter, Write};
 use std::path::Path;
 
 use norn_config::schema::LocalTimestamp;
 use norn_wire::{
-    AnswerForm, ApplyMode, ApplyReport, Approval, ApprovedTime, ErrorDetail, ErrorEnvelope,
-    FilePath, Forecast, FreshPlanning, PlanDocument, PlanFault, ReasonCode, RepairParams,
-    ResolvedPlan, ReviewSources, VaultAddress,
+    AnswerForm, ApplyMode, ApplyReport, Approval, ApprovedTime, AuthoredPlan, EarlierAttempt,
+    ErrorDetail, ErrorEnvelope, FilePath, Forecast, FreshPlanning, PlanDocument, PlanFault,
+    ReasonCode, RepairParams, ResolvedPlan, ReviewSources, VaultAddress,
 };
+use serde_json::to_writer;
 use sha2::{Digest as _, Sha256};
 
 use crate::apply::PlanGround;
+use crate::audit::Earlier;
 use crate::migrate::Ladders;
 use crate::planner::rule::Filled;
 
@@ -88,6 +97,104 @@ impl Planning {
 
     const fn is_resolved(&self) -> bool {
         matches!(self, Planning::Document(PlanDocument::Resolved(_)))
+    }
+
+    /// The request, as an approval tells it.
+    pub(crate) fn request(&self) -> Request {
+        Request(match self {
+            Planning::Document(PlanDocument::Operations(plan)) => {
+                let AuthoredPlan {
+                    plan: _,
+                    vault: _,
+                    operations,
+                    force,
+                    footnote,
+                } = plan;
+                hashed(|into| to_writer(into, &("operations", operations, force, footnote)))
+            }
+            Planning::Document(PlanDocument::Resolved(plan)) => {
+                let ResolvedPlan {
+                    plan: _,
+                    vault: _,
+                    root,
+                    operations,
+                    transitions,
+                    conditions,
+                    provenance: _,
+                    force,
+                    footnote,
+                } = plan;
+                let plan = (root, operations, transitions, conditions, force, footnote);
+                hashed(|into| to_writer(into, &("resolved", plan)))
+            }
+            Planning::Repair(params) => {
+                // What a later field asks for counts, unless it is named here. A
+                // threshold left out is the one a repair is read at.
+                let Ok(serde_json::Value::Object(fields)) = serde_json::to_value(params) else {
+                    unreachable!("a repair serializes as an object");
+                };
+                // Sorted, since taking a key out of a JSON object moves others.
+                let mut asked: BTreeMap<_, _> = fields.into_iter().collect();
+                for answering in ["vault", "mode", "answer", "approve"] {
+                    asked.remove(answering);
+                }
+                let threshold = serde_json::to_value(params.threshold());
+                let threshold = threshold.expect("a threshold serializes");
+                asked.insert("threshold".to_string(), threshold);
+                hashed(|into| to_writer(into, &("repair", asked)))
+            }
+            Planning::Starter(_) => hashed(|into| to_writer(into, "init")),
+            // The ladders are this build's, and no part of what was asked.
+            Planning::Migration(..) => hashed(|into| to_writer(into, "vault_migrate")),
+        })
+    }
+}
+
+/// What one request asks to have written, as a digest: what tells a call sent
+/// again from another that carries the same approval.
+///
+/// **It covers what the caller asked for, as it was parsed**, so the same call
+/// is the same request through any door. A command that stands for operations is
+/// told by them, so an `apply` of the same ones is the same request. It leaves out how the answer is to
+/// look, and the vault: an audit history is one vault's, and `init` and
+/// `vault_migrate` pin their vault's address with where its schema is, which can
+/// change between two equal calls.
+///
+/// Two requests that differ and give one plan are told apart. That costs no
+/// write, because a plan that matches its approval is applied whoever asks.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Request([u8; 32]);
+
+impl Request {
+    /// What this request is told by in an approval whose random number is
+    /// `number`. The number is hashed with it, so that two approvals of one
+    /// request do not show that they are.
+    fn under(self, number: [u8; 8]) -> [u8; 8] {
+        let hash = Sha256::new().chain_update(number).chain_update(self.0);
+        let hash: [u8; 32] = hash.finalize().into();
+        std::array::from_fn(|at| hash[at])
+    }
+}
+
+/// The approval an approved write is held to, and the request that sent it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Approved<'a> {
+    pub(crate) approval: &'a Approval,
+    pub(crate) request: Request,
+}
+
+impl<'a> Approved<'a> {
+    pub(crate) fn of(approval: &'a Approval, planning: &Planning) -> Self {
+        Approved {
+            approval,
+            request: planning.request(),
+        }
+    }
+
+    /// Whether the approval was given to this request.
+    fn is_the_requests(&self) -> bool {
+        let given = self.approval.given_to();
+        given.is_some_and(|(number, request)| request == self.request.under(number))
     }
 }
 
@@ -273,12 +380,14 @@ impl Asking {
 }
 
 /// `report`, with a new approval where it is a preview: of its plan and
-/// forecast over `ground`, whose planning read `time` from the clock.
+/// forecast over `ground`, given to `request`, whose planning read `time` from
+/// the clock.
 ///
 /// A machine that gives no random bytes gives a preview with no approval, and
 /// the caller previews again.
 pub(crate) fn approvable(
     report: ApplyReport,
+    request: Request,
     ground: &PlanGround,
     time: Option<LocalTimestamp>,
 ) -> ApplyReport {
@@ -286,10 +395,11 @@ pub(crate) fn approvable(
         return report;
     };
     let time = time.map(approved);
-    let mut random = [0; 16];
-    let approval = getrandom::fill(&mut random)
-        .ok()
-        .map(|()| Approval::of(random, digest(plan, forecast, ground, time), time));
+    let mut number = [0; 8];
+    let approval = getrandom::fill(&mut number).ok().map(|()| {
+        let digest = digest(plan, forecast, ground, time);
+        Approval::of(number, request.under(number), digest, time)
+    });
     report.with_approval(approval)
 }
 
@@ -305,23 +415,67 @@ pub(crate) fn stands_for(
         .is_some_and(|approved| approved == digest(plan, forecast, ground, approval.time()))
 }
 
-/// What an approved write is answered with where planning it again gave
-/// `fresh`, and not the plan approved.
-pub(crate) fn refused(fresh: FreshPlanning) -> ErrorEnvelope {
-    ErrorEnvelope::new(
-        "planning this request again did not give the plan that was approved, so nothing was \
-         written",
-        ErrorDetail::approval_refused(fresh),
-    )
+/// What the write `approved` is answered with where planning it again gave
+/// `fresh`, and not the plan approved, and `earlier` is what became of an
+/// earlier call with the same approval. It wrote nothing.
+///
+/// An earlier call that made the change answers for this one, where the approval
+/// was given to this request. Where it was given to another, the change asked for
+/// here may never have been made. Nothing else of `earlier` is more than an
+/// explanation of the refusal.
+pub(crate) fn answered(
+    approved: Approved<'_>,
+    fresh: FreshPlanning,
+    earlier: Earlier,
+) -> Result<ApplyReport, ErrorEnvelope> {
+    const ANOTHER_PLAN: &str = "planning this request again did not give the plan that was approved, so nothing was \
+         written";
+    let (message, earlier) = match earlier {
+        Earlier::Applied(attempt) if approved.is_the_requests() => {
+            return Ok(ApplyReport::already_applied(attempt));
+        }
+        Earlier::Applied(attempt) => (
+            format!(
+                "this approval was given for another request, and an earlier call with it \
+                 finished, as audit record {} says, so this call wrote nothing: look at each of \
+                 that call's files before you change anything more",
+                attempt.record
+            ),
+            Some(EarlierAttempt::recorded(attempt)),
+        ),
+        Earlier::None => (ANOTHER_PLAN.to_owned(), None),
+        Earlier::Unfinished(earlier) => {
+            let message = match &earlier {
+                EarlierAttempt::Recorded { attempt, .. } => format!(
+                    "an earlier call with this approval {}, as audit record {} says, so this call \
+                     wrote nothing: look at each of its files before you change anything more",
+                    match attempt.outcome.as_str() {
+                        "interrupted" => "stopped part-way",
+                        _ => "may have written some of its files",
+                    },
+                    attempt.record
+                ),
+                EarlierAttempt::Unchecked { detail, .. } => format!(
+                    "{ANOTHER_PLAN}. Whether an earlier call with this approval wrote its files \
+                     could not be checked: {detail}"
+                ),
+                _ => ANOTHER_PLAN.to_owned(),
+            };
+            (message, Some(earlier))
+        }
+    };
+    Err(ErrorEnvelope::new(
+        message,
+        ErrorDetail::approval_refused(fresh, earlier),
+    ))
 }
 
-/// What an approved write is answered with where planning it again ended in
-/// `refusal`.
-///
-/// A refusal that says the vault could not be planned against is answered as
-/// it is: it tells nothing of what the plan would have been. Every other one
-/// comes from what the vault holds, as another plan does.
-pub(crate) fn refused_by(refusal: ErrorEnvelope) -> ErrorEnvelope {
+/// What planning an approved write again gave where it ended in `refusal`, or
+/// the refusal as it is where it says that the vault could not be planned
+/// against: that tells nothing of what the plan would have been, so no earlier
+/// call is looked for either. Every other refusal comes from the request or
+/// from what the vault holds, as another plan does.
+pub(crate) fn fresh_refusal(refusal: ErrorEnvelope) -> Result<FreshPlanning, ErrorEnvelope> {
     let unplannable = matches!(
         refusal.code(),
         ReasonCode::VaultTransitionWithheld
@@ -330,9 +484,9 @@ pub(crate) fn refused_by(refusal: ErrorEnvelope) -> ErrorEnvelope {
     ) || serde_json::to_value(refusal.code())
         .is_ok_and(|code| code.as_str().is_some_and(|code| code.starts_with("host/")));
     if unplannable {
-        refusal
+        Err(refusal)
     } else {
-        refused(FreshPlanning::refused(refusal))
+        Ok(FreshPlanning::refused(refusal))
     }
 }
 
@@ -372,8 +526,13 @@ fn digest(
         schema_bytes,
         time.map(|time| (time.local_milliseconds(), time.offset_minutes())),
     );
+    hashed(|into| to_writer(into, &covered))
+}
+
+/// The SHA-256 digest of what `write` writes.
+fn hashed(write: impl FnOnce(&mut BufWriter<Hashing>) -> serde_json::Result<()>) -> [u8; 32] {
     let mut hashing = BufWriter::with_capacity(64 * 1024, Hashing(Sha256::new()));
-    serde_json::to_writer(&mut hashing, &covered).expect("a plan serializes into a hash");
+    write(&mut hashing).expect("a request and a plan serialize into a hash");
     let hashing = hashing
         .into_inner()
         .unwrap_or_else(|_| unreachable!("hashing never fails to write"));

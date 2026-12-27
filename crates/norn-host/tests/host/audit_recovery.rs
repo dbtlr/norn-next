@@ -262,10 +262,10 @@ fn each_cause_is_recovered_from_once_it_has_passed() {
         (
             AuditFault::NewerFormat,
             |directory| {
-                set_version(directory, 99);
+                raise_the_version(directory, 97);
                 Box::new(())
             },
-            |directory, _| set_version(directory, 1),
+            |directory, _| raise_the_version(directory, -97),
         ),
         (
             AuditFault::Damaged,
@@ -291,12 +291,12 @@ fn each_cause_is_recovered_from_once_it_has_passed() {
     });
 }
 
-fn set_version(directory: &Path, version: i64) {
+fn raise_the_version(directory: &Path, by: i64) {
     let file = directory.join("history.sqlite3");
     let norn_db::Attempt::Connected(connection) = norn_db::connect(&file).unwrap() else {
         panic!("the history does not open");
     };
-    let sql = format!("UPDATE meta SET value = {version} WHERE key = 'store_schema_version'");
+    let sql = format!("UPDATE meta SET value = value + {by} WHERE key = 'store_schema_version'");
     connection.execute_batch(&sql).unwrap();
 }
 

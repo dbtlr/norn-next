@@ -76,7 +76,7 @@ impl Audited {
         let recorder = JobRecorder::new(
             &self.histories,
             &self.registration,
-            (Verb::Apply, "0.0.0+test"),
+            (Verb::Apply, "0.0.0+test", None),
             &progress,
             &look,
         );
@@ -284,6 +284,7 @@ fn a_refused_beginning_that_landed_ends_as_failed() {
                 forced: false,
                 root: &RootIdentity::from_device_and_inode(1, 2),
                 build: "0.0.0+test",
+                approval: None,
                 skipped: &[],
                 targets: &[],
             },
@@ -313,7 +314,7 @@ fn a_running_write_is_not_settled() {
     let recorder = JobRecorder::new(
         &audited.histories,
         &registration,
-        (Verb::Set, "0.0.0+test"),
+        (Verb::Set, "0.0.0+test", None),
         &progress,
         &nothing,
     );
@@ -436,7 +437,7 @@ fn the_level_in_force_decides_what_a_write_stores() {
     let recorder = JobRecorder::new(
         &audited.histories,
         &audited.registration,
-        (Verb::Set, "0.0.0+test"),
+        (Verb::Set, "0.0.0+test", None),
         &progress,
         &|_| Vec::new(),
     );

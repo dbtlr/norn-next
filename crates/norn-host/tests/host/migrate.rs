@@ -211,7 +211,7 @@ mod over_test_ladders {
     /// **An approved migration lands exactly the rewrites previewed, and loads
     /// them.** Where either control file changed, or one joined the migration,
     /// it writes nothing and answers the migration it would make now; once
-    /// every file is current, nothing is left to change.
+    /// every file is current, the same call is told that they are migrated.
     #[test]
     fn an_approved_migration_lands_the_previewed_rewrites_or_writes_nothing() {
         let (_sandbox, vault) = a_vault("migrate-confirm", &[(SCHEMA, OLD_SCHEMA)]);
@@ -278,10 +278,10 @@ mod over_test_ladders {
             norn_fs::ContentHash::of(NEW_SCHEMA.as_bytes())
         );
         assert_eq!(read(&vault, CONFIG).as_deref(), Some(NEW_CONFIG));
-        assert!(matches!(
-            gave(approving(&approval).unwrap_err()),
-            norn_wire::FreshPlanning::NothingToChange {}
-        ));
+        let MigrateReport::Migrated { report, .. } = approving(&approval).unwrap() else {
+            panic!("a repeated migration answered another outcome")
+        };
+        assert!(matches!(*report, ApplyReport::AlreadyApplied { .. }));
     }
 
     /// Preview plans both rewrites deterministically without writing; apply lands

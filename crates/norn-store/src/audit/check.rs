@@ -18,7 +18,8 @@ use norn_wire::{AuditDetail, AuthoredValue, RootIdentity, ValueMap, VaultName, V
 
 use super::{
     CREATED, ChangeKind, Observed, TargetResult, VAULT_NAME, VAULT_ROOT, from_json, from_word,
-    read::shown, read_target, unreadable,
+    read::{approval, shown},
+    read_target, unreadable,
 };
 
 const CHECKING: &str = "checking the entries";
@@ -181,7 +182,9 @@ fn readable_marks(connection: &Connection) -> rusqlite::Result<()> {
 }
 
 fn readable_records(connection: &Connection) -> rusqlite::Result<()> {
-    let sql = "SELECT root, cause, skipped, folders_made, folders_removed, build FROM records";
+    let sql = "SELECT root, cause, skipped, folders_made, folders_removed, build,
+                      approval
+                 FROM records";
     each_row(connection, sql, |row| {
         from_word::<RootIdentity>(0, &row.get::<_, String>(0)?)?;
         row.get::<_, String>(5)?;
@@ -194,6 +197,7 @@ fn readable_records(connection: &Connection) -> rusqlite::Result<()> {
         shown::<BTreeMap<String, u64>>(row, 2)?;
         shown::<Vec<String>>(row, 3)?;
         shown::<Vec<String>>(row, 4)?;
+        approval(row, 6)?;
         Ok(())
     })
 }

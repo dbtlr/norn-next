@@ -484,16 +484,16 @@ fn a_new_history_is_not_offered_for_any_other_cause() {
     assert!(answer.message().contains("offered only"), "{answer:?}");
     chmod(&directory, 0o700);
     let file = machine.file(&notes);
-    let version = |to: i64| {
+    let raise_the_version = |by: i64| {
         norn_db::rusqlite::Connection::open(&file)
             .unwrap()
             .execute(
-                "UPDATE meta SET value = ?1 WHERE key = 'store_schema_version'",
-                [to],
+                "UPDATE meta SET value = value + ?1 WHERE key = 'store_schema_version'",
+                [by],
             )
             .unwrap();
     };
-    version(99);
+    raise_the_version(97);
     // Even where damage is remembered from before.
     History::remember_refusal(&file, LastingCause::Damaged, "met").unwrap();
     let before = files(machine.scratch.root());
@@ -506,7 +506,7 @@ fn a_new_history_is_not_offered_for_any_other_cause() {
         assert_eq!(cause_of(asked), AuditFault::NewerFormat);
     }
     assert!(files(machine.scratch.root()) == before);
-    version(1);
+    raise_the_version(-97);
     recover(&host, &notes).unwrap();
     let id = machine.named(&notes);
     begin(&mut History::open(&file, &id).unwrap()).unwrap();
@@ -547,7 +547,7 @@ fn a_recorded_change_and_a_recovery_take_turns() {
         super::super::JobRecorder::new(
             &host,
             &notes,
-            (norn_wire::Verb::Set, "0.0.0+test"),
+            (norn_wire::Verb::Set, "0.0.0+test", None),
             &progress,
             &unseen,
         )

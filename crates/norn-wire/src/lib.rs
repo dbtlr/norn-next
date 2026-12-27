@@ -181,7 +181,9 @@
 //! [`ReviewedKind`], with the [`ReviewedFix`]es of a repair, each
 //! [`ReviewedWarning`], and what a repair left as its [`ReviewedRepair`]. A
 //! refused approval says what planning the request again gave
-//! ([`FreshPlanning`]).
+//! ([`FreshPlanning`]) and what is known of an earlier call that sent the same
+//! approval ([`EarlierAttempt`]). Where that call finished, the answer is its
+//! [`RecordedAttempt`], with each [`AttemptedFile`].
 //!
 //! **A registry report and a lifecycle observation carry no answer reading.**
 //! A registration is not answered from a database, and neither a status nor a
@@ -650,6 +652,7 @@ mod address;
 mod apply;
 mod approval;
 mod archive;
+mod attempt;
 mod audit;
 mod base64url;
 mod build;
@@ -701,6 +704,7 @@ pub use archive::{
     AuditArchivesParams, AuditArchivesReport, AuditPurgeParams, AuditPurgeRefusal,
     AuditPurgeReport, UnsavedArchive,
 };
+pub use attempt::{AttemptedFile, EarlierAttempt, RecordedAttempt};
 pub use audit::{
     AuditDetail, AuditFault, AuditLook, AuditMaxAge, AuditSettings, AuditTrouble, ChangeRecord,
     HistoryId, IllegalAuditId, IllegalAuditMaxAge, RecordId, UnsavedMark, UnsavedOutcome,

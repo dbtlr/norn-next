@@ -24,7 +24,7 @@ use crate::attach;
 /// A task lacks a `status` the rule fills, and `kind` is held to one value.
 const SCHEMA: &str = "version: 1\nrules:\n  tasks:\n    match: {frontmatter: {type: task}}\n    required:\n      status: {default: open}\n    one_of:\n      kind: {values: [good]}\n";
 
-const NOTES: &[(&str, &str)] = &[
+pub(crate) const NOTES: &[(&str, &str)] = &[
     (
         "hub.md",
         "---\ntype: hub\nstage: draft\n---\n# Hub\n\nThe draft.\n",
@@ -44,16 +44,16 @@ const NOTES: &[(&str, &str)] = &[
     ("near.md", "See [[c]].\n"),
 ];
 
-struct Serving {
-    _sandbox: Sandbox,
-    vault: attach::Vault,
-    host: attach::ServingHost,
+pub(crate) struct Serving {
+    pub(crate) _sandbox: Sandbox,
+    pub(crate) vault: attach::Vault,
+    pub(crate) host: attach::ServingHost,
 }
 
-type Answered = Result<PendingApply, ErrorEnvelope>;
+pub(crate) type Answered = Result<PendingApply, ErrorEnvelope>;
 
 impl Serving {
-    fn of(label: &str, notes: &[(&str, &str)]) -> Self {
+    pub(crate) fn of(label: &str, notes: &[(&str, &str)]) -> Self {
         let sandbox =
             Sandbox::new(Path::new(env!("CARGO_TARGET_TMPDIR")), label).expect("a sandbox");
         let root = sandbox.work_dir().join("attached");
@@ -73,11 +73,11 @@ impl Serving {
         serving
     }
 
-    fn address(&self) -> VaultAddress {
+    pub(crate) fn address(&self) -> VaultAddress {
         VaultAddress::name(self.vault.name().clone())
     }
 
-    fn write(&self, at: &str, text: &str) {
+    pub(crate) fn write(&self, at: &str, text: &str) {
         let at = self.vault.path().join(at);
         std::fs::create_dir_all(at.parent().expect("a folder")).expect("its folder");
         std::fs::write(at, text).expect("a note");
@@ -85,7 +85,7 @@ impl Serving {
 
     /// Make `change` to the vault from outside, and wait until the index holds
     /// what it did to a note.
-    fn meanwhile(&self, change: impl FnOnce(&Self)) {
+    pub(crate) fn meanwhile(&self, change: impl FnOnce(&Self)) {
         let notes = || {
             let mut tree = self.tree();
             tree.retain(|at, held| held.is_some() && at.ends_with(".md"));
@@ -113,7 +113,7 @@ impl Serving {
     }
 
     /// Every file and folder of the vault, a folder holding `None`.
-    fn tree(&self) -> BTreeMap<String, Option<Vec<u8>>> {
+    pub(crate) fn tree(&self) -> BTreeMap<String, Option<Vec<u8>>> {
         fn walk(root: &Path, at: &Path, tree: &mut BTreeMap<String, Option<Vec<u8>>>) {
             for entry in std::fs::read_dir(at).expect("a folder lists") {
                 let at = entry.expect("an entry").path();
@@ -142,7 +142,7 @@ impl Serving {
 
 /// The request of one command, in `mode`, answered in `form` and carrying
 /// `approval`.
-type Send = fn(&Serving, ApplyMode, AnswerForm, Option<Approval>) -> Answered;
+pub(crate) type Send = fn(&Serving, ApplyMode, AnswerForm, Option<Approval>) -> Answered;
 
 macro_rules! sending {
     ($serving:ident, $verb:ident, $mode:ident, $params:expr) => {
@@ -154,7 +154,7 @@ macro_rules! sending {
     };
 }
 
-fn path(text: &str) -> DocumentPath {
+pub(crate) fn path(text: &str) -> DocumentPath {
     DocumentPath::new(text).expect("a document path")
 }
 
@@ -163,7 +163,7 @@ fn target(text: &str) -> ResolutionTarget {
 }
 
 /// One request of each document command and of `repair`, over [`NOTES`].
-const COMMANDS: &[(&str, Send)] = &[
+pub(crate) const COMMANDS: &[(&str, Send)] = &[
     (
         "apply",
         sending!(serving, apply, mode, {
@@ -229,7 +229,7 @@ const COMMANDS: &[(&str, Send)] = &[
     ),
 ];
 
-fn command(name: &str) -> Send {
+pub(crate) fn command(name: &str) -> Send {
     let (_, send) = COMMANDS
         .iter()
         .find(|(held, _)| *held == name)
@@ -237,7 +237,7 @@ fn command(name: &str) -> Send {
     *send
 }
 
-fn report(answered: Answered) -> ApplyReport {
+pub(crate) fn report(answered: Answered) -> ApplyReport {
     answered
         .expect("the request is answered")
         .wait()
@@ -245,7 +245,7 @@ fn report(answered: Answered) -> ApplyReport {
         .report
 }
 
-fn refusal(answered: Answered) -> ErrorEnvelope {
+pub(crate) fn refusal(answered: Answered) -> ErrorEnvelope {
     match answered {
         Ok(pending) => pending.wait().expect_err("the request is refused"),
         Err(refusal) => refusal,
@@ -253,7 +253,7 @@ fn refusal(answered: Answered) -> ErrorEnvelope {
 }
 
 /// The plan and approval of a full preview.
-fn previewed(answered: Answered) -> (ResolvedPlan, Approval) {
+pub(crate) fn previewed(answered: Answered) -> (ResolvedPlan, Approval) {
     let ApplyReport::Previewed { plan, approval, .. } = report(answered) else {
         panic!("a full preview answers a plan");
     };
@@ -261,7 +261,7 @@ fn previewed(answered: Answered) -> (ResolvedPlan, Approval) {
 }
 
 /// A short preview as the wire writes it, and its approval.
-fn reviewed(answered: Answered) -> (Value, Approval) {
+pub(crate) fn reviewed(answered: Answered) -> (Value, Approval) {
     let ApplyReport::Reviewed { review, .. } = report(answered) else {
         panic!("a short preview answers a review");
     };
@@ -270,7 +270,7 @@ fn reviewed(answered: Answered) -> (Value, Approval) {
 }
 
 /// What the fresh planning gave, where an approval was refused.
-fn gave(refusal: &ErrorEnvelope) -> &FreshPlanning {
+pub(crate) fn gave(refusal: &ErrorEnvelope) -> &FreshPlanning {
     let ErrorDetail::ApprovalRefused { fresh, .. } = refusal.detail() else {
         panic!("refused with {:?}", refusal.detail());
     };
@@ -519,9 +519,9 @@ fn an_unrelated_edit_does_not_refuse() {
     }
 }
 
-/// **A second approved call finds nothing left to change** where the first
-/// made the change, in either form, and an approval of another version, or of
-/// another request, matches nothing.
+/// **A second approved call is told that the change is made** where the first
+/// made it, in either form, and an approval of another version, or of another
+/// request, matches nothing.
 #[test]
 fn an_approval_stands_for_one_plan() {
     let serving = Serving::of("approvals-one-plan", NOTES);
@@ -554,15 +554,15 @@ fn an_approval_stands_for_one_plan() {
     ));
     let landed = serving.tree();
     for form in [AnswerForm::Full, AnswerForm::Short] {
-        let refused = refusal(set(
+        let again = report(set(
             &serving,
             ApplyMode::Apply,
             form,
             Some(approval.clone()),
         ));
         assert!(
-            matches!(gave(&refused), FreshPlanning::NothingToChange {}),
-            "{refused:?}"
+            matches!(again, ApplyReport::AlreadyApplied { .. }),
+            "{again:?}"
         );
     }
     assert_eq!(serving.tree(), landed);
@@ -833,9 +833,9 @@ fn a_repair_tells_what_it_writes_and_what_it_leaves() {
     }
 }
 
-/// **A repair's batch that writes nothing is not the end of the repair.** A
-/// call sent again plans the next batch. Where that holds only a finding the
-/// repair skips, it answers a review with the cursor to the rest.
+/// **A repair's batch that writes nothing is not the end of the repair.** An
+/// approval that fits no more has the next batch planned. Where that holds only
+/// a finding the repair skips, it answers a review with the cursor to the rest.
 #[test]
 fn a_batch_with_nothing_to_fix_still_gives_the_cursor() {
     let fixable = "---\ntype: task\n---\n";
@@ -853,9 +853,9 @@ fn a_batch_with_nothing_to_fix_still_gives_the_cursor() {
         params.approve = approval;
         serving.host.repair(params)
     };
-    let (_, approval) = reviewed(send(ApplyMode::Preview, None));
-    report(send(ApplyMode::Apply, Some(approval.clone())));
-    let again = refusal(send(ApplyMode::Apply, Some(approval)));
+    let [(_, sent), (_, unsent)] = [(); 2].map(|()| reviewed(send(ApplyMode::Preview, None)));
+    report(send(ApplyMode::Apply, Some(sent)));
+    let again = refusal(send(ApplyMode::Apply, Some(unsent)));
     let FreshPlanning::Review { review, .. } = gave(&again) else {
         panic!("the fresh planning gave {:?}", gave(&again));
     };

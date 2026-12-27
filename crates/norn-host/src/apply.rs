@@ -243,6 +243,8 @@ pub(crate) struct Resolved {
 pub(crate) enum Nothing {
     /// A schema already stands here.
     SetUp(DocumentPath),
+    /// The registration reads its schema from here.
+    Elsewhere(norn_wire::SchemaSource),
     /// Every control file is current.
     Current,
 }
@@ -523,17 +525,27 @@ impl RepairClaims {
             .cloned()
             .map(norn_wire::RefusedCheck::violation)
             .collect();
-        Some(ErrorEnvelope::new(
+        Some(self.refused(&defect, checks, whole.rule_sets.clone()))
+    }
+
+    /// The refusal of the plan for `defect`, with what the schema refused.
+    pub(crate) fn refused(
+        &self,
+        defect: &str,
+        checks: Vec<norn_wire::RefusedCheck>,
+        rule_sets: Vec<norn_wire::RuleSet>,
+    ) -> ErrorEnvelope {
+        ErrorEnvelope::new(
             format!("repair defect: {defect}; nothing was written"),
             ErrorDetail::plan_refused(
                 self.plan.clone(),
                 self.forecast.clone(),
                 checks,
-                whole.rule_sets.clone(),
+                rule_sets,
                 Vec::new(),
                 Vec::new(),
             ),
-        ))
+        )
     }
 }
 
@@ -1543,6 +1555,7 @@ where
         let vault = planning.vault().clone();
         let name = vault.registered_name().clone();
         let sends_on = matches!(planning, Planning::Starter(_) | Planning::Migration(..));
+        let request = planning.request();
         let mut work = RepairWork::default();
         let planned = self.planning_on_hold(&name, vault, |ground, snapshot, refused| {
             let shaping = Shaping::of(&planning, form, ground);
@@ -1568,7 +1581,7 @@ where
             };
             let previewed = match judged {
                 Ok(report) => {
-                    let report = approval::approvable(report, ground, clock.taken());
+                    let report = approval::approvable(report, request, ground, clock.taken());
                     Ok(shaping.report(report, &worked_out))
                 }
                 Err(refusal) => Err(shaping.refusal(refused(refusal), &worked_out)),

@@ -541,7 +541,8 @@ fn a_refused_init_is_as_short_as_it_was_asked_to_be() {
 /// **An approved init lands exactly the starter previewed, and loads it.** One
 /// whose starter would now hold other fields writes nothing and answers the
 /// starter it would write now, whose own approval lands. Once the schema
-/// stands, nothing is left to change, and a preview takes no approval.
+/// stands, the same call is told that it is written, and a preview takes no
+/// approval.
 #[test]
 fn an_approved_init_lands_the_previewed_starter_or_writes_nothing() {
     let (_sandbox, vault) = a_vault("host-init-confirm", FILES);
@@ -640,9 +641,12 @@ fn an_approved_init_lands_the_previewed_starter_or_writes_nothing() {
         matches!(&landed, ApplyReport::Written { wrote, .. } if *wrote == [schema()]),
         "{landed:?}"
     );
-    let refused = approving(ApplyMode::Apply, &again).expect_err("nothing is left");
-    assert!(
-        matches!(gave(&refused), FreshPlanning::NothingToChange {}),
-        "{refused:?}"
-    );
+    // The starter that stands is the one `again` landed first and the short
+    // approval landed after it, so either call is told of its own write.
+    let InitReport::Scaffolded { report, .. } =
+        approving(ApplyMode::Apply, &again).expect("the starter is written already")
+    else {
+        panic!("a repeated init answered another outcome");
+    };
+    assert!(matches!(*report, ApplyReport::AlreadyApplied { .. }));
 }

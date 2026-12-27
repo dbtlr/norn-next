@@ -533,7 +533,7 @@ fn audit_export_release_probe() {
                        SELECT i, at_ms + i FROM n, (SELECT at_ms FROM entries LIMIT 1);
                      INSERT INTO records SELECT i, randomblob(16), ended_ms, command, forced,
                             root, build, detail, outcome, cause, skipped, folders_made,
-                            folders_removed, observed_ms
+                            folders_removed, observed_ms, approval
                        FROM n, (SELECT * FROM records WHERE position = 1);
                      INSERT INTO targets (position, ordinal, path, change, fields, before_hash,
                             after_hash, result)

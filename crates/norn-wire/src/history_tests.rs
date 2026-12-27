@@ -169,6 +169,7 @@ fn an_entry_crosses_as_it_was_said() {
         "pending",
         (root, "0.0.0".to_owned(), AuditDetail::Metadata),
     );
+    record.approval = Some(Approval::of([3; 8], [3; 8], [5; 32], None));
     record.target_count = 1;
     let target = AuditTarget::new(DocumentPath::new("a.md").unwrap(), "edit");
     record.targets.push(target);
@@ -177,8 +178,9 @@ fn an_entry_crosses_as_it_was_said() {
     assert_eq!(
         text,
         format!(
-            r#"{{"type":"record","id":"{}","position":3,"started":"1970-01-01T00:00:00.005Z","command":"set","forced":false,"outcome":"pending","root":"0000000000000007000000000000002a","build":"0.0.0","detail":"metadata","holds_text":false,"target_count":1,"targets":[{{"path":"a.md","change":"edit"}}]}}"#,
-            "01".repeat(16)
+            r#"{{"type":"record","id":"{}","position":3,"started":"1970-01-01T00:00:00.005Z","command":"set","forced":false,"approval":"{}","outcome":"pending","root":"0000000000000007000000000000002a","build":"0.0.0","detail":"metadata","holds_text":false,"target_count":1,"targets":[{{"path":"a.md","change":"edit"}}]}}"#,
+            "01".repeat(16),
+            Approval::of([3; 8], [3; 8], [5; 32], None)
         )
     );
     assert_eq!(serde_json::from_str::<AuditEntry>(&text).unwrap(), entry);

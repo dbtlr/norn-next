@@ -51,6 +51,8 @@ mod repair;
 mod repair_advisories;
 #[cfg(feature = "induced-failure")]
 mod repair_crash;
+#[cfg(feature = "induced-failure")]
+mod repeats;
 mod search;
 mod serving_policy;
 mod target_type;

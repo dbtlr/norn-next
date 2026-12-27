@@ -602,6 +602,7 @@ fn a_vault_is_registered_while_a_recovery_reads_the_files() {
         forced: false,
         root: &norn_wire::RootIdentity::from_device_and_inode(1, 2),
         build: "stopped",
+        approval: None,
         skipped: &[],
         targets: &[],
     };

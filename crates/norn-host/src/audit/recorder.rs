@@ -4,7 +4,7 @@ use std::cell::{OnceCell, RefCell};
 use std::time::SystemTime;
 
 use norn_store::audit::{AuditError, Cause, Change, DurableRefusal, Unwritten, mint_record_id};
-use norn_wire::{AuditDetail, ChangeRecord, HistoryId, RecordId, UnsavedOutcome, Verb};
+use norn_wire::{Approval, AuditDetail, ChangeRecord, HistoryId, RecordId, UnsavedOutcome, Verb};
 
 use super::turns::Turn;
 use super::{AuditHistories, Look, Running, fault, refusal_of};
@@ -20,14 +20,16 @@ pub(crate) struct JobRecorder<'a> {
     /// The command the change was asked for by.
     command: Verb,
     build: &'a str,
+    /// The approval the change was held to.
+    approval: Option<&'a Approval>,
     started: SystemTime,
     progress: &'a ApplyProgress,
     look: Look<'a>,
     /// The change's turn, from before its files are staged until its outcome
     /// is saved. Without one it is refused like a history that is busy.
     turn: Result<Turn<'a>, DurableRefusal>,
-    /// The history and its detail level when the job first asked. Whether the
-    /// check keeps text follows from it.
+    /// The history and the detail level in force when the job first had a change
+    /// to record.
     named: OnceCell<Result<(HistoryId, AuditDetail), DurableRefusal>>,
     begun: RefCell<Option<Running<'a>>>,
 }
@@ -36,7 +38,7 @@ impl<'a> JobRecorder<'a> {
     pub(crate) fn new(
         histories: &'a AuditHistories,
         registration: &'a Registration,
-        (command, build): (Verb, &'a str),
+        (command, build, approval): (Verb, &'a str, Option<&'a Approval>),
         progress: &'a ApplyProgress,
         look: Look<'a>,
     ) -> Self {
@@ -45,6 +47,7 @@ impl<'a> JobRecorder<'a> {
             registration,
             command,
             build,
+            approval,
             started: SystemTime::now(),
             progress,
             look,
@@ -87,6 +90,7 @@ impl<'a> JobRecorder<'a> {
             forced: planned.forced,
             root: &planned.root,
             build: self.build,
+            approval: self.approval,
             skipped: &planned.skipped,
             targets: &planned.targets,
         }
@@ -116,9 +120,11 @@ impl<'a> JobRecorder<'a> {
 
 impl ChangeRecorder for JobRecorder<'_> {
     fn detail(&self) -> AuditDetail {
-        // A history that cannot be reached stores nothing, and the save that
+        // It is asked before the plan is known to be a change, so it makes no
+        // history. Settings that cannot be read store nothing, and the save that
         // follows says why.
-        self.named().map(|(_, detail)| *detail).unwrap_or_default()
+        let settings = self.histories.settings(self.registration);
+        settings.map(|settings| settings.detail).unwrap_or_default()
     }
 
     fn begin(
@@ -126,19 +132,17 @@ impl ChangeRecorder for JobRecorder<'_> {
         planned: &PlannedChange,
         text: Option<TextOf<'_>>,
     ) -> Result<(), DurableRefusal> {
-        self.named()?;
         // The level is asked again as the record is saved, so one lowered
         // while the plan was checked is in force for it. One raised meanwhile
         // finds no text kept, and is the next record's.
-        let named = self.histories.named(self.registration);
-        let (history, detail) = named.map_err(|error| refusal_of(&error))?;
-        let text = text.filter(|_| detail == AuditDetail::Full);
+        let (history, detail) = self.named()?;
+        let text = text.filter(|_| *detail == AuditDetail::Full);
         let id = mint_record_id()?;
         let running = self
             .histories
             .begin(
                 &self.registration.name,
-                &history,
+                history,
                 &self.change(&id, planned),
                 text,
                 self.look,
@@ -146,6 +150,7 @@ impl ChangeRecorder for JobRecorder<'_> {
             .map_err(|error| refusal_of(&error))?;
         self.progress.recorded(ChangeRecord::saved(id));
         *self.begun.borrow_mut() = Some(running);
+        super::stop_at("change-begun");
         Ok(())
     }
 
@@ -156,11 +161,13 @@ impl ChangeRecorder for JobRecorder<'_> {
             .take()
             .expect("a change is finished once, after it was begun");
         let id = running.id.clone();
+        super::stop_at("change-ended");
         if let Err(error) = self.histories.finish(running, ending) {
             let unsaved = unsaved(&error);
             self.progress
                 .recorded(ChangeRecord::unsaved(Some(id), unsaved));
         }
+        super::stop_at("change-saved");
     }
 
     fn stopped(&self, planned: &PlannedChange, why: Unwritten, cause: &Cause) {

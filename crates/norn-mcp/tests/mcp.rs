@@ -893,6 +893,9 @@ mod messages {
                     "reload_refused",
                 ],
                 "recover" => &[
+                    "send the same call again with the same approve",
+                    "already_applied",
+                    "error.detail.earlier",
                     "landed",
                     "unknown",
                     "error.detail.plan",

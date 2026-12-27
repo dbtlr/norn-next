@@ -197,7 +197,8 @@ What the bridge answers itself:
   or no answer comes within `--timeout` (60 seconds without it), the bridge answers that
   request with error `-32603`. The error's `data` holds a `serve/outcome-unknown` envelope
   and its class: the call may have run. The bridge never sends the message again. It opens
-  a new, verified connection for the next message. Check the vault before you repeat a
+  a new, verified connection for the next message. Send a write that carried `approve`
+  [again, unchanged](#after-a-lost-reply). Check the vault before you repeat any other
   call that changes it.
 - **No host.** A message that could not be sent gets `-32603` with no `data`. With
   `--port` or `--config`, if no host answers when the bridge starts, it exits with status
@@ -246,8 +247,8 @@ Also:
 
 Both opening answers carry `instructions`, a short text a client can give its
 model before it loads any tool. It says how to choose a vault, read it, preview
-a change, get approval and write what was reviewed, and how to check for a
-failed or partial answer. Clients shorten this text, some to 512 characters, so
+a change, get approval and write what was reviewed, what to do after a lost
+reply, and how to check for a failed or partial answer. Clients shorten this text, some to 512 characters, so
 the whole path to a safe write comes before that point. The text is the same for
 every caller. Each tool's description covers its own use.
 
@@ -335,6 +336,36 @@ preview again. If the vault changed after the preview, the write is refused as
 `vault/approval-refused` and writes nothing. Its `error.detail.fresh` says what
 planning the request gives now: usually a new review with an approval of its own.
 [Reviews and approvals](approvals.md) is the full contract.
+
+#### After a lost reply
+
+If no reply came to a write that carried `approve`, send the same call again with
+the same `approve`. Norn does not make a change again that still stands.
+
+| Answer to the second call | What became of the first |
+|---|---|
+| The write's own answer | It wrote nothing. The change is made now. |
+| `report.outcome` is `already_applied` | It made the change. `report.attempt` gives its audit record and every file. |
+| `vault/approval-refused` with `error.detail.earlier` | See below. Nothing more was written. |
+| `vault/plan-refused` | Not said. Something stands in the way of a resolved plan that you sent. Look at the files. |
+| `vault/approval-refused` without it | Norn found no such call that wrote a file. It looks only at records within the age limit, of the vault's folder and history as they are now. Look at the files if any of those changed, then review `error.detail.fresh`. |
+
+`earlier.known` says how much is known of a first call that does not answer this
+one:
+
+- `recorded`: it stopped part-way, or Norn cannot say what it wrote. Where its
+  `outcome` is `complete` or `unchanged`, it finished, and the approval was given
+  for another request. That does not say whether the change you ask for now was
+  made. `earlier.attempt` gives its audit record and what became of each file.
+  For a host that stopped, `observed` says what the file held later, not who
+  wrote it.
+- `unchecked`: the audit history could not say, for the reason in `detail`. The
+  first call may have written its files. `record` names its record where there is
+  one.
+
+In both cases look at the files before you approve what `error.detail.fresh`
+offers: it can add the same text again. A write without `approve` has no such
+protection. Check the vault before you repeat one.
 
 **Answers are short.** A preview answers with a review, and a write that lands
 says which files it wrote, its warnings and its audit record. A review shows the
@@ -682,8 +713,10 @@ To confirm a preview of `vault_migrate` that returns `migrated`, pass
 you previewed. The approval covers that vault's registration. If the
 registration or the migration has changed, the host refuses with
 `vault/approval-refused`, and `error.detail.fresh` holds the migration it would
-make now, with an approval of its own. Omitting `approve` asks for a
-new migration. Check `reload_refused` beside an applied report before assuming
+make now, with an approval of its own. If the reply is lost, send the same call
+again: a migration that is made already answers `migrated` with a report whose
+`outcome` is `already_applied`, and the vault is reloaded again. Omitting
+`approve` asks for a new migration. Check `reload_refused` beside an applied report before assuming
 activation.
 An `already_current` answer needs no confirmation.
 
@@ -693,7 +726,10 @@ previewed. The approval covers that vault's registration and the starter's text,
 so a changed registration, or a note that brings a new field, causes a refusal
 with `vault/approval-refused`. So does a schema that stands by then, or a
 registration that names a separate schema source: `error.detail.fresh` says
-`nothing_to_change`. Without `approve`, `init` answers those two as
+`nothing_to_change`. The exception is a repeat of the call that wrote the
+starter, which answers `scaffolded` with a report whose `outcome` is
+`already_applied`, and reloads the vault again. Without `approve`, `init` answers
+those two as
 `already_set_up` and `schema_elsewhere`. If the host cannot read a schema that
 stands, it refuses the request.
 

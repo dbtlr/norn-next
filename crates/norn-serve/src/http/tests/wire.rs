@@ -224,7 +224,7 @@ pub(super) fn representatives() -> Vec<(ErrorDetail, StatusCode)> {
             S::CONFLICT,
         ),
         (
-            ErrorDetail::approval_refused(norn_wire::FreshPlanning::nothing_to_change()),
+            ErrorDetail::approval_refused(norn_wire::FreshPlanning::nothing_to_change(), None),
             S::CONFLICT,
         ),
         (

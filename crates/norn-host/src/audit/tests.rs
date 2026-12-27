@@ -81,6 +81,7 @@ pub(super) fn begin(history: &mut History) -> Result<RecordId, AuditError> {
             forced: false,
             root: &RootIdentity::from_device_and_inode(1, 2),
             build: "0.0.0+test",
+            approval: None,
             skipped: &[],
             targets: &[],
         },
