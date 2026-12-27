@@ -42,20 +42,42 @@ fn beside() -> impl Iterator<Item = &'static str> {
 /// had: one that stands, and one that is gone from between the files beside
 /// it. One that is marked as purged is passed over.
 pub fn directories_known(above: &Path) -> Result<Vec<String>, DurableRefusal> {
+    known_among(above, &names_in(above)?)
+}
+
+/// [`directories_known`], from what `above` held when it was `listed`.
+///
+/// A purge can go on, and finish, after that. So the mark is looked for first
+/// and the listed file second: a purge takes its mark away last, so where no
+/// mark is left of one that finished, no file is either.
+fn known_among(above: &Path, listed: &[PathBuf]) -> Result<Vec<String>, DurableRefusal> {
     let mut known = std::collections::BTreeSet::new();
-    for path in names_in(above)? {
+    for path in listed {
         let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
             continue;
         };
         let base = beside().find_map(|suffix| name.strip_suffix(suffix));
-        if base.is_some() || metadata(&path)?.is_some_and(|found| found.is_dir()) {
-            known.insert(base.unwrap_or(name).to_owned());
+        let database = base.unwrap_or(name);
+        if !is_marked(above, database)?
+            && metadata(path)?.is_some_and(|found| base.is_some() || found.is_dir())
+        {
+            known.insert(database.to_owned());
         }
     }
-    for purged in purges_left(above)? {
-        known.remove(&purged);
-    }
     Ok(known.into_iter().collect())
+}
+
+/// Whether a purge mark stands in `above` for the directory `database`, which
+/// can be any name found there. One too long to take the mark's suffix has none.
+#[allow(clippy::disallowed_methods)] // Beside the databases' own directories; this crate owns the file lifecycle.
+fn is_marked(above: &Path, database: &str) -> Result<bool, DurableRefusal> {
+    match std::fs::symlink_metadata(above.join(format!("{database}{PURGED}"))) {
+        Ok(_) => Ok(true),
+        Err(error) if [ErrorKind::NotFound, ErrorKind::InvalidFilename].contains(&error.kind()) => {
+            Ok(false)
+        }
+        Err(error) => Err(DurableRefusal::io("looking for a purge mark", &error)),
+    }
 }
 
 /// Whether the deletion of the database at `path` was approved and is not
@@ -190,4 +212,64 @@ pub fn finish_purge(path: &Path, reached: impl Fn(&'static str)) -> Result<(), D
     synchronize_directory(above)?;
     reached("mark");
     Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::disallowed_methods)] // Harness scaffolding: arranging a database's files.
+mod tests {
+    use std::cell::RefCell;
+
+    use norn_testkit::scratch::Scratch;
+
+    use super::*;
+
+    /// **A purge that overtakes the listing hides its database**, wherever the
+    /// purge was when the directory was listed and wherever it is after that.
+    #[test]
+    fn a_purge_that_overtakes_the_listing_is_not_known() {
+        let scratch = Scratch::new("norn-db-purge-overtakes");
+        let above = scratch.join("audit");
+        for name in ["kept", "purged"] {
+            std::fs::create_dir_all(above.join(name)).unwrap();
+            std::fs::write(above.join(name).join("trial.sqlite3"), "").unwrap();
+            std::fs::write(above.join(format!("{name}{ANCHOR}")), "").unwrap();
+        }
+        let path = above.join("purged").join("trial.sqlite3");
+        let listings = RefCell::new(vec![("unmarked", names_in(&above).unwrap())]);
+        assert_eq!(directories_known(&above).unwrap(), ["kept", "purged"]);
+
+        // Judge every listing taken so far as the purge stands now.
+        let reached = |step| {
+            let mut listings = listings.borrow_mut();
+            listings.push((step, names_in(&above).unwrap()));
+            for (listed_at, listed) in listings.iter() {
+                assert_eq!(
+                    known_among(&above, listed).unwrap(),
+                    ["kept"],
+                    "listed at {listed_at}, judged at {step}"
+                );
+            }
+        };
+        mark_purged(&path).unwrap();
+        reached("marked");
+        finish_purge(&path, reached).unwrap();
+        assert_eq!(listings.borrow().len(), 5);
+    }
+
+    /// A name that leaves no room for the mark's suffix is another program's,
+    /// and keeps no database from being listed.
+    #[test]
+    fn a_name_too_long_for_a_mark_stops_no_listing() {
+        let scratch = Scratch::new("norn-db-purge-long-name");
+        let above = scratch.join("audit");
+        std::fs::create_dir_all(above.join("kept")).unwrap();
+        for length in [255 - PURGED.len(), 256 - PURGED.len(), 255] {
+            std::fs::write(above.join("n".repeat(length)), "").unwrap();
+            assert_eq!(
+                directories_known(&above).unwrap(),
+                ["kept"],
+                "{length} bytes"
+            );
+        }
+    }
 }

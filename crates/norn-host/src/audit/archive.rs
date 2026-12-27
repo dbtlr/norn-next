@@ -97,8 +97,8 @@ impl AuditHistories {
 
     /// One page of the histories no registration names. It changes no file.
     ///
-    /// The work follows the page, not the number of archives, and in each
-    /// archive its indexes.
+    /// Only the archives of the page are looked into, each by its indexes. The
+    /// names of all of them are listed for every page.
     #[allow(clippy::disallowed_methods)] // The registry surface is this crate's.
     pub(crate) fn archives(
         &self,
@@ -124,11 +124,7 @@ impl AuditHistories {
             .peekable();
         let page: Vec<HistoryId> = left.by_ref().take(limit).collect();
         let next = left.peek().and(page.last()).cloned();
-        let now = SystemTime::now();
-        let archives = page
-            .into_iter()
-            .filter_map(|history| self.shown(history, now))
-            .collect();
+        let archives = self.shown(page, SystemTime::now());
         Ok(AuditArchivesReport::new(archives, next))
     }
 
@@ -194,13 +190,40 @@ impl AuditHistories {
         found
     }
 
-    /// The archive `history` as it is shown at `now`, or `None` where a purge
-    /// of it has begun.
-    fn shown(&self, history: HistoryId, now: SystemTime) -> Option<AuditArchive> {
-        match &self.summary(&history, now) {
-            Err(DurableRefusal::Absent(Absence::Purged)) => None,
-            told => Some(as_shown(history, told)),
-        }
+    /// The archives of `page` as they are shown at `now`, without those whose
+    /// look meets a purge's mark and those a purge has deleted since they were
+    /// listed. One that was judged damaged before is shown from that judgment
+    /// until its files change, though a purge of it has begun.
+    ///
+    /// A purge that finished leaves nothing that tells it from a loss. So where
+    /// a look found nothing, the archives are listed once more after the last
+    /// look, and one that is not among them is gone. One that was lost while the
+    /// audit directory stands has its own directory or a file beside it, and is
+    /// shown. Where the whole audit directory goes meanwhile, its archives are
+    /// left out, as they are from every list asked for after that.
+    pub(super) fn shown(&self, page: Vec<HistoryId>, now: SystemTime) -> Vec<AuditArchive> {
+        let told: Vec<_> = page
+            .into_iter()
+            .map(|history| {
+                let told = self.summary(&history, now);
+                (history, told)
+            })
+            .collect();
+        let still = told
+            .iter()
+            .any(|(_, told)| matches!(told, Err(DurableRefusal::Absent(_))))
+            .then(|| History::ids_under(&self.dirs.audit_dir()).ok())
+            .flatten();
+        told.into_iter()
+            .filter(|(history, told)| match told {
+                Err(DurableRefusal::Absent(Absence::Purged)) => false,
+                Err(DurableRefusal::Absent(_)) => {
+                    still.as_ref().is_none_or(|still| still.contains(history))
+                }
+                _ => true,
+            })
+            .map(|(history, told)| as_shown(history, &told))
+            .collect()
     }
 }
 
