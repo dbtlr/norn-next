@@ -757,3 +757,26 @@ fn an_empty_directory_can_be_purged() {
     assert!(!directory.exists());
     assert!(listed(&host).is_empty());
 }
+
+/// **A purge that finishes after the archives were listed is not shown**, and
+/// an archive that was lost beside it still is.
+#[test]
+fn a_purge_that_overtakes_the_list_is_not_shown() {
+    let machine = Machine::new("overtaken");
+    let [purged, lost, kept] = ["one", "two", "three"].map(|name| archived(&machine, name, 1));
+    let host = machine.host();
+    let page = vec![purged.clone(), lost.clone(), kept.clone()];
+    std::fs::remove_dir_all(history_file(&machine.dirs, &lost).parent().unwrap()).unwrap();
+    let (_, approval) = proposed(&host, &purged);
+    purge(&host, &purged, Some(&approval)).unwrap();
+
+    let shown = host.shown(page, std::time::SystemTime::now());
+    let told: Vec<_> = shown
+        .iter()
+        .map(|archive| {
+            let readable = !matches!(archive.contents, ArchiveContents::Unreadable { .. });
+            (&archive.history, readable)
+        })
+        .collect();
+    assert_eq!(told, [(&lost, false), (&kept, true)]);
+}
