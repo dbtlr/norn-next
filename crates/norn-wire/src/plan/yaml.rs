@@ -120,9 +120,8 @@ fn refuse_separators(bytes: &[u8]) -> Result<(), String> {
 }
 
 /// Refuse every anchor, alias and tag, standard tags and unused anchors
-/// included. `serde_yaml` follows an alias to the wrong value once an anchor's
-/// name is reused, and drops the tags it does not know, and its caller sees
-/// neither.
+/// included. An alias puts a value where the plan does not spell it, and
+/// `serde_yaml` drops the tags it does not know, and its caller sees neither.
 ///
 /// `&`, `*` and `!` mean something only where a value starts, and are ordinary
 /// text anywhere else. So a copy with `*` in place of the other two loads

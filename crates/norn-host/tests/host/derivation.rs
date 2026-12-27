@@ -60,8 +60,8 @@ use norn_wire::{FindingKind, LinkAddressKind, ValidateParams, ValidateReport, Va
 /// The digest the corpus derives to, and the derivation version it was taken
 /// under.
 const PINNED: (DerivationVersion, &str) = (
-    DerivationVersion::new(22),
-    "41ee49dc08ea9a55153ab9a859708781a64670f40a071cc84119b8a76ed91bc2",
+    DerivationVersion::new(23),
+    "80829d9de638015674d90f5e15d16d125776f954dca4a55b39878088de14adc4",
 );
 
 /// The vault schema the main corpus is derived under: a field of every
@@ -263,6 +263,12 @@ fn corpus() -> Vec<(&'static str, Vec<u8>)> {
         (
             "values/fractional.md",
             b"---\ncreated: 2026-09-24T10:00:00.250+02:00\n---\n# Fractional\n".to_vec(),
+        ),
+        // An anchor name used twice, then a new one: the alias reads the
+        // most recent node with its name.
+        (
+            "values/anchors.md",
+            b"---\nfirst: &x 1\nsecond: &x 2\nweight: *x\nthird: &y 3\n---\n# Anchors\n".to_vec(),
         ),
         ("Markup.md", MARKUP.as_bytes().to_vec()),
         // Lone CR line endings, around a fence whose content reads as a tag
@@ -912,6 +918,12 @@ fn assert_the_corpus_exercises_every_fact(rows: &DerivedRows) {
         "the exempt template originated a finding"
     );
     assert!(!document("Glossary.md").validation_exempt);
+
+    assert_eq!(
+        document("values/anchors.md").frontmatter.as_deref(),
+        Some(r#"{"first":1,"second":2,"third":3,"weight":2}"#),
+        "a reused anchor is not exercised"
+    );
 
     let tabled = document("health/table.md");
     assert_eq!(

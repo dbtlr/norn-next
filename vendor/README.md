@@ -113,3 +113,43 @@ Delete this directory and the `[patch.crates-io]` entry when a published
 `notify` release carries equivalents of all these changes.
 Where a release carries only some of them, keep the patch and
 drop the changes that release made redundant.
+
+## `serde_yaml`
+
+Patches the `serde_yaml` 0.9.34+deprecated release from crates.io, the last one
+published. The version is unchanged.
+
+### An anchor id counts anchored nodes, not anchor names
+
+The release gives each anchored node an id taken from the number of anchor names
+seen so far. A document that reuses a name does not raise that number, so the
+next new anchor takes the id of the node that reused the name and replaces it as
+the alias target. In this block the release reads `c` as 3:
+
+```yaml
+a: &x 1
+b: &x 2
+c: *x
+d: &y 3
+```
+
+YAML 1.2.2 section 7.1 reads it as 2: an alias refers to the most recent node
+with its anchor. The patch takes each id from the number of anchored nodes, in
+`src/loader.rs`, for scalars, sequences and mappings.
+
+`norn-text` needs this to read frontmatter and `norn-config` to read a vault
+schema. Reused anchor names are valid YAML that Obsidian accepts, so refusing
+them is not an alternative.
+
+### Lints
+
+`Cargo.toml` also allows `dangerous_implicit_autorefs` and
+`mismatched_lifetime_syntaxes`. Cargo caps the lints of a registry dependency
+and caps none of a path package's. The release does not build on the pinned
+toolchain without the first, and warns under the second. Neither allowance
+changes the compiled code.
+
+### Removal
+
+Delete this directory, the `[patch.crates-io]` entry and the `exclude` entry
+when Norn reads YAML with a release that carries an equivalent of this change.

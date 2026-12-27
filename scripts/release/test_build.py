@@ -26,6 +26,7 @@ def tree(*extra, live=True):
         f"norn-host v0.0.0 ({CRATES}/norn-host)|",
         "serde v1.0.228|default,derive,serde_derive,std",
         "notify v8.2.0 (/repo/vendor/notify)|default,macos_fsevent",
+        "serde_yaml v0.9.34+deprecated (/repo/vendor/serde_yaml)|",
     ]
     return "\n".join(lines + list(extra)) + "\n"
 

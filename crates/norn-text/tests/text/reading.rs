@@ -887,3 +887,28 @@ fn null_token_commented_stub_quoted_keys_comments_and_indented_lines() {
         ["title", "outer"]
     );
 }
+
+// An alias reads the most recent node with its anchor (YAML 1.2.2, section
+// 7.1). Each block below reuses a name and then anchors a third node, which
+// must not change what the reused name reads.
+
+#[test]
+fn an_alias_reads_the_most_recent_scalar_of_a_reused_anchor() {
+    let map = map_of("---\na: &x 1\nb: &x 2\nc: *x\nd: &y 3\n---\n");
+    assert_eq!(map.get("c"), Some(&Value::Int(2)));
+}
+
+#[test]
+fn an_alias_reads_the_most_recent_list_of_a_reused_anchor() {
+    let map = map_of("---\na: &x [1]\nb: &x [2]\nc: *x\nd: &y [3]\n---\n");
+    assert_eq!(map.get("c"), Some(&Value::Sequence(vec![Value::Int(2)])));
+}
+
+#[test]
+fn an_alias_reads_the_most_recent_mapping_of_a_reused_anchor() {
+    let map = map_of("---\na: &x {k: 1}\nb: &x {k: 2}\nc: *x\nd: &y {k: 3}\n---\n");
+    assert_eq!(
+        map.get("c"),
+        Some(&Value::Map([("k", Value::Int(2))].into_iter().collect()))
+    );
+}

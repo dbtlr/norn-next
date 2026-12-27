@@ -148,7 +148,7 @@ def build_inputs(root, compiler, target_dir, target=None):
         settings = tomllib.loads(path.read_text())
         if "lockfile-path" in settings.get("resolver", {}):
             raise ContractError(f"resolver.lockfile-path overrides the workspace lockfile in {path}")
-        # A config patch can replace the vendored notify patch without changing Cargo.lock.
+        # A config patch can replace a vendored crate's patch without changing Cargo.lock.
         for key in ("paths", "patch"):
             if key in settings:
                 raise ContractError(f"dependency override via {key} in {path}")
