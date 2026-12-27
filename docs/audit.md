@@ -14,7 +14,9 @@ history is never discarded, replaced or repaired without an explicit approval.
 A **change record** describes one request to change a vault that reached the
 applier with a complete plan: a direct command, an approved plan, a repair or a
 change to a control file. A preview, a declined prompt, a read and a request
-refused before it had a plan leave no record.
+refused before it had a plan leave no record. A write that carries an
+[approval](approvals.md) is a change once its plan matches that approval. One
+refused before that leaves no record, as a preview leaves none.
 
 Each record holds:
 
@@ -22,6 +24,8 @@ Each record holds:
   order
 - when it started and ended, by the host's clock in UTC
 - the command that asked for it, and whether it was forced
+- the [approval](approvals.md) that the request carried, if it had one, without
+  the time that an approval can hold
 - the identity of the vault root and the Norn build
 - the detail level in force
 - its outcome, and the cause when the change did not complete
@@ -112,7 +116,11 @@ The detail level decides what is stored, not only what is shown.
 - `metadata`, the default, stores what [the list above](#what-is-recorded)
   names. It stores no field value and no note text, and neither do its error
   messages. Paths, field names and hashes can still say something about a
-  note: a hash confirms a guess of the whole file.
+  note: a hash confirms a guess of the whole file. A stored
+  approval is a random number and two digests, of the request and of the plan. So
+  it confirms a guess of the whole request or of the whole change. It leaves out
+  the time that the caller's approval can hold, because a template may have
+  written that time into a note.
 - `full` also stores the whole text of each target before and after the change.
 
 The level belongs to one vault registration on one machine. It sits in the
@@ -162,14 +170,32 @@ someone who changes the file.
 
 The database records a format version. Norn refuses a newer version without
 changing it. It migrates an older one in a single transaction when it opens the
-history to write, to recover or to read its records. `norn doctor` and the
-check below judge an older version without migrating it. A migration changes no
+history to write, to recover or to read its records. This holds for a live
+history and for an archive. `norn doctor`, the list of archives and the check
+below judge an older version without migrating it. A migration changes no
 record, and Norn never rebuilds an audit database from zero.
+
+**Reading an older history needs a disk that takes the migration.** While the
+disk is full or read-only, a query or export of it is refused and changes
+nothing. It works once the disk can be written. The list of archives still
+works.
+
+| Format | What it added |
+|---|---|
+| 1 | The first format |
+| 2 | The approval of a record, and an index on it |
+
+**A downgrade across a format stops at the history.** A build that knows only
+format 1 still opens the vault and answers reads, and refuses its writes until a
+newer build runs again. There is no step back to format 1. It would have to drop
+the approvals, and a repeated write could then no longer be answered from its
+record.
 
 `norn serve --check` judges every live and archived history with the
 candidate's own reader and writes nothing. A supported or older format is
-ready. A live history that is newer, damaged, lost or cannot be read blocks the
-switch. An archived one that cannot be read is reported and blocks nothing.
+ready, and the check names an older one, live or archived. A live history that
+is newer, damaged, lost or cannot be read blocks the switch. An archived one
+that cannot be read is reported and blocks nothing.
 
 The first use after a version change never withholds a vault for its history.
 The vault opens and answers reads, and its writes are refused until the history
@@ -208,9 +234,12 @@ for each registration on each machine, from 1 to 36,500.
 
 - A record is past the limit when it started more than that many days before
   now. A record that started exactly that long ago is kept.
-- Queries and exports leave out a record past the limit at once. A background
-  pass deletes it later, in small batches. A write waits for one batch at most.
-- A `pending` record and a mark are never past the limit.
+- Queries, exports and the lookup of an approval leave out a record past the
+  limit at once. A background pass deletes it later, in small batches. A write
+  waits for one batch at most.
+- A `pending` record and a mark are never past the limit. Only the
+  [lookup of an approval](approvals.md#after-a-lost-reply) compares a mark's age
+  with it.
 - Raising or removing the limit brings back records that are not deleted yet.
 - An archive follows the limit saved in it, which cannot be changed. An archive
   with none is kept forever. Only a purge ends an archive sooner.
@@ -253,7 +282,9 @@ its mark. It changes no other entry. The answer gives the cause:
 | `newer_format` | Use the Norn build that wrote it. Starting a new history is not offered. |
 
 Norn cannot tell how old a backup is. Records made after it can be missing,
-which is why a recovery leaves a mark.
+which is why a recovery leaves a mark. Only some of those marks make the lookup
+of an approval answer that the first call
+[could not be checked](approvals.md#after-a-lost-reply).
 
 ### Starting a new history
 
@@ -330,6 +361,14 @@ history was purged. The next page of a query is refused as `unknown`, like any
 ID that names no archive. A purge does not wait for a page or a part that began
 before the vault was unregistered, and that read can fail.
 
+### Answering a repeated write
+
+A caller that lost the reply to an approved write can send it again. If the plan
+no longer matches its approval, Norn looks for that approval in the vault's live
+history and [answers from the record](approvals.md#after-a-lost-reply). The
+history can only explain why nothing is written. It never permits a write, and
+no plan depends on it.
+
 ## Interfaces
 
 | Request | CLI | MCP |
@@ -350,5 +389,6 @@ recorded.
 
 A write adds two commits that wait for the disk, or one when it is refused. The
 work follows the number of targets, never the length of the history. A query by
-time, record, path or outcome uses an index. A test counts the commits and the
-rows a write touches, on histories of different lengths.
+time, record, path or outcome uses an index, and so does the lookup of an
+approval. A test counts the commits and the rows a write touches, on histories
+of different lengths.

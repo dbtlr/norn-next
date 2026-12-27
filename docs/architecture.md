@@ -127,6 +127,15 @@ covers the folder, so a file saved after that last look, or just before it and
 not yet received by the watcher, can still slip through. Say so wherever the
 guard is offered.
 
+An approved write is planned twice: once for the review, and once when the
+approval comes back. The host stores no plan in between. A stored plan would be
+state that a restart loses and that every later check would have to distrust. The
+[approval](approvals.md) is a digest of the reviewed plan and its warnings, and
+the second plan must match it before anything is staged or written. The audit history can then
+explain a mismatch, for example that an earlier call already made the change. It
+never permits a write, so a lost or damaged history costs an explanation and
+never the safety of a file.
+
 Stage the entire plan before publishing any target. Individual files can be
 replaced atomically. A multi-file edit can stop partway through. Preserve
 the distinction between a refusal, an interruption and an unknown outcome
