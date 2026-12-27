@@ -14556,14 +14556,14 @@ mod yaml_plans {
     }
 
     /// **An anchor, an alias or a tag is refused wherever it stands**, a
-    /// standard tag and an anchor nothing uses included: the YAML library can
-    /// follow a reused anchor to the wrong value and drops some tags.
+    /// standard tag and an anchor nothing uses included: an alias puts a value
+    /// where the plan does not spell it, and the YAML library drops some tags.
     #[test]
     fn an_anchor_an_alias_or_a_tag_is_refused_anywhere() {
         let fine = yaml_plan("- {kind: delete_document, fields: {path: a.md}}\n");
         let mut written = vec![
             format!("%TAG !e! tag:example.com,2000:\n---\n{fine}"),
-            // The alias names `two.md`, and the library answers `three.md`.
+            // The alias names `two.md`, the latest node with a reused name.
             yaml_plan(concat!(
                 "- kind: str_replace\n",
                 "  fields: {path: a.md, old_str: &old a, new_str: &note one.md}\n",

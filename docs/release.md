@@ -93,7 +93,7 @@ The receipt hashes the workspace `Cargo.lock`, so the driver refuses both
 `CARGO_RESOLVER_LOCKFILE_PATH` and Cargo's `resolver.lockfile-path` setting.
 The driver also refuses `paths` and `[patch]` in Cargo configuration files.
 Either can substitute local crates without changing the lockfile, including
-the copy of `notify` selected by the workspace manifest.
+the patched copies under `vendor/` selected by the workspace manifest.
 Remove profile, include, linker and environment overrides before building.
 Unforced CC and CXX defaults are allowed because the driver supplies cc and c++
 explicitly. The build accepts `CARGO_BUILD_JOBS` and `CARGO_TARGET_DIR` but

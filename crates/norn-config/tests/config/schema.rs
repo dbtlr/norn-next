@@ -774,3 +774,47 @@ fn wire_vocabulary_parity() {
             .collect::<Vec<_>>()
     );
 }
+
+// An alias in a schema reads the most recent node with its anchor (YAML 1.2.2,
+// section 7.1). Each schema below reuses a name and then anchors a third node,
+// which must not change what the reused name reads.
+
+#[test]
+fn an_alias_reads_the_most_recent_scalar_of_a_reused_anchor() {
+    let schema = VaultSchema::parse(
+        b"version: 1\nfields:\n  a: { type: &x text }\n  b: { type: &x date }\n  c: { type: *x }\n  d: { type: &y number }\n",
+    )
+    .expect("a schema reusing a scalar anchor");
+    assert_eq!(
+        schema.field("c").map(|field| field.kind()),
+        Some(FieldType::Date)
+    );
+}
+
+#[test]
+fn an_alias_reads_the_most_recent_list_of_a_reused_anchor() {
+    let schema = VaultSchema::parse(
+        b"version: 1\npaths:\n  exclude: &x [\"a/**\"]\n  ambiguity_ignore: &x [\"b/**\"]\n  validation_exempt: *x\ntags:\n  declared: &y [other]\n",
+    )
+    .expect("a schema reusing a list anchor");
+    assert_eq!(
+        schema
+            .validation_exempt()
+            .iter()
+            .map(Pattern::as_str)
+            .collect::<Vec<_>>(),
+        ["b/**"]
+    );
+}
+
+#[test]
+fn an_alias_reads_the_most_recent_mapping_of_a_reused_anchor() {
+    let schema = VaultSchema::parse(
+        b"version: 1\nfields:\n  a: &x { type: text }\n  b: &x { type: date }\n  c: *x\n  d: &y { type: number }\n",
+    )
+    .expect("a schema reusing a mapping anchor");
+    assert_eq!(
+        schema.field("c").map(|field| field.kind()),
+        Some(FieldType::Date)
+    );
+}

@@ -1,20 +1,23 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
-# `vendor/notify` is a patched copy of a published release, not a Norn crate.
-# It carries no Norn code, holds no place in the crate map, and is excluded so
-# that the architecture gate's crate scan and the workspace lints stay bound to
-# the crates under `crates/`.
-exclude = ["vendor/notify"]
+# Each directory under `vendor/` is a patched copy of a published release, not a
+# Norn crate. It carries no Norn code, holds no place in the crate map, and is
+# excluded so that the architecture gate's crate scan and the workspace lints
+# stay bound to the crates under `crates/`.
+exclude = ["vendor/notify", "vendor/serde_yaml"]
 
-# The macOS synchronization barrier needs an FSEvents event-history boundary
-# that the published `notify` release does not expose, and the poll backend
-# needs a stat gate so a tick does not read every watched file and a scan
-# that skips an entry deleted mid-tick rather than failing the watch.
-# `vendor/README.md` states the release, each change, and what removes the
+# `notify`: the macOS synchronization barrier needs an FSEvents event-history
+# boundary that the published release does not expose, and the poll backend
+# needs a stat gate so a tick does not read every watched file and a scan that
+# skips an entry deleted mid-tick rather than failing the watch.
+# `serde_yaml`: the published release can resolve an alias to the wrong node
+# once a document reuses an anchor name.
+# `vendor/README.md` states each release, each change, and what removes each
 # patch.
 [patch.crates-io]
 notify = { path = "vendor/notify" }
+serde_yaml = { path = "vendor/serde_yaml" }
 
 # The workspace holds only the crates that have been earned. A crate's
 # absence here is not an absence from the crate map in docs/architecture.md,
