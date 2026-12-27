@@ -22,7 +22,7 @@ MCP · `vault_migrate_preview`
 {"vault":{"by":"name","name":"notes"}}
 ```
 
-For `scaffolded` or `migrated`, after approval call `init` or `vault_migrate` with the same `vault` and intact `report.plan` as `expected`. Omitting it requests a fresh write. `already_set_up`, `schema_elsewhere` and `already_current` need no confirmation. CLI interactive confirmation applies its own preview. Check `reload_refused` before assuming activation. If recovering control files through `apply`, reload separately.
+For `scaffolded` or `migrated`, after approval call `init` or `vault_migrate` with the same `vault` and `report.approval` as `approve`. Omitting it requests a fresh write. `vault/approval-refused` writes nothing: review `error.detail.fresh`. `already_set_up`, `schema_elsewhere` and `already_current` need no confirmation. CLI interactive confirmation applies its own preview. Check `reload_refused` before assuming activation. If recovering control files through `apply`, reload separately.
 
 # Check `vault status`
 

@@ -997,7 +997,11 @@ fn vault_selects_the_same_registration_before_after_and_attached() {
             [&[*name, "--vault", "lab"][..], rest].concat(),
             [&[*name][..], rest, &["--vault=lab"]].concat(),
         ] {
-            answers.push((args.clone(), json_out(&cli(&fixture, port, &args, 0))));
+            let mut answer = json_out(&cli(&fixture, port, &args, 0));
+            if answer["report"]["outcome"] == "previewed" {
+                answer = support::unapproved(answer);
+            }
+            answers.push((args.clone(), answer));
         }
         let (_, first) = &answers[0];
         for (args, answer) in &answers {

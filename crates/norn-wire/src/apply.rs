@@ -7,7 +7,8 @@
 //! why the verb's addressing is required while its params carry no vault of
 //! their own.
 //!
-//! **An apply answers with one of two outcomes, or with a code.** A preview
+//! **An apply answers with one of two outcomes, or with a code**, each in a
+//! full and a short form ([`AnswerForm`]). A preview
 //! answers with the resolved plan and its forecast and writes nothing; an
 //! applied plan answers with the plan, whether its changeset committed or the
 //! entry is healing from what the paths hold, what each target came to, and
@@ -19,19 +20,23 @@
 //! (`vault/root-changed`), interrupted after a target landed
 //! (`vault/plan-interrupted`), stopped by I/O before any did
 //! (`vault/write-failed`), not run for a lifecycle cause (`host/apply-not-run`),
-//! dropped after publication began (`host/apply-outcome-unknown`), or a plan
+//! dropped after publication began (`host/apply-outcome-unknown`), not the
+//! plan its [`Approval`] stands for (`vault/approval-refused`), or a plan
 //! whose own shape is wrong (`request/plan-invalid`). Admission refuses under
 //! the codes a read would.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::approval::{AnswerForm, Approval};
 use crate::audit::ChangeRecord;
 use crate::document::DocumentPath;
 use crate::plan::document::{PlanDocument, ResolvedPlan};
-use crate::plan::forecast::{FolderPath, Forecast, LinkAdvisory};
+use crate::plan::forecast::{FilePath, FolderPath, Forecast, LinkAdvisory};
+use crate::plan::operation::written;
 use crate::plan::outcome::SchemaViolation;
 use crate::read::validate::RuleSet;
+use crate::review::{Review, ReviewSources, ReviewedRepair, ReviewedWarning};
 use crate::verb::Verb;
 
 /// Whether a request previews a plan or applies it.
@@ -48,6 +53,7 @@ pub enum ApplyMode {
 
 /// What an `apply` request carries.
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct ApplyParams {
     /// Whether to preview the plan or apply it. There is no default.
@@ -62,6 +68,23 @@ pub struct ApplyParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(skip)]
     pub command: Option<Verb>,
+    /// How much the answer holds. Absent is `full`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "written"
+    )]
+    #[schemars(with = "AnswerForm")]
+    pub answer: Option<AnswerForm>,
+    /// Write only the plan this approval, from a preview of the same request,
+    /// stands for. Refused on a preview.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "written"
+    )]
+    #[schemars(with = "Approval")]
+    pub approve: Option<Approval>,
 }
 
 impl ApplyParams {
@@ -71,6 +94,8 @@ impl ApplyParams {
             mode,
             plan,
             command: None,
+            answer: None,
+            approve: None,
         }
     }
 
@@ -78,6 +103,20 @@ impl ApplyParams {
     #[must_use]
     pub const fn previewed_by(mut self, command: Verb) -> Self {
         self.command = Some(command);
+        self
+    }
+
+    /// The request answered in `form`.
+    #[must_use]
+    pub const fn answered(mut self, form: AnswerForm) -> Self {
+        self.answer = Some(form);
+        self
+    }
+
+    /// The request writing only the plan `approval` stands for.
+    #[must_use]
+    pub fn approving(mut self, approval: Approval) -> Self {
+        self.approve = Some(approval);
         self
     }
 
@@ -161,6 +200,16 @@ pub enum ApplyReport {
         /// What it would do beyond the transitions the plan names: the
         /// folders it makes and removes.
         forecast: Forecast,
+        /// Send this back with the same request to apply exactly this plan.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        approval: Option<Approval>,
+    },
+    /// The plan was resolved and nothing was written: the short answer to a
+    /// preview.
+    #[non_exhaustive]
+    Reviewed {
+        /// Every change and every warning of the plan.
+        review: Review,
     },
     /// Every target of the plan stands at its after-state.
     #[non_exhaustive]
@@ -198,12 +247,109 @@ pub enum ApplyReport {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         record: Option<ChangeRecord>,
     },
+    /// Every target of the plan stands at its after-state: the short answer
+    /// to a write. An empty list is left out.
+    #[non_exhaustive]
+    Written {
+        /// Whether the index holds the change, or the entry is healing from
+        /// what the paths hold.
+        changeset: ChangesetOutcome,
+        /// The files this write changed.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        wrote: Vec<DocumentPath>,
+        /// The files that already stood as planned.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        found: Vec<DocumentPath>,
+        /// The folders made.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        folders_made: Vec<FolderPath>,
+        /// The folders left empty, which were removed.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        folders_removed: Vec<FolderPath>,
+        /// Every warning, equal warnings stated once.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        warnings: Vec<ReviewedWarning>,
+        /// What the vault's audit history holds of this change.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        record: Option<ChangeRecord>,
+        /// What a repair left for later.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repair: Option<ReviewedRepair>,
+    },
 }
 
 impl ApplyReport {
     /// The `plan` a preview resolved, and its `forecast`.
     pub const fn previewed(plan: ResolvedPlan, forecast: Forecast) -> Self {
-        ApplyReport::Previewed { plan, forecast }
+        ApplyReport::Previewed {
+            plan,
+            forecast,
+            approval: None,
+        }
+    }
+
+    /// The preview, approved by sending back `given`. No other report has an
+    /// approval of its own.
+    #[must_use]
+    pub fn with_approval(mut self, given: Option<Approval>) -> Self {
+        if let ApplyReport::Previewed { approval, .. } = &mut self {
+            *approval = given;
+        }
+        self
+    }
+
+    /// The short answer in place of this one: a review for a preview, and what
+    /// was written for a write that landed, `left_behind` naming the files its
+    /// folder moves left.
+    #[must_use]
+    pub fn shortened(self, sources: &ReviewSources<'_>, left_behind: Vec<FilePath>) -> Self {
+        match self {
+            ApplyReport::Previewed {
+                plan,
+                forecast,
+                approval,
+            } => ApplyReport::Reviewed {
+                review: Review::of(&plan, &forecast, sources).with_approval(approval),
+            },
+            ApplyReport::Applied {
+                plan,
+                changeset,
+                targets,
+                folders_made,
+                folders_removed,
+                forced,
+                rule_sets,
+                links,
+                incomplete_link_holders,
+                record,
+            } => {
+                let (mut wrote, mut found) = (Vec::new(), Vec::new());
+                for AppliedTarget { path, result } in targets {
+                    match result {
+                        TargetResult::Wrote => wrote.push(path),
+                        TargetResult::Found => found.push(path),
+                    }
+                }
+                // The warnings of a landing are those its preview forecast,
+                // less what `found` already says.
+                let mut told = Forecast::new(Vec::new(), Vec::new(), Vec::new())
+                    .with_forced(forced, rule_sets)
+                    .with_links(links.unwrap_or_default())
+                    .with_left_behind(left_behind);
+                told.incomplete_link_holders = incomplete_link_holders;
+                ApplyReport::Written {
+                    changeset,
+                    wrote,
+                    found,
+                    folders_made,
+                    folders_removed,
+                    warnings: ReviewedWarning::all_of(&told),
+                    record,
+                    repair: ReviewedRepair::of(&plan, sources),
+                }
+            }
+            short @ (ApplyReport::Reviewed { .. } | ApplyReport::Written { .. }) => short,
+        }
     }
 
     /// The `plan` applied, its `changeset`'s outcome, its `targets`, and the
@@ -233,7 +379,8 @@ impl ApplyReport {
     /// preview changes nothing and has no record.
     #[must_use]
     pub fn with_record(mut self, change: ChangeRecord) -> Self {
-        if let ApplyReport::Applied { record, .. } = &mut self {
+        if let ApplyReport::Applied { record, .. } | ApplyReport::Written { record, .. } = &mut self
+        {
             *record = Some(change);
         }
         self
@@ -259,6 +406,7 @@ impl ApplyReport {
                 forecast.links = advisories;
                 forecast.incomplete_link_holders = incomplete;
             }
+            ApplyReport::Reviewed { .. } | ApplyReport::Written { .. } => {}
         }
         self
     }
@@ -279,6 +427,7 @@ impl ApplyReport {
                 forecast.forced = violations;
                 forecast.rule_sets = cited;
             }
+            ApplyReport::Reviewed { .. } | ApplyReport::Written { .. } => {}
         }
         self
     }

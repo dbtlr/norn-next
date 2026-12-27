@@ -3,9 +3,9 @@
 //!
 //! **A registered vault takes the plan approval flow.** Init sends the host's
 //! `init` once to preview or, under `--yes`, to apply directly. Interactive
-//! confirmation sends the same verb again with the previewed plan as
-//! `expected`, so the host lands that exact starter or refuses; it never
-//! plans a fresh one. `already_set_up` and `schema_elsewhere` need no
+//! confirmation sends the same request again with the preview's approval, so
+//! the host lands that exact starter or refuses with the one it would write
+//! now. `already_set_up` and `schema_elsewhere` need no
 //! confirmation and write nothing.
 //!
 //! **An unregistered directory is set up in two requests.** A dry run, or an
@@ -28,8 +28,8 @@ use loomcli_core::{
 use norn_console::{CommandExample, HELP_COMMAND, HelpCommandFacts, exact_json, literal};
 use norn_wire::{
     ApplyMode, Directory, ErrorDetail, ErrorEnvelope, FaultClass, InitParams, InitReport,
-    RegisterParams, RegisterReport, Registration, ResolveParams, ResolveReport, VaultAddress,
-    VaultName, VaultRoot, Verb,
+    RegisterParams, RegisterReport, Registration, ResolveParams, ResolveReport, ResolvedPlan,
+    VaultAddress, VaultName, VaultRoot, Verb,
 };
 use serde::Serialize;
 
@@ -239,8 +239,10 @@ async fn registered(
                 return client.finish(ctx, 5).await;
             }
             Decision::Apply(plan) => {
-                let params = InitParams::new(vault, ApplyMode::Apply).with_expected(plan.clone());
-                answer.body = Body::Vault(request(link, params).await?);
+                let approval = plan::approval_of(report)?;
+                let params = InitParams::new(vault, ApplyMode::Apply).approving(approval);
+                let landed = request_showing(link, params, Some(plan)).await?;
+                answer.body = Body::Vault(landed);
                 answer.mode = ApplyMode::Apply;
             }
         }
@@ -254,12 +256,22 @@ async fn registered(
 }
 
 async fn request(link: &mut Link<Output>, params: InitParams) -> Result<InitReport, Error> {
+    request_showing(link, params, None).await
+}
+
+/// Send `params`. Where the outcome of the approved `plan` is never learned, it
+/// is shown for the caller to inspect the vault by.
+async fn request_showing(
+    link: &mut Link<Output>,
+    params: InitParams,
+    plan: Option<&ResolvedPlan>,
+) -> Result<InitReport, Error> {
     link.call_submitting(
         Verb::Init,
         &params,
         Some(&params.vault),
         Effect::plan(params.mode),
-        params.expected.as_deref(),
+        plan,
         |error| plan::refusal(Verb::Init, error),
     )
     .await

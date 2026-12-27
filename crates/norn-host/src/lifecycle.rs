@@ -19,10 +19,9 @@ use norn_wire::{
     AnswerReading, ArchivedHistory, AuditArchivesParams, AuditArchivesReport, AuditExportParams,
     AuditExportReport, AuditParams, AuditPurgeParams, AuditPurgeReport, AuditRecovery, AuditReport,
     AuditSelection, AuditSettings, AuditTrouble, BuildStep, ErrorDetail, ErrorEnvelope,
-    MaintainerIdentity, NotReady, PlanDocument, RegistrationTarget, TrustState, UnsavedMark,
-    UntrustedReason, VaultAddress, VaultAnswer, VaultName, VaultRecoverAuditParams,
-    VaultRecoverAuditReport, VaultSetAuditParams, VaultSetAuditReport, VaultSetParams, Verb,
-    WarmingPhase, WatcherLossCause,
+    MaintainerIdentity, NotReady, RegistrationTarget, TrustState, UnsavedMark, UntrustedReason,
+    VaultAddress, VaultAnswer, VaultName, VaultRecoverAuditParams, VaultRecoverAuditReport,
+    VaultSetAuditParams, VaultSetAuditReport, VaultSetParams, Verb, WarmingPhase, WatcherLossCause,
 };
 
 use crate::apply::PlanGround;
@@ -46,6 +45,7 @@ mod lane;
 pub(crate) mod loading;
 mod serving;
 
+use crate::approval::Asked;
 pub(crate) use apply::{ApplyAnswer, not_run};
 pub use apply::{ApplyEnd, ApplyEnding, ApplyProgress, PendingApply};
 use apply::{ApplyQueue, QueuedApply, RunningApply};
@@ -450,8 +450,8 @@ pub trait EntryOps: Send + Sync + 'static {
     /// Apply one admitted plan over this attachment, asked for by the verb
     /// given and inside the entry's
     /// claim, after the job has taken in every fact the watcher delivered
-    /// before it: take the one snapshot, plan the operations where the plan
-    /// carries operations, record the resolved plan and the publishing mark
+    /// before it: take the one snapshot, plan what is asked, hold an approved
+    /// write to its approval, record the resolved plan and the publishing mark
     /// in `progress`, run the one applier, and answer.
     ///
     /// The job holds the claim throughout, so no commit lands in the store
@@ -470,7 +470,7 @@ pub trait EntryOps: Send + Sync + 'static {
         _: &VaultName,
         _: &mut Self::Attachment,
         _: Verb,
-        _: PlanDocument,
+        _: Asked,
         _: &ApplyProgress,
         _: &ProgressReporter<Self::Attachment>,
     ) -> Result<ApplyEnd, JobFailure> {
@@ -5753,12 +5753,6 @@ impl<O: EntryOps> ReadHold<O> {
         &self.content_model
     }
 
-    /// A control-file preview must bind its roles to the registration
-    /// that supplied its ground, even when selected by name.
-    pub(crate) fn registration(&self) -> &Registration {
-        &self.entry.registration
-    }
-
     /// The ground a preview on this hold plans against: what the entry's
     /// coverage recorded, read in the gate hold that established the
     /// snapshot, so a preview reads it without taking the gate again; `None`
@@ -7330,7 +7324,7 @@ impl<O: EntryOps> Host<O> {
             .reload_stood_down(candidate_read)
     }
 
-    /// Admit one apply of `plan` against the vault `name`, and answer the
+    /// Admit one write of `asked` against the vault `name`, and answer the
     /// handle its caller waits on.
     ///
     /// **Admission raises the demand a read's hold raises**, recording it
@@ -7359,9 +7353,10 @@ impl<O: EntryOps> Host<O> {
         &self,
         name: &VaultName,
         command: Verb,
-        plan: PlanDocument,
+        asked: impl Into<Asked>,
     ) -> Result<PendingApply, ErrorEnvelope> {
-        let entry = self.selected_entry(plan.vault())?;
+        let asked = asked.into();
+        let entry = self.selected_entry(asked.vault())?;
         debug_assert_eq!(name, &entry.registration.name);
         let (reply, answer) = mpsc::sync_channel(1);
         let progress = ApplyProgress::default();
@@ -7414,7 +7409,7 @@ impl<O: EntryOps> Host<O> {
             }
             state.applies.push(QueuedApply {
                 command,
-                plan,
+                asked,
                 reply,
                 progress: progress.clone(),
                 recovery_demand,
@@ -7684,9 +7679,16 @@ impl<O: EntryOps> Host<O> {
         if let Some(source) = &entry.registration.schema_source {
             return Ok(InitAdmission::Elsewhere(source.clone()));
         }
+        let pinned = VaultAddress::resolved(entry.registration.clone());
         self.demand_until_ready(&entry)
-            .map(InitAdmission::Ready)
+            .map(|lease| InitAdmission::Ready(lease, pinned))
             .map_err(|ended| ReadRefusal::NotServing(ended).answer(vault.registered_name()))
+    }
+
+    /// The address that pins the registration `vault` selects.
+    pub(crate) fn pinned(&self, vault: &VaultAddress) -> Result<VaultAddress, ErrorEnvelope> {
+        let entry = self.selected_entry(vault)?;
+        Ok(VaultAddress::resolved(entry.registration.clone()))
     }
 
     /// Demand `name` and wait, with no bound, until its entry is `Ready`,
@@ -10536,8 +10538,9 @@ enum IntakeReach {
     /// The batches the watcher has settled.
     Settled,
     /// Every fact it has observed, settled or not: an apply requiring a match
-    /// set judges documents its plan does not name, so no hash of a file it
-    /// reads would show a save the watcher is still holding.
+    /// set judges documents its plan does not name, and an approved one is
+    /// planned again, so no hash of a file it reads would show a save the
+    /// watcher is still holding.
     Observed,
 }
 
@@ -10717,13 +10720,13 @@ fn run_apply_job<O: EntryOps>(
     };
     let QueuedApply {
         command,
-        plan,
+        asked,
         reply,
         progress,
         ..
     } = apply;
     let reporter = reporter(entry, epoch);
-    let reach = if crate::planner::match_set::required_by(&plan) {
+    let reach = if asked.takes_in_every_change() {
         IntakeReach::Observed
     } else {
         IntakeReach::Settled
@@ -10776,7 +10779,7 @@ fn run_apply_job<O: EntryOps>(
     let ApplyEnd { answer, heal } =
         match shared
             .ops
-            .apply(&name, &mut attachment, command, plan, &progress, &reporter)
+            .apply(&name, &mut attachment, command, asked, &progress, &reporter)
         {
             Ok(ended) => ended,
             // The leg failed before its snapshot, so nothing was planned,
@@ -13342,7 +13345,7 @@ mod tests {
             _: &VaultName,
             _: &mut FakeCoverage,
             _: Verb,
-            plan: PlanDocument,
+            asked: Asked,
             progress: &ApplyProgress,
             reporter: &ProgressReporter<FakeCoverage>,
         ) -> Result<ApplyEnd, JobFailure> {
@@ -13362,9 +13365,12 @@ mod tests {
                     maintenances: self.maintenances.load(Ordering::SeqCst),
                     reader_stood,
                 });
+            let crate::approval::Planning::Document(plan) = asked.planning else {
+                unreachable!("these ops are asked for no other plan")
+            };
             let resolved = match plan {
-                PlanDocument::Resolved(resolved) => resolved,
-                PlanDocument::Operations(authored) => norn_wire::ResolvedPlan::new(
+                norn_wire::PlanDocument::Resolved(resolved) => resolved,
+                norn_wire::PlanDocument::Operations(authored) => norn_wire::ResolvedPlan::new(
                     authored.vault,
                     norn_wire::RootIdentity::from_device_and_inode(1, 1),
                     authored.operations,

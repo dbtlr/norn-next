@@ -586,7 +586,8 @@ mod messages {
             "`structuredContent.report.plan`",
             "unchanged",
             "`apply`",
-            "`expected`",
+            "`structuredContent.report.approval`",
+            "`approve`",
             "immediately",
         ] {
             let at = rest
@@ -602,11 +603,12 @@ mod messages {
         let fields = [
             "vault",
             "plan",
-            "expected",
+            "approve",
             "dry_run",
             "isError",
             "_preview",
             "structuredContent.report.plan",
+            "structuredContent.report.approval",
             "structuredContent.unsatisfied",
         ];
         for word in INSTRUCTIONS.split('`').skip(1).step_by(2) {
@@ -865,7 +867,7 @@ mod messages {
                     "report.incomplete_link_holders",
                     "original preview",
                 ][..],
-                "control" => &["expected", "init", "vault_migrate", "approval"],
+                "control" => &["approve", "init", "vault_migrate", "report.approval"],
                 "recover" => &[
                     "landed",
                     "unknown",
@@ -1161,12 +1163,13 @@ mod tools {
                 }
                 ApplyMode::Preview => {
                     assert!(guidance.contains("writes nothing"), "{}", tool.name);
+                    let returned = if control { "approval" } else { "plan" };
                     assert!(
-                        guidance.contains("structuredContent.report.plan"),
+                        guidance.contains(&format!("structuredContent.report.{returned}")),
                         "{}",
                         tool.name
                     );
-                    assert!(guidance.contains("unchanged"), "{}", tool.name);
+                    assert_eq!(guidance.contains("unchanged"), !control, "{}", tool.name);
                     let destination = if control { verb.as_str() } else { "apply" };
                     assert!(
                         guidance.contains(&format!("`{destination}`")),
@@ -1175,7 +1178,7 @@ mod tools {
                     );
                 }
             }
-            assert_eq!(guidance.contains("`expected`"), control, "{}", tool.name);
+            assert_eq!(guidance.contains("`approve`"), control, "{}", tool.name);
             // The plan pins its vault in a form the schema does not offer.
             assert!(!guidance.contains("plan's `vault`"), "{}", tool.name);
             if !control {
@@ -1278,7 +1281,7 @@ mod tools {
             );
 
             // The reviewed envelope is the only intentionally opaque input.
-            if matches!(verb, Verb::Apply | Verb::Init | Verb::VaultMigrate) {
+            if verb == Verb::Apply {
                 for (key, field) in native["ResolvedPlan"]["properties"]
                     .as_object_mut()
                     .unwrap()
@@ -1748,17 +1751,10 @@ mod tools {
 
     #[test]
     fn resolved_plans_keep_their_tag_required_fields_and_closed_envelope() {
-        let verbs = [Verb::Apply, Verb::Init, Verb::VaultMigrate];
-        for (tool, verb, _) in super::wire_tools(&ToolList::derive(verbs).unwrap()) {
+        for (tool, _, _) in super::wire_tools(&ToolList::derive([Verb::Apply]).unwrap()) {
             let schema = validator(&tool.input_schema);
             let mut args = json!({});
-            let key = if verb == Verb::Apply {
-                "plan"
-            } else {
-                args["vault"] = json!({"by":"name","name":"notes"});
-                schema.validate(&args).unwrap();
-                "expected"
-            };
+            let key = "plan";
             args[key] = json!({
                 "plan":"resolved", "vault":{"by":"name","name":"notes"},
                 "root":"00000000000000000000000000000000", "operations":[],

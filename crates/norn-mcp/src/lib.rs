@@ -204,14 +204,6 @@ pub fn input_schema(verb: Verb, mut schema: Value) -> Result<(Value, bool), Sche
     if verb.takes_mode() {
         if let Some(properties) = root.get_mut("properties").and_then(Value::as_object_mut) {
             properties.remove("mode");
-            // The native guard prose also refers to a caller-selected mode.
-            // ResolvedPlan already explains how to return the preview.
-            if let Some(guard) = properties
-                .get_mut("expected")
-                .and_then(Value::as_object_mut)
-            {
-                guard.remove("description");
-            }
             // This native prose offers the pinned address discovery leaves out.
             if verb == Verb::VaultMigrate
                 && let Some(vault) = properties.get_mut("vault").and_then(Value::as_object_mut)

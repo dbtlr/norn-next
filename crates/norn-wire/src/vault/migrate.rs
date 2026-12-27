@@ -30,10 +30,11 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::ResolvedPlan;
 use crate::address::VaultAddress;
 use crate::apply::{ApplyMode, ApplyReport};
+use crate::approval::{AnswerForm, Approval};
 use crate::error::ErrorEnvelope;
+use crate::plan::operation::written;
 
 /// What a `vault migrate` request carries.
 ///
@@ -46,23 +47,23 @@ pub struct MigrateParams {
     pub vault: VaultAddress,
     /// Whether to preview the migration or apply it. There is no default.
     pub mode: ApplyMode,
-    /// Require exactly this previewed migration, including its registration,
-    /// rewrites and before-states. A guard never changes the requested mode.
+    /// How much the answer holds. Absent is `full`.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "expected_plan"
+        deserialize_with = "written"
     )]
-    #[schemars(with = "ResolvedPlan")]
-    pub expected: Option<Box<ResolvedPlan>>,
-}
-
-// Only omission selects an unguarded migration. In particular, reject a
-// missing plan supplied as null rather than applying a new migration.
-fn expected_plan<'de, D: serde::Deserializer<'de>>(
-    reader: D,
-) -> Result<Option<Box<ResolvedPlan>>, D::Error> {
-    Box::<ResolvedPlan>::deserialize(reader).map(Some)
+    #[schemars(with = "AnswerForm")]
+    pub answer: Option<AnswerForm>,
+    /// Write only the plan this approval, from a preview of the same request,
+    /// stands for. Refused on a preview.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "written"
+    )]
+    #[schemars(with = "Approval")]
+    pub approve: Option<Approval>,
 }
 
 impl MigrateParams {
@@ -71,14 +72,22 @@ impl MigrateParams {
         MigrateParams {
             vault,
             mode,
-            expected: None,
+            answer: None,
+            approve: None,
         }
     }
 
-    /// Require the exact plan a migration preview returned.
+    /// The request answered in `form`.
     #[must_use]
-    pub fn with_expected(mut self, plan: ResolvedPlan) -> Self {
-        self.expected = Some(Box::new(plan));
+    pub const fn answered(mut self, form: AnswerForm) -> Self {
+        self.answer = Some(form);
+        self
+    }
+
+    /// The request writing only the plan `approval` stands for.
+    #[must_use]
+    pub fn approving(mut self, approval: Approval) -> Self {
+        self.approve = Some(approval);
         self
     }
 }

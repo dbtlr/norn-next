@@ -1317,6 +1317,7 @@ dependencies = [
 name = "norn-host"
 version = "0.0.0"
 dependencies = [
+ "getrandom",
  "jiff",
  "norn-config",
  "norn-db",
@@ -1330,6 +1331,7 @@ dependencies = [
  "norn-wire",
  "norn-workspace-hack",
  "serde_json",
+ "sha2",
  "sys-locale",
 ]
 

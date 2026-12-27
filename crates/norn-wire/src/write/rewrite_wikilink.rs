@@ -27,9 +27,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::address::VaultAddress;
 use crate::apply::ApplyMode;
+use crate::approval::{AnswerForm, Approval};
 use crate::plan::document::AuthoredPlan;
 use crate::plan::document::is_false;
-use crate::plan::operation::{AuthorCondition, Operation, OperationKind};
+use crate::plan::operation::{AuthorCondition, Operation, OperationKind, written};
 use crate::target::{ResolutionTarget, whole_document_schema};
 use crate::write::document_target;
 
@@ -59,6 +60,23 @@ pub struct RewriteWikilinkParams {
     /// Whether the write applies past the schema check. Absent is `false`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub force: bool,
+    /// How much the answer holds. Absent is `full`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "written"
+    )]
+    #[schemars(with = "AnswerForm")]
+    pub answer: Option<AnswerForm>,
+    /// Write only the plan this approval, from a preview of the same request,
+    /// stands for. Refused on a preview.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "written"
+    )]
+    #[schemars(with = "Approval")]
+    pub approve: Option<Approval>,
 }
 
 impl RewriteWikilinkParams {
@@ -77,6 +95,8 @@ impl RewriteWikilinkParams {
             new,
             conditions: Vec::new(),
             force: false,
+            answer: None,
+            approve: None,
         }
     }
 
@@ -94,6 +114,20 @@ impl RewriteWikilinkParams {
         self
     }
 
+    /// The request answered in `form`.
+    #[must_use]
+    pub const fn answered(mut self, form: AnswerForm) -> Self {
+        self.answer = Some(form);
+        self
+    }
+
+    /// The request writing only the plan `approval` stands for.
+    #[must_use]
+    pub fn approving(mut self, approval: Approval) -> Self {
+        self.approve = Some(approval);
+        self
+    }
+
     /// The plan the request compiles to: one `rewrite_wikilink` carrying the
     /// request's conditions, forced as the request is.
     pub fn plan(self) -> AuthoredPlan {
@@ -104,6 +138,8 @@ impl RewriteWikilinkParams {
             new,
             conditions,
             force,
+            answer: _,
+            approve: _,
         } = self;
         let operation =
             Operation::new(OperationKind::RewriteWikilink { old, new }).with_conditions(conditions);

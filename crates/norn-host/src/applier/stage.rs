@@ -33,8 +33,10 @@ use crate::planner::links::{
     Holding, LinkIndex, Target, address_rewrites, change_set, entry_key,
     failed_address_resolutions, vouched, vouched_block,
 };
+#[cfg(test)]
+use crate::planner::view::TreeView;
 use crate::planner::view::identity_of;
-use crate::planner::view::{Body, Entry, TreeView, VaultView, wire_hash};
+use crate::planner::view::{Body, Entry, VaultView, wire_hash};
 use crate::refusal::PageRefused;
 
 /// Where a plan's resolution change set is computed again: the snapshot the
@@ -214,7 +216,9 @@ pub(super) fn classify(refusal: &Refusal) -> Classified {
 /// Check every target of `plan` and stage every written one: [`check`], then
 /// [`stage`].
 ///
-/// `texts` keeps what the check read, for an audit history that stores it.
+/// `texts` keeps what the check read, for an audit history that stores it. An
+/// apply runs the two itself, with an approval's comparison between them.
+#[cfg(test)]
 pub(super) fn check_and_stage(
     (ground, shadows): (&Ground<'_>, &ShadowHome),
     plan: &ResolvedPlan,

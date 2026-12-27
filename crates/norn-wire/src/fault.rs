@@ -136,6 +136,7 @@ impl ErrorDetail {
             | ErrorDetail::SharedSchema { .. }
             | ErrorDetail::CursorOrderChanged { .. }
             | ErrorDetail::PlanRefused { .. }
+            | ErrorDetail::ApprovalRefused { .. }
             | ErrorDetail::RootChanged { .. }
             | ErrorDetail::MigrationRefused { .. }
             | ErrorDetail::EngineNotEnabled { .. }
@@ -350,6 +351,7 @@ mod tests {
             | ReasonCode::HostSharedSchema
             | ReasonCode::VaultCursorOrderChanged
             | ReasonCode::VaultPlanRefused
+            | ReasonCode::VaultApprovalRefused
             | ReasonCode::VaultRootChanged
             | ReasonCode::VaultMigrationRefused
             | ReasonCode::EngineNotEnabled

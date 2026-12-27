@@ -27,10 +27,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::address::VaultAddress;
 use crate::apply::ApplyMode;
+use crate::approval::{AnswerForm, Approval};
 use crate::cursor::Cursor;
 use crate::finding::Severity;
 use crate::finding_selector::FindingSelector;
 use crate::plan::document::Confidence;
+use crate::plan::operation::written;
 use crate::predicate::Predicate;
 
 // These params are what the `repair` verb carries: `Verb::Repair` names the
@@ -100,6 +102,23 @@ pub struct RepairParams {
     /// declared and derived fixes are written and suggested ones are skipped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub threshold: Option<Confidence>,
+    /// How much the answer holds. Absent is `full`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "written"
+    )]
+    #[schemars(with = "AnswerForm")]
+    pub answer: Option<AnswerForm>,
+    /// Write only the plan this approval, from a preview of the same request,
+    /// stands for. Refused on a preview.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "written"
+    )]
+    #[schemars(with = "Approval")]
+    pub approve: Option<Approval>,
 }
 
 impl RepairParams {
@@ -118,6 +137,8 @@ impl RepairParams {
             limit: None,
             after: None,
             threshold: None,
+            answer: None,
+            approve: None,
         }
     }
 
@@ -186,6 +207,20 @@ impl RepairParams {
     #[must_use]
     pub const fn with_threshold(mut self, threshold: Confidence) -> Self {
         self.threshold = Some(threshold);
+        self
+    }
+
+    /// The request answered in `form`.
+    #[must_use]
+    pub const fn answered(mut self, form: AnswerForm) -> Self {
+        self.answer = Some(form);
+        self
+    }
+
+    /// The request writing only the plan `approval` stands for.
+    #[must_use]
+    pub fn approving(mut self, approval: Approval) -> Self {
+        self.approve = Some(approval);
         self
     }
 

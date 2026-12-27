@@ -6,10 +6,10 @@ use std::path::Path;
 use norn_config::schema::VaultSchema;
 use norn_testkit::process::Sandbox;
 use norn_wire::{
-    AppliedTarget, ApplyMode, ApplyParams, ApplyReport, ControlFile, DocumentPath, ErrorDetail,
-    FileState, FindingKind, InitParams, InitReport, OperationKind, PlanDocument, ReasonCode,
-    RefusedCheck, ResolvedPlan, SchemaSource, TargetResult, TrustState, UntrustedReason,
-    ValidateParams, ValidateReport, VaultAddress,
+    AppliedTarget, ApplyMode, ApplyParams, ApplyReport, Approval, ControlFile, DocumentPath,
+    ErrorDetail, ErrorEnvelope, FileState, FindingKind, FreshPlanning, InitParams, InitReport,
+    OperationKind, PlanDocument, ReasonCode, RefusedCheck, ResolvedPlan, SchemaSource,
+    TargetResult, TrustState, UntrustedReason, ValidateParams, ValidateReport, VaultAddress,
 };
 
 use crate::attach;
@@ -398,6 +398,7 @@ fn a_schema_created_after_the_preview_refuses_the_previewed_apply() {
             FileState::present(hash(theirs))
         )]
     );
+    let plan = plan.as_ref().expect("a full answer");
     assert_eq!(plan.transitions[0].before, FileState::present(hash(theirs)));
     assert_eq!(
         std::fs::read_to_string(vault.path().join(SCHEMA)).expect("their schema stands"),
@@ -490,99 +491,158 @@ fn reload_refusal_and_deleted_schema_recovery() {
     );
 }
 
-/// Confirmation applies only the previewed starter of the registration that
-/// was previewed: a stale registration, another root, or any edit to the plan
-/// refuses without writing, even when the vault is selected by name; the exact
-/// plan lands and reloads; a confirmation after the schema stands answers
-/// already set up and writes nothing.
+/// The plan and the approval of an init preview.
+fn reviewed(report: InitReport) -> (ResolvedPlan, Approval) {
+    let InitReport::Scaffolded { report, .. } = report else {
+        panic!("an init preview answered {report:?}");
+    };
+    let ApplyReport::Previewed { plan, approval, .. } = *report else {
+        panic!("a preview answered {report:?}");
+    };
+    (plan, approval.expect("a preview is approvable"))
+}
+
+/// What planning an approved request again gave, where its approval refused.
+fn gave(refused: &ErrorEnvelope) -> &FreshPlanning {
+    let ErrorDetail::ApprovalRefused { fresh, .. } = refused.detail() else {
+        panic!("refused with {:?}", refused.detail());
+    };
+    fresh
+}
+
+/// **A refused starter is told in the form asked for**, whether the call
+/// previews it or writes it.
 #[test]
-fn confirmation_applies_only_the_previewed_starter_for_its_registration() {
+fn a_refused_init_is_as_short_as_it_was_asked_to_be() {
+    let (_sandbox, vault) = a_vault("host-init-short-refusal", FILES);
+    let host = vault.host();
+    let _lease = attach::attach_and_wait(&host, vault.name());
+    std::fs::create_dir_all(vault.path().join(SCHEMA)).expect("a folder at the schema's place");
+    for mode in [ApplyMode::Preview, ApplyMode::Apply] {
+        for (form, short) in [
+            (norn_wire::AnswerForm::Short, true),
+            (norn_wire::AnswerForm::Full, false),
+        ] {
+            let refused = host
+                .init(&params(&vault, mode).answered(form))
+                .expect_err("a folder is no place for a schema");
+            let ErrorDetail::PlanRefused { plan, review, .. } = refused.detail() else {
+                panic!("refused with {:?}", refused.detail());
+            };
+            assert_eq!(
+                (review.is_some(), plan.is_none()),
+                (short, short),
+                "{mode:?}"
+            );
+        }
+    }
+}
+
+/// **An approved init lands exactly the starter previewed, and loads it.** One
+/// whose starter would now hold other fields writes nothing and answers the
+/// starter it would write now, whose own approval lands. Once the schema
+/// stands, nothing is left to change, and a preview takes no approval.
+#[test]
+fn an_approved_init_lands_the_previewed_starter_or_writes_nothing() {
     let (_sandbox, vault) = a_vault("host-init-confirm", FILES);
     let host = vault.host();
     let _lease = attach::attach_and_wait(&host, vault.name());
-    let plan = previewed(
-        host.init(&params(&vault, ApplyMode::Preview))
-            .expect("an init preview answers"),
-    );
+    let approving =
+        |mode, approval: &Approval| host.init(&params(&vault, mode).approving(approval.clone()));
+    let preview = || {
+        reviewed(
+            host.init(&params(&vault, ApplyMode::Preview))
+                .expect("an init preview answers"),
+        )
+    };
+    let (plan, approval) = preview();
     assert!(
         matches!(&plan.vault, VaultAddress::Resolved { registration, .. }
             if registration.name == *vault.name()),
         "{:?}",
         plan.vault
     );
-    let guarded =
-        |mode, expected: ResolvedPlan| host.init(&params(&vault, mode).with_expected(expected));
     assert_eq!(
-        previewed(guarded(ApplyMode::Preview, plan.clone()).expect("a guarded preview")),
-        plan
+        approving(ApplyMode::Preview, &approval)
+            .unwrap_err()
+            .detail(),
+        &ErrorDetail::plan_invalid(norn_wire::PlanFault::ApprovalOnPreview {})
     );
 
-    let mut stale = plan.clone();
-    let VaultAddress::Resolved { registration, .. } = &mut stale.vault else {
-        unreachable!()
+    std::fs::write(
+        vault.path().join("another.md"),
+        "---\nanother_field: 1\n---\n",
+    )
+    .expect("another note");
+    norn_testkit::wait::wait_until(
+        "the index to take the note in",
+        attach::state_budget(std::time::Duration::from_secs(20)),
+        || match starter_of(&preview().0) {
+            starter if starter.contains("another_field") => norn_testkit::wait::Observed::Met(()),
+            starter => norn_testkit::wait::Observed::pending(starter),
+        },
+    )
+    .unwrap_or_else(|failure| panic!("{failure}"));
+    let refused = approving(ApplyMode::Apply, &approval).expect_err("other fields now stand");
+    let FreshPlanning::Plan {
+        plan: fresh,
+        approval: again,
+        ..
+    } = gave(&refused)
+    else {
+        panic!("the fresh planning gave {:?}", gave(&refused));
     };
-    registration.poll_backend = Some(norn_wire::PollBackend::Poll);
-    assert_eq!(
-        guarded(ApplyMode::Apply, stale).unwrap_err().code(),
-        &ReasonCode::HostRegistrationChanged
+    assert!(starter_of(fresh).contains("another_field"));
+    assert!(
+        !vault.path().join(SCHEMA).exists(),
+        "a stale approval wrote"
     );
-    let mut stale_root = plan.clone();
-    stale_root.root = norn_wire::RootIdentity::from_device_and_inode(1, 2);
-    assert_eq!(
-        guarded(ApplyMode::Apply, stale_root).unwrap_err().code(),
-        &ReasonCode::VaultRootChanged
-    );
-    for altered in [
-        {
-            let mut p = plan.clone();
-            p.force = true;
-            p
-        },
-        {
-            let mut p = plan.clone();
-            p.vault = VaultAddress::name(vault.name().clone());
-            p
-        },
-        {
-            let mut p = plan.clone();
-            p.operations[0].kind =
-                OperationKind::write_control_file(ControlFile::Schema, "version: 1\nfields: {}\n");
-            p
-        },
-        {
-            let mut p = plan.clone();
-            p.transitions.clear();
-            p
-        },
-    ] {
-        let refused = guarded(ApplyMode::Apply, altered).expect_err("an altered plan refuses");
-        assert_eq!(
-            refused.code(),
-            &ReasonCode::RequestPlanInvalid,
-            "{refused:?}"
-        );
-        assert!(!vault.path().join(SCHEMA).exists(), "an altered plan wrote");
-    }
 
+    let again = again.clone().expect("the fresh plan is approvable");
     let InitReport::Scaffolded {
         report,
         reload_refused,
         ..
-    } = guarded(ApplyMode::Apply, plan.clone()).expect("the exact plan applies")
+    } = approving(ApplyMode::Apply, &again).expect("the exact plan applies")
     else {
         panic!("a confirmed init answered another outcome");
     };
-    assert!(matches!(*report, ApplyReport::Applied { plan: ref landed, .. } if *landed == plan));
+    assert!(matches!(*report, ApplyReport::Applied { plan: ref landed, .. } if landed == fresh));
     assert_eq!(
         attach::reload_refusal_once_settled(&host, vault.name(), reload_refused),
         None
     );
     assert_eq!(
         std::fs::read_to_string(vault.path().join(SCHEMA)).expect("the starter landed"),
-        starter_of(&plan)
+        starter_of(fresh)
     );
+    // The host wrote the starter itself, so a short answer shows it whole.
+    std::fs::remove_file(vault.path().join(SCHEMA)).expect("the starter goes");
+    let short = |mode, approval: Option<Approval>| {
+        let mut params = params(&vault, mode).answered(norn_wire::AnswerForm::Short);
+        params.approve = approval;
+        let InitReport::Scaffolded { report, .. } = host.init(&params).expect("an answer") else {
+            panic!("a starter is planned");
+        };
+        *report
+    };
+    let ApplyReport::Reviewed { review, .. } = short(ApplyMode::Preview, None) else {
+        panic!("a short preview answers a review");
+    };
+    let told = serde_json::to_value(&review.changes).expect("JSON");
     assert_eq!(
-        guarded(ApplyMode::Apply, plan).expect("a repeated confirmation answers"),
-        InitReport::already_set_up(schema())
+        told,
+        serde_json::json!([{"change":"write_control_file","file":"schema",
+            "lands_in":SCHEMA,"content":starter_of(fresh)}])
+    );
+    let landed = short(ApplyMode::Apply, review.approval.clone());
+    assert!(
+        matches!(&landed, ApplyReport::Written { wrote, .. } if *wrote == [schema()]),
+        "{landed:?}"
+    );
+    let refused = approving(ApplyMode::Apply, &again).expect_err("nothing is left");
+    assert!(
+        matches!(gave(&refused), FreshPlanning::NothingToChange {}),
+        "{refused:?}"
     );
 }

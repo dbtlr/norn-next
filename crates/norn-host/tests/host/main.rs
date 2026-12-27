@@ -15,6 +15,7 @@ mod attach;
 mod baselines;
 
 mod applies;
+mod approvals;
 #[cfg(feature = "induced-failure")]
 mod audit;
 #[cfg(feature = "induced-failure")]

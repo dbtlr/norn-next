@@ -36,11 +36,12 @@ use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 
 use crate::address::VaultAddress;
 use crate::apply::ApplyMode;
+use crate::approval::{AnswerForm, Approval};
 use crate::document::DocumentPath;
 use crate::plan::backlinks::Backlinks;
 use crate::plan::document::AuthoredPlan;
 use crate::plan::document::is_false;
-use crate::plan::operation::{AuthorCondition, Operation, OperationKind};
+use crate::plan::operation::{AuthorCondition, Operation, OperationKind, written};
 use crate::plan::write_target::settle_flattened_target;
 use crate::target::ResolutionTarget;
 use crate::write::document_target;
@@ -69,6 +70,15 @@ pub struct DeleteParams {
     /// Whether the write applies past the schema check. Absent is `false`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub force: bool,
+    /// How much the answer holds. Absent is `full`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "AnswerForm")]
+    pub answer: Option<AnswerForm>,
+    /// Write only the plan this approval, from a preview of the same request,
+    /// stands for. Refused on a preview.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Approval")]
+    pub approve: Option<Approval>,
 }
 
 impl DeleteParams {
@@ -83,6 +93,8 @@ impl DeleteParams {
             backlinks: Backlinks::Forbidden,
             conditions: Vec::new(),
             force: false,
+            answer: None,
+            approve: None,
         }
     }
 
@@ -116,6 +128,20 @@ impl DeleteParams {
         self
     }
 
+    /// The request answered in `form`.
+    #[must_use]
+    pub const fn answered(mut self, form: AnswerForm) -> Self {
+        self.answer = Some(form);
+        self
+    }
+
+    /// The request writing only the plan `approval` stands for.
+    #[must_use]
+    pub fn approving(mut self, approval: Approval) -> Self {
+        self.approve = Some(approval);
+        self
+    }
+
     /// The plan the request compiles to: one `delete_document` saying what
     /// the request says of the links naming its document, carrying the
     /// request's conditions, forced as the request is.
@@ -127,6 +153,8 @@ impl DeleteParams {
             backlinks,
             conditions,
             force,
+            answer: _,
+            approve: _,
         } = self;
         let operation = Operation::new(OperationKind::DeleteDocument { path, backlinks })
             .with_conditions(conditions);
@@ -149,6 +177,10 @@ struct DeleteKeys {
     conditions: Vec<AuthorCondition>,
     #[serde(default)]
     force: bool,
+    #[serde(default, deserialize_with = "written")]
+    answer: Option<AnswerForm>,
+    #[serde(default, deserialize_with = "written")]
+    approve: Option<Approval>,
 }
 
 /// A `rewrite_to` that was written, read as the document it names: `null` is
@@ -177,6 +209,8 @@ impl<'de> Deserialize<'de> for DeleteParams {
             allow_broken_links,
             conditions,
             force,
+            answer,
+            approve,
         } = DeleteKeys::deserialize(deserializer)?;
         let backlinks =
             Backlinks::from_keys(rewrite_to, allow_broken_links).map_err(|problem| {
@@ -191,6 +225,8 @@ impl<'de> Deserialize<'de> for DeleteParams {
             backlinks,
             conditions,
             force,
+            answer,
+            approve,
         })
     }
 }

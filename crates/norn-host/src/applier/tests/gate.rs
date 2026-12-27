@@ -406,6 +406,7 @@ fn refused_and_interrupted_forced_plans_cite_their_rule_sets() {
     else {
         panic!("a refusal: {envelope:?}");
     };
+    let forecast = forecast.as_ref().expect("a full answer");
     let forced: Vec<&SchemaViolation> = forecast.forced.iter().collect();
     assert_eq!(
         cited(&forced, &forecast.rule_sets),
@@ -454,6 +455,7 @@ fn refused_and_interrupted_forced_plans_cite_their_rule_sets() {
         publishing: &publishing,
         overtaken: &|| false,
         links: &links.index(),
+        approving: None,
     };
     let envelope = applier
         .apply(plan, &std::cell::RefCell::new(&mut fixture.store))

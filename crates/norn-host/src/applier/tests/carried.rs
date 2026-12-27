@@ -32,6 +32,7 @@ impl Fixture {
             publishing: &|| true,
             overtaken: &|| false,
             links,
+            approving: None,
         }
     }
 }

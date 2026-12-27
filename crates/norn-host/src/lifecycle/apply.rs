@@ -29,10 +29,11 @@ use std::time::Instant;
 use norn_fs::Batch;
 use norn_store::StoreReading;
 
+use crate::approval::Asked;
 use crate::request_tally::RequestTally;
 use norn_wire::{
-    ApplyReport, ChangeRecord, ErrorDetail, ErrorEnvelope, PlanDocument, ResolvedPlan, VaultAnswer,
-    VaultName, Verb,
+    ApplyReport, ChangeRecord, ErrorDetail, ErrorEnvelope, ResolvedPlan, VaultAnswer, VaultName,
+    Verb,
 };
 
 /// What an apply answers its caller with: the report, inside the answer a
@@ -283,8 +284,8 @@ impl ApplyEnd {
 pub(super) struct QueuedApply {
     /// The command the caller asked with.
     pub(super) command: Verb,
-    /// The plan the caller sent.
-    pub(super) plan: PlanDocument,
+    /// What the caller asked to be written.
+    pub(super) asked: Asked,
     /// Where its caller waits.
     pub(super) reply: ApplyReply,
     /// How far it got.

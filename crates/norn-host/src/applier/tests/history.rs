@@ -96,6 +96,7 @@ impl Audited {
             publishing: &publishing,
             overtaken: &|| false,
             links: &links.index(),
+            approving: None,
         }
         .apply(plan, &RefCell::new(&mut fixture.store));
         let report = progress.naming_the_record(outcome.into_wire().unwrap())?;
@@ -334,6 +335,7 @@ fn a_running_write_is_not_settled() {
         publishing: &publishing,
         overtaken: &|| false,
         links: &links.index(),
+        approving: None,
     }
     .apply(plan, &RefCell::new(&mut fixture.store));
     assert!(looked.get());

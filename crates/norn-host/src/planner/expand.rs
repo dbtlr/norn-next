@@ -238,7 +238,7 @@ where
             }
         }
     }
-    rule::expand(&mut expanded, &mut left_out, rules, view)
+    let filled = rule::expand(&mut expanded, &mut left_out, rules, view)
         .map_err(|error| ExpandingFailure::Planning(PlanningFailure::View(error)))?;
     let mut authored = AuthoredPlan::new(vault, expanded).with_force(force);
     authored.plan = plan;
@@ -258,6 +258,7 @@ where
             },
         )?;
     resolution.forecast = resolution.forecast.with_left_behind(left_behind);
+    resolution.filled = filled;
     Ok(resolution)
 }
 

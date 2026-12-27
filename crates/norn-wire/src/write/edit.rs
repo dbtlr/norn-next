@@ -16,10 +16,11 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::address::VaultAddress;
 use crate::apply::ApplyMode;
+use crate::approval::{AnswerForm, Approval};
 use crate::document::DocumentPath;
 use crate::plan::document::AuthoredPlan;
 use crate::plan::document::is_false;
-use crate::plan::operation::{AuthorCondition, Operation, OperationKind};
+use crate::plan::operation::{AuthorCondition, Operation, OperationKind, written};
 use crate::write::at_least_one;
 
 /// One change to a document's text.
@@ -225,6 +226,23 @@ pub struct EditParams {
     /// Whether the write applies past the schema check. Absent is `false`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub force: bool,
+    /// How much the answer holds. Absent is `full`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "written"
+    )]
+    #[schemars(with = "AnswerForm")]
+    pub answer: Option<AnswerForm>,
+    /// Write only the plan this approval, from a preview of the same request,
+    /// stands for. Refused on a preview.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "written"
+    )]
+    #[schemars(with = "Approval")]
+    pub approve: Option<Approval>,
 }
 
 impl EditParams {
@@ -243,6 +261,8 @@ impl EditParams {
             edits,
             conditions: Vec::new(),
             force: false,
+            answer: None,
+            approve: None,
         }
     }
 
@@ -260,6 +280,20 @@ impl EditParams {
         self
     }
 
+    /// The request answered in `form`.
+    #[must_use]
+    pub const fn answered(mut self, form: AnswerForm) -> Self {
+        self.answer = Some(form);
+        self
+    }
+
+    /// The request writing only the plan `approval` stands for.
+    #[must_use]
+    pub fn approving(mut self, approval: Approval) -> Self {
+        self.approve = Some(approval);
+        self
+    }
+
     /// The plan the request compiles to: one operation per edit on the
     /// document, in the request's order, each carrying the request's
     /// conditions, forced as the request is.
@@ -271,6 +305,8 @@ impl EditParams {
             edits,
             conditions,
             force,
+            answer: _,
+            approve: _,
         } = self;
         let operations = edits
             .into_iter()

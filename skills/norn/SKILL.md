@@ -20,7 +20,7 @@ Check MCP `isError`/`structuredContent` or CLI exit and JSON. Read `report.docum
 
 Preview with MCP `_preview` tools (omit `mode`) or CLI `--dry-run --format json`. Direct operations like MCP `repair` or CLI `set --yes` replan and write immediately.
 
-Review paths and `report.forecast.links` warnings. After approval submit `report.plan` unchanged to `apply`. MCP control files use `expected`. Check `report.targets`, `report.links` and `incomplete_link_holders`. After a lost reply inspect state. Never retry blindly.
+Review paths and `report.forecast.links` warnings. After approval submit `report.plan` unchanged to `apply`. MCP control files use `approve`. Check `report.targets`, `report.links` and `incomplete_link_holders`. After a lost reply inspect state. Never retry blindly.
 
 MCP `help` `{}` lists `topic` values.
 

@@ -328,6 +328,7 @@ impl Fixture {
             publishing: &|| true,
             overtaken: &|| false,
             links: &index,
+            approving: None,
         };
         applied(applier.apply(plan.clone(), &std::cell::RefCell::new(&mut self.store)));
         index.link_judgment_cost()

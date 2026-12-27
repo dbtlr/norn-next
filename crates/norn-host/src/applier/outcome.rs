@@ -69,6 +69,10 @@ pub(crate) enum ApplyOutcome {
         /// Why the history could not.
         refusal: norn_store::audit::DurableRefusal,
     },
+    /// The plan or its forecast is not the one its approval stands for, so
+    /// nothing was staged. The apply job answers it, with what else it knows of
+    /// the request.
+    Unapproved(Box<Unapproved>),
     /// The snapshot the plan's resolution change set is judged on could not
     /// be read, so nothing was published. A caller answers it as a read
     /// meeting the same refusal is answered: a damaged store is published as
@@ -78,6 +82,13 @@ pub(crate) enum ApplyOutcome {
         refusal: crate::refusal::PageRefused,
         healing: Vec<DocumentPath>,
     },
+}
+
+/// A plan that is not the one approved, and its forecast.
+#[derive(Debug)]
+pub(crate) struct Unapproved {
+    pub(crate) plan: ResolvedPlan,
+    pub(crate) forecast: Box<Forecast>,
 }
 
 /// An applied plan.
@@ -317,6 +328,11 @@ impl ApplyOutcome {
             )),
             ApplyOutcome::Unrecorded { vault, refusal } => {
                 Err(crate::refusal::audit_unavailable(&vault, &refusal))
+            }
+            ApplyOutcome::Unapproved(_) => {
+                unreachable!(
+                    "only an approved write is held to an approval, and its job answers it"
+                )
             }
             ApplyOutcome::StoodDown => return None,
         })

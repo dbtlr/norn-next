@@ -520,7 +520,7 @@ impl InterruptionCause {
 }
 
 /// What is wrong with a plan's own shape. Most faults are independent of
-/// the vault. Migration guards, transition disagreements and content cycles
+/// the vault. Transition disagreements and content cycles
 /// depend on its state. A content cycle is judged at planning, since only a
 /// name a document stands at makes an operation wait
 /// for what vacates it, and only a document standing at planning has content
@@ -533,12 +533,9 @@ impl InterruptionCause {
 #[serde(tag = "kind", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum PlanFault {
-    /// A plan offered as a migration is not the host's exact migration
-    /// for the selected registration and control files.
-    NotMigration {},
-    /// A plan offered as an init is not the host's exact starter for the
-    /// selected registration and the vault's observed fields.
-    NotInit {},
+    /// The request approves a plan and asks for a preview. An approval belongs
+    /// to a write: ask for a new preview without it, or apply it.
+    ApprovalOnPreview {},
     /// More than one operation carries one identifier.
     #[non_exhaustive]
     DuplicateId {

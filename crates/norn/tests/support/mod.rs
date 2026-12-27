@@ -590,6 +590,25 @@ pub fn settle_token_file(path: &Path) {
     }
 }
 
+/// `answer`, a preview as JSON, without its approval, which every preview must
+/// carry and no two share. Two previews of one plan are equal without it.
+#[allow(dead_code)] // Not every suite compares two previews.
+pub fn unapproved(mut answer: serde_json::Value) -> serde_json::Value {
+    fn take(value: &mut serde_json::Value) -> bool {
+        if value["outcome"] == "previewed" {
+            let approval = value
+                .as_object_mut()
+                .and_then(|report| report.remove("approval"));
+            return approval.is_some_and(|approval| {
+                serde_json::from_value::<norn_wire::Approval>(approval).is_ok()
+            });
+        }
+        value.get_mut("report").is_some_and(take)
+    }
+    assert!(take(&mut answer), "a preview without an approval: {answer}");
+    answer
+}
+
 /// Wait, by a bounded poll, until `condition` holds.
 pub fn eventually(what: &str, mut condition: impl FnMut() -> bool) {
     let deadline = Instant::now() + START_WITHIN;

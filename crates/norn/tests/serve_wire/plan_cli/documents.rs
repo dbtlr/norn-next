@@ -105,7 +105,10 @@ fn piped_new_is_explicit_and_preserves_document_bytes() {
         }),
     ));
     let preview = piped(&fixture, port, content, &["new", "a.md", "--stdin"]);
-    assert_eq!(preview, expected);
+    assert_eq!(
+        support::unapproved(preview.clone()),
+        support::unapproved(expected)
+    );
     assert!(!root.join("a.md").exists());
     let applied = piped(
         &fixture,
@@ -312,8 +315,8 @@ fn single_edit_flags_match_native_edits_and_stdin_keeps_the_frontmatter() {
         args.extend(["--", "-note.md"]);
         let out = cli(&fixture, port, &args, 0);
         assert_eq!(
-            serde_json::from_slice::<Value>(&out.stdout).unwrap(),
-            native,
+            support::unapproved(serde_json::from_slice(&out.stdout).unwrap()),
+            support::unapproved(native),
             "{flag}"
         );
         assert_eq!(fs::read_to_string(&path).unwrap(), before);

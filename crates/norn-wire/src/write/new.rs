@@ -28,6 +28,7 @@ use serde_json::json;
 
 use crate::address::VaultAddress;
 use crate::apply::ApplyMode;
+use crate::approval::{AnswerForm, Approval};
 use crate::document::DocumentPath;
 use crate::plan::document::AuthoredPlan;
 use crate::plan::document::is_false;
@@ -211,6 +212,13 @@ pub struct NewParams {
     /// Whether the write applies past the schema check. Absent is `false`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub force: bool,
+    /// How much the answer holds. Absent is `full`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<AnswerForm>,
+    /// Write only the plan this approval, from a preview of the same request,
+    /// stands for. Refused on a preview.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approve: Option<Approval>,
 }
 
 impl NewParams {
@@ -234,6 +242,8 @@ impl NewParams {
             subject,
             conditions: Vec::new(),
             force: false,
+            answer: None,
+            approve: None,
         }
     }
 
@@ -251,6 +261,20 @@ impl NewParams {
         self
     }
 
+    /// The request answered in `form`.
+    #[must_use]
+    pub const fn answered(mut self, form: AnswerForm) -> Self {
+        self.answer = Some(form);
+        self
+    }
+
+    /// The request writing only the plan `approval` stands for.
+    #[must_use]
+    pub fn approving(mut self, approval: Approval) -> Self {
+        self.approve = Some(approval);
+        self
+    }
+
     /// The plan the request compiles to: one `create_document` for a path
     /// and its content, and one `create_by_rule` for a rule or the inbox,
     /// carrying the request's conditions, forced as the request is.
@@ -261,6 +285,8 @@ impl NewParams {
             subject,
             conditions,
             force,
+            answer: _,
+            approve: _,
         } = self;
         let operation = Operation::new(subject.into_kind()).with_conditions(conditions);
         AuthoredPlan::new(vault, vec![operation]).with_force(force)
@@ -316,6 +342,15 @@ struct NewKeys {
     /// Whether the write applies past the schema check. Absent is `false`.
     #[serde(default)]
     force: bool,
+    /// How much the answer holds. Absent is `full`.
+    #[serde(default, deserialize_with = "written")]
+    #[schemars(with = "AnswerForm")]
+    answer: Option<AnswerForm>,
+    /// Write only the plan this approval, from a preview of the same request,
+    /// stands for. Refused on a preview.
+    #[serde(default, deserialize_with = "written")]
+    #[schemars(with = "Approval")]
+    approve: Option<Approval>,
 }
 
 /// The derived schema of the request, with its keys written as the reader
@@ -359,6 +394,8 @@ impl<'de> Deserialize<'de> for NewParams {
             body,
             conditions,
             force,
+            answer,
+            approve,
         } = NewKeys::deserialize(deserializer)?;
         let subject = NewSubject::from_keys(NewForm {
             path,
@@ -379,6 +416,8 @@ impl<'de> Deserialize<'de> for NewParams {
             subject,
             conditions,
             force,
+            answer,
+            approve,
         })
     }
 }

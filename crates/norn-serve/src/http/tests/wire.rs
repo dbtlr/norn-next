@@ -224,6 +224,10 @@ pub(super) fn representatives() -> Vec<(ErrorDetail, StatusCode)> {
             S::CONFLICT,
         ),
         (
+            ErrorDetail::approval_refused(norn_wire::FreshPlanning::nothing_to_change()),
+            S::CONFLICT,
+        ),
+        (
             ErrorDetail::root_changed(
                 RootIdentity::from_device_and_inode(1, 2),
                 RootIdentity::from_device_and_inode(1, 3),

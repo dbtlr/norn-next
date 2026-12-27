@@ -299,7 +299,7 @@ The input schema lists the same choices. Pick one topic for the job.
 | `filter` | Filter documents, check for partial answers and continue a page |
 | `repair` | Validate, preview a batch and submit an approved plan |
 | `edit` | Preview text or field changes and use `validate` to check links after applying |
-| `control` | Confirm a starter schema or migration with an `expected` guard |
+| `control` | Confirm a starter schema or migration with the preview's approval |
 | `recover` | Inspect a failed or interrupted write before continuing |
 
 For example, call `help` with `{"topic":"repair"}`. Read the returned
@@ -329,9 +329,13 @@ For `apply` and `apply_preview`, the `plan` argument takes either of two objects
   input schema lists its allowed and required keys. The host checks every
   nested value, including the transitions and conditions.
 
-For `init` and `vault_migrate`, pass the resolved plan from the matching
-preview unchanged as `expected`. Their preview tools accept the same guard.
-To request a fresh plan without that guard, omit `expected`.
+For `init` and `vault_migrate`, repeat the previewed call with the preview's
+`structuredContent.report.approval` as `approve`. Norn plans the change again and
+writes only if it is the one you reviewed. To request a fresh plan without that
+guard, omit `approve`. A preview tool refuses it.
+
+Every write tool takes `approve`, and `answer`, which is `full` or `short`. See
+[reviews and approvals](approvals.md).
 
 When sending [JSON field values](cli.md#numbers-in-json-field-values),
 quote numeric identifiers to preserve their digits. Integers must fit the
@@ -619,23 +623,24 @@ types: `types` lists them as far as the row's bound goes, and `total` counts
 them all. See [how to write the rule](cli.md#check-the-type-of-the-note-a-field-links-to).
 
 To confirm a `vault_migrate_preview` that returns `migrated`, pass its
-`report.plan` intact as `expected` to `vault_migrate`, with the same `vault`
-you previewed. The plan pins that vault's registration. The host refuses if
-the registration or the migration has changed. Omitting `expected` asks for a
+`report.approval` as `approve` to `vault_migrate`, with the same `vault`
+you previewed. The approval covers that vault's registration. If the
+registration or the migration has changed, the host refuses with
+`vault/approval-refused`, and `error.detail.fresh` holds the migration it would
+make now, with an approval of its own. Omitting `approve` asks for a
 new migration. Check `reload_refused` beside an applied report before assuming
 activation.
 An `already_current` answer needs no confirmation.
 
 To confirm an `init_preview` that returns `scaffolded`, pass its
-`report.plan` intact as `expected` to `init`, with the same `vault` you
-previewed. The plan pins that vault's registration, so a changed registration
-causes a refusal. If the vault still needs a starter, the host compares the plan
-and refuses a mismatch. If the host finds a readable default schema,
-`already_set_up` reports that nothing was written. If the host cannot read
-that schema, it refuses the request. A registration with a separate schema
-source returns `schema_elsewhere`. Both `already_set_up` and `schema_elsewhere`
-can precede the plan comparison, so neither confirms that the preview still
-matches.
+`report.approval` as `approve` to `init`, with the same `vault` you
+previewed. The approval covers that vault's registration and the starter's text,
+so a changed registration, or a note that brings a new field, causes a refusal
+with `vault/approval-refused`. So does a schema that stands by then, or a
+registration that names a separate schema source: `error.detail.fresh` says
+`nothing_to_change`. Without `approve`, `init` answers those two as
+`already_set_up` and `schema_elsewhere`. If the host cannot read a schema that
+stands, it refuses the request.
 
 `vault_rebuild` builds a vault's index again from its documents, and takes
 `dry_run` as `vault_reload` does: `true` reports what the rebuild would do and

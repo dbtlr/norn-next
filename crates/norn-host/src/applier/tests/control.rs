@@ -273,6 +273,7 @@ fn outside_schema_source_replacement_removal_and_fallback_stop_cleanly() {
         publishing: &swap,
         overtaken: &|| false,
         links: &links.index(),
+        approving: None,
     };
     match applier.apply(plan, &RefCell::new(&mut fixture.store)) {
         ApplyOutcome::WriteFailed { detail, .. } => {

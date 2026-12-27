@@ -17,8 +17,8 @@ use norn_wire::{
 
 /// A resolved plan of no transitions for `name`: the fake applies it as it
 /// stands.
-fn a_plan(name: &VaultName) -> PlanDocument {
-    PlanDocument::resolved(ResolvedPlan::new(
+fn a_plan(name: &VaultName) -> norn_wire::PlanDocument {
+    norn_wire::PlanDocument::resolved(ResolvedPlan::new(
         VaultAddress::name(name.clone()),
         RootIdentity::from_device_and_inode(1, 1),
         Vec::new(),
@@ -30,8 +30,8 @@ fn a_plan(name: &VaultName) -> PlanDocument {
 /// The resolved plan inside [`a_plan`].
 fn the_plan(name: &VaultName) -> ResolvedPlan {
     match a_plan(name) {
-        PlanDocument::Resolved(plan) => plan,
-        PlanDocument::Operations(_) => unreachable!("a_plan is resolved"),
+        norn_wire::PlanDocument::Resolved(plan) => plan,
+        norn_wire::PlanDocument::Operations(_) => unreachable!("a_plan is resolved"),
     }
 }
 
@@ -1758,7 +1758,7 @@ impl EntryOps for Arc<HeldAfterItsChangeset> {
         name: &VaultName,
         attachment: &mut Self::Attachment,
         command: norn_wire::Verb,
-        plan: PlanDocument,
+        plan: crate::Asked,
         progress: &ApplyProgress,
         reporter: &ProgressReporter<Self::Attachment>,
     ) -> Result<ApplyEnd, JobFailure> {
@@ -1858,7 +1858,7 @@ fn an_apply_healing_over_a_park_is_healed_by_the_attach_that_serves_again() {
         .admit_apply(
             &name,
             norn_wire::Verb::Apply,
-            PlanDocument::operations(plan),
+            norn_wire::PlanDocument::operations(plan),
         )
         .expect("admitted");
     wait_for_flag("the apply to end", &ops.ended);

@@ -50,12 +50,13 @@
 //! operation.
 //!
 //! **The codes an apply ends in are minted ahead of its handler.** An apply
-//! that neither previews nor applies ends in one of seven codes of its own,
+//! that neither previews nor applies ends in one of eight codes of its own,
 //! beside the admission codes a read carries, which an apply refused at
-//! admission ends in as a read would. Each of the seven details carries what a
+//! admission ends in as a read would. Each of the eight details carries what a
 //! caller needs to act: the fresh resolved plan a refusal answers with, the
 //! plan an interrupted or unknown apply is finished by sending again, or the
-//! fault in the plan's own shape. A root-identity refusal carries no plan: the
+//! fault in the plan's own shape. A refused approval carries what planning the
+//! request again gave, which a caller reviews and approves anew. A root-identity refusal carries no plan: the
 //! plan was made against another root, so no plan resolved here would apply
 //! it. `vault/plan-interrupted` is a failure that partly landed, never a
 //! refusal: it names what landed. The host's apply handler raises them, above
@@ -83,6 +84,8 @@ use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 
 use crate::address::VaultRoot;
+use crate::apply::ApplyReport;
+use crate::approval::Approval;
 use crate::archive::AuditPurgeRefusal;
 use crate::audit::{AuditFault, ChangeRecord, HistoryId};
 use crate::cursor::{CursorOrderChanged, PagedRows};
@@ -101,6 +104,7 @@ use crate::read::cat::SourceRefusal;
 use crate::read::validate::RuleSet;
 use crate::reading::Rung;
 use crate::reload::{ControlFile, ReloadFailure};
+use crate::review::{Review, ReviewSources};
 use crate::target::ResolutionTarget;
 use crate::token::TokenLabel;
 use crate::transition::TransitionWithheld;
@@ -108,6 +112,75 @@ use crate::trust::{NotReady, UntrustedReason};
 use crate::vault::migrate::MigrationRefusal;
 use crate::vault::rebuild::RebuildRefusal;
 use crate::vault::recover_audit::AuditRecoveryRefusal;
+
+/// What planning an approved request again gave, where that is not the plan
+/// its approval stands for.
+///
+/// On the wire it is an object tagged `gave`: `{"gave":"nothing_to_change"}`.
+#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(tag = "gave", rename_all = "snake_case")]
+#[non_exhaustive]
+#[allow(clippy::large_enum_variant)] // A refusal holds the one value there is behind its own box.
+pub enum FreshPlanning {
+    /// Another plan, in short, with an approval of its own.
+    #[non_exhaustive]
+    Review {
+        /// Every change and every warning of the fresh plan.
+        review: Review,
+    },
+    /// Another plan, in full, with an approval of its own.
+    #[non_exhaustive]
+    Plan {
+        /// The fresh plan.
+        plan: ResolvedPlan,
+        /// What it would do beyond the transitions it names.
+        forecast: Forecast,
+        /// Send this back with the same request to apply exactly this plan.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        approval: Option<Approval>,
+    },
+    /// A refusal: the request no longer plans.
+    #[non_exhaustive]
+    Refusal {
+        /// The refusal a preview of the request answers now.
+        refusal: ErrorEnvelope,
+    },
+    /// Nothing is left for this request to change. It says no more than that:
+    /// for `init`, a schema already stands or the registration names one
+    /// elsewhere, and it can be another than the one previewed.
+    NothingToChange {},
+}
+
+impl FreshPlanning {
+    /// What the preview `report` gave.
+    pub fn previewed(report: ApplyReport) -> Self {
+        match report {
+            ApplyReport::Previewed {
+                plan,
+                forecast,
+                approval,
+            } => FreshPlanning::Plan {
+                plan,
+                forecast,
+                approval,
+            },
+            ApplyReport::Reviewed { review } => FreshPlanning::Review { review },
+            ApplyReport::Applied { .. } | ApplyReport::Written { .. } => {
+                unreachable!("a planning that gave another plan wrote nothing")
+            }
+        }
+    }
+
+    /// The `refusal` the planning ended in.
+    pub const fn refused(refusal: ErrorEnvelope) -> Self {
+        FreshPlanning::Refusal { refusal }
+    }
+
+    /// Nothing is left to change.
+    pub const fn nothing_to_change() -> Self {
+        FreshPlanning::NothingToChange {}
+    }
+}
 
 /// Who holds a contended maintainer lock, as far as its diagnostic says.
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
@@ -590,6 +663,11 @@ pub enum ReasonCode {
     /// the fresh plan leaves for the caller.
     #[serde(rename = "vault/plan-refused")]
     VaultPlanRefused,
+    /// `vault/approval-refused` — planning the request again did not give the
+    /// plan its approval stands for, so nothing was written. The detail is
+    /// what the fresh planning gave.
+    #[serde(rename = "vault/approval-refused")]
+    VaultApprovalRefused,
     /// `vault/root-changed` — the resolved plan was made against a root whose
     /// identity is not the vault's now, so nothing was written. The detail is
     /// the two identities.
@@ -836,7 +914,7 @@ impl ReasonCode {
     /// table, an exit-code table — walks this list in its tests, so a code
     /// minted without a row there fails a test rather than falling through a
     /// wildcard. The error suite holds it equal to the enum itself.
-    pub const ALL: [ReasonCode; 63] = [
+    pub const ALL: [ReasonCode; 64] = [
         ReasonCode::HostDuplicateRoot,
         ReasonCode::HostSharedSchema,
         ReasonCode::HostEntryUntrusted,
@@ -862,6 +940,7 @@ impl ReasonCode {
         ReasonCode::VaultCursorOrderChanged,
         ReasonCode::VaultUnreadableBound,
         ReasonCode::VaultPlanRefused,
+        ReasonCode::VaultApprovalRefused,
         ReasonCode::VaultRootChanged,
         ReasonCode::VaultPlanInterrupted,
         ReasonCode::VaultWriteFailed,
@@ -1248,11 +1327,19 @@ pub enum ErrorDetail {
     PlanRefused {
         /// The plan resolved afresh against what the vault holds now. It
         /// leaves out every operation whose targets all landed and every
-        /// operation it lists as unresolved.
-        plan: ResolvedPlan,
+        /// operation it lists as unresolved. Absent from a short answer.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        plan: Option<ResolvedPlan>,
         /// What the fresh plan would do beyond the transitions it names:
         /// every target that drifted, and the folders it makes and removes.
-        forecast: Forecast,
+        /// Absent from a short answer.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        forecast: Option<Box<Forecast>>,
+        /// The short answer's review of the fresh plan, in place of `plan` and
+        /// `forecast`. It has no approval: change the request, or preview
+        /// again.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        review: Option<Box<Review>>,
         /// Each check that refused.
         checks: Vec<RefusedCheck>,
         /// Every rule set the schema violations among `checks` cite, each
@@ -1267,6 +1354,14 @@ pub enum ErrorDetail {
         /// whichever writer completed them. This attempt published nothing.
         #[serde(default)]
         landed: Vec<DocumentPath>,
+    },
+    /// The detail of `vault/approval-refused`: what planning the request again
+    /// gave.
+    #[serde(rename = "vault/approval-refused")]
+    #[non_exhaustive]
+    ApprovalRefused {
+        /// What the fresh planning gave.
+        fresh: Box<FreshPlanning>,
     },
     /// The detail of `vault/root-changed`: the identity the plan was resolved
     /// against, and the vault's.
@@ -1741,7 +1836,7 @@ impl ErrorDetail {
     /// `forecast`, the `checks` that refused and the `rule_sets` their schema
     /// violations cite, the `unresolved` operations, and the original plan's
     /// targets already `landed`.
-    pub const fn plan_refused(
+    pub fn plan_refused(
         plan: ResolvedPlan,
         forecast: Forecast,
         checks: Vec<RefusedCheck>,
@@ -1750,12 +1845,48 @@ impl ErrorDetail {
         landed: Vec<DocumentPath>,
     ) -> Self {
         ErrorDetail::PlanRefused {
-            plan,
-            forecast,
+            plan: Some(plan),
+            forecast: Some(Box::new(forecast)),
+            review: None,
             checks,
             rule_sets,
             unresolved,
             landed,
+        }
+    }
+
+    /// The short answer in place of this one: a refused plan's review, for a
+    /// `vault/plan-refused` that carries the plan. Every other detail answers
+    /// as it is.
+    #[must_use]
+    pub fn shortened(self, sources: &ReviewSources<'_>) -> Self {
+        match self {
+            ErrorDetail::PlanRefused {
+                plan: Some(plan),
+                forecast: Some(forecast),
+                review: None,
+                checks,
+                rule_sets,
+                unresolved,
+                landed,
+            } => ErrorDetail::PlanRefused {
+                review: Some(Box::new(Review::of(&plan, &forecast, sources))),
+                plan: None,
+                forecast: None,
+                checks,
+                rule_sets,
+                unresolved,
+                landed,
+            },
+            detail => detail,
+        }
+    }
+
+    /// The detail of `vault/approval-refused`, for what the `fresh` planning
+    /// gave.
+    pub fn approval_refused(fresh: FreshPlanning) -> Self {
+        ErrorDetail::ApprovalRefused {
+            fresh: Box::new(fresh),
         }
     }
 
@@ -2045,6 +2176,7 @@ impl ErrorDetail {
             ErrorDetail::CursorOrderChanged { .. } => ReasonCode::VaultCursorOrderChanged,
             ErrorDetail::UnreadableBound { .. } => ReasonCode::VaultUnreadableBound,
             ErrorDetail::PlanRefused { .. } => ReasonCode::VaultPlanRefused,
+            ErrorDetail::ApprovalRefused { .. } => ReasonCode::VaultApprovalRefused,
             ErrorDetail::RootChanged { .. } => ReasonCode::VaultRootChanged,
             ErrorDetail::PlanInterrupted { .. } => ReasonCode::VaultPlanInterrupted,
             ErrorDetail::WriteFailed { .. } => ReasonCode::VaultWriteFailed,
@@ -2131,6 +2263,14 @@ impl ErrorEnvelope {
     /// What the audit history holds of the change this answers.
     pub fn record(&self) -> Option<&ChangeRecord> {
         self.record.as_deref()
+    }
+
+    /// The envelope with its detail shortened, as a caller asking for a short
+    /// answer is refused ([`ErrorDetail::shortened`]).
+    #[must_use]
+    pub fn shortened(mut self, sources: &ReviewSources<'_>) -> Self {
+        self.detail = Box::new(self.detail.shortened(sources));
+        self
     }
 
     /// What was refused.
@@ -2281,6 +2421,7 @@ pub(crate) mod tests {
             ReasonCode::VaultCursorOrderChanged => "vault/cursor-order-changed",
             ReasonCode::VaultUnreadableBound => "vault/unreadable-bound",
             ReasonCode::VaultPlanRefused => "vault/plan-refused",
+            ReasonCode::VaultApprovalRefused => "vault/approval-refused",
             ReasonCode::VaultRootChanged => "vault/root-changed",
             ReasonCode::VaultPlanInterrupted => "vault/plan-interrupted",
             ReasonCode::VaultWriteFailed => "vault/write-failed",
@@ -2401,6 +2542,9 @@ pub(crate) mod tests {
                 Vec::new(),
                 Vec::new(),
             ),
+            ReasonCode::VaultApprovalRefused => {
+                ErrorDetail::approval_refused(FreshPlanning::nothing_to_change())
+            }
             ReasonCode::VaultRootChanged => ErrorDetail::root_changed(
                 RootIdentity::from_device_and_inode(1, 2),
                 RootIdentity::from_device_and_inode(1, 3),

@@ -547,7 +547,10 @@ fn a_write_costs_the_same_on_a_long_history() {
                 operations,
             );
             let preview = host
-                .preview(&case.name(), PlanDocument::operations(plan))
+                .preview(
+                    crate::approval::Planning::Document(norn_wire::PlanDocument::operations(plan)),
+                    norn_wire::AnswerForm::Full,
+                )
                 .unwrap();
             let norn_wire::ApplyReport::Previewed { plan, .. } = preview.report else {
                 panic!("a preview");
@@ -556,7 +559,7 @@ fn a_write_costs_the_same_on_a_long_history() {
             let apply = |plan: &norn_wire::ResolvedPlan| {
                 host.apply(norn_wire::ApplyParams::new(
                     norn_wire::ApplyMode::Apply,
-                    PlanDocument::resolved(plan.clone()),
+                    norn_wire::PlanDocument::resolved(plan.clone()),
                 ))
                 .unwrap()
                 .wait()

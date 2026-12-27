@@ -12,7 +12,8 @@ pub const INSTRUCTIONS: &str = "Norn reads and changes registered Markdown vault
     Choose one with `vault_list`. Read with `find` and `get`. To change documents, call a \
     tool's `_preview` form, which writes nothing, and review its paths, changes and \
     warnings. After approval, pass `structuredContent.report.plan` unchanged to `apply` as \
-    `plan`. For `init` and `vault_migrate`, call that tool with it as `expected`. Other \
+    `plan`. `init` and `vault_migrate` instead take `structuredContent.report.approval` \
+    as `approve`. Other \
     write calls plan again and write immediately. After a lost reply, check the vault \
     before trying again.\n\n\
     `vault_reload` and `vault_rebuild` preview with `dry_run`. Registration changes have no \
@@ -228,9 +229,10 @@ fn control() -> (String, Value) {
          control files. Neither writes. Check isError and structuredContent.outcome. \
          Only scaffolded or migrated offers a plan. Review the targets and forecast. \
          After approval call init or vault_migrate respectively with the same vault \
-         and the entire structuredContent.report.plan unchanged as expected. \
-         Omitting expected requests a fresh immediate write. On a changed plan, preview \
-         and review again. Check the actual outcome and reload_refused before assuming \
+         and structuredContent.report.approval as approve. \
+         Omitting approve requests a fresh immediate write. vault/approval-refused writes \
+         nothing. Its error.detail.fresh gives the current plan and approval. Review it \
+         again. Check the actual outcome and reload_refused before assuming \
          activation."
             .into(),
         json!([

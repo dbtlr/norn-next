@@ -103,9 +103,11 @@ Moment does. A name Moment lacks gives `en`, and so do `C`, `POSIX` and no name
 at all. Moment's match can use another script than the host does: `sr_RS` gives
 Latin, `uz_UZ` gives Cyrillic and `ku_TR` gives Arabic script. Name `sr-cyrl`,
 `uz-latn` or `ku-kmr` in the schema for the other one. Two hosts can create
-different names from one schema, so set `locale` for a shared vault. A
-previewed plan keeps its path and content even if the host's locale changes
-before you apply it.
+different names from one schema, so set `locale` for a shared vault. A full
+plan that you send back keeps its path and content even if the host's locale
+changes before you apply it. A write that carries an
+[approval](approvals.md#limits) is planned again, so it is refused with a new
+review if the locale changed what the plan holds.
 
 ### Move formats from Norn 0.48.3
 
