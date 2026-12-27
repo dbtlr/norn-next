@@ -560,6 +560,9 @@ external programs are missing. To require all of them locally, run
 NORN_REQUIRE_GENERATED_TOOLS=1 cargo test --locked -p norn --test serve_wire generated_cli
 ```
 
+The `migration_cli` tests in `serve_wire` always need `jq` 1.7 or later on `PATH`, because they
+run the recipes of the [migration guide](migration.md) as written.
+
 To run the package check locally, build and check the archive for the machine's own
 target, as [release packages](release.md#packages) shows. On Linux the musl build needs
 `musl-gcc` on `PATH`, the `rustup` target for `*-linux-musl`, and unprivileged user

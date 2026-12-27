@@ -21,3 +21,12 @@ norn serve --prepare --report report.json
 This records the change through the running host, or locally if none runs. Use `--report -` for stdin. For separately approved exceptions add `--approve-regeneration NAME` for each affected vault or `--allow-offline` to defer checks on offline roots when required.
 
 A stale report requires a new check and review. For `serve/host-unprepared`, the old host needs to stop before preparation. Exit 0 returns a receipt. On exit 7 inspect vault status before retrying.
+
+# Move from legacy Norn 0.48.3
+
+Nothing is converted or reported. Norn ignores `.norn/config.yaml` and `NORN_ROOT`, so a compatible check does not mean old rules apply. On a disposable copy, write the rules in `.norn/schema.yaml` and reload. Then compare `describe`, `find`, `validate` and write previews before connecting agents. Select with `--vault` or `-C`.
+
+- `--text x` compares a field. `--matches x` finds words, `'x*'` prefixes, never fragments.
+- Repeat `--not-eq` for `--not-in`.
+- No link follows an alias: name the confirmed note, keep the alias as display text.
+- `vault.repair` only planned. `repair` writes: call `preview`.

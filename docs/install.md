@@ -333,18 +333,30 @@ supported transition.
 - With another `--bin-dir`, the legacy installation stays where it is.
 - The installer never touches legacy caches, data or service units.
 
+**The installer moves the program, not your rules.** This Norn does not read
+`.norn/config.yaml`, and it ignores `NORN_ROOT`. The installation check does not
+look for either one, so it can report a vault as compatible while none of its
+legacy rules apply. Before you register a vault or connect an agent,
+[move the vault on a disposable copy](migration.md).
+
 ### Run the candidate beside legacy Norn
 
 Keep the two installations apart until the candidate works for you:
 
 1. Install into its own directory, such as `--bin-dir "$HOME/norn-next/bin"`.
-2. Give every command private directories, so it shares no settings, tokens,
-   registrations or derived state with legacy Norn:
+2. Put the candidate first on `PATH`, and give every command private directories,
+   so it shares no settings, tokens, registrations or derived state with legacy
+   Norn:
 
    ```sh
+   export PATH="$HOME/norn-next/bin:$PATH"
    export XDG_CONFIG_HOME="$HOME/norn-next/config" XDG_DATA_HOME="$HOME/norn-next/data"
    export XDG_STATE_HOME="$HOME/norn-next/state" XDG_CACHE_HOME="$HOME/norn-next/cache"
    ```
+
+   Run these lines in every shell you use for the candidate. A new shell without
+   them runs legacy Norn. `command -v norn` must print the path in
+   `norn-next/bin`.
 
 3. Choose a port that legacy Norn does not use, in
    `$XDG_CONFIG_HOME/norn/config.toml`:
@@ -355,6 +367,7 @@ Keep the two installations apart until the candidate works for you:
    ```
 
 4. Register a disposable copy of a vault, not the vault you work in.
+   [Move a vault from legacy Norn](migration.md) continues from here.
 
 ### Clean up legacy files by hand
 
