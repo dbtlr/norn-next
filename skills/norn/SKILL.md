@@ -20,7 +20,7 @@ Check MCP `isError`/`structuredContent` or CLI exit and JSON, then `unsatisfied`
 
 MCP `preview` takes a write tool as `action` and its `arguments`. Review every change and warning in `report.review`. After approval call that tool with the same arguments and `approval` as `approve`. Without it writes are immediate, like CLI `--yes`.
 
-CLI: preview with `--dry-run --format json`, review `forecast.links`, `apply` the approved `report.plan` unchanged. Check `links` and `incomplete_link_holders`. After a lost reply inspect state. Never retry blindly.
+CLI: preview with `--dry-run --format json`, review `forecast.links`, `apply` approved `report.plan` unchanged. Check `links` and `incomplete_link_holders`. Lost reply: resend approved MCP calls unchanged, else inspect state.
 
 MCP `help` `{}` lists topics.
 

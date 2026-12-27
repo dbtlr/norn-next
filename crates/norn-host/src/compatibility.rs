@@ -1585,7 +1585,7 @@ mod tests {
             .record(&registration, |history, _| {
                 norn_store::induced_failure::execute_in_audit_history(
                     history,
-                    "UPDATE meta SET value = 2 WHERE key = 'store_schema_version'",
+                    "UPDATE meta SET value = 99 WHERE key = 'store_schema_version'",
                 )
                 .unwrap();
                 Ok(())
@@ -1594,7 +1594,7 @@ mod tests {
         let report = installation.check();
         assert_eq!(report.verdict, CheckVerdict::Blocked);
         let finding = &only(&report).findings[0];
-        assert!(finding.message.contains("format 2"), "{finding:?}");
+        assert!(finding.message.contains("format 99"), "{finding:?}");
         assert!(
             finding
                 .remedy

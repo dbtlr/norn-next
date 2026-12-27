@@ -217,8 +217,9 @@ fn data(value: &Value) -> String {
 /// was `named` is shown with everything it holds.
 fn record_text(record: &AuditRecord, named: bool) -> String {
     let forced = if record.forced { ", forced" } else { "" };
+    let approved = record.approval.as_ref().map_or("", |_| ", approved");
     let mut lines = vec![format!(
-        "{}  {}  {}{forced}  {}",
+        "{}  {}  {}{forced}{approved}  {}",
         record.started,
         literal(&record.outcome),
         literal(&record.command),
@@ -273,6 +274,9 @@ fn record_text(record: &AuditRecord, named: bool) -> String {
         if let Some(ended) = record.ended {
             lines.push(format!("  Ended: {ended}"));
         }
+        if let Some(approval) = &record.approval {
+            lines.push(format!("  Approval: {}", literal(approval.as_str())));
+        }
         lines.push(format!("  Norn: {}", literal(&record.build)));
         lines.push(format!("  Vault root identity: {}", data_of(&record.root)));
         lines.push(format!("  Audit detail: {}", record.detail));
@@ -291,6 +295,18 @@ fn data_of(value: &impl Serialize) -> String {
         Ok(Value::String(text)) => literal(&text),
         other => data(&other.unwrap_or_default()),
     }
+}
+
+/// What Norn saw later of a target, from the word its record stores.
+pub(crate) fn seen(observed: &str) -> String {
+    literal(match observed {
+        "planned" => "it matched the planned state",
+        "earlier" => "it matched the earlier state",
+        "other" => "it held something else",
+        "absent" => "nothing stood there",
+        "unreadable" => "it could not be read",
+        word => word,
+    })
 }
 
 fn target_line(record: &AuditRecord, target: &AuditTarget) -> String {
@@ -313,15 +329,7 @@ fn target_line(record: &AuditRecord, target: &AuditTarget) -> String {
         line.push_str(&format!(": {}", literal(&result.replace('_', " "))));
     }
     if let Some(observed) = &target.observed {
-        let seen = match observed.as_str() {
-            "planned" => "it matched the planned state",
-            "earlier" => "it matched the earlier state",
-            "other" => "it held something else",
-            "absent" => "nothing stood there",
-            "unreadable" => "it could not be read",
-            word => word,
-        };
-        line.push_str(&format!(", {}", literal(seen)));
+        line.push_str(&format!(", {}", seen(observed)));
     }
     line
 }

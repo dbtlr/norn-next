@@ -595,6 +595,80 @@ fn a_write_costs_the_same_on_a_long_history() {
     assert_eq!([four[1], four[3]], [11, 6], "rows for four targets");
 }
 
+/// **Looking for an approval saves nothing and costs the same on a long
+/// history**, and a repair that breaks its planning's claims asks the history
+/// as any other planning that is not the one approved does.
+#[test]
+fn a_repeated_repair_is_answered_from_a_long_history_at_no_commit() {
+    let measured = |records: usize| {
+        let case = Case::new(&format!("audit-lookup-{records}"));
+        let schema = "version: 1\nrules:\n  tasks:\n    match: {frontmatter: {type: task}}\n    \
+                      required:\n      status: {default: open}\n";
+        fs::write(case.f.vault().join(".norn/schema.yaml"), schema).unwrap();
+        fs::write(case.f.vault().join("task.md"), "---\ntype: task\n---\n").unwrap();
+        let (host, engines) = audited(&case);
+        settled(&host, &engines, &case.name());
+        recorded(&host, &case);
+        long_history(&host, &case, records);
+        let spent = || {
+            let saved = host.ops().audit.record(&registered(&case), |history, _| {
+                Ok((history.commits(), history.rows_changed()))
+            });
+            saved.unwrap()
+        };
+        let lookups = || host.ops().evidence.read().approval_lookups;
+        let repair = |mode, approval: Option<norn_wire::Approval>| {
+            let vault = norn_wire::VaultAddress::name(case.name());
+            let mut params = norn_wire::RepairParams::new(vault, mode);
+            params.approve = approval;
+            host.repair(params).unwrap().wait().map(|answer| answer.report)
+        };
+        let approve = || {
+            let previewed = repair(norn_wire::ApplyMode::Preview, None).unwrap();
+            let norn_wire::ApplyReport::Previewed { approval, .. } = previewed else {
+                panic!("a preview");
+            };
+            approval.unwrap()
+        };
+        let apply = |approval: &norn_wire::Approval| {
+            repair(norn_wire::ApplyMode::Apply, Some(approval.clone()))
+        };
+        let (first, never) = (approve(), approve());
+        let before = spent();
+        apply(&first).unwrap();
+        let landed = spent();
+        assert_eq!(landed.0 - before.0, 2);
+        assert_eq!(lookups(), 0);
+        for broken in [None, Some(&case.name())] {
+            tests::break_the_repair_claims_of(broken);
+            let before = lookups();
+            let again = apply(&first).unwrap();
+            assert!(
+                matches!(again, norn_wire::ApplyReport::AlreadyApplied { .. }),
+                "{again:?}"
+            );
+            let refused = apply(&never).unwrap_err();
+            let ErrorDetail::ApprovalRefused { fresh, earlier, .. } = refused.detail() else {
+                panic!("{refused:?}");
+            };
+            assert!(earlier.is_none(), "{earlier:?}");
+            assert_eq!(
+                matches!(&**fresh, norn_wire::FreshPlanning::Refusal { refusal, .. }
+                    if refusal.message().starts_with("repair defect:")),
+                broken.is_some(),
+                "{fresh:?}"
+            );
+            assert_eq!(lookups() - before, 2);
+        }
+        tests::break_the_repair_claims_of(None);
+        assert_eq!(spent(), landed, "a lookup wrote to the history");
+        (landed.0 - before.0, landed.1 - before.1)
+    };
+    // One at a time: the arrangement is the process's.
+    let short = measured(10);
+    assert_eq!(measured(100_000), short);
+}
+
 /// Another host's hold of the vault's maintainer lock, as its file stands now.
 fn held_elsewhere(case: &Case) -> Maintainership {
     fs::create_dir_all(case.derived()).unwrap();
@@ -634,6 +708,7 @@ fn a_replaced_lock_lets_no_recovery_beside_another_hosts_write() {
         forced: false,
         root: &norn_wire::RootIdentity::from_device_and_inode(1, 2),
         build: "other",
+        approval: None,
         skipped: &[],
         targets: &[],
     };
@@ -696,6 +771,7 @@ fn nothing_pending_is_read_under_the_registry_files_lock() {
         forced: false,
         root: &norn_wire::RootIdentity::from_device_and_inode(1, 2),
         build: "stopped",
+        approval: None,
         skipped: &[],
         targets: &[],
     };

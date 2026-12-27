@@ -10,7 +10,7 @@ For a client that starts a stdio process, use `norn mcp`. To connect only to an 
 norn --port 4100 mcp
 ```
 
-The bridge translates one JSON-RPC message per line to the host’s `/mcp` endpoint. Keep stdout for protocol messages. Diagnostics go to stderr. The timeout applies per message. The bridge never resends a message after a lost response. Inspect affected paths before retrying a write.
+The bridge translates one JSON-RPC message per line to the host’s `/mcp` endpoint. Keep stdout for protocol messages. Diagnostics go to stderr. The timeout applies per message. The bridge never resends a message. Before resending an unapproved write, inspect paths.
 
 ## Manage HTTP access with `token list`, `token add` or `token revoke`
 

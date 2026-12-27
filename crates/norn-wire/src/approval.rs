@@ -11,10 +11,11 @@
 //! and answers no digest, and the approval matches no plan. A string with no
 //! such shape is no approval, and is refused where the request is read.
 //!
-//! **This version holds** 16 random bytes, so that no two previews give the
-//! same approval, the 32 bytes of a SHA-256 digest, and, where the plan needed
-//! the host's clock, the local reading it took, to the millisecond and with its
-//! offset, in 9 bytes. The wire hashes nothing: what the digest covers is the
+//! **This version holds** 8 random bytes, so that no two previews give the same
+//! approval, 8 bytes that tell the request it was given to, the 32 bytes of a
+//! SHA-256 digest, and, where the plan needed the host's clock, the local
+//! reading it took, to the millisecond and with its offset, in 9 bytes. The wire
+//! hashes nothing: what the digest covers, and how a request is told, is the
 //! host's to say.
 
 use std::borrow::Cow;
@@ -27,7 +28,8 @@ use crate::base64url;
 
 /// The version of the approvals this build writes.
 const VERSION: &str = "1";
-const RANDOM_BYTES: usize = 16;
+const NUMBER_BYTES: usize = 8;
+const REQUEST_BYTES: usize = 8;
 const DIGEST_BYTES: usize = 32;
 const TIME_BYTES: usize = 9;
 
@@ -64,14 +66,18 @@ impl Approval {
     pub const MAX_LENGTH: usize = 80;
 
     /// The approval of the plan `digest` was taken over, made unlike every
-    /// other by `random`, whose plan read `time` from the host's clock.
+    /// other by `number`, a random one, and given to the request `request` is
+    /// told by. The plan read `time` from the host's clock.
     pub fn of(
-        random: [u8; RANDOM_BYTES],
+        number: [u8; NUMBER_BYTES],
+        request: [u8; REQUEST_BYTES],
         digest: [u8; DIGEST_BYTES],
         time: Option<ApprovedTime>,
     ) -> Self {
-        let mut bytes = Vec::with_capacity(RANDOM_BYTES + DIGEST_BYTES + TIME_BYTES);
-        bytes.extend_from_slice(&random);
+        let mut bytes =
+            Vec::with_capacity(NUMBER_BYTES + REQUEST_BYTES + DIGEST_BYTES + TIME_BYTES);
+        bytes.extend_from_slice(&number);
+        bytes.extend_from_slice(&request);
         bytes.extend_from_slice(&digest);
         if let Some(time) = time {
             bytes.extend_from_slice(&time.to_bytes());
@@ -105,12 +111,31 @@ impl Approval {
     /// The digest this approval stands for its plan by, or `None` for one of
     /// a version this build does not write, which matches no plan.
     pub fn digest(&self) -> Option<[u8; DIGEST_BYTES]> {
-        self.ours().map(|(digest, _)| digest)
+        self.ours().map(|held| held.digest)
+    }
+
+    /// The random number, and what the request this approval was given to is
+    /// told by under it. `None` as [`Approval::digest`].
+    pub fn given_to(&self) -> Option<([u8; NUMBER_BYTES], [u8; REQUEST_BYTES])> {
+        self.ours().map(|held| (held.number, held.request))
     }
 
     /// What the preview read from the host's clock, where its plan needed it.
     pub fn time(&self) -> Option<ApprovedTime> {
-        self.ours().and_then(|(_, time)| time)
+        self.ours().and_then(|held| held.time)
+    }
+
+    /// All of the approval but its time, which an audit history stores and finds
+    /// an approval by, or `None` for an approval of a version this build does not
+    /// write.
+    ///
+    /// The time is left out because a template may have written it into a note.
+    /// The random number tells two previews apart without it.
+    pub fn without_time(&self) -> Option<Approval> {
+        let (version, payload) = self.split()?;
+        let bytes = base64url::decode(payload).ok()?;
+        let held = bytes.get(..NUMBER_BYTES + REQUEST_BYTES + DIGEST_BYTES)?;
+        (version == VERSION).then(|| Approval(format!("a{VERSION}_{}", base64url::encode(held))))
     }
 
     fn ours(&self) -> Option<Held> {
@@ -123,18 +148,30 @@ impl Approval {
     }
 }
 
-type Held = ([u8; DIGEST_BYTES], Option<ApprovedTime>);
+/// What an approval of this version holds.
+struct Held {
+    number: [u8; NUMBER_BYTES],
+    request: [u8; REQUEST_BYTES],
+    digest: [u8; DIGEST_BYTES],
+    time: Option<ApprovedTime>,
+}
 
 /// What the payload of an approval of this version holds.
 fn read(payload: &str) -> Option<Held> {
     let bytes = base64url::decode(payload).ok()?;
-    let (_, rest) = bytes.split_at_checked(RANDOM_BYTES)?;
+    let (number, rest) = bytes.split_at_checked(NUMBER_BYTES)?;
+    let (request, rest) = rest.split_at_checked(REQUEST_BYTES)?;
     let (digest, time) = rest.split_at_checked(DIGEST_BYTES)?;
     let time = match time {
         [] => None,
         time => Some(ApprovedTime::from_bytes(time.try_into().ok()?)?),
     };
-    Some((digest.try_into().ok()?, time))
+    Some(Held {
+        number: number.try_into().ok()?,
+        request: request.try_into().ok()?,
+        digest: digest.try_into().ok()?,
+        time,
+    })
 }
 
 impl fmt::Display for Approval {
@@ -249,7 +286,7 @@ mod tests {
     fn an_approval_reads_back_whole_within_its_bound() {
         let last = ApprovedTime::new(MILLISECONDS_COVERED - 1, 1_439).expect("the last covered");
         for time in [None, Some(a_time()), Some(last)] {
-            let approval = Approval::of([0xff; 16], [0xfb; 32], time);
+            let approval = Approval::of([0xff; 8], [0xfe; 8], [0xfb; 32], time);
             assert!(approval.as_str().len() <= Approval::MAX_LENGTH);
             assert!(
                 approval
@@ -260,6 +297,7 @@ mod tests {
             let read = Approval::new(approval.as_str()).expect("its own text reads");
             assert_eq!(read, approval);
             assert_eq!(read.digest(), Some([0xfb; 32]));
+            assert_eq!(read.given_to(), Some(([0xff; 8], [0xfe; 8])));
             assert_eq!(read.time(), time);
         }
     }
@@ -267,9 +305,25 @@ mod tests {
     /// **The random number alone sets two approvals of one plan apart.**
     #[test]
     fn two_previews_of_one_plan_give_two_approvals_of_one_digest() {
-        let [first, second] = [[1; 16], [2; 16]].map(|random| Approval::of(random, [7; 32], None));
+        let [first, second] =
+            [[1; 8], [2; 8]].map(|number| Approval::of(number, [0; 8], [7; 32], None));
         assert_ne!(first, second);
         assert_eq!(first.digest(), second.digest());
+    }
+
+    /// **What a history stores is the approval less its time**, so two previews
+    /// stay apart and an approval with no time is stored as it is.
+    #[test]
+    fn an_approval_is_stored_without_its_time() {
+        let timed = Approval::of([1; 8], [3; 8], [7; 32], Some(a_time()));
+        let bare = Approval::of([1; 8], [3; 8], [7; 32], None);
+        assert_eq!(timed.without_time(), Some(bare.clone()));
+        assert!(timed.as_str().starts_with(bare.as_str()));
+        assert_eq!(bare.without_time(), Some(bare.clone()));
+        let other = Approval::of([2; 8], [3; 8], [7; 32], Some(a_time()));
+        assert_ne!(other.without_time(), Some(bare));
+        let foreign = Approval::new("a2_AAAA").expect("another version's approval");
+        assert_eq!(foreign.without_time(), None);
     }
 
     /// **Another version's approval is held and stands for no plan here**, and
@@ -280,10 +334,10 @@ mod tests {
         assert_eq!(foreign.as_str(), "a2_AAAA");
         assert_eq!((foreign.digest(), foreign.time()), (None, None));
 
-        let whole = Approval::of([1; 16], [2; 32], Some(a_time()));
+        let whole = Approval::of([1; 8], [3; 8], [2; 32], Some(a_time()));
         let cut = &whole.as_str()[..whole.as_str().len() - 1];
         let past_the_years = {
-            let mut bytes = vec![0; RANDOM_BYTES + DIGEST_BYTES];
+            let mut bytes = vec![0; NUMBER_BYTES + REQUEST_BYTES + DIGEST_BYTES];
             bytes.extend_from_slice(&[0xff; 7]);
             bytes.extend_from_slice(&[0, 0]);
             format!("a1_{}", base64url::encode(&bytes))

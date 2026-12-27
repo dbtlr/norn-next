@@ -8,7 +8,8 @@
 //! their own.
 //!
 //! **An apply answers with one of two outcomes, or with a code**, each in a
-//! full and a short form ([`AnswerForm`]). A preview
+//! full and a short form ([`AnswerForm`]), or, for a repeated approved write,
+//! with what the earlier call did. A preview
 //! answers with the resolved plan and its forecast and writes nothing; an
 //! applied plan answers with the plan, whether its changeset committed or the
 //! entry is healing from what the paths hold, what each target came to, and
@@ -29,6 +30,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::approval::{AnswerForm, Approval};
+use crate::attempt::RecordedAttempt;
 use crate::audit::ChangeRecord;
 use crate::document::DocumentPath;
 use crate::plan::document::{PlanDocument, ResolvedPlan};
@@ -276,6 +278,14 @@ pub enum ApplyReport {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         repair: Option<ReviewedRepair>,
     },
+    /// An earlier call with the same approval already made this change, and
+    /// this one wrote nothing. It speaks of the earlier call: a file may have
+    /// been edited since.
+    #[non_exhaustive]
+    AlreadyApplied {
+        /// The earlier call, with every file of it.
+        attempt: RecordedAttempt,
+    },
 }
 
 impl ApplyReport {
@@ -348,8 +358,15 @@ impl ApplyReport {
                     repair: ReviewedRepair::of(&plan, sources),
                 }
             }
-            short @ (ApplyReport::Reviewed { .. } | ApplyReport::Written { .. }) => short,
+            short @ (ApplyReport::Reviewed { .. }
+            | ApplyReport::Written { .. }
+            | ApplyReport::AlreadyApplied { .. }) => short,
         }
+    }
+
+    /// The change an earlier call, `attempt`, already made.
+    pub const fn already_applied(attempt: RecordedAttempt) -> Self {
+        ApplyReport::AlreadyApplied { attempt }
     }
 
     /// The `plan` applied, its `changeset`'s outcome, its `targets`, and the
@@ -376,7 +393,8 @@ impl ApplyReport {
     }
 
     /// The report naming `change` as what the audit history holds of it. A
-    /// preview changes nothing and has no record.
+    /// preview changes nothing and has no record, and neither has a repeat of a
+    /// change already made.
     #[must_use]
     pub fn with_record(mut self, change: ChangeRecord) -> Self {
         if let ApplyReport::Applied { record, .. } | ApplyReport::Written { record, .. } = &mut self
@@ -406,7 +424,9 @@ impl ApplyReport {
                 forecast.links = advisories;
                 forecast.incomplete_link_holders = incomplete;
             }
-            ApplyReport::Reviewed { .. } | ApplyReport::Written { .. } => {}
+            ApplyReport::Reviewed { .. }
+            | ApplyReport::Written { .. }
+            | ApplyReport::AlreadyApplied { .. } => {}
         }
         self
     }
@@ -427,7 +447,9 @@ impl ApplyReport {
                 forecast.forced = violations;
                 forecast.rule_sets = cited;
             }
-            ApplyReport::Reviewed { .. } | ApplyReport::Written { .. } => {}
+            ApplyReport::Reviewed { .. }
+            | ApplyReport::Written { .. }
+            | ApplyReport::AlreadyApplied { .. } => {}
         }
         self
     }

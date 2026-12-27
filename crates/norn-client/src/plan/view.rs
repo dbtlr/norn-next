@@ -4,11 +4,12 @@ use std::collections::{HashMap, HashSet};
 use loomcli_core::{Error, ViewContext};
 use norn_console::literal;
 use norn_wire::{
-    AmbiguousEnd, ApplyReport, Backlinks, ChangeRecord, ChangesetOutcome, ControlFile,
-    DocumentPath, DocumentPathHead, ErrorDetail, ErrorEnvelope, Forecast, FreshPlanning,
-    InterruptionCause, LinkAdvisory, LinkFamily, OperationKind, PlanCondition, PlanMatch,
-    RefusedCheck, RepairAdvisories, ResolvedPlan, Resolves, SchemaViolation, SkippedCandidates,
-    SkippedFinding, TargetResult, UnresolvedReason, ValueHead, VaultAddress, Verb,
+    AmbiguousEnd, ApplyReport, AttemptedFile, Backlinks, ChangeRecord, ChangesetOutcome,
+    ControlFile, DocumentPath, DocumentPathHead, EarlierAttempt, ErrorDetail, ErrorEnvelope,
+    Forecast, FreshPlanning, InterruptionCause, LinkAdvisory, LinkFamily, OperationKind,
+    PlanCondition, PlanMatch, RecordedAttempt, RefusedCheck, RepairAdvisories, ResolvedPlan,
+    Resolves, SchemaViolation, SkippedCandidates, SkippedFinding, TargetResult, UnresolvedReason,
+    ValueHead, VaultAddress, Verb,
 };
 use serde::Serialize;
 
@@ -136,6 +137,37 @@ fn applied_record_text(record: &ChangeRecord) -> String {
     text
 }
 
+/// One file of an earlier call: its paths, its change and what became of it.
+fn attempted_text(file: &AttemptedFile) -> String {
+    let mut text = literal(&file.change);
+    if let Some(earlier) = &file.earlier_path {
+        text.push_str(&format!(" {} ->", literal(earlier.as_str())));
+    }
+    text.push_str(&format!(" {}", literal(file.path.as_str())));
+    if let Some(outside) = &file.outside_path {
+        text.push_str(&format!(" at {}", literal(outside)));
+    }
+    if let Some(result) = &file.result {
+        text.push_str(&format!(" {}", literal(&result.replace('_', " "))));
+    }
+    if let Some(observed) = &file.observed {
+        text.push_str(&format!(", {}", crate::audit::query::seen(observed)));
+    }
+    text
+}
+
+/// A change that an earlier call with the same approval made.
+fn already_applied(attempt: &RecordedAttempt) -> String {
+    let mut text = "This change is already made. An earlier call with the same approval made it, \
+                    and this one wrote nothing.\n"
+        .to_owned();
+    for file in &attempt.files {
+        text.push_str(&format!("{}\n", attempted_text(file)));
+    }
+    text.push_str(&format!("Audit record {}\n", attempt.record));
+    text
+}
+
 /// Why the plan a person approved was not applied, and the next step.
 fn approval_text(verb: Verb, fresh: &FreshPlanning) -> String {
     match fresh {
@@ -198,7 +230,34 @@ pub(crate) fn refusal(verb: Verb, error: &ErrorEnvelope) -> Option<String> {
             Some(format!("Already landed: {}.", raw(landed)))
         }
         ErrorDetail::PlanInvalid { fault, .. } => Some(fault_text(fault)),
-        ErrorDetail::ApprovalRefused { fresh, .. } => Some(approval_text(verb, fresh)),
+        ErrorDetail::ApprovalRefused { fresh, earlier, .. } => Some(match earlier.as_deref() {
+            Some(EarlierAttempt::Recorded { attempt, .. }) => format!(
+                "{} Look at each file before you change anything more: {}. Audit record {}. {}",
+                match attempt.outcome.as_str() {
+                    "complete" | "unchanged" => {
+                        "An earlier call with this approval finished, and it was another request \
+                         than this one."
+                    }
+                    _ => {
+                        "An earlier call with this approval did not finish, or Norn cannot say \
+                         what it wrote."
+                    }
+                },
+                attempt
+                    .files
+                    .iter()
+                    .map(attempted_text)
+                    .collect::<Vec<_>>()
+                    .join("; "),
+                attempt.record,
+                approval_text(verb, fresh)
+            ),
+            // The refusal's own message says what could not be checked.
+            Some(EarlierAttempt::Unchecked {
+                record: Some(id), ..
+            }) => format!("Audit record {id}. {}", approval_text(verb, fresh)),
+            _ => approval_text(verb, fresh),
+        }),
         ErrorDetail::PlanRefused {
             checks,
             unresolved,
@@ -927,6 +986,7 @@ pub(crate) fn apply_text(report: &ApplyReport, context: &ViewContext) -> Result<
             }
             (text, forced, plan)
         }
+        ApplyReport::AlreadyApplied { attempt, .. } => return Ok(already_applied(attempt)),
         _ => return Err(crate::dispatch::unavailable("Unrecognized apply report.")),
     };
     // The preview's operation names the role, while the landing already
@@ -967,7 +1027,7 @@ mod tests {
     #[test]
     fn a_refused_approval_says_what_to_do_next() {
         let asked = |verb, fresh| {
-            let detail = ErrorDetail::approval_refused(fresh);
+            let detail = ErrorDetail::approval_refused(fresh, None);
             let error = ErrorEnvelope::new("not the plan approved", detail);
             refusal(verb, &error).expect("a next step")
         };
@@ -1002,6 +1062,43 @@ mod tests {
             text.contains("the plan does not read. ") && text.ends_with('.'),
             "{text}"
         );
+    }
+
+    /// What a history says of an earlier call is told file by file, before the
+    /// next step, and a change that is made already names its files and record.
+    #[test]
+    fn an_earlier_call_is_told_by_its_files() {
+        let id = norn_wire::RecordId::from_bytes([1; 16]);
+        let attempt: RecordedAttempt = serde_json::from_value(serde_json::json!({
+            "record": id, "outcome": "unknown", "started": "2026-12-21T10:30:05.250Z",
+            "files": [
+                {"path": "new.md", "earlier_path": "old.md", "change": "move",
+                    "result": "unknown", "observed": "planned"},
+                {"path": "b.md", "outside_path": "/s\u{1b}.yaml", "change": "edit",
+                    "result": "not_written"},
+            ],
+        }))
+        .unwrap();
+        let told = |earlier| {
+            let detail =
+                ErrorDetail::approval_refused(FreshPlanning::nothing_to_change(), Some(earlier));
+            let error = ErrorEnvelope::new("refused", detail);
+            refusal(Verb::VaultMigrate, &error).unwrap()
+        };
+        let text = told(EarlierAttempt::recorded(attempt.clone()));
+        for part in [
+            "move old.md -> new.md unknown, it matched the planned state; edit b.md at ",
+            "not written. Audit record 0101",
+            "Nothing is left for this command to change.",
+        ] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+        assert!(!text.contains('\u{1b}'), "{text:?}");
+        let text = told(EarlierAttempt::unchecked(Some(id), None, "it runs"));
+        assert!(text.starts_with("Audit record 0101"), "{text}");
+        let text = already_applied(&attempt);
+        assert!(text.starts_with("This change is already made."), "{text}");
+        assert!(text.contains("\nAudit record 0101"), "{text}");
     }
 
     /// A change is told with its record, and one whose outcome is not saved

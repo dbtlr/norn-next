@@ -14,6 +14,11 @@
 //! neither rests on the starter building and a re-run pays no describe or
 //! count.
 //!
+//! A confirmation is not answered that a schema lives elsewhere before its job:
+//! an earlier call with its approval may have written the starter before the
+//! registration changed, and only the job, behind every change accepted
+//! before it, can ask the audit history for that call.
+//!
 //! **A direct apply sends a resolved plan, never operations**: it plans
 //! the starter as a preview does, within the one call, then sends that
 //! resolved plan to the applier. A confirmation carries the approval its
@@ -72,12 +77,12 @@ use std::fmt::Write as _;
 use norn_store::{ContentModel, PageRefusal, Snapshot};
 use norn_wire::{
     ApplyMode, AuthoredPlan, ContainerKind, ControlFile, CountParams, DescribeParams, DocumentPath,
-    ErrorDetail, ErrorEnvelope, Facet, FacetKind, FileState, FreshPlanning, InitParams, InitReport,
-    Operation, OperationKind, Predicate, RefusedCheck, VaultAddress, VaultName, Verb,
+    ErrorDetail, ErrorEnvelope, Facet, FacetKind, FileState, InitParams, InitReport, Operation,
+    OperationKind, Predicate, RefusedCheck, VaultAddress, VaultName, Verb,
 };
 
 use crate::apply::{Nothing, PlanGround, PlanSnapshot, Resolved, operations, unreadable};
-use crate::approval::{self, Asked, Asking, Planning, WorkedOut};
+use crate::approval::{Asked, Asking, Planning, WorkedOut};
 use crate::clock::OneReading;
 use crate::lifecycle::{DemandLease, EntryOps, Host, ReadSource, SnapshotSource};
 use crate::planner::control::control_path;
@@ -260,6 +265,10 @@ fn schema_written_since(refused: &ErrorEnvelope) -> Option<DocumentPath> {
 /// stands where the starter would be written, and only where none does its
 /// observed fields; then one `write_control_file`.
 ///
+/// **A registration that names a schema elsewhere plans nothing either.** Only
+/// an approved starter meets that here, inside its job: any other is answered
+/// before one is queued ([`InitAdmission::Elsewhere`]).
+///
 /// **Whether a schema stands is asked first**, so a vault already set up
 /// is answered without a describe or a count, whatever keys its documents
 /// carry, and that answer never rests on the starter building.
@@ -270,6 +279,11 @@ pub(crate) fn starter(
     clock: &OneReading<'_>,
     worked_out: &mut WorkedOut,
 ) -> Result<Result<Resolved, Nothing>, PageRefused> {
+    if let VaultAddress::Resolved { registration, .. } = &vault
+        && let Some(source) = &registration.schema_source
+    {
+        return Ok(Err(Nothing::Elsewhere(source.clone())));
+    }
     if let Some(schema) = schema_standing(name, ground)? {
         return Ok(Err(Nothing::SetUp(schema)));
     }
@@ -332,11 +346,7 @@ where
             approve,
         } = Asking::of(params.mode, params.answer, params.approve.clone()).checked()?;
         let name = params.vault.registered_name();
-        let (_serving, vault) = match self.admit_init(&params.vault)? {
-            // The plan approved is one no starter is planned for any more.
-            InitAdmission::Elsewhere(_) if approve.is_some() => {
-                return Err(approval::refused(FreshPlanning::nothing_to_change()));
-            }
+        let (_serving, vault) = match self.admit_init(&params.vault, approve.is_some())? {
             InitAdmission::Elsewhere(source) => return Ok(InitReport::schema_elsewhere(source)),
             InitAdmission::Ready(lease, vault) => (lease, vault),
         };
@@ -347,6 +357,7 @@ where
             let planned = match self.plan_on_hold(planning, form)?.1 {
                 Ok(planned) => planned,
                 Err(Nothing::SetUp(schema)) => return Ok(InitReport::already_set_up(schema)),
+                Err(Nothing::Elsewhere(source)) => return Ok(InitReport::schema_elsewhere(source)),
                 Err(Nothing::Current) => unreachable!("only a migration finds files current"),
             };
             let report = planned.previewed?;

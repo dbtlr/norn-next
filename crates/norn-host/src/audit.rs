@@ -64,6 +64,7 @@ use crate::Registration;
 use crate::applier::{ChangeEnding, TextOf};
 
 mod archive;
+mod attempts;
 mod expiry;
 mod export;
 mod moment;
@@ -73,6 +74,7 @@ mod recorder;
 mod recovery;
 mod turns;
 
+pub(crate) use attempts::Earlier;
 use expiry::Expiry;
 pub(crate) use recorder::JobRecorder;
 use recovery::CaughtUp;

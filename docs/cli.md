@@ -114,7 +114,9 @@ include a retry command that preserves an explicit `--yes`.
 The command targets the current registration by name. If that name may
 have moved, check the root with `norn vault list` before retrying.
 If the reply is lost, the original write can still finish. Check
-`.norn/schema.yaml` before deciding whether to try again. In JSON and JSON
+`.norn/schema.yaml` before deciding whether to try again. Running the command
+again is safe: where the starter was written, it answers that a schema already
+stands. In JSON and JSON
 Lines modes, stdout retains the completed registration and stderr carries
 the single error diagnostic.
 
@@ -747,7 +749,10 @@ See [CLI outcomes](#cli-outcomes) for the other exits.
 | 7 | The outcome of a submitted change is unknown. Inspect the vault or registration before retrying. |
 | 20–26 | Unauthorized, missing, conflict, too large, unavailable, operator action needed and defect, respectively. |
 
-A lost reply can leave a write’s outcome unknown. A read or preview that
+A lost reply can leave a write’s outcome unknown. `norn audit` shows whether it
+was recorded and what it wrote. To send a write that can be repeated safely, a
+client of the wire or MCP sends the preview’s approval with it and, if no reply
+comes, [sends the same call again](approvals.md#after-a-lost-reply). A read or preview that
 loses its connection returns 24, as does a request that could never reach
 the host. See [recovery with a saved plan](#apply-a-saved-plan) and the
 [separate installation check exits](#check-compatibility-before-a-version-change).
@@ -1876,11 +1881,14 @@ entry's place in the history's order. JSON Lines gives one `row` line for each
 entry and a `meta` line.
 
 A record holds `id`, `position`, `started`, `ended`, `command`, `forced`,
-`outcome`, `cause`, `settled`, `root`, `build`, `detail`, `skipped`,
+`approval`, `outcome`, `cause`, `settled`, `root`, `build`, `detail`, `skipped`,
 `folders_made`, `folders_removed`, `holds_text`, `target_count` and `targets`. A
 target holds `path`, `outside_path`, `earlier_path`, `change`, `fields`,
 `before_hash`, `after_hash`, `result` and `observed`, and `before` and `after`
-where text was asked for. What does not apply is left out. A mark holds
+where text was asked for. `approval` is the [approval](approvals.md) that the
+request carried, without the time that one can hold, so it can be the beginning
+of the one that was sent. The text output says `approved` beside the command, and
+shows the approval of a record that you name. What does not apply is left out. A mark holds
 `position`, `at`, `mark` and its `facts`. A `command`, `outcome`, `mark` or reason
 this build does not know was written by a later one and is shown as it is stored.
 

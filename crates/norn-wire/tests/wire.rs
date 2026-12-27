@@ -767,6 +767,8 @@ mod schema {
             schema_of::<norn_wire::AnswerForm>(),
             schema_of::<norn_wire::Approval>(),
             schema_of::<norn_wire::FreshPlanning>(),
+            schema_of::<norn_wire::EarlierAttempt>(),
+            schema_of::<norn_wire::RecordedAttempt>(),
             schema_of::<norn_wire::Review>(),
             schema_of::<ErrorDetail>(),
             schema_of::<NameSet>(),
@@ -5745,12 +5747,76 @@ mod round_trip {
         };
         let shortened: Vec<ApplyReport> = reports.iter().map(short).collect();
         reports.extend(shortened);
+        reports.push(ApplyReport::already_applied(an_attempt()));
         reports
+    }
+
+    /// An earlier call a stopped host left, with a moved file and one outside
+    /// the vault.
+    fn an_attempt() -> norn_wire::RecordedAttempt {
+        let id = norn_wire::RecordId::from_bytes([1; 16]);
+        let root = RootIdentity::from_device_and_inode(7, 42);
+        let mut record = norn_wire::AuditRecord::new(
+            id,
+            (3, norn_wire::UtcTime::from_unix_ms(5)),
+            "move",
+            "unknown",
+            (root, "0.0.0".to_owned(), norn_wire::AuditDetail::Metadata),
+        );
+        record.settled = Some(norn_wire::UtcTime::from_unix_ms(9));
+        record.cause = Some(a_value_map());
+        record.folders_made = vec!["archive".to_owned()];
+        let mut target = norn_wire::AuditTarget::new(path("archive/new.md"), "move");
+        target.earlier_path = Some(path("notes/new.md"));
+        target.outside_path = Some("/shared/schema.yaml".to_owned());
+        target.before_hash = Some(ContentHash::from_sha256([1; 32]));
+        target.result = Some("unknown".to_owned());
+        target.observed = Some("planned".to_owned());
+        record.targets = vec![target];
+        record.into()
+    }
+
+    /// **A repeated call is told every file of the first and none of its
+    /// hashes**, and what could not be checked names its record where there is
+    /// one.
+    #[test]
+    fn an_earlier_call_is_told_by_its_files() {
+        let attempt = serde_json::to_value(an_attempt()).unwrap();
+        assert_eq!(
+            attempt["files"],
+            serde_json::json!([{"path": "archive/new.md", "outside_path": "/shared/schema.yaml",
+                "earlier_path": "notes/new.md", "change": "move", "result": "unknown",
+                "observed": "planned"}])
+        );
+        assert_eq!(attempt["record"], "01".repeat(16));
+        assert!(attempt.get("ended").is_none(), "{attempt}");
+        let id = norn_wire::RecordId::from_bytes([1; 16]);
+        for (earlier, written) in [
+            (
+                norn_wire::EarlierAttempt::recorded(an_attempt()),
+                serde_json::json!({"known": "recorded", "attempt": attempt}),
+            ),
+            (
+                norn_wire::EarlierAttempt::unchecked(
+                    Some(id),
+                    Some(norn_wire::AuditFault::NoSpace),
+                    "disk full",
+                ),
+                serde_json::json!({"known": "unchecked", "record": "01".repeat(16),
+                    "cause": "no_space", "detail": "disk full"}),
+            ),
+        ] {
+            assert_eq!(serde_json::to_value(&earlier).unwrap(), written);
+            round_trip(&ErrorEnvelope::new(
+                "not the plan approved",
+                ErrorDetail::approval_refused(FreshPlanning::nothing_to_change(), Some(earlier)),
+            ));
+        }
     }
 
     fn an_approval() -> Approval {
         let time = ApprovedTime::new(63_934_567_890_123, -330).expect("a time");
-        Approval::of([3; 16], [5; 32], Some(time))
+        Approval::of([3; 8], [3; 8], [5; 32], Some(time))
     }
 
     /// Sources that fill every part of a review a plan here can fill.
@@ -5809,7 +5875,7 @@ mod round_trip {
         for fresh in fresh_plannings() {
             round_trip(&ErrorEnvelope::new(
                 "not the plan approved",
-                ErrorDetail::approval_refused(fresh),
+                ErrorDetail::approval_refused(fresh, None),
             ));
         }
         let full = apply_details().remove(0);
@@ -5986,7 +6052,7 @@ mod round_trip {
         details.extend(
             fresh_plannings()
                 .into_iter()
-                .map(ErrorDetail::approval_refused),
+                .map(|fresh| ErrorDetail::approval_refused(fresh, None)),
         );
         details
     }

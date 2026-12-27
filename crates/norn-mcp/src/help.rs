@@ -13,8 +13,9 @@ pub const INSTRUCTIONS: &str = "Norn reads and changes registered Markdown vault
     with a write tool's name as `action` and its own `arguments`. It writes nothing. Review \
     every change and warning in `structuredContent.report.review`. After approval, call the \
     write tool with the same arguments and the review's `approval` as `approve`. Without \
-    `approve`, it writes immediately. After a lost reply, check the vault before trying \
-    again.\n\n\
+    `approve`, it writes immediately. After a lost reply, send an approved call again \
+    unchanged.\n\n\
+    A write without `approve` has no such protection: check the vault before you repeat it. \
     `vault_reload` and `vault_rebuild` preview with `dry_run`. Registration changes have no \
     preview, so get approval first. Check `isError`, then `structuredContent.unsatisfied`: \
     if it lists anything, the answer is partial. Call `help` for guides to reading, \
@@ -230,7 +231,8 @@ fn control() -> (String, Value) {
          in structuredContent.report.review. After approval call init or vault_migrate \
          with the same arguments and review.approval as approve. Omitting approve requests \
          a fresh immediate write. vault/approval-refused writes nothing. Its \
-         error.detail.fresh gives a new review to approve, a refusal or nothing_to_change. Check \
+         error.detail.fresh gives a new review to approve, a refusal or nothing_to_change. After a \
+         lost reply send the same approved call again. Check \
          the actual outcome and reload_refused before assuming activation."
             .into(),
         json!([
@@ -244,9 +246,15 @@ fn recover() -> (String, Value) {
     (
         "On isError inspect structuredContent.class, error.code, error.message and \
          error.detail. Correct bad arguments. Check vault_status for availability. Review \
-         changed plans separately. For vault/plan-interrupted inspect error.detail.landed \
-         and cause. A lost reply or unknown outcome can still finish. Never retry blindly. \
-         Inspect actual files and links. To finish an interrupted write call preview with \
+         changed plans separately. After a lost reply to a write that carried approve, send \
+         the same call again with the same approve. It makes the change, or report.outcome \
+         already_applied says that the first call did. If vault/approval-refused has \
+         error.detail.earlier, nothing more was written: recorded gives what became of each \
+         file of the first call, and unchecked means that it may have written. Inspect those \
+         files before approving error.detail.fresh, which could repeat an edit. Any other \
+         write with a lost reply or unknown outcome can still finish. Never retry it blindly. \
+         Inspect actual files and links. For vault/plan-interrupted inspect \
+         error.detail.landed and cause. To finish it call preview with \
          action apply and error.detail.plan unchanged as plan in arguments, preserving \
          number spellings. Its already_landed warning lists the files already written. \
          Files under links_unchecked may have missing warnings. Identify them and check \

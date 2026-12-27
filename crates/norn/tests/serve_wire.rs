@@ -1027,6 +1027,9 @@ mod audit_cli;
 #[path = "serve_wire/audit_contract.rs"]
 mod audit_contract;
 
+#[path = "serve_wire/repeats.rs"]
+mod repeats;
+
 #[path = "serve_wire/vault_cli.rs"]
 mod vault_cli;
 

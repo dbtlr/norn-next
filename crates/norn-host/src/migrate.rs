@@ -270,7 +270,9 @@ where
             let planned = match self.plan_on_hold(planning, form)?.1 {
                 Ok(planned) => planned,
                 Err(Nothing::Current) => return Ok(MigrateReport::already_current()),
-                Err(Nothing::SetUp(_)) => unreachable!("only a starter finds a schema standing"),
+                Err(Nothing::SetUp(_) | Nothing::Elsewhere(_)) => {
+                    unreachable!("only a starter finds a schema standing")
+                }
             };
             let report = planned.previewed?;
             match planned.sent_on {

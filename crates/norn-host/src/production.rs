@@ -37,7 +37,7 @@ use norn_wire::{
 
 use crate::applier::{Applier, Approving};
 use crate::apply::PlanGround;
-use crate::approval::{Asked, Shaping, WorkedOut};
+use crate::approval::{Approved, Asked, Shaping, WorkedOut};
 use crate::clock::OneReading;
 use crate::derivation::{
     Cause, Decided, Declared, Plan, PlannedFinding, Quarantine, SIDES, UNREAD_BLOCK_KINDS,
@@ -613,6 +613,11 @@ fn can_move_a_match(batch: &norn_fs::Batch, root: &Path) -> bool {
 /// its staging** ([`crate::applier::Approving`]): until its plan matches, it is a
 /// planning, so whatever stops it is what the fresh planning gave, and no
 /// record is made of it. From the match on it is a write like any other.
+///
+/// **A planning that is not the one approved is answered in one place**, which
+/// asks the audit history what became of an earlier call with the approval.
+/// Every way to stop before the match leads there, except a refusal that says
+/// the vault could not be planned against. Nothing after the match does.
 fn applied_over(
     (name, attachment): (&VaultName, &mut ProductionAttachment),
     (histories, build, command): Recording<'_>,
@@ -645,6 +650,9 @@ fn applied_over(
     if let Err(refused) = ground.standing(name) {
         return ApplyEnd::answered(Err(refused));
     }
+    let registration = attachment.registration.clone();
+    let look =
+        |record: &norn_store::audit::PendingRecord| crate::applier::observed(record, &ground.root);
     // One read handle for the job, minted off the store the first time a
     // `where` target, a link resolution, the applier's check or the fresh
     // plan a refusal resolves asks, and shared by all of them; the applier
@@ -676,13 +684,27 @@ fn applied_over(
     let Asked {
         planning, approval, ..
     } = asked;
+    let approved = approval
+        .as_ref()
+        .map(|approval| Approved::of(approval, &planning));
+    // The one place a planning that is not the one approved is answered:
+    // nothing was staged, no record was made, and the claim is still held.
+    let unapproved = |approved: Approved<'_>, fresh: norn_wire::FreshPlanning| {
+        evidence.count_approval_lookup();
+        let root = ground.root_identity();
+        let earlier = histories.earlier_attempt(&registration, &root, approved.approval, &look);
+        let answer = crate::approval::answered(approved, fresh, earlier);
+        ApplyEnd::answered(answer.map(|report| (snapshot.clone(), report)))
+    };
     let answered = |refusal: norn_wire::ErrorEnvelope, worked_out: &WorkedOut| {
         let refusal = shaping.refusal(refusal, worked_out);
-        let refusal = match approval {
-            Some(_) => crate::approval::refused_by(refusal),
-            None => refusal,
-        };
-        ApplyEnd::answered(Err(refusal))
+        match approved {
+            None => ApplyEnd::answered(Err(refusal)),
+            Some(approved) => match crate::approval::fresh_refusal(refusal) {
+                Ok(fresh) => unapproved(approved, fresh),
+                Err(refusal) => ApplyEnd::answered(Err(refusal)),
+            },
+        }
     };
     let crate::apply::Resolved { plan, claims } = match crate::apply::resolved(
         planning,
@@ -693,11 +715,9 @@ fn applied_over(
         &mut crate::apply::RepairWork::default(),
     ) {
         Ok(Ok(resolved)) => resolved,
-        // Only an approved starter or migration is planned here.
         Ok(Err(_)) => {
-            return ApplyEnd::answered(Err(crate::approval::refused(
-                norn_wire::FreshPlanning::nothing_to_change(),
-            )));
+            let approved = approved.expect("only an approved starter or migration is planned here");
+            return unapproved(approved, norn_wire::FreshPlanning::nothing_to_change());
         }
         Err(crate::refusal::PageRefused::Answered(refusal)) => {
             return answered(refusal, &worked_out);
@@ -707,7 +727,12 @@ fn applied_over(
     let judged = std::cell::RefCell::new(None);
     let broken_claims = || {
         let judged = judged.borrow();
-        claims.as_ref()?.broken_by(judged.as_ref()?)
+        let claims = claims.as_ref()?;
+        #[cfg(test)]
+        if tests::the_repair_claims_are_broken(name) {
+            return Some(claims.refused("one a case arranged", Vec::new(), Vec::new()));
+        }
+        claims.broken_by(judged.as_ref()?)
     };
     let accepted = std::cell::Cell::new(approval.is_none());
     if accepted.get() {
@@ -724,11 +749,13 @@ fn applied_over(
         progress.planned(plan);
         Ok(())
     };
-    let registration = attachment.registration.clone();
-    let look =
-        |record: &norn_store::audit::PendingRecord| crate::applier::observed(record, &ground.root);
-    let recorder =
-        crate::audit::JobRecorder::new(histories, &registration, (command, build), progress, &look);
+    let recorder = crate::audit::JobRecorder::new(
+        histories,
+        &registration,
+        (command, build, approval.as_ref()),
+        progress,
+        &look,
+    );
     let outcome = Applier {
         anchor: &ground.root,
         root: ground.identity,
@@ -780,20 +807,18 @@ fn applied_over(
     {
         return ApplyEnd::damaged(detail);
     }
-    if !accepted.get() {
-        // The one place a planning that is not the one approved is answered:
-        // nothing was staged, no record was made, and the claim is still held.
-        // What the audit history knows of an earlier attempt belongs here.
+    if let Some(approved) = approved.filter(|_| !accepted.get()) {
+        // The lookup takes a turn of its own.
+        drop(recorder);
         if let Some(defect) = broken_claims() {
             return answered(defect, &worked_out);
         }
         return match outcome {
             crate::applier::ApplyOutcome::Unapproved(fresh) => {
                 let report = norn_wire::ApplyReport::previewed(fresh.plan, *fresh.forecast);
-                let report = crate::approval::approvable(report, &ground, clock.taken());
-                ApplyEnd::answered(Err(crate::approval::refused(
-                    shaping.fresh(report, &worked_out),
-                )))
+                let report =
+                    crate::approval::approvable(report, approved.request, &ground, clock.taken());
+                unapproved(approved, shaping.fresh(report, &worked_out))
             }
             outcome => match outcome.into_wire() {
                 Some(Err(refusal)) => answered(refusal, &worked_out),
@@ -7645,6 +7670,19 @@ mod tests {
     static FAIL_NEXT_IN_DB_RELOAD_DERIVE: std::sync::LazyLock<
         std::sync::Mutex<std::collections::BTreeSet<String>>,
     > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::BTreeSet::new()));
+
+    /// Whether each repair's plan breaks what its planning claims, which only a
+    /// defect of the planner makes one do. A case arms it for a repair of its
+    /// own, by the vault name no other case uses.
+    static BROKEN_REPAIR_CLAIMS: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+    pub(super) fn break_the_repair_claims_of(vault: Option<&VaultName>) {
+        *super::held(&BROKEN_REPAIR_CLAIMS) = vault.map(|vault| vault.as_str().to_string());
+    }
+
+    pub(super) fn the_repair_claims_are_broken(vault: &VaultName) -> bool {
+        super::held(&BROKEN_REPAIR_CLAIMS).as_deref() == Some(vault.as_str())
+    }
 
     pub(super) fn arm_fail_next_in_db_reload_derive(vault: &VaultName) {
         FAIL_NEXT_IN_DB_RELOAD_DERIVE

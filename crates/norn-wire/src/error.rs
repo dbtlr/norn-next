@@ -56,7 +56,8 @@
 //! caller needs to act: the fresh resolved plan a refusal answers with, the
 //! plan an interrupted or unknown apply is finished by sending again, or the
 //! fault in the plan's own shape. A refused approval carries what planning the
-//! request again gave, which a caller reviews and approves anew. A root-identity refusal carries no plan: the
+//! request again gave, which a caller reviews and approves anew, and what the
+//! audit history knows of an earlier call with the same approval. A root-identity refusal carries no plan: the
 //! plan was made against another root, so no plan resolved here would apply
 //! it. `vault/plan-interrupted` is a failure that partly landed, never a
 //! refusal: it names what landed. The host's apply handler raises them, above
@@ -87,6 +88,7 @@ use crate::address::VaultRoot;
 use crate::apply::ApplyReport;
 use crate::approval::Approval;
 use crate::archive::AuditPurgeRefusal;
+use crate::attempt::EarlierAttempt;
 use crate::audit::{AuditFault, ChangeRecord, HistoryId};
 use crate::cursor::{CursorOrderChanged, PagedRows};
 use crate::document::DocumentPath;
@@ -165,7 +167,9 @@ impl FreshPlanning {
                 approval,
             },
             ApplyReport::Reviewed { review } => FreshPlanning::Review { review },
-            ApplyReport::Applied { .. } | ApplyReport::Written { .. } => {
+            ApplyReport::Applied { .. }
+            | ApplyReport::Written { .. }
+            | ApplyReport::AlreadyApplied { .. } => {
                 unreachable!("a planning that gave another plan wrote nothing")
             }
         }
@@ -665,7 +669,8 @@ pub enum ReasonCode {
     VaultPlanRefused,
     /// `vault/approval-refused` — planning the request again did not give the
     /// plan its approval stands for, so nothing was written. The detail is
-    /// what the fresh planning gave.
+    /// what the fresh planning gave, and what is known of an earlier call with
+    /// the same approval.
     #[serde(rename = "vault/approval-refused")]
     VaultApprovalRefused,
     /// `vault/root-changed` — the resolved plan was made against a root whose
@@ -1356,12 +1361,18 @@ pub enum ErrorDetail {
         landed: Vec<DocumentPath>,
     },
     /// The detail of `vault/approval-refused`: what planning the request again
-    /// gave.
+    /// gave, and what is known of an earlier call with the same approval.
     #[serde(rename = "vault/approval-refused")]
     #[non_exhaustive]
     ApprovalRefused {
         /// What the fresh planning gave.
         fresh: Box<FreshPlanning>,
+        /// What is known of an earlier call that sent the same approval. Absent
+        /// where Norn found none that wrote a file among the records it may
+        /// use. It uses none past the age limit, of another vault root or of an
+        /// earlier history, so such a call can still have written.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        earlier: Option<Box<EarlierAttempt>>,
     },
     /// The detail of `vault/root-changed`: the identity the plan was resolved
     /// against, and the vault's.
@@ -1883,10 +1894,11 @@ impl ErrorDetail {
     }
 
     /// The detail of `vault/approval-refused`, for what the `fresh` planning
-    /// gave.
-    pub fn approval_refused(fresh: FreshPlanning) -> Self {
+    /// gave and what is known of an `earlier` call with the same approval.
+    pub fn approval_refused(fresh: FreshPlanning, earlier: Option<EarlierAttempt>) -> Self {
         ErrorDetail::ApprovalRefused {
             fresh: Box::new(fresh),
+            earlier: earlier.map(Box::new),
         }
     }
 
@@ -2543,7 +2555,7 @@ pub(crate) mod tests {
                 Vec::new(),
             ),
             ReasonCode::VaultApprovalRefused => {
-                ErrorDetail::approval_refused(FreshPlanning::nothing_to_change())
+                ErrorDetail::approval_refused(FreshPlanning::nothing_to_change(), None)
             }
             ReasonCode::VaultRootChanged => ErrorDetail::root_changed(
                 RootIdentity::from_device_and_inode(1, 2),

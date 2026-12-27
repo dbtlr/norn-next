@@ -33,6 +33,7 @@ fn finished_at(history: &mut History, started: SystemTime) {
         forced: false,
         root: &RootIdentity::from_device_and_inode(1, 2),
         build: "0.0.0+test",
+        approval: None,
         skipped: &[],
         targets: &[],
     };
@@ -476,7 +477,8 @@ fn expiry_release_probe() {
              INSERT INTO entries (position, at_ms) SELECT i, at_ms + i FROM n, entries
                WHERE position = 1;
              INSERT INTO records SELECT i, randomblob(16), ended_ms, command, forced, root, build,
-                    detail, outcome, cause, skipped, folders_made, folders_removed, observed_ms
+                    detail, outcome, cause, skipped, folders_made, folders_removed, observed_ms,
+                    approval
                FROM n, records WHERE position = 1;
              INSERT INTO targets SELECT i, o.v, 'projects/area-' || (i % 40) || '/note-' || i ||
                     '-' || o.v || '.md', NULL, NULL, 'edit', NULL, randomblob(32), randomblob(32),

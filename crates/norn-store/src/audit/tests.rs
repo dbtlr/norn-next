@@ -114,6 +114,7 @@ pub(super) fn change<'a>(
         forced: true,
         root,
         build: "0.0.0+test",
+        approval: None,
         skipped: &[(SkipReason::Tie, 2), (SkipReason::NoDeclaredFix, 5)],
         targets,
     }
@@ -581,6 +582,8 @@ fn every_lookup_uses_an_index() {
         PENDING_SQL,
         PENDING_TARGETS_SQL,
         RECORD_STATE_SQL,
+        super::attempt::PENDING_ATTEMPT_SQL,
+        &super::attempt::ended_attempt_sql(),
         &format!(
             "SELECT position FROM entries CROSS JOIN records USING (position)
               WHERE {PAST_THE_LIMIT}"
@@ -634,10 +637,85 @@ fn two_histories_are_isolated() {
 fn the_format_changes_only_with_a_version_and_a_step() {
     assert_eq!(
         (FORMAT, norn_db::digest(STATEMENTS.iter().copied()).as_str()),
-        (1, "4e98a660c0c4ea0c"),
+        (2, "79f427d285d3ecde"),
         "raise FORMAT and add a step from the version before it"
     );
+    assert_eq!(
+        norn_db::digest(format_1::STATEMENTS.iter().copied()),
+        format_1::DIGEST,
+        "a statement of a format that is written already was edited"
+    );
     assert_eq!(schema().steps.len() as i64, FORMAT - 1);
+}
+
+/// Every row of every table of the history at `path` but the scalars that say
+/// its format, as text.
+fn every_row(path: &Path) -> Vec<String> {
+    let connection = Connection::open(path).unwrap();
+    let mut rows = Vec::new();
+    for (table, columns) in [
+        (
+            "meta WHERE key NOT IN ('schema_digest', 'store_schema_version')",
+            "key, value",
+        ),
+        ("entries", "position, at_ms, mark, facts"),
+        (
+            "records",
+            "position, id, ended_ms, command, forced, root, build, detail, outcome, cause,
+             skipped, folders_made, folders_removed, observed_ms",
+        ),
+        ("targets", "*"),
+        ("texts", "*"),
+        ("texts_left", "*"),
+        ("sqlite_sequence", "*"),
+    ] {
+        let mut statement = connection
+            .prepare(&format!("SELECT {columns} FROM {table} ORDER BY 1"))
+            .unwrap();
+        let count = statement.column_count();
+        let mut found = statement.query([]).unwrap();
+        while let Some(row) = found.next().unwrap() {
+            let values: Vec<_> = (0..count)
+                .map(|column| format!("{:?}", row.get_ref(column).unwrap()))
+                .collect();
+            rows.push(format!("{table}: {}", values.join(" ")));
+        }
+    }
+    rows
+}
+
+/// **A migration changes no record**, and the history then takes an approval
+/// and passes the whole check. The build that wrote format 1 refuses it from
+/// then on as newer.
+#[test]
+fn a_history_of_format_1_is_migrated_whole() {
+    let fixture = Fixture::new("migrated");
+    let (vault, at) = (VaultName::new("notes").unwrap(), vault_root("/srv/notes"));
+    let of = (&vault, &at);
+    format_1::write(&fixture.path(), &fixture.id, of, None, &[5, 6, 7]).unwrap();
+    assert_eq!(
+        History::inspect_at_rest(&fixture.path(), &fixture.id),
+        Ok(DurableStanding::Older { found: 1 })
+    );
+    let before = every_row(&fixture.path());
+    assert_eq!(before.len(), 3 + 4 + 3 + 3 + 1 + 1, "{before:#?}");
+    let mut history = fixture.open();
+    assert!(history.pending().unwrap().is_empty());
+    drop(history);
+    assert_eq!(every_row(&fixture.path()), before);
+    history = fixture.open();
+    begin(&mut history);
+    drop(history);
+    let checked = History::check(&fixture.path(), &fixture.id, false).unwrap();
+    assert_eq!(checked.standing, DurableStanding::Current);
+    assert_eq!(
+        norn_db::open_durable(&fixture.path(), &format_1::schema(), fixture.id.as_str())
+            .unwrap_err(),
+        DurableRefusal::Newer {
+            found: 2,
+            supported: 1
+        }
+    );
 }
 
 /// A time before 1970 and one past the column's range are stored, not
@@ -838,6 +916,7 @@ fn a_check_holds_a_history_to_what_its_readers_rely_on() {
         "UPDATE records SET skipped = '{\"boredom\": \"much\"}' WHERE position = 3",
         "UPDATE records SET observed_ms = 1 WHERE position = 3",
         "UPDATE records SET skipped = '7' WHERE position = 3",
+        "UPDATE records SET approval = 'yes' WHERE position = 3",
         "UPDATE records SET build = CAST(x'ff' AS TEXT) WHERE position = 3",
         "DELETE FROM targets WHERE position = 1 AND ordinal = 0",
         "UPDATE targets SET path = '/etc/passwd' WHERE position = 1",
@@ -864,7 +943,8 @@ fn a_check_holds_a_history_to_what_its_readers_rely_on() {
     let connection = Connection::open(fixture.path()).unwrap();
     connection
         .execute_batch(
-            "UPDATE records SET command = 'tidy_up', skipped = '{\"boredom\": 1}';
+            "UPDATE records SET approval = 'a2_AAAA' WHERE position = 3;
+             UPDATE records SET command = 'tidy_up', skipped = '{\"boredom\": 1}';
              UPDATE records SET outcome = 'postponed' WHERE position = 2;
              UPDATE entries SET mark = 'renamed', facts = '{\"by\": 1}' WHERE mark IS NOT NULL",
         )

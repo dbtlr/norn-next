@@ -270,7 +270,7 @@ pub(super) fn description(verb: Verb, removed: bool) -> Result<String, SchemaErr
 fn write_description(verb: Verb) -> String {
     let summary = match verb {
         Verb::Apply => {
-            r##"Write several changes as one, e.g. `{"plan":{"plan":"operations","vault":{"by":"name","name":"notes"},"operations":[{"kind":"set_frontmatter","fields":{"path":"alpha.md","field":"status","value":"done"}},{"kind":"create_document","fields":{"path":"beta.md","content":"# Beta"}}]}}`, or a resolved plan such as an interrupted write's `error.detail.plan`. Check the vault before retrying an uncertain write."##
+            r##"Write several changes as one, e.g. `{"plan":{"plan":"operations","vault":{"by":"name","name":"notes"},"operations":[{"kind":"set_frontmatter","fields":{"path":"alpha.md","field":"status","value":"done"}},{"kind":"create_document","fields":{"path":"beta.md","content":"# Beta"}}]}}`, or a resolved plan such as an interrupted write's `error.detail.plan`. After a lost reply send an approved call again unchanged. Check the vault before you repeat any other."##
         }
         Verb::Set => "Change frontmatter.",
         Verb::Edit => "Edit text. For `str_replace`, `old_str` must match exactly once.",

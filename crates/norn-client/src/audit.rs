@@ -20,7 +20,7 @@ use super::dispatch::{Client, Effect};
 use super::{Globals, usage};
 
 mod export;
-mod query;
+pub(crate) mod query;
 
 const GLOBALS: &str = "See norn --help for global options.";
 

@@ -1,4 +1,6 @@
-use norn_wire::{AuditDetail, AuditTextEncoding, DocumentPath, HistoryId, RootIdentity, UtcTime};
+use norn_wire::{
+    Approval, AuditDetail, AuditTextEncoding, DocumentPath, HistoryId, RootIdentity, UtcTime,
+};
 use serde_json::json;
 
 use super::*;
@@ -35,6 +37,7 @@ fn mark(kind: &str, facts: Value) -> String {
 fn a_record_is_shown_in_words() {
     let mut complete = record("complete");
     complete.forced = true;
+    complete.approval = Some(Approval::of([3; 8], [3; 8], [5; 32], None));
     let mut moved = target("new.md");
     moved.change = "move".to_owned();
     moved.earlier_path = Some(DocumentPath::new("old.md").unwrap());
@@ -47,7 +50,7 @@ fn a_record_is_shown_in_words() {
     complete.holds_text = true;
     let text = record_text(&complete, false);
     for part in [
-        "2026-12-21T10:30:05.250Z  complete  set, forced  0101",
+        "2026-12-21T10:30:05.250Z  complete  set, forced, approved  0101",
         "  edit a.md (sta",
         "  move old.md -> new.md (status): already",
         "and 38 more targets",
@@ -58,6 +61,14 @@ fn a_record_is_shown_in_words() {
     assert!(
         !text.contains('\u{1b}') && !text.contains("wrote"),
         "{text:?}"
+    );
+
+    let approval = complete.approval.clone().unwrap();
+    assert!(!text.contains(approval.as_str()), "{text}");
+    let named = record_text(&complete, true);
+    assert!(
+        named.contains(&format!("  Approval: {approval}\n")),
+        "{named}"
     );
 
     let mut settled = record("unknown");
