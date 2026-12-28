@@ -4,7 +4,7 @@
 //! polling subscriptions. Their synchronous baseline provides unchanged coverage;
 //! native FSEvents may deliver setup/history facts even after becoming live.
 //! Native delivery and synchronization contracts remain in `tests/watcher.rs`.
-#![allow(clippy::disallowed_methods)]
+#![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 use super::*;
 use norn_testkit::{isolation, scratch::Scratch, wait::Budget};
 
@@ -170,7 +170,13 @@ fn established_build_authority_survives_admin_close_owns_no_state_and_tracks_fac
     let proof2 = watch.capture_build_authority(&[]).unwrap();
     let weak = Arc::downgrade(&watch.state);
     drop(watch);
-    assert!(weak.upgrade().is_none(), "proof owns no watcher resources");
+    // A close does not wait for the scan a poll is in, which holds the state
+    // until it ends.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while weak.strong_count() > 0 {
+        assert!(Instant::now() < deadline, "proof owns no watcher resources");
+        std::thread::sleep(Duration::from_millis(1));
+    }
     assert!(!proof2.admits() && proof2.held_is_current());
     proof2.invalidate();
     assert!(!proof2.held_is_current());
@@ -466,50 +472,202 @@ fn take_build_roots_mark_derived_control_retention_and_directory_absorption() {
     assert!(!watch.finish_heal().unwrap().is_empty());
 }
 
+/// The names in `root` that begin as a marker's does.
+fn markers(root: &Path) -> Vec<String> {
+    std::fs::read_dir(root)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with(".norn-received-"))
+        .collect()
+}
+
+/// End the polling, and wait until the scan it may be in has ended.
+fn end_polling(watch: &mut Subscription) {
+    let held = Arc::strong_count(&watch.state);
+    watch.watcher.take();
+    // What a poll calls back with holds the state until its thread ends.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Arc::strong_count(&watch.state) == held {
+        assert!(Instant::now() < deadline, "the poll goes on");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// **A marker is a proof and never a fact.** Its own reports record nothing, and
+/// a wait that ran out leaves neither the marker nor a mark for it behind.
 #[test]
-fn settle_barrier_answers_at_sentinel_and_disarms_on_expiry() {
-    let (_lease, _scratch, watch) = fixture();
+fn a_marker_is_recorded_nowhere_and_gone_on_every_way_out() {
+    let (_lease, _scratch, mut watch) = fixture();
     let proof = watch.capture_build_authority(&[]).unwrap();
     let root = watch.covered_root().to_path_buf();
-    let sentinel = root.join(".norn-settled-changes-case");
-    let (reached, reaching) = mpsc::channel();
     watch
-        .state
-        .lock()
-        .unwrap()
-        .settle_barriers
-        .push((sentinel.clone(), reached));
-    ingest(
-        &watch.state,
-        Ok(Event::new(EventKind::Modify(ModifyKind::Data(
-            notify::event::DataChange::Any,
-        )))
-        .add_path(root.join("changed.md"))),
-    );
-    assert!(reaching.try_recv().is_err());
-    ingest(
-        &watch.state,
-        Ok(Event::new(EventKind::Create(CreateKind::File)).add_path(sentinel)),
-    );
-    reaching.try_recv().expect("sentinel answered barrier");
-    assert!(watch.state.lock().unwrap().settle_barriers.is_empty());
-    assert_eq!(proof.sequence(), 1, "sentinel must not record a root");
-
-    let mut expired = 0;
-    for _ in 0..50 {
-        match proof.settle_changes(Duration::ZERO) {
-            Err(WatchError::SynchronizationExpired) => expired += 1,
-            Ok(()) => {}
-            Err(other) => panic!("unexpected error: {other:?}"),
-        }
-        assert!(watch.state.lock().unwrap().settle_barriers.is_empty());
+        .receive_all(Duration::from_secs(5), &|| false)
+        .expect("a live watcher receives what was made before");
+    // A fast scan can receive a marker before the time or the caller is asked.
+    for (within, stopped) in [(Duration::ZERO, false), (Duration::from_secs(5), true)] {
+        let ended = watch.receive_all(within, &|| stopped);
+        assert!(matches!(ended, Ok(()) | Err(Unreceived::Late)), "{ended:?}");
     }
-    assert!(expired > 0);
-    let leftover: Vec<_> = std::fs::read_dir(&root)
-        .unwrap()
-        .flatten()
-        .map(|e| e.file_name())
-        .filter(|name| name.to_string_lossy().starts_with(".norn-settled-changes"))
-        .collect();
-    assert!(leftover.is_empty(), "sentinels left behind: {leftover:?}");
+    watch
+        .receive_all(Duration::from_secs(5), &|| false)
+        .expect("the reports of the earlier removals are in");
+    assert_eq!(proof.sequence(), 0, "a marker must not record a root");
+    assert!(watch.take_observed().unwrap().is_empty());
+
+    // With no scan to come, only the time or the caller ends a wait.
+    end_polling(&mut watch);
+    assert_eq!(
+        watch.receive_all(Duration::ZERO, &|| false),
+        Err(Unreceived::Late)
+    );
+    assert_eq!(
+        watch.receive_all(Duration::from_secs(5), &|| true),
+        Err(Unreceived::Late)
+    );
+    assert!(watch.state.lock().unwrap().marks.is_empty());
+    assert!(markers(&root).is_empty(), "{:?}", markers(&root));
+}
+
+/// **What proves a poll is the end of a scan that began after the call**, for
+/// every path it watches: neither the marker's report nor the end of the scan
+/// that was running is enough. Within a delivery, the delivery's end is.
+#[test]
+fn only_the_end_of_a_later_scan_or_of_the_delivery_receives_a_marker() {
+    let (_lease, _scratch, watch) = fixture();
+    let path = watch.covered_root().join(".norn-received-case");
+    let created = EventKind::Create(CreateKind::File);
+    let removed = EventKind::Remove(notify::event::RemoveKind::File);
+    let changed = EventKind::Modify(ModifyKind::Any);
+    let since = Instant::now();
+    let before = since - Duration::from_millis(1);
+    let after = since + Duration::from_millis(1);
+    let received = |order, removal, told: &dyn Fn(&mut State)| {
+        let mut state = watch.state.lock().unwrap();
+        state.order = order;
+        state.marks = vec![received::Mark::at(&path, since, removal)];
+        told(&mut state);
+        state.marks.pop().unwrap().is_received()
+    };
+    use received::Order::{Kept, Scans, WithinDeliveries};
+    let reported = |state: &mut State| state.note_marker(&path, created);
+    assert!(received(Kept, false, &reported));
+    assert!(!received(Scans, false, &reported));
+    assert!(!received(Scans, false, &|state| {
+        reported(state);
+        state.note_end(Some(before));
+    }));
+    assert!(!received(Scans, false, &|state| state.note_end(Some(after))));
+    assert!(received(Scans, false, &|state| {
+        reported(state);
+        state.note_end(Some(before));
+        state.note_end(Some(after));
+    }));
+    // The removal of a marker of the same name, which a stopped process left, is
+    // no report of the new one. A poll can see the two as one file that changed.
+    for order in [Kept, Scans, WithinDeliveries] {
+        for (report, counts) in [(removed, false), (changed, true)] {
+            let told = received(order, false, &|state| {
+                state.note_marker(&path, report);
+                state.note_end((order == Scans).then_some(after));
+            });
+            assert_eq!(told, counts, "{order:?} {report:?}");
+        }
+    }
+    assert!(!received(WithinDeliveries, false, &reported));
+    assert!(received(WithinDeliveries, false, &|state| {
+        reported(state);
+        state.note_end(None);
+    }));
+    // A repeated report of the creation is not the removal's.
+    assert!(!received(WithinDeliveries, true, &|state| {
+        reported(state);
+        state.note_end(None);
+    }));
+    assert!(received(WithinDeliveries, true, &|state| {
+        state.note_marker(&path, removed);
+        state.note_end(None);
+    }));
+}
+
+/// **A lost watcher ends the wait at once**, with its own cause, and so does one
+/// lost before the wait began.
+#[test]
+fn a_failure_of_the_watcher_ends_the_wait_at_once() {
+    let (_lease, _scratch, mut watch) = fixture();
+    let root = watch.covered_root().to_path_buf();
+    // No scan is to come and receive the marker, so only the failure ends the
+    // wait.
+    end_polling(&mut watch);
+    let began = Instant::now();
+    let (state, control, anchor) = (&watch.state, &watch.control, &watch.root_anchor);
+    std::thread::scope(|scope| {
+        let waiting = scope.spawn(|| {
+            received::Receiving::begin(state, control, anchor, Duration::from_secs(30))?
+                .wait(&|| false)
+        });
+        while state.lock().unwrap().marks.is_empty() {
+            std::thread::yield_now();
+        }
+        ingest(
+            &watch.state,
+            Err(notify::Error::generic("the case ends it")),
+        );
+        let ended = waiting.join().unwrap();
+        assert!(
+            matches!(&ended, Err(Unreceived::Lost(WatchError::Backend(why))) if why.contains("the case")),
+            "{ended:?}"
+        );
+    });
+    let again = watch.receive_all(Duration::from_secs(30), &|| false);
+    assert!(matches!(again, Err(Unreceived::Lost(_))), "{again:?}");
+    assert!(began.elapsed() < Duration::from_secs(10));
+    assert!(markers(&root).is_empty());
+}
+
+/// **A leftover marker goes, and nothing else does**: not a young one, not a
+/// name a person could have thought of, and not a marker's name on a file that
+/// holds something or is no file.
+#[test]
+fn a_sweep_removes_an_old_empty_marker_and_nothing_else() {
+    let (_lease, _scratch, watch) = fixture();
+    let root = watch.covered_root().to_path_buf();
+    let [old, young, full, folder, link] = std::array::from_fn(|_| received::marker_name());
+    let similar = [
+        ".norn-received-".to_string(),
+        ".norn-received-notes".to_string(),
+        ".norn-received-4821-0".to_string(),
+        ".norn-received-4821-0-0123456789abcdef".to_string(),
+        format!("{old}.md"),
+        old[1..].to_string(),
+    ];
+    let aged = |name: &str, text: &str| {
+        let path = root.join(name);
+        std::fs::write(&path, text).unwrap();
+        std::fs::File::open(&path)
+            .unwrap()
+            .set_modified(
+                std::time::SystemTime::now()
+                    - crate::SHADOW_AGE_THRESHOLD
+                    - Duration::from_secs(60),
+            )
+            .unwrap();
+    };
+    aged(&old, "");
+    aged(&full, "a person's words");
+    similar.iter().for_each(|name| aged(name, ""));
+    std::fs::write(root.join(&young), "").unwrap();
+    std::fs::create_dir(root.join(&folder)).unwrap();
+    std::os::unix::fs::symlink("nowhere", root.join(&link)).unwrap();
+
+    let stranger = Identity {
+        ino: watch.root_identity().ino + 1,
+        ..watch.root_identity()
+    };
+    assert_eq!(sweep_markers(&root, stranger).removed, 0, "another root");
+    let swept = sweep_markers(&root, watch.root_identity());
+    assert_eq!((swept.removed, swept.left), (1, 4), "{:?}", markers(&root));
+    assert!(!root.join(&old).exists());
+    for name in similar.iter().chain([&young, &full, &folder, &link]) {
+        assert!(root.join(name).symlink_metadata().is_ok(), "{name} went");
+    }
 }

@@ -14,9 +14,11 @@
 //! not the ones the index read makes the set unknown rather than met, which
 //! catches a change the watcher missed. That costs a file read per match,
 //! never one per document of the vault. A document that began to match and
-//! that the index has not taken in cannot be seen here: an apply's intake
-//! takes in every change the watcher had observed before it began, and a
-//! change observed after that refuses the plan before its first publication
+//! that the index has not taken in cannot be seen here. So an apply waits, and
+//! takes in every change made before it began that the operating system reports;
+//! where it could not, no set is known
+//! ([`LinkIndex::lacks_changes`](crate::planner::links::LinkIndex::lacks_changes)).
+//! A change observed after that refuses the plan before its first publication
 //! ([`overtaken`]).
 //!
 //! **A note whose fields are unknown leaves every match on fields unknown**,
@@ -102,8 +104,8 @@ where
     Ok(checks)
 }
 
-/// Why no match of the kind `matching` is known, in words, where a note it
-/// selects could stand unseen: `None` where none could, or the plan's own
+/// Why no match of the kind `matching` is known, in words, where the index may
+/// lack a change or a note it selects could stand unseen: `None` where none could, or the plan's own
 /// landed targets are the only ones, whose fields before the plan the condition
 /// states.
 ///
@@ -115,6 +117,9 @@ fn unseen<V: VaultView>(
     view: &V,
     links: Links<'_>,
 ) -> Result<Option<String>, Unfit> {
+    if let Some(why) = links.lacks_changes() {
+        return Ok(Some(why.to_owned()));
+    }
     let mut places = links.unseen(matching).map_err(Unfit::Unread)?;
     places.retain(|path| !landed.0.contains_key(&identity_of(view.normalizer(), path)));
     if places.is_empty() {

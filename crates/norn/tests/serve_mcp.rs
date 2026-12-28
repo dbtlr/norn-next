@@ -542,8 +542,8 @@ fn a_match_set_guards_direct_and_reviewed_writes() {
         let reviewed = json!({"plan":plan});
 
         let alpha = std::fs::read(root.join("alpha.md")).unwrap();
-        // A save the watcher has not received yet can be missed, so each change
-        // is waited on before a write is asked to meet it.
+        // A preview answers from the index, so each change is waited on before
+        // one is asked to meet it. A write waits for it by itself.
         std::fs::write(root.join("second.md"), "---\nstatus: draft\n---\n").unwrap();
         support::eventually("the second note indexed", || {
             call("preview", &previewed)["isError"] == true

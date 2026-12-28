@@ -581,16 +581,30 @@ already made don’t count as a mismatch. Another writer’s note still does.
 
 A few limits are worth knowing:
 
-- An apply first takes in every change Norn’s watcher has received.
-  A change to any `.md` file while the plan is being checked refuses the plan
-  with `match_set_unknown`, even under an excluded path. So does any change
-  to a folder, or any other file removed or renamed. Send the plan again.
-  **A file saved after that last check isn’t caught, and one saved a few
-  milliseconds before the apply can be missed too**, because the watcher may not
-  have received it yet. Norn doesn’t lock the folder against other programs.
-- A vault watched by polling (`--watch poll`) can also miss a file saved up to
-  one polling interval before the apply. That is about a quarter second plus
-  the time a scan takes.
+- **A note saved and closed before you send the apply is always counted.** Norn
+  waits until it has received every change made before the apply arrived, and only
+  then plans it. To know how far it has received, it makes an empty hidden file in
+  the vault’s root, named `.norn-received-…`, and removes it again. That is over
+  in milliseconds, or after a scan or two in a vault watched by polling. Reads go
+  on meanwhile. Other writes to the vault, and changes of its registration, queue
+  behind it.
+- The wait ends after five seconds at most. If Norn has not received the changes
+  by then, the apply is refused as `match_set_unknown` and nothing is written.
+  Send the plan again. A vault watched by polling (`--watch poll`) can be too
+  large to scan in that time, and then refuses such an apply every time.
+- A vault whose root takes no new file refuses every apply with this condition,
+  even one that would write only in a folder below it. The root can be read-only,
+  or its disk full. `detail` gives the reason.
+- **The promise ends with the notes saved before you sent the apply.** Norn doesn’t
+  lock the folder against other programs. Just before its first write it looks for
+  new changes once more. A change to any `.md` file that it has received by then
+  refuses the plan with `match_set_unknown`, even under an excluded path. So does
+  any change to a folder, or any other file removed or renamed. Send the plan
+  again. **A file saved after that last look isn’t caught, and one saved just
+  before it can be missed too.**
+- **Norn counts only what the operating system reports.** With `--watch native` it
+  doesn’t hear of a note that another machine saves to a shared folder. With
+  `--watch poll` it counts one once the file appears on this machine.
 - A preview answers from the index, as a read does, so it can miss a change
   saved within the last second or so. The apply checks again.
 - A field that no note holds and the schema doesn’t name is refused as

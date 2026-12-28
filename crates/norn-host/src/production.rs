@@ -53,8 +53,8 @@ use crate::reload::{EngineConfigReceiver, ReloadCandidate};
 use crate::{
     ApplyEnd, ApplyEnding, ApplyProgress, AttachmentAdvisory, EntryOps, Established, Healing,
     JobFailure, MaintenanceTurn, MintedReader, ProgressReporter, ReadSource, ReaderUnavailable,
-    ReconcileWork, RecordRefusal, RegistryUnwritable, ReloadError, ReloadJudgment, ReloadOutcome,
-    RetireRefusal, SnapshotSource,
+    Receive, ReceiveWait, ReconcileWork, RecordRefusal, RegistryUnwritable, ReloadError,
+    ReloadJudgment, ReloadOutcome, RetireRefusal, SnapshotSource,
 };
 
 /// The derived database's file, inside the vault's derived directory.
@@ -118,6 +118,77 @@ pub const WATCH_SYNCHRONIZATION_DEADLINE: Duration = Duration::from_secs(15);
 /// authored for one vault walk, so a change that settles inside one walk is
 /// waited out and one that does not is refused as still indexing.
 pub const READ_SETTLE_BOUND: Duration = Duration::from_secs(5);
+
+/// Longest a write requiring a match set waits for its vault's watcher to
+/// receive the changes made before it, counted from the end of its first
+/// intake. Past it the write is refused, since which documents match is not
+/// known.
+///
+/// A native watcher answers within a millisecond or so. A poll answers when a
+/// whole scan has ended, so a vault too large to scan about twice in this time
+/// can refuse every such write.
+pub const CHANGES_RECEIVED_BOUND: Duration = Duration::from_secs(5);
+
+/// How often a wait is taken on with nothing reported, to see whether the vault's
+/// root still stands.
+const ROOT_RECHECK: Duration = Duration::from_millis(250);
+
+/// A write's wait on the watcher of its vault.
+struct WatcherWait {
+    receiving: norn_fs::Receiving,
+    polled: bool,
+    root: PathBuf,
+    looked: Instant,
+}
+
+impl ReceiveWait for WatcherWait {
+    fn is_due(&self) -> bool {
+        self.receiving.is_due() || self.looked.elapsed() >= ROOT_RECHECK
+    }
+
+    fn advance(mut self: Box<Self>) -> Receive {
+        self.looked = Instant::now();
+        match self.receiving.poll() {
+            None => Receive::Waiting(self),
+            Some(Ok(())) => Receive::Ended(None),
+            Some(Err(unreceived)) => Receive::Ended(Some(
+                // The intake behind the wait meets a lost watcher too, and
+                // answers with its cause.
+                why_unreceived(unreceived, self.polled, &self.root).unwrap_or_else(|error| {
+                    format!("the vault's watcher ended ({error}); send the plan again")
+                }),
+            )),
+        }
+    }
+}
+
+/// Why Norn cannot say that it received every change, in the words a refusal
+/// gives, or the error of a watcher that is gone.
+fn why_unreceived(
+    unreceived: norn_fs::Unreceived,
+    polled: bool,
+    root: &Path,
+) -> Result<String, WatchError> {
+    match unreceived {
+        norn_fs::Unreceived::Lost(error) => Err(error),
+        norn_fs::Unreceived::NoMarker(why) => Ok(format!(
+            "the vault's root takes no new file ({why}), so Norn cannot tell whether it has \
+             received every change made before this write; let it make a file in `{}`, then \
+             send the plan again",
+            root.display()
+        )),
+        norn_fs::Unreceived::Late => Ok(format!(
+            "Norn did not receive every change made before this write within {} seconds, so \
+             which documents match is not known; send the plan again{}",
+            CHANGES_RECEIVED_BOUND.as_secs(),
+            if polled {
+                ". A vault watched by polling can be too large to scan in that time"
+            } else {
+                ""
+            }
+        )),
+    }
+}
 
 /// The production value of [`crate::LifecyclePolicy::background_turn_budget`]:
 /// the time one maintenance leg may hold its vault's claim and a worker slot
@@ -593,17 +664,45 @@ struct SinceIntake {
     observed: std::cell::RefCell<Option<Result<norn_fs::Batch, WatchError>>>,
 }
 
-/// Whether a fact of `batch` could change which documents match: a rescan, a
-/// document, or a path no file stands at, which can be a folder of documents
-/// that went. Only a file that still stands and is no document is passed over,
-/// as one an editor saves in place about itself: its temporary file, renamed
-/// away, leaves a path no file stands at, and refuses the plan.
-fn can_move_a_match(batch: &norn_fs::Batch, root: &Path) -> bool {
+/// Whether a fact of `batch` could change which documents match what `held`, the
+/// plan's snapshot, says of them: a rescan, a document, or a path no file stands
+/// at, which can be a folder of documents that went. Only two are passed over. One
+/// is a file that still stands and is no document, as one an editor saves in place
+/// about itself: its temporary file, renamed away, leaves a path no file stands
+/// at, and refuses the plan. The other is a document that is as `held` has it: a
+/// program can open one to write to it and close it as it was, and the watcher
+/// cannot tell that from a save.
+fn can_move_a_match(
+    batch: &norn_fs::Batch,
+    root: &Path,
+    held: &crate::apply::PlanSnapshot<'_>,
+) -> bool {
     !batch.rescans().is_empty()
-        || batch
-            .vault_roots()
-            .iter()
-            .any(|at| is_markdown(at.as_path()) || !norn_fs::file_stands(&root.join(at.as_path())))
+        || batch.vault_roots().iter().any(|at| {
+            let at = at.as_path();
+            if is_markdown(at) {
+                !stands_as_held(root, at, held)
+            } else {
+                !norn_fs::file_stands(&root.join(at))
+            }
+        })
+}
+
+/// Whether the document at `at` holds the bytes `held` was derived from. One
+/// that cannot be read, and one the index does not hold whole, is not known to.
+fn stands_as_held(root: &Path, at: &Path, held: &crate::apply::PlanSnapshot<'_>) -> bool {
+    let Some(path) = at.to_str().and_then(|at| DocumentPath::new(at).ok()) else {
+        return false;
+    };
+    let Ok(Ok(Some(document))) = held.reading(|snapshot| snapshot.held_frontmatter(&path)) else {
+        return false;
+    };
+    match norn_fs::stream_optional_and_hash(root, at) {
+        Ok(norn_fs::Opened::Read(read)) => {
+            document.content_hash == Some(read.content_hash().to_hex())
+        }
+        _ => false,
+    }
 }
 
 /// [`apply_over`]'s work, leaving what the watcher observed meanwhile in
@@ -670,7 +769,8 @@ fn applied_over(
         asked.vault().clone(),
         &mint,
         ground.declared.content_model(),
-    );
+    )
+    .unreceived(asked.unreceived.clone());
     // What the job's snapshot ran is the job account's however the apply
     // ends, as its mint is: counted once, where planning and applying are
     // done with it, before the snapshot itself goes.
@@ -784,9 +884,9 @@ fn applied_over(
                 );
                 batch
             });
-            let overtaken = observed
-                .as_ref()
-                .map_or(true, |batch| can_move_a_match(batch, &ground.root));
+            let overtaken = observed.as_ref().map_or(true, |batch| {
+                can_move_a_match(batch, &ground.root, &planned_on)
+            });
             *since_intake.observed.borrow_mut() = Some(observed);
             overtaken
         },
@@ -1370,6 +1470,7 @@ impl ProductionEntryOps {
         }
         let _job = self.evidence.attributing();
         let _ = attachment.shadows.sweep(norn_fs::SHADOW_AGE_THRESHOLD);
+        norn_fs::sweep_markers(&attachment.covered_root, attachment.root_identity);
         attachment.last_shadow_sweep = Instant::now();
         true
     }
@@ -2429,6 +2530,8 @@ impl ProductionEntryOps {
             let _ = norn_fs::sweep_fallback_root(root);
             let _ = norn_fs::sweep_fallback_tree(root);
         }
+        // What a write that was waiting left in the root as its host died.
+        norn_fs::sweep_markers(root, root_identity);
         // The store is opened under the case behaviour the coverage just
         // proved and the derivation this build writes rows by, which the open
         // judges against the order its rows were derived under and the
@@ -3435,6 +3538,35 @@ impl EntryOps for ProductionEntryOps {
             }
         }
         self.poll(name, attachment)
+    }
+
+    fn begin_receiving(
+        &self,
+        _: &VaultName,
+        attachment: &mut Self::Attachment,
+    ) -> Result<Receive, JobFailure> {
+        let Some(subscription) = &attachment.subscription else {
+            return Ok(Receive::Ended(None));
+        };
+        let _job = self.evidence.attributing();
+        self.evidence.count_receive_wait();
+        let polled = subscription.is_polled();
+        let root = attachment.covered_root.clone();
+        match subscription.receiving(CHANGES_RECEIVED_BOUND) {
+            Ok(receiving) => Ok(Receive::Waiting(Box::new(WatcherWait {
+                receiving,
+                polled,
+                root,
+                looked: Instant::now(),
+            }))),
+            Err(unreceived) => match why_unreceived(unreceived, polled, &root) {
+                Ok(why) => Ok(Receive::Ended(Some(why))),
+                Err(error) => {
+                    attachment.subscription.take();
+                    Err(watcher(error))
+                }
+            },
+        }
     }
 
     fn poll(
@@ -9493,6 +9625,8 @@ mod tests {
         /// An edit made as a match set's intake begins, before it reads the
         /// watcher.
         before_intake: ForeignEdit,
+        /// Run as a match set's wait begins, on the job's thread.
+        during_wait: ForeignEdit,
         /// Whether `edit` is waited on until the watch has settled it.
         settled: bool,
     }
@@ -9636,6 +9770,17 @@ mod tests {
             make_observed(&self.before_intake, attachment, false);
             self.inner.poll_observed(name, attachment)
         }
+        fn set_watch_waker(&self, waker: std::task::Waker) {
+            self.inner.set_watch_waker(waker);
+        }
+        fn begin_receiving(
+            &self,
+            name: &VaultName,
+            attachment: &mut Self::Attachment,
+        ) -> Result<Receive, JobFailure> {
+            make_once(&self.during_wait);
+            self.inner.begin_receiving(name, attachment)
+        }
         fn maintenance_deadline(&self, attachment: &Self::Attachment) -> Option<Instant> {
             self.inner.maintenance_deadline(attachment)
         }
@@ -9703,6 +9848,7 @@ mod tests {
             inner: fixture_ops(&f),
             edit: Arc::clone(&edit),
             before_intake: Arc::default(),
+            during_wait: Arc::default(),
             settled: false,
         };
         let (host, name, lease) = ready_host(&f, ops);
@@ -9715,7 +9861,8 @@ mod tests {
     /// apply's intake begins, which the intake takes in, and one saved after
     /// the intake, observed before the first publication, whether or not the
     /// watcher has settled it by then. None is a file the plan names. A file
-    /// that is no document refuses nothing.
+    /// that is no document refuses nothing, and neither does a document that was
+    /// written again as it was.
     #[test]
     fn a_claimant_the_watcher_has_not_settled_refuses_a_guarded_apply() {
         let set = |name: &VaultName| {
@@ -9737,14 +9884,19 @@ mod tests {
             ("b.md", true, false, true),
             ("b.md", false, false, true),
             ("b.md", false, true, true),
+            // It stood before the host started.
+            ("c.md", false, false, false),
+            ("c.md", false, true, false),
             ("workspace.json", false, false, false),
             ("workspace.json", false, true, false),
         ] {
             let f = Fixture::new("match-set-race");
             fs::write(f.vault().join("a.md"), "---\nid: T-1\n---\n").unwrap();
+            fs::write(f.vault().join("c.md"), "---\nid: T-2\n---\n").unwrap();
+            let id = if at == "c.md" { "T-2" } else { "T-1" };
             let claimant = f.vault().join(at);
             let edit: ForeignEdit = Arc::new(std::sync::Mutex::new(Some(Box::new(move || {
-                fs::write(&claimant, "---\nid: T-1\n---\n").unwrap();
+                fs::write(&claimant, format!("---\nid: {id}\n---\n")).unwrap();
             }))));
             let (early, late) = match before_intake {
                 true => (edit, ForeignEdit::default()),
@@ -9754,6 +9906,7 @@ mod tests {
                 inner: fixture_ops(&f),
                 edit: late,
                 before_intake: early,
+                during_wait: Arc::default(),
                 settled,
             };
             let (host, name, _lease) = ready_host(&f, ops);
@@ -9786,6 +9939,67 @@ mod tests {
                 "{refusal:?}"
             );
         }
+    }
+
+    /// **A read that comes while a guarded write waits owes nothing to the
+    /// wait.** A change known when the write began is derived first, so the
+    /// entry stands `Ready` through the wait and a read answers with that change
+    /// in it. One saved during the wait holds up no read either.
+    #[test]
+    fn a_read_during_a_guarded_writes_wait_answers_with_every_change_known_before_it() {
+        let f = Fixture::new("match-set-read");
+        fs::write(f.vault().join("a.md"), "---\nid: T-1\n---\n").unwrap();
+        let [known, during] = ["known.md", "during.md"].map(|at| f.vault().join(at));
+        let (waits, waiting) = std::sync::mpsc::channel();
+        let (go, going) = std::sync::mpsc::channel::<()>();
+        let once = |act: Box<dyn FnOnce() + Send>| Arc::new(std::sync::Mutex::new(Some(act)));
+        let ops = EditedBeforeApply {
+            inner: fixture_ops(&f),
+            edit: Arc::default(),
+            before_intake: once(Box::new(move || fs::write(known, "known\n").unwrap())),
+            during_wait: once(Box::new(move || {
+                waits.send(()).unwrap();
+                going.recv().unwrap();
+            })),
+            settled: false,
+        };
+        let evidence = Arc::clone(&ops.inner.evidence);
+        let (host, name, _lease) = ready_host(&f, ops);
+        let set = norn_wire::SetParams::new(
+            norn_wire::VaultAddress::name(name.clone()),
+            norn_wire::ApplyMode::Apply,
+            norn_wire::WriteTarget::path(norn_wire::DocumentPath::new("a.md").unwrap()),
+            vec![norn_wire::FieldChange::set(
+                "status",
+                norn_wire::AuthoredValue::string("done"),
+            )],
+        );
+        let guarded = set
+            .clone()
+            .with_conditions(vec![norn_wire::AuthorCondition::match_set(
+                norn_wire::AuthorMatch::stem("a"),
+                vec![norn_wire::DocumentPath::new("a.md").unwrap()],
+            )]);
+        let writing = host.set(guarded).expect("the set is admitted");
+        waiting.recv_timeout(lifecycle_budget().work()).unwrap();
+        fs::write(&during, "during\n").unwrap();
+        for _ in 0..20 {
+            let began = Instant::now();
+            let read = host.begin_read(&name).expect("a read during the wait");
+            assert!(began.elapsed() < Duration::from_secs(1));
+            assert!(read.snapshot().documents_named("known").unwrap().len() == 1);
+            thread::sleep(Duration::from_millis(10));
+        }
+        let before = evidence.read();
+        go.send(()).unwrap();
+        // The document saved meanwhile is one more that Norn took in.
+        writing.wait().expect("nobody joined the set");
+        assert_eq!(evidence.read().since(before).receive_waits, 1);
+
+        // No other write waits, nor makes a file to wait with.
+        let before = evidence.read();
+        host.set(set).unwrap().wait().expect("an unguarded set");
+        assert_eq!(evidence.read().since(before).receive_waits, 0);
     }
 
     /// **A guarded plan's own writes refuse no guarded plan**: one over many
@@ -10049,6 +10263,8 @@ mod tests {
             fn semantic(&self) -> Option<&crate::semantic::SemanticEngines>;
             fn poll(&self, name: &VaultName, attachment: &mut Self::Attachment) -> Result<Option<norn_fs::Batch>, JobFailure>;
             fn poll_observed(&self, name: &VaultName, attachment: &mut Self::Attachment) -> Result<Option<norn_fs::Batch>, JobFailure>;
+            fn begin_receiving(&self, name: &VaultName, attachment: &mut Self::Attachment) -> Result<Receive, JobFailure>;
+            fn set_watch_waker(&self, waker: std::task::Waker);
             fn rebuild(&self, name: &VaultName, attachment: Self::Attachment, progress: &ProgressReporter<Self::Attachment>) -> Result<Self::Attachment, JobFailure>;
             fn rolling_heal(&self, attachment: &Self::Attachment) -> Option<norn_wire::RollingHealStatus>;
             fn maintain_quiet(&self, name: &VaultName, attachment: &mut Self::Attachment, quiet: bool, turn: &mut MaintenanceTurn, progress: &ProgressReporter<Self::Attachment>) -> Result<(), JobFailure>;
@@ -23499,6 +23715,16 @@ rules:
         ) -> Result<Option<norn_fs::Batch>, JobFailure> {
             self.inner.poll_observed(name, attachment)
         }
+        fn set_watch_waker(&self, waker: std::task::Waker) {
+            self.inner.set_watch_waker(waker);
+        }
+        fn begin_receiving(
+            &self,
+            name: &VaultName,
+            attachment: &mut Self::Attachment,
+        ) -> Result<Receive, JobFailure> {
+            self.inner.begin_receiving(name, attachment)
+        }
 
         fn maintenance_deadline(&self, attachment: &Self::Attachment) -> Option<Instant> {
             self.inner.maintenance_deadline(attachment)
@@ -23726,6 +23952,16 @@ rules:
             attachment: &mut Self::Attachment,
         ) -> Result<Option<norn_fs::Batch>, JobFailure> {
             self.inner.poll_observed(name, attachment)
+        }
+        fn set_watch_waker(&self, waker: std::task::Waker) {
+            self.inner.set_watch_waker(waker);
+        }
+        fn begin_receiving(
+            &self,
+            name: &VaultName,
+            attachment: &mut Self::Attachment,
+        ) -> Result<Receive, JobFailure> {
+            self.inner.begin_receiving(name, attachment)
         }
 
         fn detach(&self, name: &VaultName, attachment: Self::Attachment) {
@@ -25008,6 +25244,16 @@ rules:
         ) -> Result<Option<norn_fs::Batch>, JobFailure> {
             self.inner.poll_observed(name, attachment)
         }
+        fn set_watch_waker(&self, waker: std::task::Waker) {
+            self.inner.set_watch_waker(waker);
+        }
+        fn begin_receiving(
+            &self,
+            name: &VaultName,
+            attachment: &mut Self::Attachment,
+        ) -> Result<Receive, JobFailure> {
+            self.inner.begin_receiving(name, attachment)
+        }
         fn detach(&self, name: &VaultName, attachment: Self::Attachment) {
             self.inner.detach(name, attachment)
         }
@@ -25079,6 +25325,16 @@ rules:
             attachment: &mut Self::Attachment,
         ) -> Result<Option<norn_fs::Batch>, JobFailure> {
             self.inner.poll_observed(name, attachment)
+        }
+        fn set_watch_waker(&self, waker: std::task::Waker) {
+            self.inner.set_watch_waker(waker);
+        }
+        fn begin_receiving(
+            &self,
+            name: &VaultName,
+            attachment: &mut Self::Attachment,
+        ) -> Result<Receive, JobFailure> {
+            self.inner.begin_receiving(name, attachment)
         }
         fn detach(&self, name: &VaultName, attachment: Self::Attachment) {
             self.inner.detach(name, attachment)
@@ -25172,6 +25428,16 @@ rules:
             attachment: &mut Self::Attachment,
         ) -> Result<Option<norn_fs::Batch>, JobFailure> {
             self.inner.poll_observed(name, attachment)
+        }
+        fn set_watch_waker(&self, waker: std::task::Waker) {
+            self.inner.set_watch_waker(waker);
+        }
+        fn begin_receiving(
+            &self,
+            name: &VaultName,
+            attachment: &mut Self::Attachment,
+        ) -> Result<Receive, JobFailure> {
+            self.inner.begin_receiving(name, attachment)
         }
         fn detach(&self, name: &VaultName, attachment: Self::Attachment) {
             self.detaches
@@ -25371,6 +25637,16 @@ rules:
             attachment: &mut Self::Attachment,
         ) -> Result<Option<norn_fs::Batch>, JobFailure> {
             self.inner.poll_observed(name, attachment)
+        }
+        fn set_watch_waker(&self, waker: std::task::Waker) {
+            self.inner.set_watch_waker(waker);
+        }
+        fn begin_receiving(
+            &self,
+            name: &VaultName,
+            attachment: &mut Self::Attachment,
+        ) -> Result<Receive, JobFailure> {
+            self.inner.begin_receiving(name, attachment)
         }
         fn detach(&self, name: &VaultName, attachment: Self::Attachment) {
             self.inner.detach(name, attachment)

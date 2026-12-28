@@ -24,6 +24,8 @@
 use std::collections::VecDeque;
 use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::task::{Context, Poll, Waker};
+#[cfg(test)]
 use std::time::Instant;
 
 use norn_fs::Batch;
@@ -40,8 +42,96 @@ use norn_wire::{
 /// read's report crosses in, or the code it ended in.
 pub(crate) type ApplyAnswer = Result<VaultAnswer<ApplyReport>, ErrorEnvelope>;
 
-/// Where an admitted apply's caller waits for its answer.
-pub(super) type ApplyReply = mpsc::SyncSender<ApplyAnswer>;
+/// Where an admitted apply's caller waits for its answer. The last clone to go
+/// ends the caller's wait, answered or not.
+#[derive(Clone)]
+pub(super) struct ApplyReply {
+    // Dropped before `notice`, so that a caller it wakes finds the channel
+    // closed.
+    sender: mpsc::SyncSender<ApplyAnswer>,
+    notice: Arc<NoticeOnDrop>,
+}
+
+impl ApplyReply {
+    /// A reply, and where its caller waits.
+    pub(super) fn channel() -> (Self, ApplyAnswered) {
+        let (sender, answer) = mpsc::sync_channel(1);
+        let notice = Arc::<Notice>::default();
+        let reply = ApplyReply {
+            sender,
+            notice: Arc::new(NoticeOnDrop(Arc::clone(&notice))),
+        };
+        (reply, ApplyAnswered { answer, notice })
+    }
+
+    /// Answer the caller. One that stopped waiting is not an error.
+    pub(super) fn send(&self, answer: ApplyAnswer) {
+        let _ = self.sender.send(answer);
+        self.notice.0.give();
+    }
+}
+
+/// The caller's end of an [`ApplyReply`].
+pub(super) struct ApplyAnswered {
+    answer: mpsc::Receiver<ApplyAnswer>,
+    notice: Arc<Notice>,
+}
+
+/// Tells a caller that waits without a thread that its answer has come, or that
+/// none will.
+#[derive(Default)]
+struct Notice(Mutex<(bool, Option<Waker>)>);
+
+impl Notice {
+    fn give(&self) {
+        let waker = {
+            let mut notice = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            notice.0 = true;
+            notice.1.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+
+    fn poll(&self, context: &Context<'_>) -> Poll<()> {
+        let mut notice = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if notice.0 {
+            return Poll::Ready(());
+        }
+        notice.1 = Some(context.waker().clone());
+        Poll::Pending
+    }
+}
+
+struct NoticeOnDrop(Arc<Notice>);
+
+impl Drop for NoticeOnDrop {
+    fn drop(&mut self) {
+        self.0.give();
+    }
+}
+
+/// How far the wait of a write that requires a match set has come.
+pub enum Receive {
+    /// Every change made before the write has been received, or why Norn cannot
+    /// say so, in words.
+    Ended(Option<String>),
+    /// Some may still be on their way.
+    Waiting(Box<dyn ReceiveWait>),
+}
+
+/// A wait for the changes made before a write. **It takes no thread**: the write
+/// stays at the head of its vault's queue, and its job is sent when the wait is
+/// due.
+pub trait ReceiveWait: Send {
+    /// Whether [`advance`](Self::advance) has something to do. This is read under
+    /// the entry gate, so it does no I/O and waits for nothing.
+    fn is_due(&self) -> bool;
+
+    /// Take the wait on.
+    fn advance(self: Box<Self>) -> Receive;
+}
 
 /// How far one apply got, read by its caller where the reply was dropped
 /// without an answer.
@@ -104,6 +194,11 @@ impl ApplyProgress {
     /// Whether publication began.
     pub(super) fn began_publishing(&self) -> bool {
         self.lock().publishing
+    }
+
+    /// Whether the caller was answered from this record and waits no more.
+    pub(super) fn is_abandoned(&self) -> bool {
+        self.lock().abandoned
     }
 
     /// Record what the vault's audit history holds of the change. The last
@@ -292,6 +387,9 @@ pub(super) struct QueuedApply {
     pub(super) progress: ApplyProgress,
     /// The recovery demand its admission raised, given back with its demand.
     pub(super) recovery_demand: Option<u64>,
+    /// Its wait for the changes made before it, once that has begun. An apply
+    /// answered from the queue ends it under the gate, which removes one file.
+    pub(super) wait: Option<Box<dyn ReceiveWait>>,
 }
 
 /// The apply a job is running, as the entry holds it: a second sender to
@@ -315,7 +413,7 @@ impl RunningApply {
     /// applied, for `cause`, before publication began, and unknown after. A
     /// caller that stopped waiting is not an error.
     pub(super) fn answer_unanswered(self, cause: ErrorEnvelope) {
-        let _ = self.reply.send(Err(self.progress.unanswered(|| cause)));
+        self.reply.send(Err(self.progress.unanswered(|| cause)));
     }
 }
 
@@ -357,6 +455,20 @@ impl ApplyQueue {
         self.queued.pop_front()
     }
 
+    /// Put the head back, whose wait goes on. Those behind it stay behind it.
+    pub(super) fn put_back(&mut self, apply: QueuedApply) {
+        self.queued.push_front(apply);
+    }
+
+    /// Whether the head has something for a job to do: it is not waiting, or its
+    /// wait can go on, or its caller has gone.
+    pub(super) fn head_is_due(&self) -> bool {
+        self.queued.front().is_some_and(|apply| {
+            let wait = apply.wait.as_ref();
+            wait.is_none_or(|wait| wait.is_due()) || apply.progress.is_abandoned()
+        })
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.queued.is_empty()
     }
@@ -373,7 +485,9 @@ impl QueuedApply {
     /// document was written and no plan was resolved. A caller that stopped
     /// waiting is not an error.
     pub(super) fn answer_unrun(self, cause: ErrorEnvelope) {
-        let _ = self.reply.send(Err(not_run(cause, None)));
+        // Its file is gone once the caller has its answer.
+        drop(self.wait);
+        self.reply.send(Err(not_run(cause, None)));
     }
 }
 
@@ -392,7 +506,7 @@ enum Waiting {
     Answered(Box<ApplyAnswer>),
     /// An admitted apply.
     Queued {
-        answer: mpsc::Receiver<ApplyAnswer>,
+        answered: ApplyAnswered,
         progress: ApplyProgress,
         /// The cause an apply dropped before publication is answered with:
         /// where its entry stands, read once the reply is gone.
@@ -412,13 +526,13 @@ impl PendingApply {
     /// `progress`, answered with `cause` where the reply is dropped before
     /// publication began.
     pub(super) fn queued(
-        answer: mpsc::Receiver<ApplyAnswer>,
+        answered: ApplyAnswered,
         progress: ApplyProgress,
         cause: Box<dyn FnOnce() -> ErrorEnvelope + Send>,
     ) -> Self {
         PendingApply {
             waiting: Waiting::Queued {
-                answer,
+                answered,
                 progress,
                 cause,
             },
@@ -435,11 +549,12 @@ impl PendingApply {
         match self.waiting {
             Waiting::Answered(answer) => *answer,
             Waiting::Queued {
-                answer,
+                answered,
                 progress,
                 cause,
             } => {
-                let answered = answer
+                let answered = answered
+                    .answer
                     .recv()
                     .unwrap_or_else(|_| Err(progress.unanswered(cause)));
                 // The job recorded its tally before the answer was sent, so
@@ -452,16 +567,21 @@ impl PendingApply {
 }
 
 impl PendingApply {
+    /// Ready once [`wait`](Self::wait) would answer at once, and until then the
+    /// waker of `context` is called when that comes: a wait that holds no thread.
+    pub fn poll_answered(&mut self, context: &mut Context<'_>) -> Poll<()> {
+        match &self.waiting {
+            Waiting::Answered(_) => Poll::Ready(()),
+            Waiting::Queued { answered, .. } => answered.notice.poll(context),
+        }
+    }
+
     /// Wait for the apply's answer until `deadline`: the answer, or this
-    /// handle back where the deadline passed first, to wait again or to
-    /// [`abandon`](Self::abandon).
-    ///
-    /// The serving layer's bounded drain waits in short slices of this,
-    /// reading its own deadline between them; a dropped reply is answered
-    /// from the progress record, as [`wait`](Self::wait) answers it.
-    pub fn wait_until(self, deadline: Instant) -> Result<ApplyAnswer, PendingApply> {
+    /// handle back where the deadline passed first.
+    #[cfg(test)]
+    pub(crate) fn wait_until(self, deadline: Instant) -> Result<ApplyAnswer, PendingApply> {
         let Waiting::Queued {
-            answer,
+            answered,
             progress,
             cause,
         } = self.waiting
@@ -469,15 +589,15 @@ impl PendingApply {
             return Ok(self.wait());
         };
         let left = deadline.saturating_duration_since(Instant::now());
-        let answered = match answer.recv_timeout(left) {
-            Ok(answered) => answered,
+        let answer = match answered.answer.recv_timeout(left) {
+            Ok(answer) => answer,
             Err(mpsc::RecvTimeoutError::Disconnected) => Err(progress.unanswered(cause)),
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                return Err(PendingApply::queued(answer, progress, cause));
+                return Err(PendingApply::queued(answered, progress, cause));
             }
         };
         progress.hand_tally_to_this_thread();
-        Ok(answered)
+        Ok(answer)
     }
 
     /// **Stop waiting, and answer from what the apply's record holds**: an
@@ -499,9 +619,9 @@ impl PendingApply {
         match self.waiting {
             Waiting::Answered(answer) => *answer,
             Waiting::Queued {
-                answer, progress, ..
+                answered, progress, ..
             } => {
-                let answered = progress.abandon(&answer, cause);
+                let answered = progress.abandon(&answered.answer, cause);
                 progress.hand_tally_to_this_thread();
                 answered
             }
@@ -516,11 +636,11 @@ impl PendingApply {
     /// an apply already answered synchronises on the send, which the job
     /// makes after it has given its claim back.
     pub(crate) fn await_reply(&mut self) {
-        if let Waiting::Queued { answer, .. } = &mut self.waiting {
-            let reply = answer.recv().expect("the job sends its reply");
+        if let Waiting::Queued { answered, .. } = &mut self.waiting {
+            let reply = answered.answer.recv().expect("the job sends its reply");
             let (resend, kept) = mpsc::channel();
             resend.send(reply).expect("the receiver is held here");
-            *answer = kept;
+            answered.answer = kept;
         }
     }
 }
@@ -536,6 +656,58 @@ impl fmt::Debug for PendingApply {
                 .debug_tuple("PendingApply::Queued")
                 .field(progress)
                 .finish(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::Wake;
+
+    use super::*;
+
+    #[derive(Default)]
+    struct Woken(AtomicUsize);
+
+    impl Wake for Woken {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn cause() -> ErrorEnvelope {
+        ErrorEnvelope::new("a cause", ErrorDetail::draining())
+    }
+
+    /// A caller that holds no thread is woken by the answer, and by the last
+    /// reply that goes without one, and then waits for nothing.
+    #[test]
+    fn a_polled_apply_is_woken_by_its_answer_and_by_a_reply_that_is_gone() {
+        for answers in [true, false] {
+            let (reply, answered) = ApplyReply::channel();
+            let mut pending = PendingApply::queued(
+                answered,
+                ApplyProgress::default(),
+                Box::new(|| not_run(cause(), None)),
+            );
+            let woken = Arc::<Woken>::default();
+            let waker = Waker::from(Arc::clone(&woken));
+            let mut context = Context::from_waker(&waker);
+            assert!(pending.poll_answered(&mut context).is_pending());
+            // The entry keeps a second sender while a job runs the apply.
+            drop(reply.clone());
+            assert!(pending.poll_answered(&mut context).is_pending());
+            assert_eq!(woken.0.load(Ordering::SeqCst), 0);
+            if answers {
+                reply.send(Err(cause()));
+            } else {
+                drop(reply);
+            }
+            assert_eq!(woken.0.load(Ordering::SeqCst), 1);
+            assert!(pending.poll_answered(&mut context).is_ready());
+            let refused = pending.wait().unwrap_err();
+            assert_eq!(refused == cause(), answers, "{refused:?}");
         }
     }
 }

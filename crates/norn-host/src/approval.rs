@@ -61,6 +61,10 @@ pub struct Asked {
     /// Whether the host resolved the plan `planning` holds, on a read hold
     /// before the write was queued.
     pub(crate) host_planned: bool,
+    /// Why its job cannot say that the watcher received every change made
+    /// before it, in words, where it had to and could not: no match set of its
+    /// plan is known then.
+    pub(crate) unreceived: Option<String>,
 }
 
 /// What a request asks to have planned.
@@ -217,6 +221,7 @@ impl Asked {
             approval,
             form,
             host_planned: false,
+            unreceived: None,
         }
     }
 
@@ -239,9 +244,13 @@ impl Asked {
     /// join its selection or name what it moves, which no hash of a file its
     /// plan names would show.
     pub(crate) fn takes_in_every_change(&self) -> bool {
-        self.approval.is_some()
-            || matches!(&self.planning, Planning::Document(plan)
-                if crate::planner::match_set::required_by(plan))
+        self.approval.is_some() || self.requires_a_match_set()
+    }
+
+    /// Whether the plan asked for requires a match set.
+    pub(crate) fn requires_a_match_set(&self) -> bool {
+        matches!(&self.planning, Planning::Document(plan)
+            if crate::planner::match_set::required_by(plan))
     }
 
     /// The clock reading the write is planned with in place of the clock's own:

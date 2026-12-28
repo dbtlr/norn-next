@@ -29,9 +29,8 @@
 //! `serve/outcome-unknown`, since whether the reload took effect is not known,
 //! and it stops the process (`stop.rs`).
 //!
-//! **An apply waits in slices of the drain's deadline.** The mutation-pool
-//! thread an apply runs on waits for its answer at most 100 ms at a time,
-//! reading the process-wide drain deadline between slices; once that has
+//! **An apply waits for its answer or the drain's deadline**, whichever comes
+//! first, and holds no thread meanwhile (`request.rs`). Once the deadline has
 //! passed it abandons the apply ([`PendingApply::abandon`]) with a
 //! `serve/draining` cause, and answers what the abandonment returns: the
 //! answer that arrived, `host/apply-outcome-unknown` with the plan once
@@ -49,7 +48,7 @@
 //! that fails leaves an inert shadow to the shadow home's sweep. So "not run"
 //! is also "no document and no folder was written".
 
-use std::time::Instant;
+use std::task::{Context, Waker};
 
 use norn_host::{Host, HostError, PendingApply, ProductionEntryOps};
 use norn_wire::{
@@ -66,8 +65,6 @@ use serde::de::DeserializeOwned;
 
 use norn_config::ConfigDirs;
 
-use crate::bounds::APPLY_WAIT_SLICE;
-use crate::drain::Drain;
 use crate::request::{AtBound, Dispatch, Dispatched, Lane};
 use crate::token_verbs;
 
@@ -282,9 +279,7 @@ pub(crate) fn dispatch(
     dirs: &ConfigDirs,
     verb: Verb,
     body: &[u8],
-    drain: &Drain,
 ) -> Dispatched {
-    let applied = |pending| applied(pending, drain);
     match verb {
         Verb::Find => call(body, |params: FindParams| {
             answered_for(&params.vault, host.find(&params))
@@ -452,34 +447,33 @@ fn answered_for<R: serde::Serialize, W>(
     }
 }
 
-/// An apply's answer, waited for on this thread: the mutation pool's, which
-/// holds the vault's turn while it waits.
-fn applied(pending: Result<PendingApply, ErrorEnvelope>, drain: &Drain) -> Dispatched {
-    encoded(pending.and_then(|pending| within_the_drain(pending, drain)))
+/// An admitted apply, whose answer the route waits for, or the answer of one
+/// that has it already, as a preview does.
+fn applied(pending: Result<PendingApply, ErrorEnvelope>) -> Dispatched {
+    match pending {
+        Ok(mut pending) => {
+            let mut now = Context::from_waker(Waker::noop());
+            if pending.poll_answered(&mut now).is_ready() {
+                finished(pending, false)
+            } else {
+                Dispatched::Applying(pending)
+            }
+        }
+        Err(envelope) => Dispatched::Refused(envelope),
+    }
 }
 
-/// Wait for `pending` in slices, abandoning it once the drain's deadline has
-/// passed.
-fn within_the_drain(
-    mut pending: PendingApply,
-    drain: &Drain,
-) -> Result<norn_wire::VaultAnswer<norn_wire::ApplyReport>, ErrorEnvelope> {
-    loop {
-        let now = Instant::now();
-        let deadline = drain.deadline();
-        if deadline.is_some_and(|deadline| now >= deadline) {
-            return pending.abandon(ErrorEnvelope::new(
-                "the host stopped before this apply could run, and drained without running it",
-                norn_wire::ErrorDetail::draining(),
-            ));
-        }
-        let slice = now + APPLY_WAIT_SLICE;
-        let until = deadline.map_or(slice, |deadline| slice.min(deadline));
-        match pending.wait_until(until) {
-            Ok(answer) => return answer,
-            Err(waiting) => pending = waiting,
-        }
-    }
+/// The answer `pending` has, or, where the drain's deadline has `passed`, what
+/// abandoning it answers.
+pub(crate) fn finished(pending: PendingApply, passed: bool) -> Dispatched {
+    encoded(if passed {
+        pending.abandon(ErrorEnvelope::new(
+            "the host stopped before this apply could run, and drained without running it",
+            norn_wire::ErrorDetail::draining(),
+        ))
+    } else {
+        pending.wait()
+    })
 }
 
 /// An answer behind a host-death error.
@@ -501,28 +495,31 @@ pub(crate) struct HostRoute {
     /// The channel's config directory, whose token file the token commands
     /// change.
     pub(crate) dirs: ConfigDirs,
-    /// The drain whose deadline an apply's wait reads.
-    pub(crate) drain: std::sync::Arc<Drain>,
     stance: tokio::sync::broadcast::Sender<VaultName>,
+    /// Closes once the host has gone. Fields drop in order, so it stays last.
+    _gone: tokio::sync::oneshot::Sender<()>,
 }
 
 impl HostRoute {
+    /// The route over `host`, and what ends once the host has gone. A request
+    /// can keep the route past the context that serves it.
     pub(crate) fn new(
         host: Host<ProductionEntryOps>,
         dirs: ConfigDirs,
-        drain: std::sync::Arc<Drain>,
-    ) -> Self {
+    ) -> (Self, tokio::sync::oneshot::Receiver<()>) {
         let (stance, _) = tokio::sync::broadcast::channel(STANCE_CHANNEL_CAPACITY);
         let sender = stance.clone();
         host.set_stance_listener(std::sync::Arc::new(move |vault: &VaultName| {
             let _ = sender.send(vault.clone());
         }));
-        Self {
+        let (_gone, host_gone) = tokio::sync::oneshot::channel();
+        let route = Self {
             host,
             dirs,
-            drain,
             stance,
-        }
+            _gone,
+        };
+        (route, host_gone)
     }
 }
 
@@ -533,10 +530,15 @@ impl Dispatch for HostRoute {
         #[cfg(feature = "counters")]
         return self
             .host
-            .tallied(|| dispatch(&self.host, &self.dirs, verb, body, &self.drain))
+            .tallied(|| dispatch(&self.host, &self.dirs, verb, body))
             .0;
         #[cfg(not(feature = "counters"))]
-        dispatch(&self.host, &self.dirs, verb, body, &self.drain)
+        dispatch(&self.host, &self.dirs, verb, body)
+    }
+
+    #[cfg(feature = "counters")]
+    fn finish(&self, pending: PendingApply, passed: bool) -> Dispatched {
+        self.host.tallied_rest(|| finished(pending, passed))
     }
 
     fn stance_receiver(&self) -> Option<tokio::sync::broadcast::Receiver<VaultName>> {
@@ -802,7 +804,7 @@ mod effect_tests {
 /// Each report type is read off the signature of the `norn-host` method
 /// [`dispatch`] calls for the verb, not restated: a read encodes its
 /// [`Answered`](norn_host::Answered)'s `answer`, a write the answer
-/// [`within_the_drain`] waits for, and the rest their method's own report. So
+/// [`PendingApply::wait`] gives, and the rest their method's own report. So
 /// a method whose report changes moves this test with it.
 #[cfg(test)]
 mod report_tests {
@@ -811,7 +813,7 @@ mod report_tests {
     use schemars::{JsonSchema, Schema, schema_for};
     use serde_json::{Value, json};
 
-    use super::{NOT_SERVED, token_verbs, within_the_drain};
+    use super::{NOT_SERVED, token_verbs};
 
     type ServedHost = Host<ProductionEntryOps>;
 
@@ -824,12 +826,10 @@ mod report_tests {
 
     /// A write's report: what its pending apply is answered with.
     fn write<P>(_: impl Fn(&ServedHost, P) -> Result<PendingApply, ErrorEnvelope>) -> Schema {
-        fn answered<R: JsonSchema>(
-            _: impl Fn(PendingApply, &super::Drain) -> Result<R, ErrorEnvelope>,
-        ) -> Schema {
+        fn answered<R: JsonSchema>(_: impl Fn(PendingApply) -> Result<R, ErrorEnvelope>) -> Schema {
             schema_for!(R)
         }
-        answered(within_the_drain)
+        answered(PendingApply::wait)
     }
 
     /// A report the method answers or refuses.

@@ -9,15 +9,16 @@ Patches the `notify` 8.2.0 release from crates.io. The patch adds
 an event-history barrier for the FSEvents
 backend, in `src/fsevent.rs` and inert on every platform except macOS;
 stat-gated content hashing for the poll backend, in `src/poll.rs` and active
-on every platform; poll scans that skip unavailable entries; and inotify
-coverage that survives denied subdirectories and returns when access does.
+on every platform; poll scans that skip unavailable entries; and, for the
+inotify backend, a table of watches of its own in `src/inotify/watched.rs`. The
+poll and FSEvents backends also say when what they report is complete.
 
 ### FSEvents event-history barrier
 
 The first capability is an event-history barrier for the FSEvents backend:
 
 - `fsevent::current_event_id()` reads the per-host FSEvents event identifier.
-- `FsEventWatcher::with_event_history(handler, since_when, history_done)`
+- `FsEventWatcher::with_event_history(handler, since_when, history_done, delivery_ended)`
   creates a watcher whose stream replays every event recorded after
   `since_when` instead of starting at the moment the stream is created, and
   which calls `history_done` when that replay is complete.
@@ -57,9 +58,15 @@ compares modification times only to the whole second. The patch changes that:
 
 - Each tick compares size, modification time, change time and inode, the last
   two on Unix only, at full timestamp precision.
-- Content is read only for an entry whose stat changed or that is new. An
-  entry whose stat is unchanged keeps its previous hash, so a tick over an
-  unchanged tree reads no file content.
+- Content is read only for an entry whose stat changed, that is new or that
+  changed a moment ago. Any other entry keeps its previous hash, so a tick over
+  an unchanged tree reads no file content.
+- File times move in steps, so a second write of the same length within one
+  step leaves the stat as the tick saw it. An entry whose change time is within
+  two seconds of the clock is therefore read on every tick until one tick began
+  100 milliseconds after its stat was first seen, or two seconds after where
+  the change time holds whole seconds. That is one more read for each change at
+  the usual tick, and none after.
 - A stat change is reported even where the content hash is unchanged.
 - `PollWatcher::content_reads()`, hidden from the documentation, counts the
   content hashes the watcher has attempted, initial scans included.
@@ -70,6 +77,31 @@ compares modification times only to the whole second. The patch changes that:
 `norn-fs` needs this so a polled vault costs stat calls per tick, not its
 whole size in reads. The release has no stat gate on its content comparison
 and no way to observe how much content a tick read.
+
+One rewrite still goes unseen: one that keeps the length, inode and change time
+of an entry that is no longer recent. A writer can set the modification time
+back, but on Unix not the change time. It takes a clock that was set back, a file
+server whose clock is more than two seconds behind, or a filesystem that keeps
+no change time of its own, such as FAT, with the modification time set back.
+
+### The end of a scan and of a delivery
+
+An event says nothing of the others still to come. A caller that has to know
+that every change made so far has reached its handler needs an end to wait for:
+
+- `PollWatcher::with_scan_end(handler, config, scan_ended)` calls `scan_ended`
+  after each scan of the poll loop, with the instant the scan began. A scan
+  visits its watched paths, and reports the removals it finds, in the order of a
+  hash map, so no single event marks the end.
+- The `delivery_ended` argument of `with_event_history` is called after the last
+  event of each FSEvents delivery. FSEvents reports a path that changed twice
+  once, at its later change. So an event can follow one of a change that was made
+  after the first.
+
+inotify queues its events in the order of the changes, and needs no such end.
+
+`norn-fs` needs these to say that a note saved before a write was sent has been
+counted.
 
 ### Poll scans skip vanished entries
 
@@ -84,28 +116,74 @@ gone is still reported as an error.
 `norn-fs` needs this because a backend error is terminal to a subscription,
 so one file deleted in the middle of a tick would end coverage of the vault.
 
-### Denied subdirectories withhold only their own coverage
-
-The recursive inotify install in `src/inotify.rs` skips a non-root directory
-whose watch fails at that path, and continues installing readable siblings.
-A failed root still refuses installation. Process-resource errors (`EMFILE`,
-`ENFILE`, `ENOMEM`, `ENOBUFS`, `EINTR`) and the inotify limit (`ENOSPC`, reported
-as `MaxFilesWatch`) still fail coverage.
-
-A recursive parent's `IN_ATTRIB | IN_ISDIR` report for an unwatched child
-queues recursive coverage over that child, as a directory creation does.
-Restoring access therefore reports the directory and covers later writes
-beneath it, including writes in existing nested directories.
+### Denied poll entries withhold only their own coverage
 
 Poll scans in `src/poll.rs` also skip denied entries below the watched root.
-On Unix, other per-path I/O failures follow the same rule, while the resource
-errors above remain backend errors. A denied directory's own stat stays in
-the scan, so restoring its mode reports a metadata change. Root scan failures
-remain backend errors on every platform.
+On Unix, other per-path I/O failures follow the same rule. Process-resource
+errors (`EMFILE`, `ENFILE`, `ENOMEM`, `ENOBUFS`, `EINTR`) remain backend errors.
+A denied directory's own stat stays in the scan, so restoring its mode reports a
+metadata change. Root scan failures remain backend errors on every platform.
 
-`norn-fs` needs these changes so one denied directory leaves its subscription
-live. The filesystem walk accounts for the unreadable subtree; the watcher
-reports restoration and resumes observing its contents.
+`norn-fs` needs this so one denied directory leaves its subscription live. The
+filesystem walk accounts for the unreadable subtree.
+
+### The inotify watch table
+
+The release keeps two maps, from paths to watches and back, and changes them as
+each event says: a removal drops a name, a creation adds one. The kernel
+identifies a watch by its directory, not by a name, and an event can be handled
+long after the change. So the maps come apart from the tree. The patch replaces
+both with one table, in `src/inotify/watched.rs`. That file states what holds of
+the table and how. In short:
+
+- **Once every queued event has been handled, each readable directory in a
+  watched tree has exactly one watch, under the name it has now, and nothing
+  else has one.** This includes directories that exchanged their names, that
+  were removed and made again, or that moved out of the tree.
+- An event says where to look. The table then follows what stands there now.
+- The table is brought up to date with an event before the event is handed on. A
+  handler that reads a new directory when it is told of it misses nothing made
+  there later. The release watches the directory only after that.
+- The table is a tree, so dropping a directory costs what is below it. The
+  release compares every watched path with each path it removes.
+
+Five behaviours come with it:
+
+- **Overflow.** The release reports a rescan and goes on, and a directory made
+  or moved among the lost events is never watched. The patch first walks every
+  recursively watched tree: it drops what has left and watches what stands. What
+  has left makes room under the inotify limit for what is new.
+- **Denied directories.** A directory below the root that cannot be read is
+  passed over, and its readable siblings are watched. The change of mode that
+  restores access is reported, and the directory is watched again with what is
+  below it. A root that cannot be watched still refuses installation. A resource
+  that ran out, as listed above, and the inotify limit (`ENOSPC`, reported as
+  `MaxFilesWatch`) are errors, delivered right after the event that met them.
+- **A tree out of reach.** A directory is looked at by its path, so a change of
+  mode above the watched root can hide a new directory from the table, and no
+  event says when that ends. The watches the table has stay. The tree is tried
+  again at its next event, before that event is handed on, and once a second
+  without one. A rescan is reported when it is read again, and before each event
+  until then. A rescan is also reported when a change of the root's own mode lets
+  something below it be read, since that event names only the root. A directory
+  inside the tree that denies itself needs neither: its parent has the event.
+- **Unmounted volumes.** The directory a volume was mounted on is watched again
+  when the volume goes, and is reported as removed. The release leaves it
+  unwatched. A volume being mounted has no inotify event, so nothing says that
+  its directories are to be watched. The walk after an overflow finds them.
+- **Opens are not asked for.** The release asks for an event each time a file or
+  directory is opened, two for each directory a walk reads. In a tree with more
+  than half as many directories as the queue holds events, each walk after an
+  overflow would overflow the queue again without end. So `Access(Open)` is no
+  longer reported on Linux. `norn-fs` discarded it.
+
+`INotifyWatcher::watches()`, hidden from the documentation, answers the inotify
+descriptor and the table, so that a test can hold the table against the kernel's
+own list in `/proc/self/fdinfo`.
+
+`norn-fs` needs all of this because a note in a directory with no watch stays out
+of the index until the next full pass over the vault, and because its count of
+the notes saved before a write rests on every note being reported.
 
 ### Removal
 

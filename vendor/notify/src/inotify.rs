@@ -8,19 +8,23 @@ use super::event::*;
 use super::{Config, Error, ErrorKind, EventHandler, RecursiveMode, Result, Watcher};
 use crate::{bounded, unbounded, BoundSender, Receiver, Sender};
 use inotify as inotify_sys;
-use inotify_sys::{EventMask, Inotify, WatchDescriptor, WatchMask};
-use std::collections::HashMap;
+use inotify_sys::{EventMask, Inotify};
 use std::env;
-use std::ffi::OsStr;
-use std::fs::metadata;
-use std::os::unix::io::AsRawFd;
+use std::os::unix::io::{AsRawFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
-use walkdir::WalkDir;
+use std::time::Duration;
+
+mod watched;
+use watched::Watched;
 
 const INOTIFY: mio::Token = mio::Token(0);
 const MESSAGE: mio::Token = mio::Token(1);
+
+/// How long the loop waits for an event before it tries again to open a tree that
+/// was cut off, of which no event tells.
+const LOOK_AGAIN: Duration = Duration::from_secs(1);
 
 // The EventLoop will set up a mio::Poll and use it to wait for the following:
 //
@@ -36,11 +40,8 @@ struct EventLoop {
     event_loop_rx: Receiver<EventLoopMsg>,
     inotify: Option<Inotify>,
     event_handler: Box<dyn EventHandler>,
-    /// PathBuf -> (WatchDescriptor, WatchMask, is_recursive, is_dir)
-    watches: HashMap<PathBuf, (WatchDescriptor, WatchMask, bool, bool)>,
-    paths: HashMap<WatchDescriptor, PathBuf>,
+    watched: Watched,
     rename_event: Option<Event>,
-    follow_links: bool,
 }
 
 /// Watcher implementation based on inotify
@@ -55,6 +56,7 @@ enum EventLoopMsg {
     RemoveWatch(PathBuf, Sender<Result<()>>),
     Shutdown,
     Configure(Config, BoundSender<Result<bool>>),
+    Watches(Sender<(RawFd, Vec<(i32, PathBuf)>)>),
 }
 
 /// A failed path may be left uncovered; exhausted process resources may not.
@@ -63,43 +65,6 @@ fn is_path_io_error(error: &std::io::Error) -> bool {
         error.raw_os_error(),
         Some(libc::EMFILE | libc::ENFILE | libc::ENOMEM | libc::ENOBUFS | libc::EINTR)
     )
-}
-
-fn is_path_watch_error(error: &Error) -> bool {
-    match &error.kind {
-        ErrorKind::Io(error) => is_path_io_error(error),
-        ErrorKind::PathNotFound => true,
-        _ => false,
-    }
-}
-
-#[inline]
-fn add_watch_by_event(
-    path: &PathBuf,
-    event: &inotify_sys::Event<&OsStr>,
-    watches: &HashMap<PathBuf, (WatchDescriptor, WatchMask, bool, bool)>,
-    add_watches: &mut Vec<PathBuf>,
-) {
-    if event.mask.contains(EventMask::ISDIR) {
-        if let Some(parent_path) = path.parent() {
-            if let Some(&(_, _, is_recursive, _)) = watches.get(parent_path) {
-                if is_recursive {
-                    add_watches.push(path.to_owned());
-                }
-            }
-        }
-    }
-}
-
-#[inline]
-fn remove_watch_by_event(
-    path: &PathBuf,
-    watches: &HashMap<PathBuf, (WatchDescriptor, WatchMask, bool, bool)>,
-    remove_watches: &mut Vec<PathBuf>,
-) {
-    if watches.contains_key(path) {
-        remove_watches.push(path.to_owned());
-    }
 }
 
 impl EventLoop {
@@ -126,10 +91,8 @@ impl EventLoop {
             event_loop_rx,
             inotify: Some(inotify),
             event_handler,
-            watches: HashMap::new(),
-            paths: HashMap::new(),
+            watched: Watched::new(follow_links),
             rename_event: None,
-            follow_links,
         };
         Ok(event_loop)
     }
@@ -145,7 +108,8 @@ impl EventLoop {
         let mut events = mio::Events::with_capacity(16);
         loop {
             // Wait for something to happen.
-            match self.poll.poll(&mut events, None) {
+            let at_most = self.watched.is_cut_off().then_some(LOOK_AGAIN);
+            match self.poll.poll(&mut events, at_most) {
                 Err(ref e) if matches!(e.kind(), std::io::ErrorKind::Interrupted) => {
                     // System call was interrupted, we will retry
                     // TODO: Not covered by tests (to reproduce likely need to setup signal handlers)
@@ -157,6 +121,12 @@ impl EventLoop {
             // Process whatever happened.
             for event in &events {
                 self.handle_event(event);
+            }
+            if let (true, Some(inotify)) = (events.is_empty(), &self.inotify) {
+                match self.watched.look_where_cut_off(inotify) {
+                    Ok(false) => {}
+                    looked => tell_rescan(&mut *self.event_handler, looked.map(drop)),
+                }
             }
 
             // Stop, if we're done.
@@ -185,13 +155,22 @@ impl EventLoop {
         while let Ok(msg) = self.event_loop_rx.try_recv() {
             match msg {
                 EventLoopMsg::AddWatch(path, recursive_mode, tx) => {
-                    let _ = tx.send(self.add_watch(path, recursive_mode.is_recursive(), true));
+                    let _ = tx.send(match &self.inotify {
+                        Some(inotify) => {
+                            self.watched
+                                .ask(inotify, path, recursive_mode.is_recursive())
+                        }
+                        None => Ok(()),
+                    });
                 }
                 EventLoopMsg::RemoveWatch(path, tx) => {
-                    let _ = tx.send(self.remove_watch(path, false));
+                    let _ = tx.send(match &self.inotify {
+                        Some(inotify) => self.watched.unask(inotify, &path),
+                        None => Ok(()),
+                    });
                 }
                 EventLoopMsg::Shutdown => {
-                    let _ = self.remove_all_watches();
+                    // The watches go with it.
                     if let Some(inotify) = self.inotify.take() {
                         let _ = inotify.close();
                     }
@@ -200,6 +179,10 @@ impl EventLoop {
                 }
                 EventLoopMsg::Configure(config, tx) => {
                     self.configure_raw_mode(config, tx);
+                }
+                EventLoopMsg::Watches(tx) => {
+                    let inotify = self.inotify.as_ref().map_or(-1, AsRawFd::as_raw_fd);
+                    let _ = tx.send((inotify, self.watched.all()));
                 }
             }
         }
@@ -211,359 +194,237 @@ impl EventLoop {
     }
 
     fn handle_inotify(&mut self) {
-        let mut add_watches = Vec::new();
-        let mut remove_watches = Vec::new();
+        let mut buffer = [0; 1024];
+        // Read all buffers available.
+        while let Some(ref mut inotify) = self.inotify {
+            match inotify.read_events(&mut buffer) {
+                Ok(events) => {
+                    let mut num_events = 0;
+                    for event in events {
+                        log::trace!("inotify event: {event:?}");
 
-        if let Some(ref mut inotify) = self.inotify {
-            let mut buffer = [0; 1024];
-            // Read all buffers available.
-            loop {
-                match inotify.read_events(&mut buffer) {
-                    Ok(events) => {
-                        let mut num_events = 0;
-                        for event in events {
-                            log::trace!("inotify event: {event:?}");
+                        num_events += 1;
+                        if event.mask.contains(EventMask::Q_OVERFLOW) {
+                            // A directory made, moved or removed among the
+                            // lost events has no other event to say so. As for
+                            // one directory, the table comes before the report.
+                            let looked = self.watched.look_everywhere(inotify);
+                            tell_rescan(&mut *self.event_handler, looked);
+                        } else if self.watched.is_cut_off()
+                            && self.watched.path(&event.wd).is_some()
+                        {
+                            // The handler can take this event for a sign that it
+                            // was told of everything before it. It was not, where
+                            // that was in a directory with no watch, and is not
+                            // until this succeeds.
+                            //
+                            // An event of a watch that is gone is passed over. To
+                            // look at another directory in the tree's place makes
+                            // one, and would go on without end.
+                            let looked = self.watched.look_where_cut_off(inotify);
+                            tell_rescan(&mut *self.event_handler, looked.map(drop));
+                        }
 
-                            num_events += 1;
-                            if event.mask.contains(EventMask::Q_OVERFLOW) {
-                                let ev = Ok(Event::new(EventKind::Other).set_flag(Flag::Rescan));
-                                self.event_handler.handle_event(ev);
+                        let path = match event.name {
+                            Some(name) => self.watched.path(&event.wd).map(|root| root.join(name)),
+                            None => self.watched.path(&event.wd),
+                        };
+
+                        let path = match path {
+                            Some(path) => path,
+                            None => {
+                                log::debug!("inotify event with unknown descriptor: {event:?}");
+                                continue;
                             }
+                        };
 
-                            let path = match event.name {
-                                Some(name) => self.paths.get(&event.wd).map(|root| root.join(name)),
-                                None => self.paths.get(&event.wd).cloned(),
-                            };
+                        let mut evs = Vec::new();
 
-                            let path = match path {
-                                Some(path) => path,
-                                None => {
-                                    log::debug!("inotify event with unknown descriptor: {event:?}");
-                                    continue;
-                                }
-                            };
+                        if event.mask.contains(EventMask::MOVED_FROM) {
+                            let event =
+                                Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::From)))
+                                    .add_path(path.clone())
+                                    .set_tracker(event.cookie as usize);
 
-                            let mut evs = Vec::new();
+                            self.rename_event = Some(event.clone());
 
-                            if event.mask.contains(EventMask::MOVED_FROM) {
-                                remove_watch_by_event(&path, &self.watches, &mut remove_watches);
+                            evs.push(event);
+                        } else if event.mask.contains(EventMask::MOVED_TO) {
+                            evs.push(
+                                Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::To)))
+                                    .set_tracker(event.cookie as usize)
+                                    .add_path(path.clone()),
+                            );
 
-                                let event = Event::new(EventKind::Modify(ModifyKind::Name(
-                                    RenameMode::From,
-                                )))
-                                .add_path(path.clone())
-                                .set_tracker(event.cookie as usize);
+                            let trackers_match =
+                                self.rename_event.as_ref().and_then(|e| e.tracker())
+                                    == Some(event.cookie as usize);
 
-                                self.rename_event = Some(event.clone());
-
-                                evs.push(event);
-                            } else if event.mask.contains(EventMask::MOVED_TO) {
-                                evs.push(
-                                    Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::To)))
-                                        .set_tracker(event.cookie as usize)
-                                        .add_path(path.clone()),
-                                );
-
-                                let trackers_match =
-                                    self.rename_event.as_ref().and_then(|e| e.tracker())
-                                        == Some(event.cookie as usize);
-
-                                if trackers_match {
-                                    let rename_event = self.rename_event.take().unwrap(); // unwrap is safe because `rename_event` must be set at this point
-                                    evs.push(
-                                        Event::new(EventKind::Modify(ModifyKind::Name(
-                                            RenameMode::Both,
-                                        )))
-                                        .set_tracker(event.cookie as usize)
-                                        .add_some_path(rename_event.paths.first().cloned())
-                                        .add_path(path.clone()),
-                                    );
-                                }
-                                add_watch_by_event(&path, &event, &self.watches, &mut add_watches);
-                            }
-                            if event.mask.contains(EventMask::MOVE_SELF) {
+                            if trackers_match {
+                                let rename_event = self.rename_event.take().unwrap(); // unwrap is safe because `rename_event` must be set at this point
                                 evs.push(
                                     Event::new(EventKind::Modify(ModifyKind::Name(
-                                        RenameMode::From,
+                                        RenameMode::Both,
                                     )))
+                                    .set_tracker(event.cookie as usize)
+                                    .add_some_path(rename_event.paths.first().cloned())
                                     .add_path(path.clone()),
                                 );
-                                // TODO stat the path and get to new path
-                                // - emit To and Both events
-                                // - change prefix for further events
-                            }
-                            if event.mask.contains(EventMask::CREATE) {
-                                evs.push(
-                                    Event::new(EventKind::Create(
-                                        if event.mask.contains(EventMask::ISDIR) {
-                                            CreateKind::Folder
-                                        } else {
-                                            CreateKind::File
-                                        },
-                                    ))
-                                    .add_path(path.clone()),
-                                );
-                                add_watch_by_event(&path, &event, &self.watches, &mut add_watches);
-                            }
-                            if event.mask.contains(EventMask::DELETE) {
-                                evs.push(
-                                    Event::new(EventKind::Remove(
-                                        if event.mask.contains(EventMask::ISDIR) {
-                                            RemoveKind::Folder
-                                        } else {
-                                            RemoveKind::File
-                                        },
-                                    ))
-                                    .add_path(path.clone()),
-                                );
-                                remove_watch_by_event(&path, &self.watches, &mut remove_watches);
-                            }
-                            if event.mask.contains(EventMask::DELETE_SELF) {
-                                let remove_kind = match self.watches.get(&path) {
-                                    Some(&(_, _, _, true)) => RemoveKind::Folder,
-                                    Some(&(_, _, _, false)) => RemoveKind::File,
-                                    None => RemoveKind::Other,
-                                };
-                                evs.push(
-                                    Event::new(EventKind::Remove(remove_kind))
-                                        .add_path(path.clone()),
-                                );
-                                remove_watch_by_event(&path, &self.watches, &mut remove_watches);
-                            }
-                            if event.mask.contains(EventMask::MODIFY) {
-                                evs.push(
-                                    Event::new(EventKind::Modify(ModifyKind::Data(
-                                        DataChange::Any,
-                                    )))
-                                    .add_path(path.clone()),
-                                );
-                            }
-                            if event.mask.contains(EventMask::CLOSE_WRITE) {
-                                evs.push(
-                                    Event::new(EventKind::Access(AccessKind::Close(
-                                        AccessMode::Write,
-                                    )))
-                                    .add_path(path.clone()),
-                                );
-                            }
-                            if event.mask.contains(EventMask::CLOSE_NOWRITE) {
-                                evs.push(
-                                    Event::new(EventKind::Access(AccessKind::Close(
-                                        AccessMode::Read,
-                                    )))
-                                    .add_path(path.clone()),
-                                );
-                            }
-                            if event.mask.contains(EventMask::ATTRIB) {
-                                // A denied directory has no watch of its own.
-                                // Its parent's report restores recursive coverage
-                                // once access to that directory returns.
-                                if !self.watches.contains_key(&path) {
-                                    add_watch_by_event(
-                                        &path,
-                                        &event,
-                                        &self.watches,
-                                        &mut add_watches,
-                                    );
-                                }
-                                evs.push(
-                                    Event::new(EventKind::Modify(ModifyKind::Metadata(
-                                        MetadataKind::Any,
-                                    )))
-                                    .add_path(path.clone()),
-                                );
-                            }
-                            if event.mask.contains(EventMask::OPEN) {
-                                evs.push(
-                                    Event::new(EventKind::Access(AccessKind::Open(
-                                        AccessMode::Any,
-                                    )))
-                                    .add_path(path.clone()),
-                                );
-                            }
-
-                            for ev in evs {
-                                self.event_handler.handle_event(Ok(ev));
                             }
                         }
+                        if event.mask.contains(EventMask::MOVE_SELF) {
+                            evs.push(
+                                Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::From)))
+                                    .add_path(path.clone()),
+                            );
+                            // TODO stat the path and get to new path
+                            // - emit To and Both events
+                            // - change prefix for further events
+                        }
+                        if event.mask.contains(EventMask::CREATE) {
+                            evs.push(
+                                Event::new(EventKind::Create(
+                                    if event.mask.contains(EventMask::ISDIR) {
+                                        CreateKind::Folder
+                                    } else {
+                                        CreateKind::File
+                                    },
+                                ))
+                                .add_path(path.clone()),
+                            );
+                        }
+                        if event.mask.contains(EventMask::DELETE) {
+                            evs.push(
+                                Event::new(EventKind::Remove(
+                                    if event.mask.contains(EventMask::ISDIR) {
+                                        RemoveKind::Folder
+                                    } else {
+                                        RemoveKind::File
+                                    },
+                                ))
+                                .add_path(path.clone()),
+                            );
+                        }
+                        if event.mask.contains(EventMask::DELETE_SELF) {
+                            let remove_kind = if self.watched.is_dir(&event.wd) {
+                                RemoveKind::Folder
+                            } else {
+                                RemoveKind::File
+                            };
+                            evs.push(
+                                Event::new(EventKind::Remove(remove_kind)).add_path(path.clone()),
+                            );
+                        }
+                        if event.mask.contains(EventMask::MODIFY) {
+                            evs.push(
+                                Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Any)))
+                                    .add_path(path.clone()),
+                            );
+                        }
+                        if event.mask.contains(EventMask::CLOSE_WRITE) {
+                            evs.push(
+                                Event::new(EventKind::Access(AccessKind::Close(AccessMode::Write)))
+                                    .add_path(path.clone()),
+                            );
+                        }
+                        if event.mask.contains(EventMask::CLOSE_NOWRITE) {
+                            evs.push(
+                                Event::new(EventKind::Access(AccessKind::Close(AccessMode::Read)))
+                                    .add_path(path.clone()),
+                            );
+                        }
+                        if event.mask.contains(EventMask::ATTRIB) {
+                            evs.push(
+                                Event::new(EventKind::Modify(ModifyKind::Metadata(
+                                    MetadataKind::Any,
+                                )))
+                                .add_path(path.clone()),
+                            );
+                        }
+                        if event.mask.contains(EventMask::OPEN) {
+                            evs.push(
+                                Event::new(EventKind::Access(AccessKind::Open(AccessMode::Any)))
+                                    .add_path(path.clone()),
+                            );
+                        }
 
-                        // All events read. Break out.
-                        if num_events == 0 {
-                            break;
+                        if event.mask.contains(EventMask::UNMOUNT) {
+                            // What was on the volume has gone with no event of
+                            // its own.
+                            evs.push(
+                                Event::new(EventKind::Remove(RemoveKind::Folder))
+                                    .add_path(path.clone()),
+                            );
+                        }
+
+                        // The table comes before the report. See `watched`.
+                        let looked = match event.name {
+                            _ if event.mask.contains(EventMask::IGNORED) => {
+                                self.watched.dropped(inotify, &event.wd);
+                                Ok(())
+                            }
+                            _ if event.mask.contains(EventMask::UNMOUNT) => {
+                                self.watched.unmounted(inotify, &event.wd)
+                            }
+                            Some(name) if event.mask.contains(EventMask::ISDIR) => {
+                                // A change of mode matters only where something
+                                // could not be read.
+                                if event.mask.contains(EventMask::ATTRIB)
+                                    && !self.watched.is_unread(&event.wd, name)
+                                {
+                                    Ok(())
+                                } else {
+                                    self.watched.look(inotify, &event.wd, name)
+                                }
+                            }
+                            None if event.mask.contains(EventMask::ATTRIB) => {
+                                // The event names the root alone, and says
+                                // nothing of what was found below it.
+                                match self.watched.look_again(inotify, &event.wd) {
+                                    Ok(true) => {
+                                        tell_rescan(&mut *self.event_handler, Ok(()));
+                                        Ok(())
+                                    }
+                                    looked => looked.map(drop),
+                                }
+                            }
+                            _ => Ok(()),
+                        };
+
+                        for ev in evs {
+                            self.event_handler.handle_event(Ok(ev));
+                        }
+                        // A directory that has gone again or is denied is no
+                        // error. A resource that ran out is, the inotify limit
+                        // included: it ends reliable coverage.
+                        if let Err(error) = looked {
+                            self.event_handler.handle_event(Err(error));
                         }
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        // No events read. Break out.
+
+                    // All events read. Break out.
+                    if num_events == 0 {
                         break;
                     }
-                    Err(e) => {
-                        self.event_handler.handle_event(Err(Error::io(e)));
-                    }
                 }
-            }
-        }
-
-        for path in remove_watches {
-            self.remove_watch(path, true).ok();
-        }
-
-        for path in add_watches {
-            if let Err(add_watch_error) = self.add_watch(path, true, false) {
-                // A denied child withholds only its own coverage. Resource
-                // failures, including the inotify limit, end reliable coverage.
-                if !is_path_watch_error(&add_watch_error) {
-                    self.event_handler.handle_event(Err(add_watch_error));
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    // No events read. Break out.
                     break;
                 }
-            }
-        }
-    }
-
-    fn add_watch(&mut self, path: PathBuf, is_recursive: bool, mut watch_self: bool) -> Result<()> {
-        // If the watch is not recursive, or if we determine (by stat'ing the path to get its
-        // metadata) that the watched path is not a directory, add a single path watch.
-        if !is_recursive || !metadata(&path).map_err(Error::io_watch)?.is_dir() {
-            return self.add_single_watch(path, false, true);
-        }
-
-        let mut entries = WalkDir::new(path)
-            .follow_links(self.follow_links)
-            .into_iter();
-        while let Some(entry) = entries.next() {
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(error)
-                    if error.depth() > 0 && error.io_error().map_or(true, is_path_io_error) =>
-                {
-                    continue;
-                }
-                Err(error) => {
-                    let paths = error.path().map(Path::to_owned).into_iter().collect();
-                    let message = error.to_string();
-                    return Err(error
-                        .into_io_error()
-                        .map(Error::io)
-                        .unwrap_or_else(|| Error::generic(&message))
-                        .set_paths(paths));
-                }
-            };
-            if !entry.file_type().is_dir() {
-                continue;
-            }
-            let is_root = entry.depth() == 0;
-            if let Err(error) = self.add_single_watch(entry.into_path(), is_recursive, watch_self) {
-                if is_root || !is_path_watch_error(&error) {
-                    return Err(error);
-                }
-                entries.skip_current_dir();
-                continue;
-            }
-            watch_self = false;
-        }
-
-        Ok(())
-    }
-
-    fn add_single_watch(
-        &mut self,
-        path: PathBuf,
-        is_recursive: bool,
-        watch_self: bool,
-    ) -> Result<()> {
-        let mut watchmask = WatchMask::ATTRIB
-            | WatchMask::CREATE
-            | WatchMask::OPEN
-            | WatchMask::DELETE
-            | WatchMask::CLOSE_WRITE
-            | WatchMask::MODIFY
-            | WatchMask::MOVED_FROM
-            | WatchMask::MOVED_TO;
-
-        if watch_self {
-            watchmask.insert(WatchMask::DELETE_SELF);
-            watchmask.insert(WatchMask::MOVE_SELF);
-        }
-
-        if let Some(&(_, old_watchmask, _, _)) = self.watches.get(&path) {
-            watchmask.insert(old_watchmask);
-            watchmask.insert(WatchMask::MASK_ADD);
-        }
-
-        if let Some(ref mut inotify) = self.inotify {
-            log::trace!("adding inotify watch: {}", path.display());
-
-            match inotify.watches().add(&path, watchmask) {
                 Err(e) => {
-                    Err(if e.raw_os_error() == Some(libc::ENOSPC) {
-                        // do not report inotify limits as "no more space" on linux #266
-                        Error::new(ErrorKind::MaxFilesWatch)
-                    } else if e.kind() == std::io::ErrorKind::NotFound {
-                        Error::new(ErrorKind::PathNotFound)
-                    } else {
-                        Error::io(e)
-                    }
-                    .add_path(path))
-                }
-                Ok(w) => {
-                    watchmask.remove(WatchMask::MASK_ADD);
-                    let is_dir = metadata(&path).map_err(Error::io)?.is_dir();
-                    self.watches
-                        .insert(path.clone(), (w.clone(), watchmask, is_recursive, is_dir));
-                    self.paths.insert(w, path);
-                    Ok(())
+                    self.event_handler.handle_event(Err(Error::io(e)));
                 }
             }
-        } else {
-            Ok(())
         }
     }
+}
 
-    fn remove_watch(&mut self, path: PathBuf, remove_recursive: bool) -> Result<()> {
-        match self.watches.remove(&path) {
-            None => return Err(Error::watch_not_found().add_path(path)),
-            Some((w, _, is_recursive, _)) => {
-                if let Some(ref mut inotify) = self.inotify {
-                    let mut inotify_watches = inotify.watches();
-                    log::trace!("removing inotify watch: {}", path.display());
-
-                    inotify_watches
-                        .remove(w.clone())
-                        .map_err(|e| Error::io(e).add_path(path.clone()))?;
-                    self.paths.remove(&w);
-
-                    if is_recursive || remove_recursive {
-                        let mut remove_list = Vec::new();
-                        for (w, p) in &self.paths {
-                            if p.starts_with(&path) {
-                                inotify_watches
-                                    .remove(w.clone())
-                                    .map_err(|e| Error::io(e).add_path(p.into()))?;
-                                self.watches.remove(p);
-                                remove_list.push(w.clone());
-                            }
-                        }
-                        for w in remove_list {
-                            self.paths.remove(&w);
-                        }
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn remove_all_watches(&mut self) -> Result<()> {
-        if let Some(ref mut inotify) = self.inotify {
-            let mut inotify_watches = inotify.watches();
-            for (w, p) in &self.paths {
-                inotify_watches
-                    .remove(w.clone())
-                    .map_err(|e| Error::io(e).add_path(p.into()))?;
-            }
-            self.watches.clear();
-            self.paths.clear();
-        }
-        Ok(())
+/// Tell `handler` to read everything again, and how the table was brought up to
+/// date for that.
+fn tell_rescan(handler: &mut dyn EventHandler, looked: Result<()>) {
+    handler.handle_event(Ok(Event::new(EventKind::Other).set_flag(Flag::Rescan)));
+    if let Err(error) = looked {
+        handler.handle_event(Err(error));
     }
 }
 
@@ -578,6 +439,16 @@ impl INotifyWatcher {
         let waker = event_loop.event_loop_waker.clone();
         event_loop.run();
         Ok(INotifyWatcher { channel, waker })
+    }
+
+    /// The number of the inotify descriptor, and the number and path of each watch
+    /// the watcher has on it.
+    #[doc(hidden)]
+    pub fn watches(&self) -> (RawFd, Vec<(i32, PathBuf)>) {
+        let (tx, rx) = unbounded();
+        self.channel.send(EventLoopMsg::Watches(tx)).unwrap();
+        self.waker.wake().unwrap();
+        rx.recv().unwrap()
     }
 
     fn watch_inner(&mut self, path: &Path, recursive_mode: RecursiveMode) -> Result<()> {
@@ -769,7 +640,10 @@ mod tests {
                 let stop = stop.clone();
                 thread::spawn(move || {
                     while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                        let _ = std::fs::File::open(&file_path).unwrap();
+                        // Closing a file open for writing is reported, and
+                        // opening one is not.
+                        let file = std::fs::OpenOptions::new().write(true).open(&file_path);
+                        drop(file.unwrap());
                     }
                 })
             })

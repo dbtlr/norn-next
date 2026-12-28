@@ -74,6 +74,36 @@ fn tick_reports(
     }
 }
 
+/// Tick until a tick reads no content, and answer with the most any of them
+/// read: an entry is read again for a moment after each change of it.
+fn settle(
+    watcher: &PollWatcher,
+    events: &Receiver<notify::Result<Event>>,
+    clock: &Path,
+    ticks: &mut std::ops::RangeFrom<u64>,
+) -> u64 {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut most = 0;
+    loop {
+        let before = watcher.content_reads();
+        let paths = tick(watcher, events, clock, ticks.next().unwrap());
+        assert_eq!(
+            paths,
+            [clock],
+            "reading unchanged content again reports nothing"
+        );
+        match watcher.content_reads() - before {
+            0 => return most,
+            read => most = most.max(read),
+        }
+        assert!(
+            Instant::now() < deadline,
+            "an unchanged entry is read again and again"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 #[test]
 fn unchanged_poll_ticks_read_no_content_and_stat_changes_are_reported() {
     let scratch = Scratch::new("norn-fs-polling-stat");
@@ -102,10 +132,11 @@ fn unchanged_poll_ticks_read_no_content_and_stat_changes_are_reported() {
         watcher.content_reads() >= 50,
         "counter observes real hashes"
     );
-    tick(&watcher, &events, &clock, 0);
+    let mut ticks = 0..;
+    settle(&watcher, &events, &clock, &mut ticks);
     let before = watcher.content_reads();
-    for number in 1..=3 {
-        let paths = tick(&watcher, &events, &clock, number);
+    for _ in 0..3 {
+        let paths = tick(&watcher, &events, &clock, ticks.next().unwrap());
         assert!(!paths.iter().any(|path| path.starts_with(&vault)));
     }
     assert_eq!(
@@ -114,11 +145,20 @@ fn unchanged_poll_ticks_read_no_content_and_stat_changes_are_reported() {
         "three unchanged ticks over 50 files must read no content"
     );
 
+    // One changed file costs one read in its own tick and one in each tick of the
+    // moment after, never a read of the files beside it.
+    let mut changes = |what: &str| {
+        let before = watcher.content_reads();
+        let paths = tick(&watcher, &events, &clock, ticks.next().unwrap());
+        assert!(paths.contains(&target), "{what}");
+        assert_eq!(watcher.content_reads() - before, 1, "{what}");
+        assert!(settle(&watcher, &events, &clock, &mut ticks) <= 1, "{what}");
+    };
+
     // Each edit below can also move ctime on a nanosecond-timestamp volume; the
     // whole-second case holds size, mtime and inode to a change of their own.
     fs::write(&target, b"longer content").unwrap();
-    assert!(tick(&watcher, &events, &clock, 4).contains(&target), "size");
-    assert_eq!(watcher.content_reads() - before, 1);
+    changes("size");
 
     let old = fs::metadata(&target).unwrap();
     fs::write(&target, b"same-size edit").unwrap();
@@ -129,11 +169,7 @@ fn unchanged_poll_ticks_read_no_content_and_stat_changes_are_reported() {
     let new = fs::metadata(&target).unwrap();
     assert_eq!(old.len(), new.len());
     assert_ne!(old.modified().unwrap(), new.modified().unwrap());
-    assert!(
-        tick(&watcher, &events, &clock, 5).contains(&target),
-        "mtime"
-    );
-    assert_eq!(watcher.content_reads() - before, 2);
+    changes("mtime");
 
     // Linux stamps ctime from a coarse clock (before 6.13, or on a filesystem
     // without multigrain timestamps), so a chmod in the same tick as the edit
@@ -161,11 +197,7 @@ fn unchanged_poll_ticks_read_no_content_and_stat_changes_are_reported() {
         (new.ctime(), new.ctime_nsec()),
         "ctime did not move within two seconds of reapplied chmods"
     );
-    assert!(
-        tick(&watcher, &events, &clock, 6).contains(&target),
-        "ctime-only chmod"
-    );
-    assert_eq!(watcher.content_reads() - before, 3);
+    changes("ctime-only chmod");
 
     let replacement = scratch.join("replacement.md");
     fs::write(&replacement, b"same-size edit").unwrap();
@@ -175,11 +207,75 @@ fn unchanged_poll_ticks_read_no_content_and_stat_changes_are_reported() {
         .unwrap();
     fs::rename(&replacement, &target).unwrap();
     assert_ne!(new.ino(), fs::metadata(&target).unwrap().ino());
-    assert!(
-        tick(&watcher, &events, &clock, 7).contains(&target),
-        "new inode"
+    changes("new inode");
+}
+
+/// **A rewrite its file's stat does not show is reported by the next tick.** A
+/// tick reads a file, and a second write of the same length lands in the same
+/// step of the clock that stamps files, so size, times and inode all stand as
+/// the tick saw them. The writer may also set the modification time back.
+///
+/// The case is arranged and then checked: only a rewrite that left the stat
+/// alike counts, and one that crossed a step is made again.
+#[test]
+fn a_rewrite_that_leaves_the_stat_alike_is_reported_by_the_next_tick() {
+    let stat = |path: &Path| {
+        let stat = fs::metadata(path).unwrap();
+        (
+            stat.len(),
+            (stat.mtime(), stat.mtime_nsec()),
+            (stat.ctime(), stat.ctime_nsec()),
+            stat.ino(),
+        )
+    };
+    let scratch = Scratch::new("norn-fs-polling-same-step");
+    let vault = scratch.join("vault");
+    let clock = scratch.join("clock");
+    fs::create_dir(&vault).unwrap();
+    fs::create_dir(&clock).unwrap();
+    let (tx, events) = mpsc::channel();
+    let mut watcher = started_watcher(
+        tx,
+        Config::default()
+            .with_manual_polling()
+            .with_compare_contents(true),
     );
-    assert_eq!(watcher.content_reads() - before, 4);
+    watcher.watch(&vault, RecursiveMode::Recursive).unwrap();
+    watcher.watch(&clock, RecursiveMode::NonRecursive).unwrap();
+    let mut ticks = 0..;
+    // macOS stamps every write apart, so there the case never comes about.
+    let patience = Duration::from_secs(if cfg!(target_os = "macos") { 1 } else { 10 });
+    for sets_time_back in [false, true] {
+        let deadline = Instant::now() + patience;
+        let target = vault.join(format!("back-{sets_time_back}.md"));
+        loop {
+            if Instant::now() >= deadline {
+                // A kernel that stamps every observed change apart leaves no
+                // such rewrite to miss.
+                eprintln!("no rewrite left its stat alike; the same step is unasserted");
+                // The last rewrite is still to be reported.
+                tick(&watcher, &events, &clock, ticks.next().unwrap());
+                break;
+            }
+            fs::write(&target, b"id: T-40").unwrap();
+            let earlier = fs::metadata(&target).unwrap().modified().unwrap();
+            tick(&watcher, &events, &clock, ticks.next().unwrap());
+            let seen = stat(&target);
+            fs::write(&target, b"id: T-41").unwrap();
+            if sets_time_back {
+                File::open(&target).unwrap().set_modified(earlier).unwrap();
+            }
+            if stat(&target) != seen {
+                continue;
+            }
+            assert!(
+                tick(&watcher, &events, &clock, ticks.next().unwrap()).contains(&target),
+                "sets_time_back={sets_time_back}"
+            );
+            break;
+        }
+        settle(&watcher, &events, &clock, &mut ticks);
+    }
 }
 
 /// **An entry the scan lists but cannot stat is gone, not a failure.** A
@@ -427,6 +523,9 @@ fn a_change_to_size_mtime_or_inode_alone_is_reported_on_a_whole_second_volume() 
             let changed = differing(old, stat(&target));
             let paths = tick(&watcher, &events, &clock, ticks.next().unwrap());
             let reads = watcher.content_reads() - before;
+            // A later attempt counts its own reads, not this file's.
+            fs::remove_file(&target).unwrap();
+            tick(&watcher, &events, &clock, ticks.next().unwrap());
             (changed == [field.name()]).then(|| (paths.contains(&target), reads))
         });
         assert_eq!(

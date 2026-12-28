@@ -494,8 +494,11 @@ or unexpected:
 ```
 
 [Guard a write with the notes that match](cli.md#guard-a-write-with-the-notes-that-match)
-gives the other forms of `match`, retries and the limits on files saved just
-before the apply or after the last check.
+gives the other forms of `match` and how to retry. A note saved and closed before
+the call is always counted. For that the call can wait up to five seconds, and is
+then refused as `match_set_unknown` if Norn could not tell. That page also says
+what is not promised: a file saved after the last look, and one that the operating
+system does not report.
 
 ### Read several documents
 

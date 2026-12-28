@@ -117,15 +117,46 @@ are identical. Preview and apply use the same judgment.
 
 A plan can also require the exact set of notes that match some values or a
 name. No hash of a named file can show that another note joined the set, so
-the index answers. An apply first takes in every change the watcher has
-observed, then asks for new ones once more just before its first write. If
-the set is not known, refuse. A note whose fields are unknown might hold the
-values, so it leaves every match on fields unknown. A folder that cannot be
-listed might hold any note, so it leaves every match unknown. The exception is
-a place the schema exempts from validation, which can therefore hide a match. No lock
-covers the folder, so a file saved after that last look, or just before it and
-not yet received by the watcher, can still slip through. Say so wherever the
-guard is offered.
+the index answers. If the set is not known, refuse. A note whose fields are
+unknown might hold the values, so it leaves every match on fields unknown. A
+folder that cannot be listed might hold any note, so it leaves every match
+unknown. The exception is a place the schema exempts from validation, which can
+therefore hide a match.
+
+The index can be a moment behind the files. So a write that requires such a set
+waits, before it is planned, until Norn has received the changes that were made
+before the write arrived. A note saved and closed before the write was sent is
+then always counted. To know how far it has received, Norn makes a change of its
+own: an empty hidden file in the vault’s root. A native watcher reports changes in
+the order they were made, so the file’s report follows theirs. A vault watched by
+polling has no such order, so there the wait lasts until a scan that began after
+the write arrived has ended. Norn removes the file as soon as the wait no longer
+needs it: almost at once with a native watcher, and after a scan has seen it in a
+polled vault.
+
+The wait ends after five seconds at most. If Norn has not caught up by then, or
+the root takes no new file, the set is not known: the write is refused, says why
+and changes nothing. In a polled vault so large that a few scans take longer than
+that, such a write can be refused every time. A replaced root or a lost watcher
+is no unknown set. It ends the wait with the refusal that it gives any write.
+
+While one write waits, reads continue as at any other time and account for the
+changes Norn had taken in when they arrived. Other writes to the vault can queue
+behind it. A preview, and a write that requires no set, make no hidden file and
+have no such wait of their own.
+
+The hidden file is no part of the vault. It raises no finding, counts as no
+change and enters no audit record. A crash can leave one behind. Norn removes it
+later, and only where its name and its emptiness show that Norn made it. Another
+program that lists the root can see the file while it is there.
+
+The promise has two limits. No lock covers the folder, so it ends with the notes
+saved before the write was sent. Norn looks for new changes once more just before
+its first write, which catches most later saves, but a file saved after that look
+can still slip through, as can one saved just before it and not yet received. And
+Norn counts only what the operating system reports. A native watcher does not hear
+of a note that another machine saves to a shared folder, and a polled one sees it
+once it appears on this machine. Say so wherever the guard is offered.
 
 An approved write is planned twice: once for the review, and once when the
 approval comes back. The host stores no plan in between. A stored plan would be

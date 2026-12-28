@@ -18,7 +18,7 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use notify::event::{CreateKind, EventKind, ModifyKind, RenameMode};
+use notify::event::{AccessKind, AccessMode, CreateKind, EventKind, ModifyKind, RenameMode};
 use notify::{Config, Event, PollWatcher, RecursiveMode};
 
 use crate::exclusion::Exclusions;
@@ -29,10 +29,12 @@ use crate::{Identity, PostState, path_identity};
 
 mod build_authority;
 mod faults;
+mod received;
 use build_authority::BuildProof;
 pub use build_authority::{
     BUILD_FACT_CAP, BuildAuthority, BuildObserver, BuildWithdrawal, TakenRoots,
 };
+pub use received::{Receiving, Unreceived, sweep_markers};
 
 use faults::{Boundary, HealWindow, WatchFaults};
 
@@ -84,6 +86,7 @@ pub fn settle_prior_changes(dir: &Path, budget: Duration) -> Result<(), WatchErr
                 let _ = delivered.send(answer);
             },
             history_boundary(notify::fsevent::current_event_id())?,
+            || {},
             || {},
         )
         .map_err(backend)?;
@@ -590,14 +593,15 @@ fn preferred_terminal(existing: Option<&WatchError>, detected: WatchError) -> Wa
 /// the backend down and joins the worker.
 pub struct Subscription {
     batches: Option<mpsc::Receiver<Result<Batch, WatchError>>>,
-    watcher: Option<Box<dyn notify::Watcher + Send>>,
+    watcher: Option<Arc<Backend>>,
     worker: Option<thread::JoinHandle<()>>,
     control: Arc<(Mutex<SubscriptionState>, Condvar)>,
     state: Arc<Mutex<State>>,
     /// Signalled under the state lock whenever a closed batch can move: the
     /// coalescer hands one over, a receive makes room in the delivery slot or
     /// takes the batch waiting unplaced, a closing heal window takes that
-    /// batch, or the subscription is dropped.
+    /// batch, or the subscription is dropped. A wait for a marker is woken on
+    /// it too, when the marker is received or no report can follow.
     handoff: Arc<Condvar>,
     wake: Option<mpsc::SyncSender<()>>,
     faults: WatchFaults,
@@ -610,6 +614,34 @@ pub struct Subscription {
     /// installed: the same detection every path this subscription reports is
     /// normalized under.
     sensitivity: CaseSensitivity,
+}
+
+#[cfg(target_os = "macos")]
+type NativeWatcher = notify::fsevent::FsEventWatcher;
+#[cfg(not(target_os = "macos"))]
+type NativeWatcher = notify::RecommendedWatcher;
+
+/// The platform watcher behind one subscription.
+enum Backend {
+    Native(NativeWatcher),
+    Polling(PollWatcher),
+}
+
+impl Backend {
+    fn as_watcher(&mut self) -> &mut dyn notify::Watcher {
+        match self {
+            Backend::Native(watcher) => watcher,
+            Backend::Polling(watcher) => watcher,
+        }
+    }
+
+    /// Have a poll begin its next scan as soon as it can, not after its pause.
+    /// A native backend has none to begin.
+    fn scan_now(&self) {
+        if let Backend::Polling(watcher) = self {
+            let _ = watcher.poll();
+        }
+    }
 }
 
 /// The registered root name and the directory coverage was installed over.
@@ -731,6 +763,12 @@ impl Subscription {
     /// anchor checks the registered path against on every poll.
     pub fn root_identity(&self) -> Identity {
         self.root_anchor.identity
+    }
+
+    /// Whether the vault is scanned from time to time, not reported by the
+    /// platform.
+    pub fn is_polled(&self) -> bool {
+        matches!(self.watcher.as_deref(), Some(Backend::Polling(_)))
     }
 
     /// The case behaviour this coverage proved for its root when it was
@@ -1003,6 +1041,7 @@ fn record_terminal(
         };
         state.terminal = Some(error.clone());
         state.build_authority.invalidate();
+        state.handoff.notify_all();
         #[cfg(any(test, feature = "induced-failure"))]
         {
             state.observation_revision = None;
@@ -1077,7 +1116,14 @@ impl Subscription {
             state.unsubscribed = true;
             self.handoff.notify_all();
         }
-        self.wake.take();
+        // The worker ends when every sender is gone, the backend's among them,
+        // so joining it also waits for a native watcher to have closed. A poll
+        // gives its sender back only when the scan it is in has ended, which on
+        // a slow volume can outlast a host's stop. Nobody is left to tell of
+        // that scan, so the worker does not wait for it.
+        if let Some(wake) = self.wake.take() {
+            let _ = wake.try_send(());
+        }
         if let Some(worker) = self.worker.take() {
             worker
                 .join()
@@ -1320,6 +1366,12 @@ fn establish(
         ledger.clone(),
     );
     state.control = control;
+    state.order = match (poll, cfg!(target_os = "macos")) {
+        (true, _) => received::Order::Scans,
+        (false, true) => received::Order::WithinDeliveries,
+        (false, false) => received::Order::Kept,
+    };
+    let handoff = Arc::clone(&state.handoff);
     let shared = Arc::new(Mutex::new(state));
     let (wake_tx, wake_rx) = mpsc::sync_channel(1);
     // The queue is one delivered batch, the one the worker is handing over
@@ -1355,31 +1407,44 @@ fn establish(
         }
         let _ = callback_wake.try_send(());
     };
-    let mut watcher: Box<dyn notify::Watcher + Send> = match poll {
-        false => native_watcher(handler, &control, &faults, boundary.clone())?,
-        true => Box::new(
-            PollWatcher::new(
+    let ending = shared.clone();
+    let mut watcher = match poll {
+        false => Backend::Native(native_watcher(
+            handler,
+            &control,
+            &faults,
+            boundary.clone(),
+            move || note_end(&ending, None),
+        )?),
+        true => Backend::Polling(
+            PollWatcher::with_scan_end(
                 handler,
                 Config::default()
                     .with_poll_interval(Duration::from_millis(250))
                     // Polling compares size, mtime, ctime and inode on each tick
-                    // and reads content only for changed entries. An edit that
-                    // leaves all four unchanged is not reported by polling.
-                    // The host's rolling heal closes that gap by re-hashing
-                    // attached vaults independently of watcher reports. The
-                    // increment re-hashes every reported path too.
+                    // and reads content only for entries that changed, again
+                    // for a moment after each change: a second write can land
+                    // in the same step of the clock and leave all four alike.
+                    // An edit that leaves them alike on an entry that is not
+                    // recent, as after a clock is set back, is not reported by
+                    // polling. The host's rolling heal closes that gap by
+                    // re-hashing attached vaults independently of watcher
+                    // reports. The increment re-hashes every reported path too.
                     .with_compare_contents(true)
                     // The vault walk never follows a link, so neither does
                     // the watch: a followed link that dangles fails every
                     // tick, and one that resolves covers a tree outside the
                     // vault.
                     .with_follow_symlinks(false),
+                move |began| note_end(&ending, Some(began)),
             )
             .map_err(backend)?,
         ),
     };
 
-    install(watcher.as_mut(), &plan, &faults)?;
+    install(watcher.as_watcher(), &plan, &faults)?;
+    let watcher = Arc::new(watcher);
+    shared.lock().expect("watch state poisoned").backend = Arc::downgrade(&watcher);
 
     if registration_is_the_boundary(poll) {
         // Reached, whatever is published for it: an armed barrier withholds the
@@ -1400,7 +1465,6 @@ fn establish(
         }
     }
 
-    let handoff = Arc::new(Condvar::new());
     let worker_state = shared.clone();
     let worker_handoff = handoff.clone();
     let worker = thread::spawn(move || {
@@ -1481,16 +1545,16 @@ fn native_watcher(
     control: &Arc<(Mutex<SubscriptionState>, Condvar)>,
     faults: &WatchFaults,
     boundary: Boundary,
-) -> Result<Box<dyn notify::Watcher + Send>, WatchError> {
+    delivery_ended: impl Fn() + Send + Sync + 'static,
+) -> Result<NativeWatcher, WatchError> {
     let since = history_boundary(notify::fsevent::current_event_id())?;
-    Ok(Box::new(
-        notify::fsevent::FsEventWatcher::with_event_history(
-            handler,
-            since,
-            history_barrier(control, faults, boundary),
-        )
-        .map_err(backend)?,
-    ))
+    notify::fsevent::FsEventWatcher::with_event_history(
+        handler,
+        since,
+        history_barrier(control, faults, boundary),
+        delivery_ended,
+    )
+    .map_err(backend)
 }
 
 /// What the native macOS backend calls when its event-history replay is
@@ -1585,18 +1649,18 @@ fn native_watcher(
     // Every non-macOS backend establishes each edge inside registration, so
     // `establish` says the boundary was reached there rather than here.
     _boundary: Boundary,
-) -> Result<Box<dyn notify::Watcher + Send>, WatchError> {
+    // Its reports come in order, so no end of a delivery is waited for.
+    _delivery_ended: impl Fn() + Send + Sync + 'static,
+) -> Result<NativeWatcher, WatchError> {
     use notify::Watcher as _;
 
     if let Some(refusal) = native_kind_refusal(notify::RecommendedWatcher::kind()) {
         return Err(refusal);
     }
-    Ok(Box::new(
-        // As for polling: inotify following a link would install watches
-        // across whatever tree an in-vault link points at.
-        notify::RecommendedWatcher::new(handler, Config::default().with_follow_symlinks(false))
-            .map_err(backend)?,
-    ))
+    // As for polling: inotify following a link would install watches across
+    // whatever tree an in-vault link points at.
+    notify::RecommendedWatcher::new(handler, Config::default().with_follow_symlinks(false))
+        .map_err(backend)
 }
 
 /// Every coverage edge one subscription installs, in registration order.
@@ -1882,10 +1946,15 @@ struct State {
     // is terminal or an unrepresentable revision, and can never become zero.
     #[cfg(any(test, feature = "induced-failure"))]
     observation_revision: Option<u64>,
-    /// The sentinels settle barriers wrote, each with where to say ingest
-    /// reached it. See [`BuildAuthority::settle_changes`].
-    #[cfg(any(test, feature = "induced-failure"))]
-    settle_barriers: Vec<(PathBuf, mpsc::Sender<()>)>,
+    /// The markers waited for now ([`Subscription::receiving`]).
+    marks: Vec<received::Mark>,
+    /// What this backend's report of a marker proves.
+    order: received::Order,
+    /// The backend, for a wait to hurry its next scan. It holds the callback
+    /// that holds this state, so it is not kept alive from here.
+    backend: Weak<Backend>,
+    /// Signalled under this state's lock: see [`Subscription::handoff`].
+    handoff: Arc<Condvar>,
     terminal: Option<WatchError>,
     healing: bool,
     /// The coalescer has taken the accumulation and is suppressing the batch
@@ -1951,8 +2020,10 @@ impl State {
             build_authority: Arc::new(BuildProof::new()),
             #[cfg(any(test, feature = "induced-failure"))]
             observation_revision: Some(0),
-            #[cfg(any(test, feature = "induced-failure"))]
-            settle_barriers: Vec::new(),
+            marks: Vec::new(),
+            order: received::Order::Kept,
+            backend: Weak::new(),
+            handoff: Arc::new(Condvar::new()),
             terminal: None,
             healing: false,
             closing: false,
@@ -1988,20 +2059,19 @@ impl State {
     }
 }
 
-/// Whether a delivered event is an access, which is the one kind no batch
-/// carries whatever path it names.
+/// Whether a delivered event is an access, which no batch carries whatever path
+/// it names: it says nothing about what any path holds.
 ///
-/// **Reading a covered path is a delivery on some backends.** inotify asks for
-/// `IN_OPEN`, so every document the heal opens under live coverage arrives here
-/// as an access; FSEvents reports no such thing. An access says nothing about
-/// what any path holds, so no batch carries one — and the difference between
-/// the backends is invisible above this crate for exactly that reason.
+/// **A close after writing is a change, not an access.** inotify reports nothing
+/// else of a file that was written through a shared memory map. Behind ordinary
+/// writes it comes at the end of the same batch.
 ///
 /// This is one half of what [`ingest`] discards and not the whole of it. What a
 /// delivery *at a path* is worth is [`classify_path`]'s answer, and
 /// [`folds_into_a_batch`] is where both halves are asked together.
 fn is_an_access(event: &Event) -> bool {
-    matches!(event.kind, EventKind::Access(_))
+    let close_after_writing = AccessKind::Close(AccessMode::Write);
+    matches!(event.kind, EventKind::Access(kind) if kind != close_after_writing)
 }
 
 /// Whether the watcher folds `event` into a batch — [`ingest`]'s own rule,
@@ -2054,18 +2124,11 @@ fn ingest(shared: &Arc<Mutex<State>>, result: notify::Result<Event>) -> Option<W
             if event.need_rescan() || event.paths.is_empty() {
                 state.rescan(RescanScope::Vault);
                 state.rescan(RescanScope::Schema);
+                state.note_lost_reports();
                 return state.terminal.clone();
             }
             for path in event.paths {
-                #[cfg(any(test, feature = "induced-failure"))]
-                if let Some(at) = state
-                    .settle_barriers
-                    .iter()
-                    .position(|(sentinel, _)| *sentinel == path)
-                {
-                    let (_, reached) = state.settle_barriers.swap_remove(at);
-                    let _ = reached.send(());
-                }
+                state.note_marker(&path, event.kind);
                 let effect = classify_path(&state, event.kind, &path);
                 let root_error = if effect.root_recheck {
                     let anchor = RootAnchor {
@@ -2092,12 +2155,19 @@ fn ingest(shared: &Arc<Mutex<State>>, result: notify::Result<Event>) -> Option<W
     }
     if state.terminal.is_some() {
         state.build_authority.invalidate();
+        // No report follows, so whoever waits for a marker is told now.
+        state.tell_waits();
         #[cfg(any(test, feature = "induced-failure"))]
         {
             state.observation_revision = None;
         }
     }
     state.terminal.clone()
+}
+
+/// Tell the state that a delivery ended, or a scan that began at `began`.
+fn note_end(state: &Mutex<State>, began: Option<Instant>) {
+    state.lock().expect("watch state poisoned").note_end(began);
 }
 
 /// Whether a kind delivered at a watched directory's own path is a fact about
@@ -2333,6 +2403,9 @@ fn run_coalescer(
     loop {
         let wait = {
             let locked = state.lock().expect("watch state poisoned");
+            if locked.unsubscribed && locked.order == received::Order::Scans {
+                return;
+            }
             if locked.healing {
                 Duration::from_secs(3600)
             } else if locked.terminal.is_some() {
@@ -2625,10 +2698,7 @@ fn matches_expected(path: &Path, expected: &Expected) -> bool {
 mod tests {
     use super::faults::{Answer, Stage};
     use super::*;
-    use notify::event::{
-        AccessKind, AccessMode, CreateKind, DataChange, Flag, MetadataKind, ModifyKind, RemoveKind,
-        RenameMode,
-    };
+    use notify::event::{DataChange, Flag, MetadataKind, RemoveKind};
 
     use crate::ContentHash;
     use crate::identity::post_state;
@@ -5074,7 +5144,7 @@ mod tests {
                 AccessKind::Any,
                 AccessKind::Read,
                 AccessKind::Open(AccessMode::Write),
-                AccessKind::Close(AccessMode::Write),
+                AccessKind::Close(AccessMode::Read),
                 AccessKind::Other,
             ] {
                 let s = state();
@@ -5087,6 +5157,16 @@ mod tests {
                 assert!(locked.terminal.is_none(), "{kind:?} at {path}");
             }
         }
+
+        // Closing a file after writing is a change of it.
+        let s = state();
+        let close = EventKind::Access(AccessKind::Close(AccessMode::Write));
+        ingest(&s, Ok(Event::new(close).add_path("/vault/note.md".into())));
+        let locked = s.lock().unwrap();
+        let roots = locked.pending.as_ref().unwrap().batch.vault_roots();
+        let roots: Vec<_> = roots.iter().map(|root| root.as_path()).collect();
+        assert_eq!(roots, [Path::new("note.md")]);
+        drop(locked);
 
         // Saturated wake channel preserves all dirty paths in shared state.
         let s = state();
