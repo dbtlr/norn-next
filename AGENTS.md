@@ -42,6 +42,17 @@ a principle or architecture constraint before changing either.
   MCP tools, update the relevant task guide and executable examples. Follow
   [the skill maintenance and token budget checks](skills/norn/README.md#maintaining-the-skill).
 
+- **Use Loom's guide for CLI code.** When changing `norn-client` or `norn-console`,
+  use the `loom-rust` skill for the Loom crates. Norn's architecture, crate layout
+  and `clippy.toml` take precedence over it. Norn builds and ships through its own
+  [release process](docs/release.md) and keeps no change fragments, so follow that
+  in place of the skill's toolchain and shipping guides and `loom-changelog`.
+  Loom generates both skills under `.agents/skills/`. With each Loom crate bump,
+  refresh them by running only `loom init --only skill` from the newest
+  [`loom` release](https://github.com/dbtlr/loomcli/releases), whose version is its
+  own: `metadata.version` in `loom-rust` names the crate version it covers. Put
+  Norn's own rules here, not in the generated files.
+
 - **No broken windows.** If you find a bug or defect, even if you didn't cause it, it is now *your* responsibility to either fix it or file it. Work with the user to understand which is the right choice.
 - **Never push to main.** All work should be done in a branch or worktree and pushed as a PR. The PR is the user review gate
 - **Small meaningful commits.** Create useful checkpoints on long tasks, that indicate a working point in time.
