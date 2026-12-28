@@ -1641,3 +1641,154 @@ fn a_long_list_of_hash_values_gives_up_items_freely() {
         ))
     );
 }
+
+/// **A list written whole is refused for a comment, never for a `#` in its
+/// content.** An edit that takes away an anchor writes the whole list. A `#`
+/// inside an item is content there however many there are, and wherever the
+/// item stands.
+#[test]
+fn a_list_written_whole_is_not_refused_for_a_hash_in_an_item() {
+    let many: Vec<String> = (0..40).map(|index| format!("#t{index}")).collect();
+    let quoted: Vec<String> = many.iter().map(|name| format!("'{name}'")).collect();
+    let block: String = quoted.iter().map(|name| format!("  - {name}\n")).collect();
+    let with = |first: &[&'static str]| -> Vec<String> {
+        let first = first.iter().map(|item| item.to_string());
+        first.chain(many.iter().cloned()).collect()
+    };
+    let short = |items: &[&str]| items.iter().map(|item| item.to_string()).collect();
+    for (source, items) in [
+        (
+            "---\nk: [&t a, *t, b, C#,\n  ]\n---\n".to_string(),
+            short(&["a", "n", "b", "C#"]),
+        ),
+        (
+            "---\nk: [&t \"a, b\", *t, C#,\n  ]\n---\n".to_string(),
+            short(&["x", "a, b", "C#"]),
+        ),
+        (
+            "---\nk: [!!str 'a, b', &t c, *t, C#,\n  ]\n---\n".to_string(),
+            short(&["a, b", "x", "c", "C#"]),
+        ),
+        (
+            "---\nk: [&t a, *t, x\n  C#,\n  ]\n---\n".to_string(),
+            short(&["n", "a", "x C#"]),
+        ),
+        (
+            "---\nk: &l [a, C#,\n  ]\n---\n".to_string(),
+            short(&["n", "C#"]),
+        ),
+        (
+            format!("---\nk: [&t a, *t, {}]\n---\n", quoted.join(", ")),
+            with(&["x", "a"]),
+        ),
+        (
+            format!("---\nk: [&t \"a, b\", *t, {}]\n---\n", quoted.join(", ")),
+            with(&["x", "a, b"]),
+        ),
+        (
+            format!("---\nk:\n  - &t a\n  - *t\n{block}---\n"),
+            with(&["x", "a"]),
+        ),
+    ] {
+        let items: Vec<&str> = items.iter().map(String::as_str).collect();
+        let written = set(&source, "k", strings(&items))
+            .unwrap_or_else(|refused| panic!("{source:?} was refused: {refused:?}"));
+        assert_eq!(
+            Document::parse(&written)
+                .frontmatter()
+                .and_then(Value::as_map)
+                .and_then(|map| map.get("k")),
+            Some(&strings(&items)),
+            "{source:?}"
+        );
+    }
+}
+
+/// **A comment beside such items still refuses the whole rewrite**, in every
+/// place one can stand.
+#[test]
+fn a_list_written_whole_is_refused_for_a_comment_among_hashes() {
+    let many: String = (0..40).map(|index| format!("'#t{index}', ")).collect();
+    let many = format!("---\nk: [&t a, *t, C#, {many}b] # keep\n---\n");
+    for source in [
+        "---\nk: [&t a, *t, b, C#, # keep\n  ]\n---\n",
+        "---\nk: [&t a, *t, b, C# # keep\n  ]\n---\n",
+        "---\nk: [&t a, *t, b, 'C#'# keep\n  ]\n---\n",
+        "---\nk: [&t a, # keep\n  *t, b, C#]\n---\n",
+        "---\nk: [&t # keep\n  a, *t, b, C#]\n---\n",
+        "---\nk: [&t \"a, #b\", *t, b, C#] # keep\n---\n",
+        "---\nk: # keep\n  - &t a\n  - *t\n  - 'C #'\n---\n",
+        "---\nk:\n  - &t a # keep\n  - *t\n  - 'C #'\n---\n",
+        "---\nk:\n  - &t a\n  - *t\n  - 'C #' # keep\n---\n",
+        "---\nk:\n  - &t a\n  - *t\n  # keep\n  - C#\n---\n",
+        many.as_str(),
+        "---\nk: &x [\"a\n  [p, 'b\", # keep']\n  'b\", # keep']\n---\n",
+        "---\nk: !!seq [\"a\n  [p, 'b\", # keep']\n  'b\", # keep']\n---\n",
+        "---\nk: [&t z, *t, \"a\":'xxx, '# keep,'\n  , \"# keep,\", \"c\":'x #', d\n  ]\n---\n",
+        "---\nk: [&t a, *t, \"m\":'x, y'# keep\n  , \"y'# keep\", \"b\":'[z', \"d\":'w]z']\n---\n",
+        "---\nk: &l [&t a, *t, \"m\":'x, y'# keep\n  , \"y'# keep\", \"b\":'[z', \"d\":'w]z']\n---\n",
+    ] {
+        let mut items = list_in(source);
+        let pop = items[0].clone();
+        items[0] = string("x");
+        assert_eq!(
+            set(source, "k", Value::Sequence(items)),
+            Err(EditError::CommentWouldBeLost { field: "k".into() }),
+            "{source:?}"
+        );
+        assert_eq!(
+            set(source, "k", string("x")),
+            Err(EditError::CommentWouldBeLost { field: "k".into() }),
+            "{source:?}"
+        );
+        for edited in [
+            Document::parse(source).push_to_list("k", &string("x")),
+            Document::parse(source).pop_from_list("k", &pop),
+        ] {
+            assert!(
+                edited
+                    .as_ref()
+                    .is_ok_and(|edited| edited.contains("# keep"))
+                    || edited == Err(EditError::CommentWouldBeLost { field: "k".into() }),
+                "{source:?} to {edited:?}"
+            );
+        }
+        // One item for all of them can leave a comment beside the list.
+        match set(source, "k", strings(&["x"])) {
+            Ok(written) => assert!(written.contains("# keep"), "{source:?} to {written:?}"),
+            refused => assert_eq!(
+                refused,
+                Err(EditError::CommentWouldBeLost { field: "k".into() }),
+                "{source:?}"
+            ),
+        }
+    }
+}
+
+/// **A list holding a map in the spelling of JSON is edited by its items**, so
+/// the rest of it and a comment beside it stay.
+#[test]
+fn a_list_beside_a_json_map_changes_one_item() {
+    for source in [
+        "---\nk: [{\"title\":\"80s, & '90s\"}, b] # keep\n---\n",
+        "---\nk: [{\"title\":\"80s, & '90s\"}, b]\n---\n",
+        "---\nk: [{\"title\":\"Stop, ! 'tis late\"}, b] # keep\n---\n",
+    ] {
+        let mut items = list_in(source);
+        items[1] = string("x");
+        assert_eq!(
+            set(source, "k", Value::Sequence(items)),
+            Ok(source.replace(", b]", ", x]"))
+        );
+    }
+}
+
+/// The items of the list `k` holds in `source`.
+fn list_in(source: &str) -> Vec<Value> {
+    let document = Document::parse(source);
+    let map = document.frontmatter().and_then(Value::as_map);
+    match map.and_then(|map| map.get("k")) {
+        Some(Value::Sequence(items)) => items.clone(),
+        held => panic!("{source:?} holds {held:?}, not a list"),
+    }
+}
