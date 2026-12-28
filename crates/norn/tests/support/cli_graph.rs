@@ -191,8 +191,9 @@ const SENTINEL: &str = "--no-such-option-ends-the-parse";
 /// Whether the grammar accepts `spelling` (`--name`, or `-C`) where it stands
 /// in `args`: the words after `norn`, run against `port`, where nothing
 /// listens, and ended by [`SENTINEL`] so nothing runs. An option the
-/// command does not declare is refused by name, as unknown or as belonging
-/// to another command; a declared one at worst lacks its value.
+/// command does not declare is refused by name, as unknown, as one the command
+/// does not take or as belonging to another command; a declared one at worst
+/// lacks its value.
 pub fn accepts(fixture: &Fixture, port: &str, args: &[&str], spelling: &str) -> bool {
     let outcome = Run::new(&fixture.sandbox, &fixture.binary)
         .args(["--port", port])
@@ -216,6 +217,7 @@ pub fn accepts(fixture: &Fixture, port: &str, args: &[&str], spelling: &str) -> 
         assert!(outcome.stdout.is_empty(), "{}", outcome.stdout_text());
     }
     !stderr.contains(&format!("Unknown option \"{spelling}\""))
+        && !stderr.contains(&format!("does not take \"{spelling}\""))
         && !stderr.contains(&format!("Option \"{spelling}\" belongs to"))
 }
 

@@ -9,9 +9,9 @@ use std::process::ExitCode;
 use std::sync::{Arc, OnceLock};
 
 use loomcli_core::{
-    Activation, Application, Command, Content, Context, Error, FailureHookContext, FatalError,
-    InputError, InputSchema, Inputs, Issue, MiddlewareContext, Next, NoOptions, OptionSetInputs,
-    Plugin, UnknownOptionError, ValidationContext, Validator, ValueResult, ViewContext,
+    Activation, Application, Command, Content, Context, Error, FatalError, InputError, InputSchema,
+    Inputs, Issue, MiddlewareContext, MisplacedOptionError, Next, NoOptions, OptionSetInputs,
+    Plugin, ValidationContext, Validator, ValueResult, ViewContext,
 };
 use loomcli_validators::{duration, path, port};
 use norn_config::ConfigDirs;
@@ -213,7 +213,7 @@ const SERVE_HELP: &str = "Use --config and --port before or after serve. Attach 
     See norn --help for global options.";
 
 /// Why each command that selects no registered vault declares no `--vault`:
-/// the hint under Loom's unknown-option refusal, by command path.
+/// the hint under Loom's refusal of it, by command path.
 const NO_VAULT: [(&str, &str); 20] = [
     ("serve", "The host serves every registration."),
     ("mcp", mcp::NO_VAULT),
@@ -237,55 +237,20 @@ const NO_VAULT: [(&str, &str); 20] = [
     ("self-update", self_update::NO_VAULT),
 ];
 
-/// Name the command that refused `--vault` and say why, in both the human
-/// and the machine form of the refusal.
+/// Say why a command refused `--vault`, in both the human and the machine form
+/// of the refusal. Loom's own sentence names the command and the commands that
+/// take the option.
 fn no_vault_hints() -> Plugin {
     Plugin::new("norn/no-vault").on_failure(|failure, context| {
-        let unknown = failure
-            .downcast_ref::<UnknownOptionError>()
+        let refused = failure
+            .downcast_ref::<MisplacedOptionError>()
             .is_some_and(|error| error.spelling() == "--vault");
         let path = context.path.join(" ");
         NO_VAULT
             .iter()
-            .find(|(command, _)| unknown && *command == path)
-            .map(|(command, why)| {
-                format!(
-                    "{command} takes no --vault. {why}{}",
-                    siblings_taking_vault(context)
-                )
-            })
+            .find(|(command, _)| refused && *command == path)
+            .map(|(_, why)| (*why).to_owned())
     })
-}
-
-/// For a command inside a group, a sentence naming the group's commands that
-/// take `--vault`, read from the built graph; empty for a top-level command.
-/// Loom's own sentence under this hint is its generic unknown-option advice
-/// (a `./` path prefix, or `--`, depending on the command), which a hook can
-/// only supplement, so this says it does not apply and names what does.
-fn siblings_taking_vault(context: &FailureHookContext) -> String {
-    let [group, ..] = context.path.as_slice() else {
-        return String::new();
-    };
-    let Some(group_node) = context.graph.command(&[group.as_str()]) else {
-        return String::new();
-    };
-    let children = group_node
-        .children
-        .iter()
-        .filter(|child| child.options.iter().any(|o| o.name() == "vault"))
-        .filter_map(|child| child.name.as_deref())
-        .map(|name| format!("{group} {name}"));
-    // A group that runs something of its own is one of them.
-    let own = group_node.has_action.then(|| group.clone());
-    let taking: Vec<String> = own.into_iter().chain(children).collect();
-    if taking.is_empty() {
-        String::new()
-    } else {
-        format!(
-            " The advice above does not apply. The {group} commands that take --vault, after the group or the command name, are: {}.",
-            taking.join(", ")
-        )
-    }
 }
 
 fn serve_command(

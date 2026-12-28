@@ -656,7 +656,8 @@ fn serve_check_refuses_what_serve_refuses() {
     let fixture = Fixture::new("cli-check-usage");
     let out = check(&fixture, &["--vault", "notes"], 2);
     assert!(
-        out.stderr_text().contains("serve takes no --vault."),
+        out.stderr_text()
+            .contains("The host serves every registration."),
         "{}",
         out.stderr_text()
     );

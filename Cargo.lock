@@ -861,9 +861,9 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "jiff"
-version = "0.2.46"
+version = "1.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "175dc66334db3b9ab9985bf8b61cfed50dc16d20964bb47f9e479adcae984a7f"
+checksum = "9d5393684dfd5427b4d4082e58d89fcbf1d7ed781ccb099fa4abd2274a77c2ec"
 dependencies = [
  "jiff-core",
  "jiff-static",
@@ -877,30 +877,30 @@ dependencies = [
 
 [[package]]
 name = "jiff-core"
-version = "0.1.8"
+version = "1.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e599b80292e597019b8b3e392de3f4bea2959ddfb8c7dff60e035e9e311a2c1b"
+checksum = "b1f918f02a7e79250969f68b51dd20caaf737427f9d48d66067690338cbce62c"
 dependencies = [
  "log",
 ]
 
 [[package]]
 name = "jiff-static"
-version = "0.2.46"
+version = "1.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c7b1af7547d47354bc438d797e3854601bde8f8d185780c5ba4ab27afa54f1ba"
+checksum = "b59343d353d716f83000dd6cb7aad197cdb44001e4ada78d71f93d4e57bb851b"
 dependencies = [
  "jiff-core",
  "proc-macro2",
  "quote",
- "syn 2.0.119",
+ "syn 3.0.10",
 ]
 
 [[package]]
 name = "jiff-tzdb"
-version = "0.1.10"
+version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0980fca2cc272465bd60e82397607ba9f33add9e48defd77923301bbd03808f2"
+checksum = "12e71a1b68a875a44a33bb7a1dd84392cb77145a3367a552a3cfe6a4f5cf3afc"
 
 [[package]]
 name = "js-sys"
@@ -1051,9 +1051,9 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "loomcli-core"
-version = "0.21.0"
+version = "0.23.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6b1272a2878aaca2729bb051728cd31484187f50d7c929b15405904e40718af6"
+checksum = "213df4373bfe97c53600fb101d6b876ab37f0ab5608db7d80d5592095a82e4e5"
 dependencies = [
  "futures-core",
  "jiff",
@@ -1070,32 +1070,33 @@ dependencies = [
 
 [[package]]
 name = "loomcli-derive"
-version = "0.21.0"
+version = "0.23.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c6c521405f0de48bb0827588d0105337cc31e885415b8cbff2cea73263ef2fd9"
+checksum = "53a88edb57b65946041619677a81cdd14fb92993fabaa40b7b4c1daf002267f6"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 2.0.119",
+ "syn 3.0.10",
 ]
 
 [[package]]
 name = "loomcli-plugins"
-version = "0.21.0"
+version = "0.23.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7310a12e5b96ecb5a88144442e13a1ab99ecb30024c4efac640ff1ab5c0fe582"
+checksum = "c86b075f827731c523d960165b34300b7327883d1b6f7fd045d1c89ea0e5354b"
 dependencies = [
  "loomcli-core",
  "regex",
  "serde",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]
 name = "loomcli-prompts"
-version = "0.21.0"
+version = "0.23.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "96669496f46b0b41cf835fcd4275c4d43aa5d02c315c8ce6228ce315fe15296d"
+checksum = "a6b4fd432cf4068f56248cb2708ccbc1002b3e9b37de30685dbe1e1d6f660e5d"
 dependencies = [
  "loomcli-core",
  "regex",
@@ -1107,15 +1108,15 @@ dependencies = [
 
 [[package]]
 name = "loomcli-style"
-version = "0.21.0"
+version = "0.23.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6a7a9fa590c7741cbe795355d7bccf93efce98278897d024a19f6138e7693e11"
+checksum = "ad5924838b13c707507a9a2f3674ac41850bfb798d7e259fe5196f4dff125b60"
 
 [[package]]
 name = "loomcli-validators"
-version = "0.21.0"
+version = "0.23.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3adf67161c6db1f82c4bd7db9a3892ed07a593cb496dab7ce103e045ab5fca7b"
+checksum = "ad5b436306d421d50f60927ad5e37f9fb8ef185a764a2f1a47e402c0c44ac870"
 dependencies = [
  "jiff",
  "loomcli-core",
@@ -1982,9 +1983,9 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
 name = "signal-hook"
-version = "0.3.18"
+version = "0.4.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d881a16cf4426aa584979d30bd82cb33429027e42122b169753d6ef1085ed6e2"
+checksum = "e172ce136889b21a5488cfe8601c0a2c97cff11816705e9ab91943b4778efb07"
 dependencies = [
  "libc",
  "signal-hook-registry",

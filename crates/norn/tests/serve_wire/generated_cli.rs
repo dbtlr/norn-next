@@ -167,7 +167,7 @@ fn generated_files_print_the_same_bytes_offline_and_touch_nothing() {
     assert!(
         refused
             .stderr_text()
-            .contains("completions takes no --vault. A completion script covers every vault."),
+            .contains("A completion script covers every vault."),
         "{}",
         refused.stderr_text()
     );

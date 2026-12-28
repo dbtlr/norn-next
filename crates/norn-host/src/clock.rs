@@ -165,10 +165,10 @@ fn local_timestamp(
 /// offset with seconds in it (a historical one, or a POSIX zone written so) is
 /// truncated toward zero, and the time moves with it.
 fn reading(instant: Timestamp, zone: &TimeZone) -> Result<LocalTimestamp, NotALocalTimestamp> {
-    let stated = instant.to_zoned(zone.clone()).offset().seconds() / 60;
+    let stated = instant.to_zoned_datetime(zone.clone()).offset().seconds() / 60;
     let offset_minutes = i16::try_from(stated).map_err(|_| NotALocalTimestamp)?;
     let at_minutes = Offset::from_seconds(stated * 60).map_err(|_| NotALocalTimestamp)?;
-    let local = instant.to_zoned(TimeZone::fixed(at_minutes));
+    let local = instant.to_zoned_datetime(TimeZone::fixed(at_minutes));
     let part = |value: i8| u8::try_from(value).map_err(|_| NotALocalTimestamp);
     let millisecond = u16::try_from(local.millisecond()).map_err(|_| NotALocalTimestamp)?;
     LocalTimestamp::new(

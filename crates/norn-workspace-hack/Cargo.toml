@@ -79,6 +79,6 @@ tokio = { version = "1.52", optional = true, features = ["bytes", "fs", "io-std"
 # Unifies host/proc-macro features on `syn` v3 (activated by ICU4X derives in
 # the workspace graph) so `-p <crate>` test runs reuse proc-macro builds.
 syn = { version = "3", optional = true, features = ["extra-traits", "fold", "full", "visit"] }
-# Unifies `syn` v2, which Loom's and `curve25519-dalek`'s derives build with
-# `full` and `jsonschema`'s `strum` derives reach without it.
+# Unifies `syn` v2, which `curve25519-dalek`'s derive builds with `full` and
+# `jsonschema`'s `strum` derives reach without it.
 syn2 = { package = "syn", version = "2", optional = true, features = ["full"] }
