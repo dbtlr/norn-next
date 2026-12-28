@@ -2110,12 +2110,15 @@ For examples, run `norn count --help` or `norn vault register --help`.
 Supply `--config` and `--port` before or after the command to
 override the endpoint. `--vault NAME` also goes before or after the command,
 on the commands that address one vault, and a command's `-h` lists it only
-there. `serve`, `mcp`, `doctor`, `vault register`, `vault list`,
-`vault resolve`, the `service` and `token` commands, `completions`, `manpage`
-and `install` select no vault and refuse it with exit 2. The refusal names the
-command and the nearest commands that take `--vault`, and says why this one
-does not. With `--format json` or `jsonl` its code is `misplaced-option`. The
-`vault` group also accepts `--vault` between its name and the subcommand, as in
+there. `serve`, `mcp`, `vault register`, `vault list`, `vault resolve`,
+`audit archives`, `audit purge`, the `service` and `token` commands,
+`completions`, `manpage`, `install` and `self-update` select no vault and
+refuse it with exit 2. The refusal names the command and the nearest commands
+that take `--vault`, and says why this one does not. On a command that takes
+`--format`, the code in the JSON forms is `misplaced-option`. `doctor` takes
+`--vault` only with `--recover-audit`; without it, `doctor` refuses the option
+with exit 2 and the code `invalid-input`, and says why. The `vault` group also
+accepts `--vault` between its name and the subcommand, as in
 `norn vault --vault NAME status`, and hands it to a subcommand that takes one;
 the group's help does not list it. For a subcommand that takes none, as in
 `norn vault --vault NAME list`, the refusal is the same. The `service` and
