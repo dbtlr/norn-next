@@ -232,8 +232,7 @@ struct FlowList {
     end: usize,
 }
 
-/// The splices made so far, and the ranges they give up that a comment could
-/// stand in.
+/// The splices made so far, and the ranges they give up.
 struct Splices<'c> {
     content: &'c str,
     edits: Vec<Edit>,
@@ -319,7 +318,7 @@ impl Splices<'_> {
         if let Some(scalar) = Scalar::of(value)
             && let Some((range, empty)) = block_item_value(self.content, item, held)
         {
-            let mut written = self.scalar_over(range.clone(), held, scalar, ScalarContext::Item)?;
+            let mut written = self.scalar_over(range.clone(), scalar, ScalarContext::Item)?;
             if empty {
                 // The span opens just past the `-`, so the separating space
                 // is part of what is written.
@@ -334,18 +333,12 @@ impl Splices<'_> {
         Some(())
     }
 
-    /// Give up the lines of `item`, which hold `held`: all of them but a value
-    /// that can hold no comment.
+    /// Give up the lines of `item`, which hold `held`.
     fn give_up_item(&mut self, item: &BlockItem, held: &Value) -> Option<()> {
         if !reads_as_item(self.content, item, held) {
             return None;
         }
-        match block_item_value(self.content, item, held) {
-            Some((value, _)) if one_token(&self.content[value.clone()], held) => self
-                .given_up
-                .extend([item.lines.start..value.start, value.end..item.lines.end]),
-            _ => self.given_up.push(item.lines.clone()),
-        }
+        self.given_up.push(item.lines.clone());
         Some(())
     }
 
@@ -364,24 +357,16 @@ impl Splices<'_> {
                 if !reads_as_flow_item(&self.content[item.clone()], held) {
                     return None;
                 }
-                let written = self.scalar_over(item.clone(), held, scalar, ScalarContext::Flow)?;
+                let written = self.scalar_over(item.clone(), scalar, ScalarContext::Flow)?;
                 self.edits.push((item.clone(), written));
             }
             return Some(());
         }
         let above = run.old.start.checked_sub(1).map(|at| &list.items[at]);
         let below = list.items.get(run.old.end);
-        let mut start = above.map_or(list.start, |item| item.end);
-        for (item, held) in old.iter().zip(&held[run.old.clone()]) {
-            self.given_up.push(start..item.start);
-            let written = &self.content[item.clone()];
-            if !(one_token(written, held) && reads_as_flow_item(written, held)) {
-                self.given_up.push(item.clone());
-            }
-            start = item.end;
-        }
-        self.given_up
-            .push(start..below.map_or(list.end, |item| item.start));
+        self.given_up.push(
+            above.map_or(list.start, |item| item.end)..below.map_or(list.end, |item| item.start),
+        );
         let written = render_flow_items(&new).ok()?;
         self.edits.push(match (old.first(), old.last()) {
             (Some(first), Some(last)) if !new.is_empty() => (first.start..last.end, written),
@@ -399,34 +384,22 @@ impl Splices<'_> {
         Some(())
     }
 
-    /// `scalar` written over the bytes at `range`, which hold the item `held`,
-    /// at the quoting they carry or above it.
+    /// `scalar` written over the item at `range`, at the quoting it carries or
+    /// above it.
     fn scalar_over(
         &mut self,
         range: Range<usize>,
-        held: &Value,
         scalar: Scalar<'_>,
         context: ScalarContext,
     ) -> Option<String> {
-        let written = &self.content[range.clone()];
-        let style = match written.as_bytes().first() {
+        let style = match self.content.as_bytes().get(range.start) {
             Some(b'\'') => ScalarStyle::SingleQuoted,
             Some(b'"') => ScalarStyle::DoubleQuoted,
             _ => ScalarStyle::Plain,
         };
-        if !one_token(written, held) {
-            self.given_up.push(range);
-        }
+        self.given_up.push(range);
         render_scalar_in_span(scalar, style, context).ok()
     }
-}
-
-/// Whether `written`, which reads as `held`, is one scalar with no comment
-/// among its bytes: a quoted scalar is all content, and a plain one a comment
-/// could stand in spans lines. A collection can hold one between its tokens.
-fn one_token(written: &str, held: &Value) -> bool {
-    Scalar::of(held).is_some()
-        && (written.starts_with(['\'', '"']) || !written.contains(YAML_BREAKS))
 }
 
 /// Whether `written`, alone in a flow list, is the one item `held`.

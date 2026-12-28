@@ -11,7 +11,7 @@ use std::ops::Range;
 use crate::frontmatter::fields::{
     Field, ValueStyle, classify_value, parse_top_level_key, reparse, reparse_admitted,
 };
-use crate::span::{YAML_BREAKS, split_yaml_lines_inclusive, trim_yaml_line_break};
+use crate::span::{split_yaml_lines_inclusive, trim_yaml_line_break};
 use crate::value::Value;
 
 /// One item of a block list: the lines it is written on.
@@ -115,121 +115,103 @@ pub(crate) fn key_line_value_point(content: &str, line_start: usize) -> Option<R
 
 /// Whether the entry of `field` carries a comment anywhere: on its key line,
 /// inside a multi-line value, or between a block list's items
-/// ([`carries_comment`] over the whole entry).
+/// ([`carries_comment`] over the entry past its name).
+///
+/// A `#` in the name is part of it, since no comment stands before the `:`. It
+/// gets no mark, which could make the name too long to be read as a key.
 pub(crate) fn entry_carries_comment(content: &str, block: Range<usize>, field: &Field) -> bool {
-    carries_comment(content, block, std::slice::from_ref(&field.line_range))
+    let entry = &field.line_range;
+    let name = key_line(content, entry.start).map_or(0, |(_, after_colon)| after_colon);
+    let past_the_name = entry.start + name..entry.end;
+    carries_comment(content, block, std::slice::from_ref(&past_the_name))
 }
 
 /// Whether any of `ranges`, in order and apart, carries a comment. `block` is
 /// the range of the frontmatter's YAML in `content`, and holds every one.
 ///
-/// **A `#` is a comment exactly when truncating the text after it leaves the
-/// block reading as the same value.** Every `#` in the ranges' bytes is a
-/// candidate, whatever stands before it; the block is re-read with the text
-/// between that `#` and the next line break deleted — the `#` and the break
-/// stay — and compared with the block as written. A bare `#`, with no text
-/// before the break, is probed the other way: a character is written after
-/// it, so `C#` reads as `C#x` and is content, while a comment written longer
-/// still reads as nothing.
+/// **A `#` is content exactly when text written after it reaches the value.**
+/// A mark of its own is written after every `#` in the ranges, and the block
+/// is read again: the reader keeps the marks in content and drops the ones in
+/// comments. So no lexer of this crate's decides anything, and a quote that
+/// opens nothing, a `#` with no space before it or an exotic line break cannot
+/// hide a comment.
 ///
-/// **It cannot miss a comment.** Every comment the reader sees opens with a
-/// `#` and runs to a line break, so every comment is a candidate. A line
-/// break here is exactly what the reader ends a comment at: libyaml's
-/// `IS_BREAKZ` — `\n`, `\r`, NEL (U+0085), LS (U+2028), PS (U+2029), or the
-/// end of the input; its reader refuses NUL, the other end it knows, before
-/// any scan. Truncating a comment's text leaves a comment, at the same place
-/// and ending at the same break, so the block reads unchanged and the
-/// candidate is found; a comment written longer likewise. No lexer of this
-/// crate's decides anything, so a quote that opens nothing, a `#` with no
-/// space before it or an exotic break cannot hide a comment from it.
+/// **It cannot miss a comment.** Every comment opens with a `#`, and a mark
+/// written into one ends no line, so it stays inside the comment and never
+/// reaches the value.
 ///
-/// **Its errors all refuse.** Truncating content — a `#` inside a quoted or a
-/// plain scalar, on a block scalar's content line, in a URL's fragment —
-/// loses text, and lengthening it gains some, so the value changes or the
-/// block stops parsing and the candidate is content. Where a case cannot be
-/// judged that way the answer is yes, and the whole-entry rewrite refuses
-/// rather than risk dropping a comment silently:
-///
-/// - a `#` whose text the reader would discard anyway, such as spaces a
-///   quoted scalar folds away at a line break;
-/// - more candidates than [`MAX_JUDGED_CANDIDATES`], content `#`s counted
-///   too, which bounds what the answer costs to that many re-reads of a block
-///   itself bounded by [`FRONTMATTER_MAX_BYTES`](crate::FRONTMATTER_MAX_BYTES);
-/// - a block that does not re-read as written at all.
-///
-/// Every candidate is probed at once first, and a block that still reads
-/// the same holds a comment; only otherwise is each judged alone, stopping at
-/// the first comment. Ranges with no `#` cost no re-read. A probed block is
-/// re-read past the size gate, because a bare `#`'s probe grows it, and the
-/// bound that admitted the block says nothing about what its bytes mean.
+/// **Its errors all refuse.** A `#` whose mark is not seen for another reason,
+/// such as one in a tag, and a block that does not read once marked, are taken
+/// for a comment. A refused rewrite costs less than a dropped comment.
 pub(crate) fn carries_comment(content: &str, block: Range<usize>, ranges: &[Range<usize>]) -> bool {
-    let yaml = &content[block.clone()];
-    let candidates: Vec<Range<usize>> = ranges
+    let hashes: Vec<usize> = ranges
         .iter()
         .flat_map(|range| {
-            comment_candidates(yaml, range.start - block.start..range.end - block.start)
+            let found = content[range.clone()].match_indices('#');
+            found.map(|(at, hash)| range.start + at + hash.len())
         })
         .collect();
-    if candidates.is_empty() {
+    if hashes.is_empty() {
         return false;
     }
-    if candidates.len() > MAX_JUDGED_CANDIDATES {
+    // A private-use character on both sides of the mark's number. Neither the
+    // block nor what it reads as holds it: an escape can spell any character, and
+    // its text would pass for a mark.
+    let yaml = &content[block.clone()];
+    let Some(value) = reparse_admitted(yaml) else {
         return true;
+    };
+    let Some(fence) =
+        ('\u{E000}'..='\u{F8FF}').find(|&c| !yaml.contains(c) && !holds_text_with(&value, c))
+    else {
+        return true;
+    };
+    let mut marked = String::with_capacity(block.len() + 12 * hashes.len());
+    let mut from = block.start;
+    for (number, &at) in hashes.iter().enumerate() {
+        marked.push_str(&content[from..at]);
+        marked.push_str(&format!("{fence}{number}{fence}"));
+        from = at;
     }
-    let Some(written) = reparse_admitted(yaml) else {
-        return true;
-    };
-    // Each candidate's probe edit: its text truncated, or, for a bare `#`,
-    // `BARE_PROBE` written after it.
-    let reads_as_written = |probes: &[Range<usize>]| {
-        let mut probed = String::with_capacity(yaml.len() + probes.len());
-        let mut kept_from = 0;
-        for probe in probes {
-            // A later `#` on a line an earlier one truncates is inside that
-            // cut, a bare one at its very end included.
-            if probe.start <= kept_from {
-                continue;
-            }
-            probed.push_str(&yaml[kept_from..probe.start]);
-            if probe.is_empty() {
-                probed.push(BARE_PROBE);
-            }
-            kept_from = probe.end;
-        }
-        probed.push_str(&yaml[kept_from..]);
-        reparse_admitted(&probed).as_ref() == Some(&written)
-    };
-    reads_as_written(&candidates)
-        || candidates
-            .iter()
-            .any(|candidate| reads_as_written(std::slice::from_ref(candidate)))
+    marked.push_str(&content[from..block.end]);
+    let mut seen = vec![false; hashes.len()];
+    if let Some(value) = reparse_admitted(&marked) {
+        note_marks(&value, fence, &mut seen);
+    }
+    seen.contains(&false)
 }
 
-/// The most comment candidates [`carries_comment`] judges one by one.
-/// Bytes holding more are taken to carry a comment, because each judgment
-/// is a re-read of the whole block: past this many the cost would grow with
-/// the block rather than stay bounded, and a refused rewrite costs less than
-/// a dropped comment.
-pub(crate) const MAX_JUDGED_CANDIDATES: usize = 32;
+/// Whether a text in `value` holds `wanted`, its keys included.
+fn holds_text_with(value: &Value, wanted: char) -> bool {
+    match value {
+        Value::String(text) => text.contains(wanted),
+        Value::Sequence(items) => items.iter().any(|item| holds_text_with(item, wanted)),
+        Value::Map(map) => map
+            .iter()
+            .any(|(key, value)| key.contains(wanted) || holds_text_with(value, wanted)),
+        _ => false,
+    }
+}
 
-/// What a bare `#` is probed with: written after it, it adds text to a
-/// comment, which still reads as nothing, or to content, which then reads as
-/// something else. Any character but a line break would do.
-const BARE_PROBE: char = 'x';
-
-/// The text each comment candidate in `yaml[entry]` would truncate: for
-/// every `#`, the rest of its line up to the next [`YAML_BREAKS`] or
-/// the end of the block. A bare `#` names an empty range, at the break.
-fn comment_candidates(yaml: &str, entry: Range<usize>) -> impl Iterator<Item = Range<usize>> {
-    yaml[entry.clone()]
-        .match_indices('#')
-        .map(move |(offset, _)| {
-            let text = entry.start + offset + 1;
-            let end = yaml[text..]
-                .find(YAML_BREAKS)
-                .map_or(yaml.len(), |length| text + length);
-            text..end
-        })
+/// Note in `seen` the number of every mark `value` holds, its keys included.
+fn note_marks(value: &Value, fence: char, seen: &mut [bool]) {
+    let mut note = |text: &str| {
+        for number in text.split(fence).skip(1).step_by(2) {
+            if let Some(seen) = number.parse().ok().and_then(|at: usize| seen.get_mut(at)) {
+                *seen = true;
+            }
+        }
+    };
+    match value {
+        Value::String(text) => note(text),
+        Value::Sequence(items) => items.iter().for_each(|item| note_marks(item, fence, seen)),
+        Value::Map(map) => {
+            map.keys().for_each(note);
+            map.iter()
+                .for_each(|(_, value)| note_marks(value, fence, seen));
+        }
+        _ => {}
+    }
 }
 
 /// The key line starting at `line_start`, without its terminator, and the
@@ -244,7 +226,7 @@ pub(crate) fn key_line(content: &str, line_start: usize) -> Option<(&str, usize)
 mod tests {
     use crate::Document;
 
-    use super::{MAX_JUDGED_CANDIDATES, entry_carries_comment};
+    use super::entry_carries_comment;
 
     /// Whether `field`'s entry in `source` carries a comment.
     fn carries(source: &str, field: &str) -> bool {
@@ -254,16 +236,15 @@ mod tests {
         entry_carries_comment(source, block, located)
     }
 
-    /// **A `#` is a comment exactly when truncating the text after it leaves
-    /// the block reading as the same value.** A quote inside a plain or a
-    /// block scalar opens nothing, so a comment after it is still found, and
-    /// so is one among the blank lines a keep-chomping scalar owns, one with
-    /// no space before it and one a Unicode line break ends; a `#` inside a
-    /// quoted scalar, on a block scalar's content line, inside a word or in a
-    /// URL's fragment is content. A bare `#` is judged by writing past it:
-    /// `C#` is content, a lone `#` a comment.
+    /// **A `#` is content exactly when text written after it reaches the
+    /// value.** A quote inside a plain or a block scalar opens nothing, so a
+    /// comment after it is still found, and so is one among the blank lines a
+    /// keep-chomping scalar owns, one with no space before it and one a Unicode
+    /// line break ends. A `#` inside a quoted scalar, on a block scalar's
+    /// content line, inside a word, in a key or before a trailing comma is
+    /// content, and so is one that an alias repeats.
     #[test]
-    fn a_comment_is_a_hash_whose_truncation_changes_no_value() {
+    fn a_comment_is_a_hash_that_no_text_after_reaches_the_value() {
         for (source, field, carries_one) in [
             ("---\nk: [a, b]\n---\n", "k", false),
             ("---\nk: [a] # keep\n---\n", "k", true),
@@ -287,6 +268,24 @@ mod tests {
             ("---\nk: v #\nn: 1\n---\n", "k", true),
             ("---\nk: C#\nn: 1\n---\n", "k", false),
             ("---\nk:\n  a: 1\n  #\n  b: 2\n---\n", "k", true),
+            ("---\nk: [a, C#,\n  ]\n---\n", "k", false),
+            ("---\nk: [&t a, *t, C#, # keep\n  ]\n---\n", "k", true),
+            ("---\nk: [&t 'a #b', *t]\nn: *t\n---\n", "k", false),
+            ("---\nk: [{a#b: 1}, {'c #d': 2}]\n---\n", "k", false),
+            ("---\nk: ['\u{E000}0\u{E000}', a] # keep\n---\n", "k", true),
+            // The same, spelled by an escape, in an item, a key and beside the field.
+            ("---\nk: [\"\\uE0000\\uE000\", a] # keep\n---\n", "k", true),
+            ("---\nk: [\"\\U0000E0000\\uE000\", a#b]\n---\n", "k", false),
+            (
+                "---\nk: [{\"\\uE0000\\uE000\": 1}] # keep\n---\n",
+                "k",
+                true,
+            ),
+            (
+                "---\nk: [a] # keep\nn: \"\\uE0000\\uE000\"\n---\n",
+                "k",
+                true,
+            ),
             ("---\nk: [a]#c\nn: 1\n---\n", "k", true),
             ("---\nk: 'a'#c\nn: 1\n---\n", "k", true),
             ("---\nk:\n  a: 1 # c\u{2028}  b: 2\nn: 1\n---\n", "k", true),
@@ -324,21 +323,41 @@ mod tests {
         }
     }
 
-    /// **Past the cap on re-reads, an entry is taken to carry a comment.**
-    /// Judging more candidates one by one would cost a re-read each, so an
-    /// entry holding more than the cap refuses its rewrite even where none of
-    /// them is a comment: a refusal the author can act on, never a comment
-    /// lost.
+    /// **A field's own name is never judged**, so one that a mark would make too
+    /// long for YAML to read as a key carries no comment for that. A comment in
+    /// its entry is still found.
     #[test]
-    fn an_entry_with_more_candidates_than_the_cap_carries_a_comment() {
-        let content: String = (0..=MAX_JUDGED_CANDIDATES)
-            .map(|index| format!("\n  x #{index}"))
+    fn a_hash_in_a_name_of_the_greatest_length_is_no_comment() {
+        for length in [1_000, 1_021, 1_023] {
+            for quote in ["", "'", "\""] {
+                let field = format!("{}#k", "k".repeat(length - 2 - 2 * quote.len()));
+                for (value, carries_one) in [
+                    (" [a, b]\n", false),
+                    (" [a, 'b #c', d#e]\n", false),
+                    ("\n  - a\n  - b\n", false),
+                    (" [a, b] # keep\n", true),
+                    (" # keep\n  - a\n", true),
+                    ("\n  - a\n  # keep\n  - b\n", true),
+                ] {
+                    let source = format!("---\n{quote}{field}{quote}:{value}---\n");
+                    assert_eq!(
+                        carries(&source, &field),
+                        carries_one,
+                        "{length} {quote} {value:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// **How many `#`s an entry holds decides nothing.** A comment among many
+    /// is found, and none is seen where there is none.
+    #[test]
+    fn an_entry_with_many_hashes_carries_a_comment_only_where_one_stands() {
+        let items: String = (0..500)
+            .map(|index| format!("  - 'x #{index}'\n"))
             .collect();
-        let source = format!("---\nk: '{content}'\nn: 1\n---\n");
-        assert!(carries(&source, "k"));
-        let within: String = (0..MAX_JUDGED_CANDIDATES)
-            .map(|index| format!("\n  x #{index}"))
-            .collect();
-        assert!(!carries(&format!("---\nk: '{within}'\nn: 1\n---\n"), "k"));
+        assert!(!carries(&format!("---\nk:\n{items}---\n"), "k"));
+        assert!(carries(&format!("---\nk:\n{items}  # keep\n---\n"), "k"));
     }
 }
