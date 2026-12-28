@@ -8,11 +8,12 @@ use std::path::{Path, PathBuf};
 use norn_db::rusqlite::Connection;
 use norn_db::{
     Absence, DurableCheck, DurableDatabase, DurableRefusal, DurableSchema, DurableStanding,
-    DurableStep, EnvironmentCause, Formats, LastingCause, check_durable, create_durable,
-    files_left, finish_purge, forget_refusal, inspect_durable_at_rest, inspect_durable_unused,
-    inspect_past_the_refusal, is_purged, log_is_missing, log_lacks_entries, mark_purged,
-    mint_an_identity, open_durable, open_past_the_refusal, purges_left, read_durable_at_rest,
-    read_durable_unused, remember_refusal, remembered_refusal, stamp_of_the_files,
+    DurableStep, EnvironmentCause, ForeignFile, Formats, LastingCause, check_durable,
+    create_durable, files_left, finish_purge, forget_refusal, inspect_durable_at_rest,
+    inspect_durable_unused, inspect_past_the_refusal, is_purged, log_is_missing, log_lacks_entries,
+    mark_purged, mint_an_identity, open_durable, open_durable_beside, open_past_the_refusal,
+    purges_left, read_durable_at_rest, read_durable_unused, remember_refusal, remembered_refusal,
+    replace_refusal, stamp_of_the_files,
 };
 use norn_testkit::scratch::Scratch;
 
@@ -357,6 +358,7 @@ fn another_identity_is_refused() {
         *refusal
             == DurableRefusal::WrongIdentity {
                 found: Some("another".to_owned()),
+                file: ForeignFile::Main,
             }
     });
 }
@@ -697,8 +699,10 @@ fn a_remembered_refusal_outlives_a_restored_directory() {
             LastingCause::Damaged,
             ".damaged",
             DurableRefusal::Damaged {
-                detail: "it was found damaged earlier, and no recovery has found it whole since"
-                    .to_owned(),
+                detail:
+                    "it was found damaged earlier, and no recovery has found it whole since: what \
+                         was met"
+                        .to_owned(),
             },
         ),
         (
@@ -1524,4 +1528,795 @@ fn a_stamp_tells_two_writes_inside_one_tick_apart() {
     }
     let settled = stamp_of_the_files(&path).unwrap();
     assert_eq!(stamp_of_the_files(&path).unwrap(), settled);
+}
+
+/// The database another history of the same shape is, and where it stands.
+const ANOTHER: &str = "ffeeddccbbaa99887766554433221100";
+
+fn another(scratch: &Scratch) -> PathBuf {
+    scratch.join("audit").join(ANOTHER).join("trial.sqlite3")
+}
+
+/// Two databases, each folded in with `folded` notes and then left open with
+/// `logged` more in its log.
+fn two(scratch: &Scratch, folded: usize, logged: usize) -> [(PathBuf, DurableDatabase); 2] {
+    [(database(scratch), IDENTITY), (another(scratch), ANOTHER)].map(|(path, identity)| {
+        let mut made =
+            create_durable(&path, &first(), identity, |_| Ok::<(), DurableRefusal>(())).unwrap();
+        for _ in 0..folded {
+            insert(&mut made, &format!("{identity} {}", "f".repeat(300))).unwrap();
+        }
+        assert!(made.empty_log().unwrap());
+        for _ in 0..logged {
+            insert(&mut made, &format!("{identity} {}", "l".repeat(300))).unwrap();
+        }
+        (path, made)
+    })
+}
+
+/// A directory for the database `IDENTITY`, holding the main file of `main`,
+/// `log` as its log and the shared-memory file of `index`.
+fn put_together(to: &Path, main: &Path, log: &[u8], index: Option<&Path>) {
+    std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+    chmod(to.parent().unwrap(), 0o700);
+    std::fs::copy(main, to).unwrap();
+    std::fs::write(beside(to, "-wal"), log).unwrap();
+    chmod(&beside(to, "-wal"), 0o600);
+    if let Some(index) = index {
+        std::fs::copy(beside(index, "-shm"), beside(to, "-shm")).unwrap();
+    }
+}
+
+/// Which file a refusal says is another's. A pair that cannot be read says
+/// damage alone.
+fn blamed(refusal: &DurableRefusal) -> Option<ForeignFile> {
+    match refusal {
+        DurableRefusal::WrongIdentity { found, file } => {
+            assert_eq!(found.as_deref(), Some(ANOTHER));
+            Some(*file)
+        }
+        DurableRefusal::Damaged { .. } => None,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Every way in, each by its name, over the database at `path`.
+type WayIn = (&'static str, fn(&Path) -> Result<(), DurableRefusal>);
+const WAYS_IN: [WayIn; 7] = [
+    ("at rest", |path| {
+        inspect_durable_at_rest(path, &first(), IDENTITY).map(drop)
+    }),
+    ("unused", |path| {
+        inspect_durable_unused(path, &first(), IDENTITY).map(drop)
+    }),
+    ("read at rest", |path| read_notes(path).map(drop)),
+    ("read unused", |path| {
+        let known = Formats::Known;
+        read_durable_unused(path, &first(), IDENTITY, false, known, |_| Ok(()))
+    }),
+    ("check", |path| {
+        check_durable(path, &first(), IDENTITY, false, |_, _| Ok(())).map(drop)
+    }),
+    ("open", |path| {
+        open_durable(path, &first(), IDENTITY).map(drop)
+    }),
+    ("open past the refusal", |path| {
+        open_past_the_refusal(path, &first(), IDENTITY).map(drop)
+    }),
+];
+
+/// **Files of two databases put together are refused by every way in, which
+/// says which file is the other's**: in both orders, for a log of one commit
+/// and of many, begun again after a folding, and whichever index stands beside
+/// it. The main file and the log keep their bytes, and nothing is noted beside
+/// the directory.
+#[test]
+fn files_of_two_databases_are_refused() {
+    let mut named_so_far = 0;
+    for (folded, logged) in [(0, 1), (0, 40), (40, 1), (40, 40), (1, 200)] {
+        let scratch = Scratch::new("norn-db-durable-two");
+        let [(own, _own), (other, _other)] = two(&scratch, folded, logged);
+        let log = |of: &Path| std::fs::read(beside(of, "-wal")).unwrap();
+        for (index, beside_it) in [None, Some(&own), Some(&other)].into_iter().enumerate() {
+            for (order, main, log, expected) in [
+                ("log", &own, log(&other), ForeignFile::Log),
+                ("main", &other, log(&own), ForeignFile::Main),
+            ] {
+                let what = format!("{folded}, {logged}, index {index}, the other's {order}");
+                let path = scratch
+                    .join(format!("{order}-{index}"))
+                    .join(IDENTITY)
+                    .join("trial.sqlite3");
+                put_together(&path, main, &log, beside_it.map(PathBuf::as_path));
+                let before = content(&path);
+                for (way, go) in WAYS_IN {
+                    let what = format!("{what}, {way}");
+                    let refusal = go(&path).expect_err(&what);
+                    assert!(content(&path) == before, "{what}: a file changed");
+                    let noted = beside_directory(&path, ".log-missing");
+                    assert!(!noted.exists(), "{what}: entries called missing");
+                    let needs_the_index = index == 0 && way.ends_with("at rest");
+                    if needs_the_index && !beside(&path, "-shm").exists() && order == "log" {
+                        // The one look that waits for an open to read the log.
+                        assert!(caused_by(EnvironmentCause::Io)(&refusal), "{refusal:?}");
+                        assert_eq!(refusal.lasting(), None);
+                        continue;
+                    }
+                    assert_eq!(refusal.lasting(), Some(LastingCause::Damaged), "{what}");
+                    let named = blamed(&refusal);
+                    // Another's log can leave the pair unreadable, which says
+                    // nothing of whose it is.
+                    if named.is_some() || order == "main" {
+                        assert_eq!(named, Some(expected), "{what}: {refusal}");
+                        named_so_far += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        named_so_far > 150,
+        "{named_so_far} refusals say whose file it is"
+    );
+}
+
+/// **A main file that never names a database is not refused for that alone**:
+/// one torn by a power cut is left to the pair, and one that goes on changing is
+/// busy, which nothing remembers.
+#[test]
+fn an_unclear_main_file_is_busy_while_it_changes() {
+    use norn_db::faults;
+    const STEP: &str = "main file found without an identity";
+    let scratch = Scratch::new("norn-db-durable-two-unclear");
+    let [(own, _own), _other] = two(&scratch, 5, 5);
+    let path = scratch.join("torn").join(IDENTITY).join("trial.sqlite3");
+    put_together(
+        &path,
+        &own,
+        &std::fs::read(beside(&own, "-wal")).unwrap(),
+        Some(&own),
+    );
+    let mut main = std::fs::read(&path).unwrap();
+    main[4096..8192].fill(0xa5);
+    std::fs::write(&path, &main).unwrap();
+    for (way, go) in WAYS_IN.into_iter().take(5) {
+        for turn in 0..5_u8 {
+            let (path, mut main) = (path.clone(), main.clone());
+            faults::before(STEP, move || {
+                main[4096] = turn;
+                std::fs::write(&path, &main).unwrap();
+            });
+        }
+        let refusal = go(&path).unwrap_err();
+        assert_eq!(faults::steps_armed(), 0, "{way}");
+        assert!(
+            caused_by(EnvironmentCause::Busy)(&refusal),
+            "{way}: {refusal:?}"
+        );
+        assert_eq!(refusal.lasting(), None);
+        assert_eq!(go(&path), Ok(()), "{way}");
+    }
+}
+
+/// **A log cut anywhere is judged by the commits that are left whole.** None
+/// of another database's is read as this one's, and this one's own opens.
+#[test]
+fn a_cut_log_is_judged_by_its_whole_commits() {
+    let scratch = Scratch::new("norn-db-durable-two-cut");
+    let [(own, _own), (other, _other)] = two(&scratch, 3, 4);
+    let logs = [&own, &other].map(|of| std::fs::read(beside(of, "-wal")).unwrap());
+    let path = scratch.join("cut").join(IDENTITY).join("trial.sqlite3");
+    for frames in 0..=(logs[1].len() - LOG_HEADER) / FRAME {
+        let cut = |log: &[u8]| log[..(LOG_HEADER + frames * FRAME).min(log.len())].to_vec();
+        let whole = (0..frames).any(|at| {
+            let of = LOG_HEADER + at * FRAME;
+            logs[1][of + 4..of + 8] != [0; 4]
+        });
+        put_together(&path, &own, &cut(&logs[1]), None);
+        let opened = open_durable(&path, &first(), IDENTITY).map(|open| notes(&open).len());
+        match whole {
+            true => assert_eq!(blamed(&opened.unwrap_err()), Some(ForeignFile::Log)),
+            false => assert_eq!(opened, Ok(3), "{frames}"),
+        }
+        let _ = std::fs::remove_file(beside(&path, "-shm"));
+        put_together(&path, &own, &cut(&logs[0]), None);
+        let opened = open_durable(&path, &first(), IDENTITY).unwrap();
+        assert!(notes(&opened).len() >= 3, "{frames}");
+        drop(opened);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+}
+
+/// **A refused pair leaves no sign that entries are missing**, though the
+/// other's log was cut short and its index tells so: this one lost none by it.
+#[test]
+fn another_databases_cut_log_is_no_loss_of_this_one() {
+    let scratch = Scratch::new("norn-db-durable-two-lacking");
+    let [(own, _own), (other, _other)] = two(&scratch, 3, 6);
+    let mut log = std::fs::read(beside(&other, "-wal")).unwrap();
+    log.truncate(log.len() - FRAME);
+    let path = scratch.join("cut").join(IDENTITY).join("trial.sqlite3");
+    put_together(&path, &own, &log, Some(&other));
+    assert_eq!(log_lacks_entries(&path), Ok(true));
+    let refusal = open_durable(&path, &first(), IDENTITY).unwrap_err();
+    assert_eq!(blamed(&refusal), Some(ForeignFile::Log));
+    assert!(!beside_directory(&path, ".log-missing").exists());
+}
+
+/// **A main file never folded into names no database, so its log must hold
+/// every page.** Its own does, and another's that does holds all of what it
+/// says. One begun again since does not.
+#[test]
+fn a_main_file_never_folded_opens_only_beside_a_whole_log() {
+    let scratch = Scratch::new("norn-db-durable-two-unfolded");
+    let mut new = create(&database(&scratch));
+    insert(&mut new, "kept").unwrap();
+    let whole = std::fs::read(beside(&database(&scratch), "-wal")).unwrap();
+    let unfolded = scratch.join("unfolded");
+    std::fs::copy(database(&scratch), &unfolded).unwrap();
+    assert!(new.empty_log().unwrap());
+    insert(&mut new, "since").unwrap();
+    let begun_again = std::fs::read(beside(&database(&scratch), "-wal")).unwrap();
+    for (name, log) in [("whole", whole), ("again", begun_again)] {
+        let path = scratch.join(name).join(IDENTITY).join("trial.sqlite3");
+        put_together(&path, &unfolded, &log, None);
+        let before = content(&path);
+        for (way, go) in WAYS_IN.into_iter().skip(4) {
+            let went = go(&path);
+            match name {
+                "whole" => assert_eq!(went, Ok(()), "{way}"),
+                _ => {
+                    assert!(damaged(&went.unwrap_err()), "{way}");
+                    assert!(content(&path) == before, "{way}: a file changed");
+                }
+            }
+        }
+    }
+}
+
+/// **A commit is not put over another database's content where the handle reads
+/// the identity from the files again**, though that database's log was written
+/// over the one it holds. The cache is emptied for that here. A handle that still
+/// has the page in it commits, and nothing tells.
+#[test]
+fn a_write_refuses_what_another_database_overwrote() {
+    let scratch = Scratch::new("norn-db-durable-two-overwritten");
+    let [(own, mut held), (other, _other)] = two(&scratch, 5, 5);
+    // The two logs have one length, so the index held counts this one's too.
+    let foreign = std::fs::read(beside(&other, "-wal")).unwrap();
+    std::fs::write(beside(&own, "-wal"), &foreign).unwrap();
+    assert_eq!(held.stands(), Ok(true));
+    held.connection()
+        .execute_batch("PRAGMA shrink_memory")
+        .unwrap();
+    let refusal = insert(&mut held, "over it").unwrap_err();
+    assert_eq!(blamed(&refusal), Some(ForeignFile::Unknown));
+    held.abandon();
+    assert!(std::fs::read(beside(&own, "-wal")).unwrap() == foreign);
+}
+
+/// **A handle let go of saves what only it still holds.** Where another log
+/// has taken the name of its own, no one else could find that again.
+#[test]
+fn an_abandoned_handle_saves_the_log_that_lost_its_name() {
+    let scratch = Scratch::new("norn-db-durable-two-abandon");
+    let [(own, held), (other, _other)] = two(&scratch, 5, 5);
+    let log = beside(&own, "-wal");
+    std::fs::remove_file(&log).unwrap();
+    std::fs::copy(beside(&other, "-wal"), &log).unwrap();
+    held.abandon();
+    assert_eq!(
+        notes(&open_durable(&own, &first(), IDENTITY).unwrap()).len(),
+        10
+    );
+}
+
+/// **Every commit that changes a database says whose it is**, one that is
+/// larger than what a connection keeps in memory included, and a commit of
+/// nothing writes nothing.
+#[test]
+fn every_commit_in_a_log_names_its_database() {
+    let scratch = Scratch::new("norn-db-durable-two-named");
+    let path = database(&scratch);
+    let mut writer = create(&path);
+    writer.fold_only_when_asked().unwrap();
+    assert!(writer.empty_log().unwrap());
+    for note in [
+        "short".to_owned(),
+        "x".repeat(6_000_000),
+        "again".to_owned(),
+    ] {
+        insert(&mut writer, &note).unwrap();
+    }
+    let log = std::fs::read(beside(&path, "-wal")).unwrap();
+    let mut commits = vec![Vec::new()];
+    for frame in log[LOG_HEADER..].chunks_exact(FRAME) {
+        commits.last_mut().unwrap().push(frame[..4] == [0, 0, 0, 2]);
+        if frame[4..8] != [0; 4] {
+            commits.push(Vec::new());
+        }
+    }
+    assert_eq!(commits.pop(), Some(Vec::new()));
+    assert_eq!(commits.len(), 3);
+    assert!(commits[1].len() > 1000);
+    assert!(commits.iter().all(|pages| pages.contains(&true)));
+    let nothing = writer.write("saving nothing", |_| Ok::<(), DurableRefusal>(()));
+    assert_eq!(nothing, Ok(()));
+    assert_eq!(
+        std::fs::read(beside(&path, "-wal")).unwrap().len(),
+        log.len()
+    );
+}
+
+/// **Which database it is comes before its format**: one of a later format
+/// that is another's is no reason to look for a later build.
+#[test]
+fn another_database_of_a_later_format_is_another_database() {
+    let scratch = Scratch::new("norn-db-durable-two-later");
+    let [(own, _own), (other, held)] = two(&scratch, 2, 0);
+    held.connection()
+        .execute_batch("UPDATE meta SET value = 9 WHERE key = 'store_schema_version'")
+        .unwrap();
+    let path = scratch.join("mixed").join(IDENTITY).join("trial.sqlite3");
+    let log = std::fs::read(beside(&other, "-wal")).unwrap();
+    put_together(&path, &own, &log, None);
+    let refusal = open_durable(&path, &first(), IDENTITY).unwrap_err();
+    assert_eq!(blamed(&refusal), Some(ForeignFile::Log));
+}
+
+/// What a writer does under a look. It opens the database where none was open.
+type Act = fn(DurableDatabase) -> Option<DurableDatabase>;
+const ACTS: [(&str, Act); 5] = [
+    ("commit", |mut writer| {
+        insert(&mut writer, "beside").unwrap();
+        Some(writer)
+    }),
+    ("fold", |writer| {
+        writer.fold_log().unwrap();
+        Some(writer)
+    }),
+    ("fold and begin again", |mut writer| {
+        writer.fold_log().unwrap();
+        insert(&mut writer, &"beside".repeat(3000)).unwrap();
+        Some(writer)
+    }),
+    ("empty and fill", |mut writer| {
+        for _ in 0..3 {
+            let _ = writer.empty_log().unwrap();
+            insert(&mut writer, &"beside".repeat(3000)).unwrap();
+        }
+        Some(writer)
+    }),
+    ("close", |mut writer| {
+        insert(&mut writer, &"beside".repeat(3000)).unwrap();
+        drop(writer);
+        None
+    }),
+];
+
+/// Run each act at each step of every look that takes no lock, over a database
+/// that `arrange` makes anew for each. Every look finds the database sound, or
+/// busy, which nothing remembers, and sound once nothing runs under it. Answer
+/// how many looks an act ran under.
+fn looks_disturbed(
+    arrange: impl Fn(&Scratch) -> (PathBuf, Option<DurableDatabase>) + Sync,
+) -> usize {
+    use norn_db::faults;
+    let one = |name: &str, act: Act| {
+        let mut ran = 0;
+        for step in [
+            "main file opened",
+            "main file found without an identity",
+            "pair opened",
+        ] {
+            for (way, go) in WAYS_IN.into_iter().take(5) {
+                let what = format!("{name}, {step}, {way}");
+                let scratch = Scratch::new("norn-db-durable-beside");
+                let (path, writer) = arrange(&scratch);
+                let kept = std::rc::Rc::new(std::cell::RefCell::new(None));
+                let (keeping, at) = (std::rc::Rc::clone(&kept), path.clone());
+                faults::before(step, move || {
+                    let writer =
+                        writer.unwrap_or_else(|| open_durable(&at, &first(), IDENTITY).unwrap());
+                    *keeping.borrow_mut() = act(writer);
+                });
+                let beside_it = go(&path);
+                // Not every look takes every step.
+                match faults::steps_armed() {
+                    0 => ran += 1,
+                    _ => faults::disarm_steps(),
+                }
+                if let Err(refusal) = beside_it {
+                    let busy = caused_by(EnvironmentCause::Busy)(&refusal);
+                    assert!(busy && refusal.lasting().is_none(), "{what}: {refusal:?}");
+                }
+                assert_eq!(go(&path), Ok(()), "{what}, looked at again");
+                assert_eq!(remembered_refusal(&path), Ok(None));
+            }
+        }
+        ran
+    };
+    // The acts are armed on the thread that looks.
+    std::thread::scope(|scope| {
+        let each = ACTS.map(|(name, act)| scope.spawn(move || one(name, act)));
+        each.into_iter().map(|acts| acts.join().unwrap()).sum()
+    })
+}
+
+/// **What a writer does under a look that takes no lock is never held against
+/// the database**: a commit, a folding, one that begins the log again, one that
+/// empties it, and a close, at every step of every look. One case is left: a
+/// writer closes between the stamp of the main file and the look's open, and
+/// another changes that file within a tick of the change that was stamped.
+#[test]
+fn a_writer_beside_a_look_makes_no_false_refusal() {
+    let never_folded = |scratch: &Scratch| {
+        let path = database(scratch);
+        let writer = a_database_of(3, &path);
+        (path, Some(writer))
+    };
+    // Each of five acts and five looks, at all three steps.
+    assert_eq!(looks_disturbed(never_folded), 75);
+    let logged = |scratch: &Scratch| {
+        let (path, writer) = never_folded(scratch);
+        let mut writer = writer.unwrap();
+        assert!(writer.empty_log().unwrap());
+        insert(&mut writer, "logged").unwrap();
+        (path, Some(writer))
+    };
+    assert_eq!(looks_disturbed(logged), 50);
+    // The main file is all there is, and the pair is read with no lock.
+    let closed = |scratch: &Scratch| (never_folded(scratch).0, None);
+    assert_eq!(looks_disturbed(closed), 50);
+}
+
+/// **A writer that closes just before a look opens the files, and another that
+/// writes under it, make no false refusal either.** The look counted on the
+/// first one's lock.
+#[test]
+fn a_writer_that_makes_room_for_another_makes_no_false_refusal() {
+    use norn_db::faults;
+    for (way, go) in WAYS_IN.into_iter().take(5) {
+        for (name, act) in ACTS {
+            let scratch = Scratch::new("norn-db-durable-beside-two");
+            let path = database(&scratch);
+            let writer = a_database_of(3, &path);
+            faults::before("main file seen", move || drop(writer));
+            let at = path.clone();
+            faults::before("pair opened", move || {
+                drop(act(open_durable_beside(&at, &first(), IDENTITY).unwrap()));
+            });
+            if let Err(refusal) = go(&path) {
+                assert_eq!(refusal.lasting(), None, "{name}, {way}: {refusal:?}");
+            }
+            assert_eq!(faults::steps_armed(), 0, "{name}, {way}");
+            assert_eq!(go(&path), Ok(()), "{name}, {way}, looked at again");
+        }
+    }
+}
+
+/// **A checkpoint stopped after any of its pages leaves a sound database**: a
+/// look meets the main file so beside a running one, and an open does after a
+/// power cut. Its first one makes a file that says what it holds before it
+/// holds it.
+#[test]
+fn a_checkpoint_part_way_is_no_damage() {
+    let scratch = Scratch::new("norn-db-durable-part-way");
+    let [(own, writer), _other] = two(&scratch, 0, 30);
+    let log = std::fs::read(beside(&own, "-wal")).unwrap();
+    let before = std::fs::read(&own).unwrap();
+    writer.fold_log().unwrap();
+    let after = std::fs::read(&own).unwrap();
+    let first_page = {
+        let unfolded = Scratch::new("norn-db-durable-part-way-new");
+        let path = database(&unfolded);
+        let _held = create(&path);
+        std::fs::read(&path).unwrap()
+    };
+    assert_eq!(first_page.len(), 4096);
+    // This one's whole log, from its creation.
+    let created = Scratch::new("norn-db-durable-part-way-whole");
+    let path = database(&created);
+    let held = a_database_of(30, &path);
+    let whole_log = std::fs::read(beside(&path, "-wal")).unwrap();
+    held.fold_log().unwrap();
+    let folded = std::fs::read(&path).unwrap();
+    for (name, from, to, log) in [
+        ("first", &first_page, &folded, &whole_log),
+        ("later", &before, &after, &log),
+    ] {
+        let pages = to.len() / 4096;
+        for done in 0..=pages {
+            for grown in [false, true] {
+                let mut main = from.clone();
+                if grown {
+                    main.resize(to.len(), 0);
+                }
+                let upto = done * 4096;
+                main.resize(main.len().max(upto), 0);
+                main[..upto].copy_from_slice(&to[..upto]);
+                let at = scratch.join("cut").join(IDENTITY).join("trial.sqlite3");
+                let file = scratch.join("main");
+                std::fs::write(&file, main).unwrap();
+                chmod(&file, 0o600);
+                for index in [Some(&own), None] {
+                    put_together(&at, &file, log, index.map(PathBuf::as_path));
+                    for (way, go) in WAYS_IN {
+                        if index.is_none() && way.ends_with("at rest") {
+                            continue;
+                        }
+                        assert_eq!(go(&at), Ok(()), "{name}, {done}/{pages}, {grown}, {way}");
+                        put_together(&at, &file, log, index.map(PathBuf::as_path));
+                    }
+                    std::fs::remove_dir_all(at.parent().unwrap()).unwrap();
+                }
+            }
+        }
+    }
+}
+
+/// Which file a refusal of every way in blames, over files that must keep
+/// their bytes.
+fn refused_for(path: &Path, expected: ForeignFile, what: &str) {
+    let before = content(path);
+    for (way, go) in WAYS_IN {
+        let refusal = go(path).expect_err(&format!("{what}, {way}"));
+        assert_eq!(blamed(&refusal), Some(expected), "{what}, {way}: {refusal}");
+        assert!(content(path) == before, "{what}, {way}: a file changed");
+    }
+}
+
+/// The main file as a checkpoint leaves it that ended after `done` pages of
+/// `after` were written over `before`.
+fn part_way(before: &[u8], after: &[u8], done: usize) -> Vec<u8> {
+    let mut main = before.to_vec();
+    main.resize(main.len().max(done * 4096), 0);
+    main[..done * 4096].copy_from_slice(&after[..done * 4096]);
+    main
+}
+
+/// **Another database's main file is refused however its last checkpoint
+/// ended**, though SQLite cannot read it alone: at every page of one that made
+/// it longer, beside this one's log of one commit, of many and begun again, and
+/// with its first page torn or gone. It is said to be the other's.
+#[test]
+fn a_main_file_cut_off_in_its_checkpoint_is_still_the_others() {
+    let scratch = Scratch::new("norn-db-durable-two-part-way");
+    let [(own, mut held), (other, mut foreign)] = two(&scratch, 2, 1);
+    let one = std::fs::read(beside(&own, "-wal")).unwrap();
+    for _ in 0..40 {
+        insert(&mut held, &"m".repeat(300)).unwrap();
+        insert(&mut foreign, &"m".repeat(300)).unwrap();
+    }
+    let many = std::fs::read(beside(&own, "-wal")).unwrap();
+    held.fold_log().unwrap();
+    insert(&mut held, "again").unwrap();
+    let again = std::fs::read(beside(&own, "-wal")).unwrap();
+    let before = std::fs::read(&other).unwrap();
+    foreign.fold_log().unwrap();
+    let after = std::fs::read(&other).unwrap();
+    let pages = after.len() / 4096;
+    assert!(pages > before.len() / 4096 + 3);
+    let file = scratch.join("main");
+    let path = scratch.join("mixed").join(IDENTITY).join("trial.sqlite3");
+    let mixed = |main: &[u8], what: &str| {
+        std::fs::write(&file, main).unwrap();
+        chmod(&file, 0o600);
+        for (name, log) in [("one", &one), ("many", &many), ("again", &again)] {
+            for index in [None, Some(&own), Some(&other)] {
+                put_together(&path, &file, log, index.map(PathBuf::as_path));
+                refused_for(
+                    &path,
+                    ForeignFile::Main,
+                    &format!("{what}, {name}, {index:?}"),
+                );
+                std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+            }
+        }
+    };
+    for done in 0..=pages {
+        mixed(
+            &part_way(&before, &after, done),
+            &format!("{done} of {pages}"),
+        );
+    }
+    for (what, filled) in [("gone", 0), ("damaged", 0xa5)] {
+        let mut main = after.clone();
+        main[..4096].fill(filled);
+        mixed(&main, &format!("its first page {what}"));
+    }
+}
+
+/// **A database of another page size is judged by its own second page.**
+#[test]
+fn a_main_file_of_another_page_size_says_whose_it_is() {
+    for size in [512, 1024, 8192, 65536] {
+        let scratch = Scratch::new("norn-db-durable-two-size");
+        let [(own, held), (other, foreign)] = two(&scratch, 5, 1);
+        drop((held, foreign));
+        for path in [&own, &other] {
+            tamper(
+                path,
+                &format!(
+                    "PRAGMA journal_mode = DELETE; PRAGMA page_size = {size}; VACUUM;
+                     PRAGMA journal_mode = WAL"
+                ),
+            );
+        }
+        let mut writer = open_durable(&own, &first(), IDENTITY).unwrap();
+        insert(&mut writer, "since").unwrap();
+        let log = std::fs::read(beside(&own, "-wal")).unwrap();
+        let path = scratch.join("mixed").join(IDENTITY).join("trial.sqlite3");
+        put_together(&path, &other, &log, None);
+        refused_for(&path, ForeignFile::Main, &format!("{size} bytes a page"));
+    }
+}
+
+/// The offset of the identity's 32 digits in the second page of `main`.
+fn digits_at(page: &[u8]) -> usize {
+    let key = b"store_epoch";
+    page.windows(key.len()).position(|at| at == key).unwrap() + key.len()
+}
+
+/// **No tear of the page that holds the identity makes a sound database
+/// another's**, over a history of names and roots made of hex digits of their
+/// own, nor does a tear of the first page with it. Whatever the other rows
+/// become, the identity stays at one place, in the last sector.
+#[test]
+fn a_torn_identity_page_names_no_other_database() {
+    let scratch = Scratch::new("norn-db-durable-torn-identity");
+    let path = database(&scratch);
+    let mut writer = create(&path);
+    let put = |writer: &mut DurableDatabase, key: &str, text: &str| {
+        writer
+            .write("putting a value", |transaction| {
+                norn_db::meta::put_meta(transaction, key, text).map_err(|_| unreachable_refusal())
+            })
+            .unwrap();
+    };
+    put(&mut writer, "vault_root", "/r");
+    assert!(writer.empty_log().unwrap());
+    let cut = scratch.join("cut").join(IDENTITY).join("trial.sqlite3");
+    let (mut torn, mut places) = (0, std::collections::BTreeSet::new());
+    for round in 0..12_usize {
+        let before = std::fs::read(&path).unwrap();
+        let digits = "0123456789abcdef".repeat(60);
+        match round % 3 {
+            0 => put(
+                &mut writer,
+                "vault_root",
+                &format!("/{}", &digits[..(round * 37) % 900]),
+            ),
+            1 => put(&mut writer, "vault_name", &digits[..(round * 29) % 250]),
+            _ => put(&mut writer, "vault_root", "/r"),
+        }
+        // The file grows, so its first page changes too.
+        insert(&mut writer, &"n".repeat(9000)).unwrap();
+        let log = std::fs::read(beside(&path, "-wal")).unwrap();
+        writer.fold_log().unwrap();
+        let after = std::fs::read(&path).unwrap();
+        assert!(before[..4096] != after[..4096]);
+        for page in [&before, &after] {
+            places.insert(digits_at(&page[4096..8192]));
+        }
+        for whole in [&before, &after] {
+            // Every sector of the first two pages, from the one or the other.
+            for sectors in (1..0xffff_u32).step_by(6_007) {
+                let mut main = whole.clone();
+                for sector in 0..16 {
+                    let from = [&before, &after][(sectors >> sector & 1) as usize];
+                    let at = sector * 512..(sector + 1) * 512;
+                    main[at.clone()].copy_from_slice(&from[at]);
+                }
+                if main == before || main == after {
+                    continue;
+                }
+                torn += 1;
+                std::fs::create_dir_all(cut.parent().unwrap()).unwrap();
+                chmod(cut.parent().unwrap(), 0o700);
+                std::fs::write(&cut, &main).unwrap();
+                std::fs::write(beside(&cut, "-wal"), &log).unwrap();
+                for file in [cut.clone(), beside(&cut, "-wal")] {
+                    chmod(&file, 0o600);
+                }
+                let found = inspect_durable_unused(&cut, &first(), IDENTITY);
+                assert_eq!(found, Ok(DurableStanding::Current), "{round}, {sectors:#b}");
+            }
+        }
+        assert!(writer.empty_log().unwrap());
+    }
+    assert!(torn > 50, "{torn}");
+    assert_eq!(places.len(), 1, "{places:?}");
+    assert!(
+        places.iter().all(|at| (3584 + 15..4096 - 32).contains(at)),
+        "{places:?}"
+    );
+}
+
+fn unreachable_refusal() -> DurableRefusal {
+    DurableRefusal::Damaged {
+        detail: "a value was not put".to_owned(),
+    }
+}
+
+/// **A reason found later takes the place of the one that stands**, whichever
+/// of the two causes each is, and a cause that can pass takes the place of
+/// nothing.
+#[test]
+fn a_reason_found_later_replaces_the_one_that_stands() {
+    use LastingCause::{Damaged, Lost};
+    for (earlier, later) in [
+        (Lost, Damaged),
+        (Damaged, Damaged),
+        (Damaged, Lost),
+        (Lost, Lost),
+    ] {
+        let scratch = Scratch::new("norn-db-durable-replaced-reason");
+        let path = database(&scratch);
+        drop(create(&path));
+        remember_refusal(&path, earlier, "met first").unwrap();
+        replace_refusal(&path, later, "met later").unwrap();
+        assert_eq!(remembered_refusal(&path), Ok(Some(later)));
+        let told = open_durable(&path, &first(), IDENTITY).unwrap_err();
+        assert_eq!(told.lasting(), Some(later));
+        assert_eq!(
+            told.to_string().contains("met later"),
+            later == Damaged,
+            "{told}"
+        );
+        assert!(!told.to_string().contains("met first"), "{told}");
+        // One name of a refusal stands, and one recovery clears it.
+        let names = || {
+            let above = path.parent().unwrap().parent().unwrap();
+            let names = std::fs::read_dir(above).unwrap();
+            let mut names: Vec<_> = names.map(|name| name.unwrap().file_name()).collect();
+            names.sort();
+            names
+        };
+        assert_eq!(names().len(), 3, "{:?}", names());
+        forget_refusal(&path).unwrap();
+        assert_eq!(names().len(), 2, "{:?}", names());
+        drop(open_durable(&path, &first(), IDENTITY).unwrap());
+    }
+}
+
+/// **A refusal stands at every moment while its reason is replaced**: where the
+/// process stops at any step, or the disk refuses, one of the two is in force.
+#[test]
+fn a_reason_that_cannot_be_replaced_stays() {
+    let scratch = Scratch::new("norn-db-durable-unreplaced-reason");
+    let path = database(&scratch);
+    drop(create(&path));
+    remember_refusal(&path, LastingCause::Lost, "met first").unwrap();
+    let above = path.parent().unwrap().parent().unwrap();
+    chmod(above, 0o500);
+    let refused = replace_refusal(&path, LastingCause::Damaged, "met later");
+    chmod(above, 0o700);
+    assert!(refused.is_err());
+    assert_eq!(remembered_refusal(&path), Ok(Some(LastingCause::Lost)));
+    for step in ["reason written", "reason replaced"] {
+        for (earlier, later) in [
+            (LastingCause::Lost, LastingCause::Damaged),
+            (LastingCause::Damaged, LastingCause::Lost),
+            (LastingCause::Damaged, LastingCause::Damaged),
+        ] {
+            forget_refusal(&path).unwrap();
+            remember_refusal(&path, earlier, "met first").unwrap();
+            norn_db::faults::before(step, || panic!("stopped"));
+            let stopped = std::panic::catch_unwind(|| replace_refusal(&path, later, "met later"));
+            assert!(stopped.is_err(), "{step}");
+            let stands = remembered_refusal(&path).unwrap();
+            assert!(
+                [Some(earlier), Some(later)].contains(&stands),
+                "{step}: {stands:?}"
+            );
+            let told = open_durable(&path, &first(), IDENTITY).unwrap_err();
+            assert!(told.lasting().is_some(), "{step}: {told}");
+            // Asked again it goes through, and nothing is left over.
+            replace_refusal(&path, later, "met later").unwrap();
+            assert_eq!(remembered_refusal(&path), Ok(Some(later)), "{step}");
+            forget_refusal(&path).unwrap();
+            assert_eq!(std::fs::read_dir(above).unwrap().count(), 2, "{step}");
+        }
+    }
 }

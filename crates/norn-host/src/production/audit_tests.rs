@@ -590,9 +590,10 @@ fn a_write_costs_the_same_on_a_long_history() {
     assert_eq!([one[0], one[2]], [2, 1], "commits");
     assert_eq!([four[0], four[2]], [2, 1], "commits");
     // An entry, a record and its targets, and then the record and its targets
-    // again: linear in the targets.
-    assert_eq!([one[1], one[3]], [5, 3], "rows for one target");
-    assert_eq!([four[1], four[3]], [11, 6], "rows for four targets");
+    // again: linear in the targets. Each commit also puts the history's ID out
+    // and in again.
+    assert_eq!([one[1], one[3]], [5 + 4, 3 + 2], "rows for one target");
+    assert_eq!([four[1], four[3]], [11 + 4, 6 + 2], "rows for four targets");
 }
 
 /// **Looking for an approval saves nothing and costs the same on a long

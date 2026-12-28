@@ -370,9 +370,10 @@ fn a_write_without_an_approval_costs_what_it_did() {
     for approval in [None, Some(&sent)] {
         let (commits, rows) = (history.commits(), history.rows_changed());
         attempted(&mut history, approval, moment(1), Some(Outcome::Complete));
-        // An entry, a record and two targets, then the record and both targets.
+        // An entry, a record and two targets, then the record and both targets,
+        // and the history's ID out and in again with each commit.
         assert_eq!(history.commits() - commits, 2);
-        assert_eq!(history.rows_changed() - rows, 7);
+        assert_eq!(history.rows_changed() - rows, 7 + 4);
         let indexed: i64 = history
             .database
             .connection()

@@ -902,6 +902,107 @@ fn a_killed_write_is_pending_then_unknown() {
     );
 }
 
+/// **The log of one vault's history beside another's is refused by everything
+/// that meets it, in the words of the contract**: the reproduction of a mistake
+/// with a backup, after a host that was killed. Putting the right log back and
+/// recovering ends it, and no file was changed until then.
+#[test]
+fn another_vaults_log_is_refused_until_the_right_one_is_back() {
+    let mut case = Case::new("audit-mixed", &[("a.md", "0\n")]);
+    let work = a_vault(&case.fixture, "work");
+    case.register("work", &work);
+    let history = |case: &Case, vault: &str| {
+        let status = case.json(&["vault", "status", "--vault", vault]);
+        let id = status["status"]["audit"]["history"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let file = case
+            .fixture
+            .dirs()
+            .audit_dir()
+            .join(&id)
+            .join("history.sqlite3");
+        (id, file)
+    };
+    let log = |file: &Path| file.with_file_name("history.sqlite3-wal");
+    case.mcp("edit", edit("a.md", "0", "1"));
+    let mut other = edit("beta.md", "beta", "gamma");
+    other["vault"] = address("work");
+    case.mcp("edit", other);
+    // Folded in once, so that each log holds the last change alone.
+    case.stop();
+    case.start(&[]);
+    case.mcp("edit", edit("a.md", "1", "2"));
+    let mut other = edit("beta.md", "gamma", "delta");
+    other["vault"] = address("work");
+    case.mcp("edit", other);
+    let ((_, own), (other, others)) = (history(&case, "notes"), history(&case, "work"));
+    case.kill();
+
+    let right = std::fs::read(log(&own)).unwrap();
+    std::fs::copy(log(&others), log(&own)).unwrap();
+    let files = || {
+        [
+            std::fs::read(&own).unwrap(),
+            std::fs::read(log(&own)).unwrap(),
+        ]
+    };
+    let mixed = files();
+    let check = |case: &Case, exit| {
+        let out = norn_testkit::process::Run::new(&case.fixture.sandbox, &case.fixture.binary)
+            .args(["serve", "--check"])
+            .wait()
+            .unwrap();
+        let expected = norn_testkit::process::RunStatus::Exited(exit);
+        assert_eq!(out.status, expected, "{}", out.stdout_text());
+        out.stdout_text()
+    };
+    let says_why = |told: &str| {
+        assert!(
+            told.contains("the `-wal` file beside its database file"),
+            "{told}"
+        );
+        assert!(told.contains(&other), "{told}");
+    };
+    says_why(&check(&case, 9));
+    case.start(&[]);
+    says_why(&case.cli(&["doctor"], 0).stdout_text());
+    let recover = ["doctor", "--recover-audit", "--vault", "notes"];
+    let told = case.cli(&recover, 25).stderr_text();
+    says_why(&told);
+    assert!(
+        told.contains("put a backup") && told.contains("--start-new"),
+        "{told}"
+    );
+    for args in [
+        &["set", "a.md", "--set", "x=1", "--vault", "notes", "--yes"][..],
+        &["audit", "--vault", "notes"],
+        &["audit", "export", "--vault", "notes"],
+    ] {
+        let out = case.cli(args, 25);
+        says_why(&out.stderr_text());
+    }
+    says_why(&case.cli(&["doctor"], 0).stdout_text());
+    assert!(files() == mixed, "a refusal changed a file");
+    assert_eq!(std::fs::read(case.root.join("a.md")).unwrap(), b"2\n");
+
+    case.stop();
+    assert!(files() == mixed, "a stop changed a file");
+    std::fs::write(log(&own), right).unwrap();
+    case.start(&[]);
+    case.cli(&recover, 0);
+    let entries = case.entries(&[], "10");
+    assert_eq!(entries.len(), 3, "{entries:?}");
+    assert!(
+        entries[1..]
+            .iter()
+            .all(|entry| entry["targets"][0]["path"] == "a.md")
+    );
+    case.mcp("edit", edit("a.md", "2", "3"));
+    check(&case, 0);
+}
+
 /// **`metadata` shows no text of a note anywhere**: not in the store, a list,
 /// one record, MCP, an export, an error or the log. **`full` shows it where a
 /// record is named and in an export**, and nowhere else.

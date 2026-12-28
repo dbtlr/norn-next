@@ -154,6 +154,7 @@ impl AuditHistories {
         if let Err(refusal) = saved {
             // What this host knows and the history lacks is still known.
             self.owe_again(&history, done.missing);
+            let _ = self.remember(&history, &refusal);
             drop(recovering);
             return Err(refused(refusal));
         }
@@ -373,8 +374,9 @@ impl AuditHistories {
         checked
     }
 
-    /// Remember damage or a loss for every later process. Nothing of a cause
-    /// that can pass.
+    /// Remember damage or a loss that a recovery just found, for every later
+    /// process, in place of what was remembered before: the files a person put
+    /// back since can be wrong in another way. Nothing of a cause that can pass.
     fn remember(
         &self,
         history: &HistoryId,
@@ -384,7 +386,7 @@ impl AuditHistories {
             None => Ok(()),
             Some(cause) => {
                 let file = history_file(&self.dirs, history);
-                History::remember_refusal(&file, cause, &refusal.to_string())
+                History::replace_refusal(&file, cause, &refusal.to_string())
             }
         }
     }

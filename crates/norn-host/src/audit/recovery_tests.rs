@@ -22,7 +22,7 @@ pub(crate) fn recover(host: &AuditHistories, of: &Registration) -> Result<Report
     host.recover(of, &unseen, free)
 }
 
-fn start_new(
+pub(crate) fn start_new(
     host: &AuditHistories,
     of: &Registration,
     approve: Option<&str>,
@@ -354,12 +354,19 @@ fn a_new_history_starts_only_on_its_own_approval() {
     assert!(everything() == before, "asking changed a file");
 
     // Each part of what the token covers.
+    let but_the_reason = || {
+        let mut files = everything();
+        let reasons = ["damaged", "lost"].map(|cause| directory.with_extension(cause));
+        let reasons = reasons.map(|reason| files.remove(&reason));
+        assert_eq!(reasons.iter().flatten().count(), 1, "one refusal stands");
+        files
+    };
     let stale = |change: &dyn Fn(), back: &dyn Fn()| {
         change();
-        let now = everything();
+        let now = but_the_reason();
         let (other, _) = proposed(start_new(&machine.host(), &notes, Some(&token)), true);
         assert_ne!(other, token);
-        assert!(everything() == now, "a stale approval changed a file");
+        assert!(but_the_reason() == now, "a stale approval changed a file");
         back();
     };
     let restore = || std::fs::write(&file, "x".repeat(8192)).unwrap();

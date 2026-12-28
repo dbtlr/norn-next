@@ -564,8 +564,9 @@ fn a_write_costs_the_same_on_a_short_history_and_a_long_one() {
         (history.commits() - commits, history.rows_changed() - rows)
     };
     let short = cost(&mut history);
-    // An entry, a record and two targets, then the record and both targets.
-    assert_eq!(short, (2, 7));
+    // An entry, a record and two targets, then the record and both targets, and
+    // the history's ID out and in again with each commit.
+    assert_eq!(short, (2, 7 + 4));
     for _ in 0..200 {
         cost(&mut history);
     }
@@ -626,7 +627,8 @@ fn two_histories_are_isolated() {
     assert_eq!(
         History::open(&one.path(), &other.id).unwrap_err(),
         DurableRefusal::WrongIdentity {
-            found: Some(one.id.as_str().to_owned())
+            found: Some(one.id.as_str().to_owned()),
+            file: norn_db::ForeignFile::Main,
         }
     );
 }
@@ -813,7 +815,7 @@ fn audit_cost_release_probe() {
                 assert_eq!(history.commits() - commits, 2);
                 assert_eq!(
                     history.rows_changed() - rows,
-                    (3 + 2 * count + texts) as u64
+                    (3 + 2 * count + texts + 4) as u64
                 );
             }
             let level = if full {
@@ -825,7 +827,7 @@ fn audit_cost_release_probe() {
                 &format!(
                     "begin and finish, {count} targets, {level}: 2 commits, {} rows, {} bytes a \
                      record",
-                    3 + 2 * count + if full { count } else { 0 },
+                    3 + 2 * count + if full { count } else { 0 } + 4,
                     (size(&history) - empty) / samples
                 ),
                 took,
@@ -988,4 +990,176 @@ fn a_replacing_history_begins_with_its_gap() {
     );
     std::fs::remove_dir_all(fixture.path().parent().unwrap()).unwrap();
     assert_eq!(History::files(&fixture.path()), Ok(Vec::new()));
+}
+
+/// **Another history's database file is refused with its schema, its magic or a
+/// page of a long root torn**, beside logs of this history that hold the first
+/// two pages, as those of an expiry of text and of a migration do: SQLite reads
+/// such a pair, and finds nothing wrong with it. This history's own file torn in
+/// the same places still opens beside them.
+#[test]
+fn a_torn_database_file_still_says_whose_it_is() {
+    type Files = [Vec<u8>; 2];
+    let log = |path: &Path| path.with_file_name("history.sqlite3-wal");
+    let read = |path: &Path| std::fs::read(path).unwrap();
+    // The main file before the log was begun, the log, and the file it makes.
+    let expired = |fixture: &Fixture, at: &str| -> (Files, Vec<u8>) {
+        let name = VaultName::new("notes").unwrap();
+        let mut history = History::create(
+            &fixture.path(),
+            &fixture.id,
+            &name,
+            &vault_root(at),
+            moment(0),
+        )
+        .unwrap();
+        let id = mint_record_id().unwrap();
+        let mut text = |_| TargetText {
+            before: Some(vec![b'b'; 700_000]),
+            after: Some(vec![b'a'; 700_000]),
+        };
+        let targets: Vec<_> = (0..4).flat_map(|_| targets()).take(4).collect();
+        history
+            .begin(&change(&id, &root(), &targets), Capture::Full(&mut text))
+            .unwrap();
+        let results = [TargetResult::Wrote; 4];
+        history
+            .finish(&id, &ending(Outcome::Complete, &results))
+            .unwrap();
+        history.database.fold_only_when_asked().unwrap();
+        let limit = Governing::Registration(Some(norn_wire::AuditMaxAge::new(1).unwrap()));
+        let later = moment(3 * 86_400_000);
+        // The record goes first, and its text in batches of its own.
+        let first = history.expire(limit, later, None, || ()).unwrap();
+        assert!(history.empty_log().unwrap());
+        let main = read(&fixture.path());
+        history.expire(limit, later, first.resume, || ()).unwrap();
+        let files = [main, read(&log(&fixture.path()))];
+        history.fold_log().unwrap();
+        (files, read(&fixture.path()))
+    };
+    let migrated = |fixture: &Fixture, root: &str| -> (Files, Vec<u8>) {
+        let of = (&VaultName::new("notes").unwrap(), &vault_root(root));
+        format_1::write(&fixture.path(), &fixture.id, of, None, &[1, 2, 3]).unwrap();
+        let main = read(&fixture.path());
+        let history = fixture.open();
+        let files = [main, read(&log(&fixture.path()))];
+        history.fold_log().unwrap();
+        (files, read(&fixture.path()))
+    };
+    let long = format!("/{}", "r".repeat(3000));
+    type Made<'m> = &'m dyn Fn(&Fixture, &str) -> (Files, Vec<u8>);
+    let makers: [(&str, Made<'_>); 2] = [("expiry", &expired), ("migration", &migrated)];
+    for (kind, make) in makers {
+        let (own, other) = (Fixture::new("torn-own"), Fixture::new("torn-other"));
+        let ([own_main, own_log], own_after) = make(&own, "/srv/notes");
+        let ([_, _], other_after) = make(&other, &long);
+        let pages: std::collections::BTreeSet<u8> = own_log[32..]
+            .chunks_exact(24 + 4096)
+            .filter(|frame| frame[..3] == [0; 3])
+            .map(|frame| frame[3])
+            .collect();
+        assert!(
+            pages.contains(&1) && pages.contains(&2),
+            "{kind}: {pages:?}"
+        );
+        // Where the text of the long root goes on: the page its row leads to.
+        let beyond = {
+            let at = other_after
+                .windows(20)
+                .position(|bytes| bytes == [b'r'; 20])
+                .unwrap();
+            let rest = other_after[at..]
+                .iter()
+                .position(|byte| *byte != b'r')
+                .unwrap()
+                + at;
+            u32::from_be_bytes(other_after[rest..rest + 4].try_into().unwrap()) as usize
+        };
+        assert_eq!(other_after[(beyond - 1) * 4096 + 4], b'r', "{kind}");
+        let tears = |file: &[u8]| {
+            let pages = file.len() / 4096;
+            [
+                ("schema", 512..4096),
+                ("magic", 0..16),
+                ("schema and magic", 48..4096),
+                ("first page", 0..4096),
+                (
+                    "overflow page",
+                    (beyond - 1) * 4096..beyond.min(pages) * 4096,
+                ),
+                ("all but the second", 8192..file.len()),
+            ]
+            .map(|(what, torn)| {
+                let mut file = file.to_vec();
+                file[torn].fill(0xa5);
+                (what, file)
+            })
+        };
+        let mixed = Fixture::new("torn-mixed");
+        let path = own.path();
+        let path = mixed
+            .scratch
+            .join("audit")
+            .join(path.strip_prefix(own.scratch.join("audit")).unwrap());
+        let put = |main: &[u8], with: Option<&[u8]>| {
+            let _ = std::fs::remove_dir_all(path.parent().unwrap());
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let private = |file: &Path, mode| {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(file, std::fs::Permissions::from_mode(mode)).unwrap();
+            };
+            private(path.parent().unwrap(), 0o700);
+            std::fs::write(&path, main).unwrap();
+            private(&path, 0o600);
+            if let Some(with) = with {
+                std::fs::write(log(&path), with).unwrap();
+                private(&log(&path), 0o600);
+            }
+        };
+        for (what, main) in tears(&other_after) {
+            put(&main, Some(&own_log));
+            let refusals = [
+                History::inspect_at_rest(&path, &own.id).map(drop),
+                History::inspect_archive(&path, &own.id).map(drop),
+                History::check(&path, &own.id, false).map(drop),
+                History::open(&path, &own.id).map(drop),
+                History::open_past_the_refusal(&path, &own.id).map(drop),
+            ];
+            for refusal in refusals {
+                let expected = DurableRefusal::WrongIdentity {
+                    found: Some(other.id.as_str().to_owned()),
+                    file: norn_db::ForeignFile::Main,
+                };
+                assert_eq!(refusal, Err(expected), "{kind}, {what}");
+            }
+            assert!(
+                read(&path) == main && read(&log(&path)) == own_log,
+                "{kind}, {what}"
+            );
+        }
+        // The control: pages the own log holds, torn between the state before
+        // it was folded in and the one after.
+        for (what, sectors) in [("schema", 1..8), ("magic", 0..1), ("identity", 9..16)] {
+            for (from, to) in [(&own_main, &own_after), (&own_after, &own_main)] {
+                let mut main = from.clone();
+                let torn = sectors.start * 512..sectors.end * 512;
+                main[torn.clone()].copy_from_slice(&to[torn]);
+                put(&main, Some(&own_log));
+                let checked = History::check(&path, &own.id, false).map(|_| ());
+                assert_eq!(checked, Ok(()), "{kind}, {what}");
+                drop(History::open(&path, &own.id).unwrap());
+            }
+            // Or not one of the two.
+            let mut main = own_after.clone();
+            main[sectors.start * 512..sectors.end * 512].fill(0xa5);
+            put(&main, Some(&own_log));
+            let opened = History::open(&path, &own.id).map(drop);
+            match what {
+                // Bytes 18 to 48 say nothing SQLite writes.
+                "magic" => assert!(opened.is_err()),
+                _ => assert_eq!(opened, Ok(()), "{kind}, {what}"),
+            }
+        }
+    }
 }

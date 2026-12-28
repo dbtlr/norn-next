@@ -711,6 +711,16 @@ impl History {
         norn_db::remember_refusal(path, cause, detail)
     }
 
+    /// [`History::remember_refusal`], in place of what was remembered before
+    /// ([`norn_db::replace_refusal`]).
+    pub fn replace_refusal(
+        path: &Path,
+        cause: LastingCause,
+        detail: &str,
+    ) -> Result<(), DurableRefusal> {
+        norn_db::replace_refusal(path, cause, detail)
+    }
+
     /// Forget what [`History::remember_refusal`] recorded.
     pub fn forget_refusal(path: &Path) -> Result<(), DurableRefusal> {
         norn_db::forget_refusal(path)
