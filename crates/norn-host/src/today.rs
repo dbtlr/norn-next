@@ -1,4 +1,16 @@
-//! `today`, read as one calendar day before a request reaches the store.
+//! What a request and the cursor it continues must agree on, settled before
+//! the request reaches the store: `today` is read as one calendar day, and a
+//! cursor another query minted is refused.
+//!
+//! **A cursor continues the query that minted it.** A page's cursor names a
+//! place among the rows its filters chose, so the same place under other
+//! filters skips rows without saying so. [`dated`] records a fingerprint of the
+//! choosing parts ([`Paged::selection`]) in each cursor a page mints, and
+//! refuses one whose fingerprint is not the request's. The fingerprint is of
+//! the request with its `today` already a day, so a continuation on a later day
+//! matches. The order is not in it: the cursor's key names the sort and the
+//! ladder, and the store judges them, as it judges a count's grouping. A
+//! describe filters nothing and reads no day, so it is [`judged`] alone.
 //!
 //! **A request's `today` is one day from its first page to its last.** An `on`
 //! part may ask for `today` ([`OnDay::Today`]), which the store cannot answer:
@@ -18,41 +30,43 @@
 //! request asking for `today` with a cursor that recorded no day is refused:
 //! the cursor's page was answered for another request, and reading the clock
 //! would page one selection by a place in another. A request asking for no
-//! `today` reads no recorded day: its filters say what they mean, as any
-//! filter a continuation repeats does, and the next cursor records none.
+//! `today` reads no recorded day: its filters say what they mean, and the next
+//! cursor records none. Naming the cursor's own day is the same query.
 
 use std::borrow::Cow;
 
 use norn_config::schema::NotALocalTimestamp;
-use norn_store::PageRefusal;
+use norn_store::{PageRefusal, selection_digest};
 use norn_wire::{
-    CalendarDay, CountParams, CountReport, Cursor, ErrorDetail, ErrorEnvelope, FindParams,
-    FindReport, OnDay, PagedRows, Predicate, ReadFailure, RepairParams, SearchParams, SearchReport,
-    ValidateParams, ValidateReport,
+    CalendarDay, CountParams, CountReport, Cursor, DescribeParams, DescribeReport, ErrorDetail,
+    ErrorEnvelope, FacetKind, FindParams, FindReport, OnDay, PagedRows, Predicate, ReadFailure,
+    RepairParams, SearchParams, SearchReport, ValidateParams, ValidateReport,
 };
 
 use crate::clock::OneReading;
 use crate::lifecycle::{EntryOps, Host};
 use crate::refusal::{PageRefused, page_refusal};
 
-/// A request that filters by a conjunction and may continue a cursor.
-pub(crate) trait Selecting: Clone {
-    fn predicates(&self) -> &[Predicate];
-    fn predicates_mut(&mut self) -> &mut Vec<Predicate>;
+/// A request that may continue a cursor.
+pub(crate) trait Paged: Clone {
     /// The cursor the request continues and the rows it pages, or `None` where
     /// it continues nothing or is not paged.
     fn continues(&self) -> Option<(&Cursor, PagedRows)>;
+    /// The fingerprint of the parts that choose the rows, leaving out those a
+    /// continuation may change and the vault's address, which has several
+    /// spellings.
+    fn selection(&self) -> String;
 }
 
-macro_rules! selecting {
-    ($($params:ty => $rows:expr, $paged:expr;)*) => {$(
-        impl Selecting for $params {
-            fn predicates(&self) -> &[Predicate] {
-                &self.predicates
-            }
-            fn predicates_mut(&mut self) -> &mut Vec<Predicate> {
-                &mut self.predicates
-            }
+/// A paged request that filters by a conjunction.
+pub(crate) trait Selecting: Paged {
+    fn predicates(&self) -> &[Predicate];
+    fn predicates_mut(&mut self) -> &mut Vec<Predicate>;
+}
+
+macro_rules! paged {
+    ($($params:ty => $rows:expr, $paged:expr, $selection:expr;)*) => {$(
+        impl Paged for $params {
             fn continues(&self) -> Option<(&Cursor, PagedRows)> {
                 let paged: fn(&Self) -> bool = $paged;
                 self.after
@@ -60,23 +74,80 @@ macro_rules! selecting {
                     .filter(|_| paged(self))
                     .map(|cursor| (cursor, $rows))
             }
+            fn selection(&self) -> String {
+                let selection: fn(&Self) -> String = $selection;
+                selection(self)
+            }
         }
     )*};
 }
 
-selecting! {
-    FindParams => PagedRows::Document, |_| true;
+macro_rules! selecting {
+    ($($params:ty),*) => {$(
+        impl Selecting for $params {
+            fn predicates(&self) -> &[Predicate] {
+                &self.predicates
+            }
+            fn predicates_mut(&mut self) -> &mut Vec<Predicate> {
+                &mut self.predicates
+            }
+        }
+    )*};
+}
+
+selecting!(
+    FindParams,
+    CountParams,
+    SearchParams,
+    ValidateParams,
+    RepairParams
+);
+
+paged! {
+    FindParams => PagedRows::Document, |_| true,
+        |params| selection_digest(&params.predicates);
     // A summary is not paged, and the store refuses its cursor as one.
-    CountParams => PagedRows::Tally, |params| !params.summary;
-    SearchParams => PagedRows::Hit, |_| true;
+    CountParams => PagedRows::Tally, |params| !params.summary,
+        |params| selection_digest(&params.predicates);
+    SearchParams => PagedRows::Hit, |_| true,
+        |params| selection_digest(&(&params.query, &params.predicates, params.min_score));
     // A summary here as there.
-    ValidateParams => PagedRows::Finding, |params| !params.summary;
-    RepairParams => PagedRows::RepairDocument, |_| true;
+    ValidateParams => PagedRows::Finding, |params| !params.summary,
+        |params| selection_digest(&(
+            &params.predicates,
+            &params.kinds,
+            &params.fields,
+            &params.targets,
+            params.severity,
+            &params.rule,
+        ));
+    RepairParams => PagedRows::RepairDocument, |_| true,
+        |params| selection_digest(&(
+            &params.predicates,
+            &params.kinds,
+            &params.fields,
+            &params.targets,
+            params.severity,
+            &params.rule,
+        ));
+    // The kinds are answered in one order whichever order names them.
+    DescribeParams => PagedRows::Facet, |_| true, |params| {
+        let mut facets: Vec<&str> = params.facets.iter().map(FacetKind::as_str).collect();
+        facets.sort_unstable();
+        facets.dedup();
+        selection_digest(&facets)
+    };
 }
 
 /// An answer that may hold the cursor its next page continues.
 pub(crate) trait Continued {
     fn next_mut(&mut self) -> Option<&mut Cursor>;
+}
+
+impl Continued for DescribeReport {
+    fn next_mut(&mut self) -> Option<&mut Cursor> {
+        self.next.as_mut()
+    }
 }
 
 impl Continued for FindReport {
@@ -109,28 +180,28 @@ impl Continued for ValidateReport {
     }
 }
 
-/// A request whose filters name days alone, and the day its `today` was read
-/// as, or `None` where it did not say `today`.
+/// A request whose filters name days alone, with what the cursors its pages
+/// mint record: the day its `today` was read as, or `None` where it did not say
+/// `today`, and the fingerprint of its query.
 pub(crate) struct Dated<'p, P: Clone> {
     pub(crate) params: Cow<'p, P>,
     today: Option<CalendarDay>,
+    query: String,
 }
 
 impl<P: Clone> Dated<'_, P> {
-    /// `cursor`, recording the day this request's `today` was read as.
-    pub(crate) fn recorded(&self, cursor: Cursor) -> Cursor {
-        match self.today {
-            Some(day) => cursor.with_today(day),
-            None => cursor,
+    /// `cursor`, recording this request's query and day.
+    pub(crate) fn recorded(&self, mut cursor: Cursor) -> Cursor {
+        if let Some(day) = self.today {
+            cursor = cursor.with_today(day);
         }
+        cursor.with_query(self.query.clone())
     }
 
-    /// Record the day in the cursor `report`'s next page continues.
+    /// Record them in the cursor `report`'s next page continues.
     pub(crate) fn record_in(&self, report: &mut impl Continued) {
-        if let Some(day) = self.today
-            && let Some(next) = report.next_mut()
-        {
-            *next = next.clone().with_today(day);
+        if let Some(next) = report.next_mut() {
+            *next = self.recorded(next.clone());
         }
     }
 }
@@ -173,27 +244,54 @@ pub(crate) fn read_through(
 }
 
 /// `params` with its `today` read as one day: the day its cursor recorded, or
-/// the day `clock` reads where it continues nothing.
+/// the day `clock` reads where it continues nothing. A cursor another query
+/// minted is refused.
 pub(crate) fn dated<'p, P: Selecting>(
     params: &'p P,
     clock: &OneReading<'_>,
 ) -> Result<Dated<'p, P>, ErrorEnvelope> {
-    if !asks_today(params.predicates()) {
-        return Ok(Dated {
-            params: Cow::Borrowed(params),
-            today: None,
-        });
-    }
-    let day = match params.continues() {
-        Some((cursor, paged)) => cursor.today().ok_or_else(|| recorded_none(cursor, paged))?,
-        None => clock.get().map_err(|_| unreadable_clock())?.day(),
+    let (read, today) = if asks_today(params.predicates()) {
+        let day = match params.continues() {
+            Some((cursor, paged)) => cursor.today().ok_or_else(|| recorded_none(cursor, paged))?,
+            None => clock.get().map_err(|_| unreadable_clock())?.day(),
+        };
+        let mut dated = params.clone();
+        *dated.predicates_mut() = on(params.predicates(), day);
+        (Cow::Owned(dated), Some(day))
+    } else {
+        (Cow::Borrowed(params), None)
     };
-    let mut dated = params.clone();
-    *dated.predicates_mut() = on(params.predicates(), day);
+    judged(read, today)
+}
+
+/// `params`, its `today` already read as `today`, with the fingerprint its
+/// cursors record. A cursor another query minted is refused.
+pub(crate) fn judged<P: Paged>(
+    params: Cow<'_, P>,
+    today: Option<CalendarDay>,
+) -> Result<Dated<'_, P>, ErrorEnvelope> {
+    let query = params.selection();
+    // A cursor of other rows is left to the store, which names both.
+    if let Some((cursor, paged)) = params.continues()
+        && cursor.key().rows() == paged
+        && cursor.query().is_some_and(|minted| minted != query)
+    {
+        return Err(other_query(paged));
+    }
     Ok(Dated {
-        params: Cow::Owned(dated),
-        today: Some(day),
+        params,
+        today,
+        query,
     })
+}
+
+/// The refusal of a cursor another query minted among the `paged` rows.
+fn other_query(paged: PagedRows) -> ErrorEnvelope {
+    ErrorEnvelope::new(
+        "the cursor belongs to another query; retry without the cursor to start again at the \
+         first page",
+        ErrorDetail::cursor_not_taken(paged, paged),
+    )
 }
 
 /// The refusal of a request asking for `today` with `cursor`, which recorded
@@ -330,6 +428,27 @@ mod tests {
         assert_eq!(*refused.code(), ReasonCode::RequestCursorNotTaken);
         assert!(refused.message().contains("today"), "{refused:?}");
         assert_eq!(reads.get(), 1);
+    }
+
+    /// **A cursor continues its own query, by any address and at any page
+    /// size, and one recording no query continues any.**
+    #[test]
+    fn a_cursor_continues_the_query_it_records() {
+        let clock = || LocalTimestamp::new(2026, 12, 21, 12, 0, 0, -300);
+        let read = |params: &FindParams| {
+            dated(params, &OneReading::of(&clock)).map(|dated| dated.recorded(cursor()))
+        };
+        let due = |text: &str| asking([Predicate::on("due", day(text))]);
+        let minted = read(&due("2026-12-21")).expect("a first page");
+
+        let mut elsewhere = due("2026-12-21").with_limit(9).with_after(minted.clone());
+        elsewhere.vault = VaultAddress::name(VaultName::new("other").expect("a legal name"));
+        assert!(read(&elsewhere).is_ok());
+
+        let refused = read(&due("2026-12-22").with_after(minted)).expect_err("another query");
+        assert_eq!(*refused.code(), ReasonCode::RequestCursorNotTaken);
+
+        assert!(read(&due("2026-12-22").with_after(cursor())).is_ok());
     }
 
     /// **A clock that gives no local day refuses a read asking for `today`**,

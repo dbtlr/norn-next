@@ -577,8 +577,8 @@ fn a_summary_reads_today_once_and_continues_no_cursor() {
 }
 
 /// **`today` with a cursor that recorded no day is refused, reading neither
-/// clock nor vault**, and a cursor's recorded day never changes what an
-/// explicit day asks for.
+/// clock nor vault**, and a cursor minted for `today` continues its own day
+/// named outright and no other.
 #[test]
 fn a_cursor_and_a_request_that_differ_on_today() {
     let vault = either_side_of_midnight("on-day-mismatch");
@@ -619,13 +619,17 @@ fn a_cursor_and_a_request_that_differ_on_today() {
     assert!(refused.message().contains("tallies"), "{refused:?}");
 
     // The recorded day is December 21: the same day named reads on, and
-    // another reads its own notes past the cursor's place.
+    // another day is another query.
     let recorded = vault.found(&asking).1.expect("a second page");
     let (same, next, _) = vault.found(&named("2026-12-21").with_after(recorded.clone()));
     assert_eq!(same, ["a2.md", "a3.md"]);
     assert_eq!(next.expect("a third page").today(), None);
-    let (other, ..) = vault.found(&named("2026-12-22").with_after(recorded));
-    assert_eq!(other, ["b0.md", "b1.md"]);
+    let refused = vault
+        .host
+        .find(&named("2026-12-22").with_after(recorded))
+        .expect_err("a cursor continued another day");
+    assert_eq!(*refused.code(), ReasonCode::RequestCursorNotTaken);
+    assert!(refused.message().contains("another query"), "{refused:?}");
 }
 
 /// **An approved plan writes the notes it was previewed with, though midnight

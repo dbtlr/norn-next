@@ -228,6 +228,15 @@ a created, moved or deleted note once it is indexed. The kind is never part of
 a `describe` without `--facets`. Page with `--limit` and `--cursor` as for any
 facet.
 
+A `--cursor` continues only the query that printed it: the same filters,
+`search` text and `--min-score`, `validate` and `repair` selection, `count --by`
+keys and `describe --facets`. Another query is refused (exit 2,
+`request/cursor-not-taken`), and so are the same filters that reach the host in
+another order. Run it again without `--cursor` to start from the first page.
+`--limit` and `--col` can change. Another `--sort`, or a search ranked another
+way, is refused as an order that changed. A cursor from an earlier version
+records no query, so repeat the query with care.
+
 After `find`, `count`, `search` or `validate`, write `--FIELD VALUE` or
 `--FIELD=VALUE` for equality. For example, `--type note`, `--type=note`,
 `--eq type:note` and `--where type=note` all select the same documents.
@@ -713,10 +722,9 @@ block cannot be read is in no field's group. A document with several values can
 appear in several groups, so adding the counts can overstate the number of
 documents.
 
-Use `--limit` to bound a page and `--cursor` to continue it. A cursor belongs
-to the `--by` keys that produced it, in the same order. With other keys the
-command exits 2 and names both groupings. Run it again without `--cursor` to
-start from the first page.
+Use `--limit` to bound a page and `--cursor` to
+[continue it](#read-documents). With other `--by` keys, or the same keys in
+another order, the refusal names both groupings.
 
 ### Summarize several fields
 

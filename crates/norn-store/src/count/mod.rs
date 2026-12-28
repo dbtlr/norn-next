@@ -504,7 +504,7 @@ impl Snapshot {
                 params.by.iter().cloned(),
                 last.group,
                 id,
-                results::selection_digest(params),
+                results::count_digest(params),
             ),
             None => Cursor::new(snapshot.clone(), last.cursor_key(&params.by)),
         });

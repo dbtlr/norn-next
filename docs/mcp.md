@@ -309,6 +309,19 @@ substituting your vault and selection. An unknown topic returns a tool
 error listing the choices. For a text-only client, parse `content[0].text`
 as JSON to get the same object.
 
+### Continue a page
+
+Pass `next` or `cursor` as `after` with the same query. What neither chooses nor
+orders the rows can change: `limit`, `columns`, the `explain` of a search and the
+`threshold` of a repair. Other filters, search text, selectors, groupings or facets
+are refused as `request/cursor-not-taken`. Another `sort` or search ranking is
+refused as `vault/cursor-order-changed`. After either, call again without `after`.
+A cursor from an earlier build records no query, so other filters are not refused
+then: repeat the query with care.
+
+Send the same `vault`, because it is not checked. A read continued in another vault
+has `epoch` in `moved`. A repair says nothing, and starts part-way through.
+
 ### Preview and apply
 
 One read-only tool, `preview`, reviews any change before it is written. Ten tools

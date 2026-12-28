@@ -42,6 +42,16 @@ pub fn value_head(full: &str) -> ValueHead {
     )
 }
 
+/// The fingerprint of the parts of a request that choose its rows, which a
+/// cursor records so that a continuation sending other parts is told from one
+/// repeating them. It costs the request's own size and reads nothing.
+///
+/// Parts are spelled as the request holds them, so the same filters in another
+/// order are another selection.
+pub fn selection_digest(selection: &impl serde::Serialize) -> String {
+    sub_fingerprint(&serde_json::to_string(selection).expect("a typed selection serializes"))
+}
+
 /// The hash of one stored text value.
 pub(crate) fn sub_fingerprint(value: &str) -> String {
     let digest = Sha256::digest(value.as_bytes());

@@ -256,17 +256,25 @@ fn the_filtered_verdict_decides_exits_zero_three_and_four_with_both_facts_kept()
         summary.contains("Verdict: at least one matching error was found."),
         "{summary}"
     );
-    // A cursor just past the error leaves no rows when narrowed to errors.
-    // The earlier error still determines the verdict for the full selection.
+    // A page past the error holds none. The earlier error still determines
+    // the verdict for the full selection.
     let (through_error, _) =
         from_lines(&run(&["validate", "--limit", "3"], 4), &["report", "page"]);
     let after = through_error["report"]["page"]["next"].as_str().unwrap();
-    let empty = human(&["validate", "--severity", "error", "--cursor", after], 4);
-    assert!(empty.contains("No findings on this page."), "{empty}");
-    assert!(
-        empty.contains("Verdict: at least one matching error was found."),
-        "{empty}"
+    let (past, rows) = from_lines(
+        &run(&["validate", "--cursor", after], 4),
+        &["report", "page"],
     );
+    assert!(rows > 0, "{past}");
+    assert!(
+        past["report"]["page"]["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["severity"] != "error"),
+        "{past}"
+    );
+    assert_eq!(past["report"]["has_errors"], true);
     assert!(human(&["validate", "--path", "none/**"], 0).contains("No findings on this page."));
     assert_eq!(served.terminate().0.code(), Some(0));
 }

@@ -221,7 +221,7 @@ pub use get::{
     ANSWER_BODY_CEILING, DocumentText, GET_STATEMENTS, GetPlan, GetStatement, GetWork, Gotten,
     HeldHeadings, NamedSection, SectionAt,
 };
-pub use hash::value_head;
+pub use hash::{selection_digest, value_head};
 pub use health::resolution::{
     BeforeTargets, LinkChange, PathOverlay, PlanSide, ProbedLink, ResolutionWork, TargetNaming,
 };

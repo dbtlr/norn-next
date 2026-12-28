@@ -1,4 +1,5 @@
 """Shared complete P2 and canonical suffix oracles for public measurement."""
+import re
 
 COMMANDS = ({'op':'get','target':'small','whole':True}, {'op':'find'})
 COUNTERS = {'snapshots_opened','statements_executed','vm_steps','full_scan_steps'}
@@ -54,7 +55,9 @@ def content_answer(index,response,manifest,*,first_index=False):
         if page['next'] is not None:
             cursor=normalized['report']['page']['next']
             key=dict(row='document',order=dict(key=dict(by='path'),direction='ascending'),sort=None,path=ordered[24])
-            if (set(cursor)!={'snapshot','key'} or cursor['key']!=key
+            query=cursor.get('query')
+            if (set(cursor)!={'snapshot','key','query'} or cursor['key']!=key
+                    or not isinstance(query,str) or re.fullmatch('[0-9a-f]{64}',query) is None
                     or cursor['snapshot']!=dict(schema_fingerprint=None,sidecar_revision=None)):
                 raise ValueError('Find cursor position/order or provenance differs')
     return normalized

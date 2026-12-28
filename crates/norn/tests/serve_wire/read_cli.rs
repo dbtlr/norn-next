@@ -10,6 +10,8 @@ mod cat;
 mod content_hash;
 #[path = "read_cli/count.rs"]
 mod count;
+#[path = "read_cli/cursor_query.rs"]
+mod cursor_query;
 #[path = "read_cli/on_day.rs"]
 mod on_day;
 #[path = "read_cli/partial_match.rs"]
@@ -720,24 +722,32 @@ fn pages_carry_complete_metadata_and_report_a_moved_continuation() {
         "{human}"
     );
     assert!(human.contains("Continue with --cursor '"), "{human}");
-    // Both draft notes precede the cursor or sit at it. This page can
+    // The one draft note past the cursor stops being one. The page can
     // truthfully say it is empty even though the selection is not.
-    let empty = cli(
-        &fixture,
-        port,
-        &[
-            "--vault",
-            "notes",
-            "find",
-            "--eq",
-            "status:draft",
-            "--cursor",
-            &cursor,
-        ],
-        0,
-    )
-    .stdout_text();
-    assert!(empty.contains("No documents on this page."), "{empty}");
+    let (drafts, _) = from_lines(
+        &run(&["find", "--eq", "status:draft", "--limit", "1"], 0),
+        &["report", "page"],
+    );
+    let after = drafts["report"]["page"]["next"].as_str().unwrap();
+    std::fs::write(root.join("alpha.md"), "---\nstatus: final\n---\n").unwrap();
+    support::eventually("the second draft to stop being one", || {
+        let empty = cli(
+            &fixture,
+            port,
+            &[
+                "--vault",
+                "notes",
+                "find",
+                "--eq",
+                "status:draft",
+                "--cursor",
+                after,
+            ],
+            0,
+        )
+        .stdout_text();
+        empty.contains("No documents on this page.")
+    });
     let human = cli(
         &fixture,
         port,

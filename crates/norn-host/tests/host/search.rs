@@ -13,10 +13,10 @@ use norn_store::LexicalQuery;
 use norn_testkit::process::Sandbox;
 use norn_testkit::wait::{Budget, Observed, wait_until};
 use norn_wire::{
-    AnswerAdvisory, CursorKey, CursorOrderChanged, ErrorDetail, ErrorEnvelope, Freshness,
-    FusionMethod, HitExplanation, LadderDeclaration, ModelIdentity, Moved, Predicate, ReasonCode,
-    Rung, RungReport, RungSelection, RungSet, RungSkipReason, ScoringMethod, SearchParams,
-    SearchReport, TrustState, VaultAddress,
+    AnswerAdvisory, Cursor, CursorKey, CursorOrderChanged, ErrorDetail, ErrorEnvelope, Freshness,
+    FusionMethod, HitExplanation, LadderDeclaration, ModelIdentity, Moved, PagedRows, Predicate,
+    ReasonCode, Rung, RungReport, RungSelection, RungSet, RungSkipReason, ScoringMethod,
+    SearchParams, SearchReport, TrustState, VaultAddress,
 };
 
 use crate::attach;
@@ -325,6 +325,12 @@ fn short_of_depth(answer: &Answered<SearchReport, SearchCost>) -> Vec<(Rung, u32
         .collect()
 }
 
+/// Where a cursor stands, without the query it records.
+fn position(next: &Option<Cursor>) -> Option<(&CursorKey, &norn_wire::Snapshot)> {
+    next.as_ref()
+        .map(|cursor| (cursor.key(), cursor.snapshot()))
+}
+
 fn vector_at_depth(vault: &attach::Vault) -> (SearchParams, SearchParams) {
     let unfiltered = searching(vault, "alpha")
         .with_rungs(exactly([Rung::Vector]))
@@ -359,7 +365,11 @@ fn lexical_floor_uncomposed_host_and_not_ready_refusal() {
             .search(&LexicalQuery::new("alpha").with_limit(2), &declared)
             .expect("the store's page");
         assert_eq!(bare.answer.report.page.rows, page.hits);
-        assert_eq!(bare.answer.report.page.next, page.next);
+        // The host's cursor records the query as well; the position is the store's.
+        assert_eq!(
+            position(&bare.answer.report.page.next),
+            position(&page.next)
+        );
         drop(snapshot);
 
         let not_enabled = refused(
@@ -585,6 +595,14 @@ fn hybrid_rrf_narrowing_floor_and_continuation() {
         );
     }
 
+    // The fused ladder's cursor continues its own query alone.
+    let mut other_query = hybrid.clone().with_after(cursor.clone());
+    other_query.query = "late".to_string();
+    assert_eq!(
+        refused(&serving, &other_query).detail(),
+        &ErrorDetail::cursor_not_taken(PagedRows::Hit, PagedRows::Hit)
+    );
+
     let before = sidecar_state(&serving, &vault);
     std::fs::write(vault.path().join("docs/late.md"), "alpha arrives late\n")
         .expect("a document landing");
@@ -791,7 +809,13 @@ fn depth_advisories_unfiltered_equivalence_and_non_finite_scores() {
         );
         assert!(filtered.work.candidate_pages > 0);
         assert_eq!(filtered.work.candidates, documents as u64);
-        assert_eq!(unfiltered.answer.report, filtered.answer.report);
+        // The two are different queries, so their cursors differ only in which.
+        let (all, narrowed) = (&unfiltered.answer.report, &filtered.answer.report);
+        assert_eq!(all.page.rows, narrowed.page.rows);
+        assert_eq!(all.page.moved, narrowed.page.moved);
+        assert_eq!(position(&all.page.next), position(&narrowed.page.next));
+        assert_eq!(all.ladder, narrowed.ladder);
+        assert_eq!(all.rule_sets, narrowed.rule_sets);
         assert_eq!(unfiltered.answer.advisories, filtered.answer.advisories);
         assert_eq!(unfiltered.answer.unsatisfied, filtered.answer.unsatisfied);
     }
