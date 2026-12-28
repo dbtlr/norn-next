@@ -342,9 +342,12 @@ where
         &self,
         params: &DescribeParams,
     ) -> Result<Answered<DescribeReport, DescribeWork>, ErrorEnvelope> {
-        self.answer_read(&params.vault, |_, snapshot, declared| {
+        let judged = crate::today::judged(std::borrow::Cow::Borrowed(params), None)?;
+        let mut answered = self.answer_read(&params.vault, |_, snapshot, declared| {
             Ok(snapshot.describe(params, declared)?.into())
-        })
+        })?;
+        judged.record_in(&mut answered.answer.report);
+        Ok(answered)
     }
 
     /// Answer a `get`: the one document `params.target` names in the vault

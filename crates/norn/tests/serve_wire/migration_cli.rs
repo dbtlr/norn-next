@@ -715,10 +715,15 @@ fn the_path_recipe_prints_every_page_or_nothing() {
     let script = walk.take("sh");
     assert_eq!(lines(&walk.shell(&script, 0)), expected);
 
-    // The same cursor under other filters is answered, from the wrong place.
+    // The same cursor under other filters is refused.
     let other = "cursor=$(jq -r .report.page.next page.json); \
         norn --vault notes find --eq status:other --cursor \"$cursor\"";
-    walk.shell(other, 0);
+    let refused = walk.shell_with(None, other, 2);
+    assert!(
+        refused.stderr_text().contains("belongs to another query"),
+        "{}",
+        refused.stderr_text()
+    );
 
     // A `norn` that does something first on its second call, between two pages.
     let shim = walk.home.join("shim");

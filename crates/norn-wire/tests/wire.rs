@@ -8708,6 +8708,13 @@ mod round_trip {
             );
             let read: Cursor = serde_json::from_str(&wire(&dated)).expect("reading a cursor back");
             assert_eq!((read.today(), &read), (Some(day), &dated));
+            let asked = dated.clone().with_query("q");
+            assert_eq!(
+                wire(&asked),
+                opaque(format!(r#"{fields},"today":"2026-12-21","query":"q"}}"#).as_bytes())
+            );
+            let read: Cursor = serde_json::from_str(&wire(&asked)).expect("reading a cursor back");
+            assert_eq!((read.query(), &read), (Some("q"), &asked));
 
             let retained = Cursor::retained_count(
                 Snapshot::new("e", 1, None, None),

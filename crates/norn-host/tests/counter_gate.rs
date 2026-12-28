@@ -3267,9 +3267,10 @@ fn read_the_continuations(
     configuration: Continuation,
 ) -> Vec<ContinuationReading> {
     let gated = Gated::attach(label, profile, configuration.gate);
-    // A repair cursor names a path and no selection, so every narrowing,
-    // admitting every gate document, continues from the one cursor.
-    let cursor = cursor_leaving_the_last(
+    // A repair cursor names a path, and the query it comes from. One that records
+    // no query continues any, so every narrowing, admitting every gate document,
+    // continues from the one cursor.
+    let minted = cursor_leaving_the_last(
         &gated,
         &gated
             .params()
@@ -3278,6 +3279,7 @@ fn read_the_continuations(
         gates(profile),
         configuration.gate.findings(),
     );
+    let cursor = norn_wire::Cursor::new(minted.snapshot().clone(), minted.key().clone());
     rule_narrowings(&gated)
         .into_iter()
         .map(|narrowing| {

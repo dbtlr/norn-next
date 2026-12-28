@@ -652,8 +652,10 @@ cat "$paths"
 - It prints advisories on standard error.
 - It stops when `.report.page.moved` is not empty. Then the vault changed since
   the page before, and a note can be missing or listed twice.
-- **Repeat the same filters with a cursor.** `find` does not check them. With
-  other filters it answers from the middle of another list, and exits 0.
+- **Repeat the same filters with a cursor.** `find` refuses a cursor from other
+  filters: it says that the cursor belongs to another query, and exits 2. Run it
+  again without `--cursor` to start from the first page. A cursor from an earlier
+  version of Norn records no query, so `find` takes it with any filters.
 
 A path can hold spaces, so read the output line by line. It holds no line break,
 because Norn takes no such file into the vault.

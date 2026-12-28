@@ -13,8 +13,9 @@
 //! byte that re-encoding names no position: a spelling that carries a field
 //! the fields do not hold, writes them in another order, or leaves an optional
 //! one out where its canonical form includes it is a string this crate never
-//! minted. Retained-count metadata is omitted for legacy tuple envelopes, and the day
-//! `today` was read as for a request that did not say it. Canonicality is what makes the
+//! minted. Retained-count metadata is omitted for legacy tuple envelopes, the
+//! fingerprint of the query where none was recorded, and the day `today` was
+//! read as for a request that did not say it. Canonicality is what makes the
 //! opaque string comparable as a value rather than as a structure a reader
 //! would have to normalize first.
 //!
@@ -22,8 +23,9 @@
 //! decode one; what the rendering buys is that nobody *builds* one. A position
 //! spelled by a client is a position no answer minted, and the parts a cursor
 //! carries — the establishment it was taken under, the key its order stopped
-//! at, and the day its request's `today` was read as, where it said `today` —
-//! are the parts a continuation is judged against.
+//! at, the fingerprint of its query, where one was recorded, and the day its
+//! request's `today` was read as, where it said `today` — are the parts a
+//! continuation is judged against.
 //!
 //! **The key carries the order's parts, not an offset.** Paging by offset
 //! re-reads rows under a moving corpus and skips or repeats them; a key is the
@@ -32,8 +34,12 @@
 //! carrying its own total order, because two row types with one key shape
 //! would be two orders sharing a spelling.
 //!
-//! **A cursor carries no filter, and one day.** A continuation repeats the
-//! request's filters itself. The word `today` in one means another day once
+//! **A cursor carries no filter, a fingerprint of them, and one day.** A
+//! continuation repeats the request's filters itself. A cursor records a
+//! fingerprint of the parts of its request that choose the rows
+//! ([`Cursor::query`]), so a continuation sending other parts is refused
+//! rather than answered from a place in another list. One that records none,
+//! as an earlier build's did, is judged on its other parts alone. The word `today` in a filter means another day once
 //! midnight passes, so a page answered for `today` records in its cursor the
 //! day that was ([`Cursor::today`]), and a continuation asking for `today`
 //! reads that day and no clock. The cursor of a request that did not say
@@ -804,6 +810,7 @@ pub struct Cursor {
     key: CursorKey,
     retained_count: Option<RetainedCount>,
     today: Option<CalendarDay>,
+    query: Option<String>,
 }
 
 impl Cursor {
@@ -815,7 +822,22 @@ impl Cursor {
             key,
             retained_count: None,
             today: None,
+            query: None,
         }
+    }
+
+    /// This cursor, of a page whose request's choosing parts have the
+    /// fingerprint `query`.
+    #[must_use]
+    pub fn with_query(mut self, query: impl Into<String>) -> Self {
+        self.query = Some(query.into());
+        self
+    }
+
+    /// The fingerprint of the parts that chose the rows of the page this
+    /// cursor stopped, or `None` where it records none.
+    pub fn query(&self) -> Option<&str> {
+        self.query.as_deref()
     }
 
     /// This cursor, of a page answered with `today` read as `day`.
@@ -847,6 +869,7 @@ impl Cursor {
                 binding: binding.into(),
             }),
             today: None,
+            query: None,
         }
     }
 
@@ -974,6 +997,8 @@ struct CursorFields {
     retained_count: Option<RetainedCount>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     today: Option<CalendarDay>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    query: Option<String>,
 }
 
 /// The characters a cursor is spelled in.
@@ -994,6 +1019,7 @@ impl Serialize for Cursor {
             key: self.key.clone(),
             retained_count: self.retained_count.clone(),
             today: self.today,
+            query: self.query.clone(),
         };
         let json = serde_json::to_vec(&fields).map_err(serde::ser::Error::custom)?;
         serializer.serialize_str(&base64url::encode(&json))
@@ -1024,8 +1050,12 @@ impl<'de> Deserialize<'de> for Cursor {
         if fields.retained_count.is_some() && !matches!(fields.key, CursorKey::Tally { .. }) {
             return Err(D::Error::custom(NO_POSITION));
         }
-        // Only an answer that filters documents reads `today`.
-        if fields.today.is_some() && !fields.key.rows().are_filtered() {
+        // Only an answer that filters documents reads `today`. A describe's
+        // facets choose its rows, so its cursor records a query as theirs do.
+        let rows = fields.key.rows();
+        if (fields.today.is_some() && !rows.are_filtered())
+            || (fields.query.is_some() && !rows.are_filtered() && rows != PagedRows::Facet)
+        {
             return Err(D::Error::custom(NO_POSITION));
         }
         Ok(Cursor {
@@ -1033,6 +1063,7 @@ impl<'de> Deserialize<'de> for Cursor {
             key: fields.key,
             retained_count: fields.retained_count,
             today: fields.today,
+            query: fields.query,
         })
     }
 }

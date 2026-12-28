@@ -350,7 +350,7 @@ impl Reservation {
         drop(built.database);
         Arc::new(Retained {
             id: built.id,
-            digest: selection_digest(&request),
+            digest: count_digest(&request),
             request,
             origin,
             orders,
@@ -500,10 +500,8 @@ fn tuple_key<'a>(members: impl IntoIterator<Item = &'a GroupEntry>) -> Vec<u8> {
     }
     encoded
 }
-pub(super) fn selection_digest(params: &CountParams) -> String {
-    let selection = serde_json::to_string(&(&params.vault, &params.by, &params.predicates))
-        .expect("typed count selection serializes");
-    crate::hash::sub_fingerprint(&selection)
+pub(super) fn count_digest(params: &CountParams) -> String {
+    crate::hash::selection_digest(&(&params.vault, &params.by, &params.predicates))
 }
 fn binding(params: &CountParams) -> CountParams {
     let mut copy = params.clone();
@@ -668,7 +666,7 @@ impl Snapshot {
         let Some(id) = cursor.retained_count_id() else {
             return Ok(None);
         };
-        if cursor.retained_count_binding() != Some(selection_digest(params).as_str()) {
+        if cursor.retained_count_binding() != Some(count_digest(params).as_str()) {
             return Ok(None);
         }
         let owner = self.count_results();

@@ -19,7 +19,7 @@ def event(index=0, ready=False):
         manifest = dict(active_paths=[f'bench/{i:02}.md' for i in range(30)])
         snapshot = dict(epoch='store', generation=3, schema_fingerprint=None, sidecar_revision=None)
         key = dict(row='document', order=dict(key=dict(by='path'), direction='ascending'), sort=None, path='bench/24.md')
-        token = base64.urlsafe_b64encode(json.dumps(dict(snapshot=snapshot,key=key)).encode()).decode().rstrip('=')
+        token = base64.urlsafe_b64encode(json.dumps(dict(snapshot=snapshot,key=key,query='0'*64)).encode()).decode().rstrip('=')
         response['answer']['report'] = dict(page=dict(rows=[dict(path=p) for p in manifest['active_paths'][:25]],next=token,moved=[]),rule_sets=[])
     result = dict(startup_stage=('public-get','public-find')[index], probe=('whole_slug','active_page')[index],
         operator_prefix_sequence=index+1, command=COMMANDS[index], mode='public',
@@ -63,10 +63,11 @@ class PublicReceipts(unittest.TestCase):
         row,manifest=event();row['answer']['report']['document']['body']['text']='wrong'
         with self.assertRaises(ValueError):public_answer(0,row,manifest)
         row,manifest=event(1);public_answer(1,row,manifest)
-        for field in ('key','snapshot'):
+        for field in ('key','snapshot','query'):
             wrong=copy.deepcopy(row)
             token=wrong['answer']['report']['page']['next'];cursor=json.loads(base64.urlsafe_b64decode(token+'='*(-len(token)%4)))
-            cursor[field]['path' if field=='key' else 'epoch']='wrong'
+            if field=='query':cursor.pop(field)
+            else:cursor[field]['path' if field=='key' else 'epoch']='wrong'
             wrong['answer']['report']['page']['next']=base64.urlsafe_b64encode(json.dumps(cursor).encode()).decode()
             with self.assertRaises(ValueError):public_answer(1,wrong,manifest)
 
