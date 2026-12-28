@@ -306,6 +306,23 @@ class ProcessTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "did not shut down cleanly"):
                 worker.close()
 
+    def test_shutdown_preserves_a_request_failure_of_a_worker_that_is_still_exiting(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            binary = root / "worker"
+            # The pipes close before the process ends, so the stop cannot be sent.
+            binary.write_text("#!/usr/bin/env python3\nimport os, sys, time\n"
+                              "print('NORN_PERFORMANCE {\"ready\":true}', flush=True)\n"
+                              "sys.stdin.readline()\nos.close(0)\nos.close(1)\n"
+                              "time.sleep(60)\n")
+            binary.chmod(0o700)
+            worker = Current(binary, root / "exiting")
+            with self.assertRaisesRegex(RuntimeError, "current worker ended"):
+                try:
+                    worker.call({"op": "search"})
+                finally:
+                    worker.close()
+
     def test_a_checkpoint_after_the_last_query_cannot_pass_shutdown_validation(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
