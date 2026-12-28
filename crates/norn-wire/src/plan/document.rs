@@ -588,8 +588,9 @@ pub enum SkipReason {
     /// carries no candidate head.
     SeveralTombstones,
     /// A link fix has one answer, but the link cannot be written to it: no
-    /// spelling reads back to the destination uniquely from the holder, or
-    /// the text layer refuses the edit. The note carries that reason.
+    /// spelling reads back to the destination uniquely from the holder, the
+    /// text layer refuses the edit, or a link written alike reaches its
+    /// heading and would change too. The note carries that reason.
     LinkNotRewritable,
 }
 

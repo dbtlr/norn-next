@@ -930,6 +930,20 @@ files `link/missing-block`. Wherever you select findings by kind,
 beside either kind counts nothing twice. Findings and summaries always name the
 kind itself.
 
+A heading can end in a backslash, as `## Path C:\` does. A wikilink with display
+text reaches it as `[[note#Path C:\|shown]]`, as in Obsidian. The backslash
+escapes the bar there, so a heading `Path C:` matches first, and Norn tries
+`Path C:\` when the note has no such heading. Outside a table,
+`[[note#Path C:\\|shown]]` names `Path C:\` and not `Path C:`. In a table write the
+backslash once, because Obsidian ends the cell at a doubled one and shows no link.
+`get` and `edit` need the heading's own backslash, as in `note#Path C:\`.
+
+Norn does not try the backslash for a chain of headings, such as
+`[[note#Top#Path C:\|shown]]`, or for an anchor that opens with heading markers.
+Outside a table, double the backslash in those. A repair writes `\\|` only over a
+plain bar. It skips a link with an escaped bar as `link_not_rewritable`, because
+that link can stand in a table.
+
 ```sh
 norn --vault notes validate --kind link/missing-anchor --summary
 norn --vault notes find --has-finding link/missing-block
@@ -1251,7 +1265,8 @@ the report says so:
 - A fix for a broken link changes every link to that address in the note,
   whatever heading each one names. When `--target 'old plan#Goals'` also changes
   a plain `[[old plan]]`, the fix carries a note with the number of other links.
-  A fix for a missing heading changes only the links that name that heading.
+  A fix for a missing heading changes only the links that name that heading. Where
+  one of them reaches a heading through its `\|`, the fix is skipped.
 - A field fix that would make another field required is skipped, and the skipped
   finding names that field.
 

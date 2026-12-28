@@ -1,5 +1,6 @@
 //! The host plans link changes and identifies the files they touch.
 use super::*;
+use crate::read_cli::{mcp, mcp_in_full, mcp_preview};
 use std::fs;
 
 fn report(fixture: &Fixture, port: u16, args: &[&str]) -> Value {
@@ -711,4 +712,134 @@ fn invalid_link_requests_stop_before_connecting() {
     ] {
         cli(&fixture, port, args, 2);
     }
+}
+
+/// A heading ending in a backslash is reached through either spelling of the
+/// escaped bar, a missing one is reported under the anchor as read, and repair
+/// and move write the bar the author escaped, over the CLI and MCP alike.
+#[test]
+fn an_escaped_bar_reaches_a_heading_ending_in_a_backslash() {
+    let (fixture, served, port, bearer) = host("cli-escaped-bar", "");
+    let root = a_vault(&fixture, "notes");
+    let holder = root.join("links.md");
+    let before = concat!(
+        r"[[target#Release notes for C:\|a]] [[target#Release notes for C:\\|b]]",
+        "\n\n| x | y |\n| --- | --- |\n",
+        r"| [[target#Release note for C:\|c]] | [[target#Nope\|d]] |",
+        "\n\n",
+        r"[[target#Release notes for C|e]] [[target#Nope\\|f]]",
+        "\n",
+    );
+    fs::write(&holder, before).unwrap();
+    fs::write(root.join("target.md"), "## Release notes for C:\\\n").unwrap();
+    assert_eq!(register(port, &bearer, "notes", &root).status, 200);
+
+    let missing = [
+        r"target#Release note for C:",
+        r"target#Nope",
+        r"target#Release notes for C",
+        r"target#Nope\",
+    ];
+    let page = |args: &[&str]| -> Value {
+        let asked = [&["--vault", "notes", "--format", "json"][..], args].concat();
+        serde_json::from_slice(&cli(&fixture, port, &asked, 0).stdout).unwrap()
+    };
+    let validate = page(&["validate", "--path", "links.md"]);
+    let native = mcp(
+        port,
+        &bearer,
+        "validate",
+        &json!({"vault":address("notes"), "kinds":[], "summary":false, "predicates":[{"op":"path","glob":"links.md"}]}),
+    );
+    for answer in [&validate, &native] {
+        let text = answer.to_string();
+        let targets: Vec<_> = answer["report"]["page"]["rows"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{text}"))
+            .iter()
+            .map(|row| {
+                assert_eq!(row["kind"], "link/missing-heading", "{text}");
+                row["target"].as_str().unwrap()
+            })
+            .collect();
+        assert_eq!(targets, missing, "{text}");
+    }
+
+    let resolved = page(&["get", "links.md", "--col", "links"]);
+    let native = mcp(
+        port,
+        &bearer,
+        "get",
+        &json!({"vault":address("notes"), "targets":["links.md"], "columns":[{"col":"links"}]}),
+    );
+    for answer in [&resolved, &native] {
+        let text = answer.to_string();
+        assert_eq!(text.matches(r#""health":"healthy""#).count(), 6, "{text}");
+    }
+
+    let kind = [
+        "repair",
+        "--kind",
+        "link/missing-heading",
+        "--threshold",
+        "suggested",
+    ];
+    let preview = report(&fixture, port, &[&kind[..], &["--dry-run"]].concat());
+    let native = mcp_preview(
+        port,
+        &bearer,
+        "repair",
+        &json!({"vault":address("notes"), "kinds":["link/missing-heading"], "threshold":"suggested"}),
+    );
+    assert_eq!(
+        support::unapproved(preview.clone()),
+        support::unapproved(native)
+    );
+    assert_eq!(fs::read_to_string(&holder).unwrap(), before);
+    // The link in the table stays: a doubled backslash would end its cell.
+    let skipped = preview["report"]["plan"]["provenance"]["skipped"].to_string();
+    assert!(skipped.contains("link_not_rewritable"), "{skipped}");
+    report(&fixture, port, &[&kind[..], &["--yes"]].concat());
+    let repaired = before.replace("notes for C|e", r"notes for C:\\|e");
+    assert_eq!(fs::read_to_string(&holder).unwrap(), repaired);
+    let left = page(&["validate", "--path", "links.md"]);
+    let text = left.to_string();
+    assert_eq!(
+        left["report"]["page"]["rows"].as_array().unwrap().len(),
+        3,
+        "{text}"
+    );
+
+    report(&fixture, port, &["move", "--yes", "target.md", "first.md"]);
+    let moved = repaired.replace("[[target", "[[first");
+    assert_eq!(fs::read_to_string(&holder).unwrap(), moved);
+    mcp_in_full(
+        port,
+        &bearer,
+        "move",
+        &json!({"vault":address("notes"), "from":"first.md", "to":"second.md"}),
+    );
+    assert_eq!(
+        fs::read_to_string(&holder).unwrap(),
+        moved.replace("[[first", "[[second")
+    );
+    // An edit of the heading alone judges the untouched links again, the
+    // escaped one that reaches it through its backslash included.
+    let missing_once = |count: usize| {
+        let started = std::time::Instant::now();
+        loop {
+            let answer = page(&["validate", "--path", "links.md"]);
+            let found = answer["report"]["page"]["rows"].as_array().map(Vec::len);
+            if found == Some(count) {
+                return;
+            }
+            assert!(started.elapsed().as_secs() < 20, "{count}: {answer}");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    };
+    fs::write(root.join("second.md"), "## Gone\n").unwrap();
+    missing_once(6);
+    fs::write(root.join("second.md"), "## Release notes for C:\\\n").unwrap();
+    missing_once(3);
+    assert_eq!(served.terminate().0.code(), Some(0));
 }

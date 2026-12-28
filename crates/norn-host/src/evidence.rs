@@ -2260,6 +2260,8 @@ pub struct RepairSuggestionsCost {
     pub declared_tags: u64,
     /// The rows the target-heading seeks returned.
     pub headings: u64,
+    /// The links looked at in the documents with a missing heading.
+    pub links: u64,
 }
 
 impl RepairSuggestionsCost {
@@ -2273,6 +2275,7 @@ impl RepairSuggestionsCost {
                 .saturating_sub(earlier.closed_set_members),
             declared_tags: self.declared_tags.saturating_sub(earlier.declared_tags),
             headings: self.headings.saturating_sub(earlier.headings),
+            links: self.links.saturating_sub(earlier.links),
         }
     }
 }
@@ -2284,6 +2287,7 @@ struct RepairSuggestionsAccount {
     closed_set_members: AtomicU64,
     declared_tags: AtomicU64,
     headings: AtomicU64,
+    links: AtomicU64,
 }
 
 impl RepairSuggestionsAccount {
@@ -2296,6 +2300,7 @@ impl RepairSuggestionsAccount {
         self.declared_tags
             .fetch_add(cost.declared_tags, Ordering::Relaxed);
         self.headings.fetch_add(cost.headings, Ordering::Relaxed);
+        self.links.fetch_add(cost.links, Ordering::Relaxed);
     }
 
     /// Read the lifetime totals.
@@ -2305,6 +2310,7 @@ impl RepairSuggestionsAccount {
             closed_set_members: self.closed_set_members.load(Ordering::Relaxed),
             declared_tags: self.declared_tags.load(Ordering::Relaxed),
             headings: self.headings.load(Ordering::Relaxed),
+            links: self.links.load(Ordering::Relaxed),
         }
     }
 }

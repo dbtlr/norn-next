@@ -3,7 +3,8 @@
 //! **An edit's anchor is exact.** A `str_replace` replaces text that occurs in
 //! the document exactly once. A section edit addresses a heading through the
 //! one shared section resolver, the one `get --section` and wikilink anchors
-//! use: ASCII case and whitespace folded, then a slug fallback. Two headings
+//! use: ASCII case and whitespace folded, then a slug fallback. The backslash
+//! that a wikilink's `\|` can lend its anchor is not tried here. Two headings
 //! the folding cannot tell apart are ambiguous. An anchor that is gone or
 //! ambiguous leaves its operation unresolved rather than guessing.
 //!

@@ -38,7 +38,8 @@
 //! [`anchor_readings`] is the one place an anchor's first two readings are
 //! made, and a stored link carries them beside the anchor, so a store's
 //! predicate over stored readings and this resolver agree about which
-//! headings an anchor matches.
+//! headings an anchor matches. One link adds a reading of its own where it has
+//! no second one ([`crate::Link::anchor_readings`]).
 //!
 //! The text reading comes first, so an anchor that names a heading by its
 //! whole text is never reinterpreted as another heading's marked text or slug.
@@ -340,7 +341,8 @@ pub struct AnchorReadings {
     pub text: String,
     /// The heading text past the anchor's `#` markers, as a heading reading:
     /// an ATX-shaped anchor's heading text, or a heading chain's last heading.
-    /// `None` where the anchor has no such markers.
+    /// `None` where the anchor has no such markers, unless a link fills it
+    /// ([`crate::Link::anchor_readings`]).
     pub marked: Option<String>,
 }
 

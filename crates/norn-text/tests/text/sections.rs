@@ -882,3 +882,36 @@ fn section_write_verbs_safety_guards_duplicates_fences_containers_and_structure(
         Ok("## A\ntext\n### C\nc\n\n## B\nb\n".to_string())
     );
 }
+
+/// What the one link in `source` is matched by.
+fn link_readings(source: &str) -> (String, Option<String>) {
+    let links = Document::parse(source);
+    let mut links = links.links().into_iter();
+    let link = links.next().expect("one link");
+    let readings = link.anchor_readings().expect("a heading anchor");
+    (readings.text, readings.marked)
+}
+
+/// **A heading anchor cut at an escaped bar is also matched with its
+/// backslash**: `\|` is the bar's escape, and a heading may end in the
+/// backslash all the same. No other link gains a reading.
+#[test]
+fn an_anchor_cut_at_an_escaped_bar_is_also_read_with_its_backslash() {
+    let read = |text: &str, marked: Option<&str>| (text.to_string(), marked.map(str::to_string));
+    for (link, expected) in [
+        (r"[[t#Path C:\|x]]", read("path c:", Some(r"path c:\"))),
+        (r"![[t#Path C:\|x]]", read("path c:", Some(r"path c:\"))),
+        (r"[[t#Path C: \|x]]", read("path c:", Some(r"path c: \"))),
+        (r"[[t#Path C:\\|x]]", read(r"path c:\", Some(r"path c:\\"))),
+        (r"[[t#Path C:|x]]", read("path c:", None)),
+        (r"[[t#Path C:\]]", read(r"path c:\", None)),
+        // A `#` in the anchor already reads a second way, which stands.
+        (
+            r"[[t#Top#Path C:\|x]]",
+            read("top#path c:", Some("path c:")),
+        ),
+        (r"[x](t.md#Path%20C:)", read("path c:", None)),
+    ] {
+        assert_eq!(link_readings(link), expected, "{link}");
+    }
+}
