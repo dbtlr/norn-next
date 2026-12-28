@@ -2112,17 +2112,15 @@ override the endpoint. `--vault NAME` also goes before or after the command,
 on the commands that address one vault, and a command's `-h` lists it only
 there. `serve`, `mcp`, `doctor`, `vault register`, `vault list`,
 `vault resolve`, the `service` and `token` commands, `completions`, `manpage`
-and `install` select no vault and refuse it with exit 2. Before the first word or after the command's name, the refusal names
-the command and says why. The `vault` group also accepts `--vault` between
-its name and the subcommand, as in `norn vault --vault NAME status`, and
-hands it to a subcommand that takes one; the group's help does not list it.
-For a subcommand that takes none, as in `norn vault --vault NAME list`, the
-refusal is exit 2 with the same hint, which also names the `vault`
-subcommands that take `--vault`. It follows Loom's generic unknown-option
-sentence, whose advice (a `./` path prefix, or `--` for `vault register`)
-does not apply, as the hint says. The `service` and `token` groups take no
-`--vault`, so `norn token --vault NAME list` is Loom's plain unknown-option
-refusal.
+and `install` select no vault and refuse it with exit 2. The refusal names the
+command and the nearest commands that take `--vault`, and says why this one
+does not. With `--format json` or `jsonl` its code is `misplaced-option`. The
+`vault` group also accepts `--vault` between its name and the subcommand, as in
+`norn vault --vault NAME status`, and hands it to a subcommand that takes one;
+the group's help does not list it. For a subcommand that takes none, as in
+`norn vault --vault NAME list`, the refusal is the same. The `service` and
+`token` groups take no `--vault`, so `norn token --vault NAME list` is refused
+for the group, without a reason.
 A command given `--config` or `--port` only connects: when no
 host answers there, it prints the `norn serve` command that starts one. When
 this installation holds no token yet and something already listens on the

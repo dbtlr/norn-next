@@ -83,10 +83,10 @@ fn help(details: &str, examples: &[&str]) -> HelpCommandFacts {
 /// Why `vault register`, `vault list` and `vault resolve` declare no
 /// `--vault`: the hint under Loom's refusal of it (`lib.rs`).
 pub(super) const REGISTER_NO_VAULT: &str =
-    "It registers a directory: name the registration with --name.";
-pub(super) const LIST_NO_VAULT: &str = "It lists every registration.";
+    "vault register registers a directory: name the registration with --name.";
+pub(super) const LIST_NO_VAULT: &str = "vault list lists every registration.";
 pub(super) const RESOLVE_NO_VAULT: &str =
-    "It resolves the working directory: use -C DIR to ask about another one.";
+    "vault resolve resolves the working directory: use -C DIR to ask about another one.";
 
 /// A path argument, relative to the command's working directory.
 fn path_from<I, R>(ctx: &Context<I, R>, globals: &Globals, path: &str) -> PathBuf {

@@ -217,11 +217,11 @@ fn every_command_line_in_the_skill_and_the_guide_parses_against_the_grammar() {
             // declares: the grammar reports the first fault in word order, so
             // the refusal of `--vault` means every earlier word parsed.
             let accepted = if let Some(command) = unrun_command(&example.args) {
+                // One spelling for the text and the escaped JSON message.
+                let stderr = found.stderr.replace("\\\"", "\"");
                 found.code == Some(2)
-                    && (found.stderr.contains("Unknown option \"--vault\"")
-                        || found.stderr.contains(r#"Unknown option \"--vault\""#))
-                    && found.stderr.contains(command)
-                    && found.stderr.contains(" takes no --vault.")
+                    && stderr.contains(command)
+                    && stderr.contains(" does not take \"--vault\".")
             } else {
                 found.code != Some(2)
             };

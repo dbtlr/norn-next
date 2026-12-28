@@ -5,13 +5,12 @@
 //! so `norn --vault NAME find` binds the name to `find`. A command that
 //! selects no registered vault does not declare it, so its help does not list
 //! it and the parse refuses it with exit 2. Before the first word or after
-//! the command's name, Loom reports an unknown option and the hint from
-//! `lib.rs` names the command and says why. The `vault` group declares a
-//! hidden `--vault` too, so between the group and its subcommand the value
-//! reaches a subcommand that takes one, and a subcommand that takes none
-//! gets the same refusal and hint, which also names the commands that do
-//! take it. The `token` group declares none, so its refusal is Loom's own,
-//! unknown and with no hint.
+//! the command's name, Loom's refusal names the command and the nearest
+//! commands that take the option, and the hint from `lib.rs` says why this one
+//! does not. The `vault` group declares a hidden `--vault` too, so between the
+//! group and its subcommand the value reaches a subcommand that takes one, and
+//! a subcommand that takes none gets the same refusal and hint. The `token`
+//! group declares none, so there Loom refuses it for the group, with no hint.
 //!
 //! An explicit `--vault NAME` selects that registration with no lookup.
 //! Otherwise the host resolves the working directory, or the `-C DIR`

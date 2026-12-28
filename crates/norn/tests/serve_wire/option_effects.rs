@@ -837,13 +837,14 @@ fn help_lists_only_options_the_command_accepts_and_vault_only_where_it_selects_o
             continue;
         }
 
-        let why = format!("{path} takes no --vault.");
+        let refusal = format!("Command \"{path}\" does not take \"--vault\". ");
         for args in [&leading, &trailing] {
             let out = cli(&fixture, port.parse().unwrap(), args, 2);
             assert!(out.stdout.is_empty(), "{}", out.stdout_text());
             let stderr = out.stderr_text();
-            assert!(stderr.contains("Unknown option \"--vault\""), "{stderr}");
-            assert!(stderr.contains(&why), "{args:?}: {stderr}");
+            assert!(stderr.contains(&refusal), "{args:?}: {stderr}");
+            // The refusal, Loom's pointer to the help, and the reason.
+            assert_eq!(stderr.lines().count(), 3, "{args:?}: {stderr}");
         }
         if !facts.options.iter().any(|option| option == "format") {
             continue; // `mcp` declares no result, so it has no machine form.
@@ -856,16 +857,13 @@ fn help_lists_only_options_the_command_accepts_and_vault_only_where_it_selects_o
             let stderr = out.stderr_text();
             assert_eq!(stderr.lines().count(), 1, "{stderr}");
             let error = &serde_json::from_str::<Value>(&stderr).unwrap()["error"];
-            assert_eq!(error["code"], "unknown-option", "{error}");
+            assert_eq!(error["code"], "misplaced-option", "{error}");
             assert_eq!(error["exitCode"], 2, "{error}");
             assert!(
-                error["hints"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|hint| hint.as_str().unwrap().starts_with(&why)),
+                error["message"].as_str().unwrap().starts_with(&refusal),
                 "{error}"
             );
+            assert_eq!(error["hints"].as_array().unwrap().len(), 2, "{error}");
         }
     }
     assert_eq!(takes_vault, TAKES_VAULT);
@@ -885,9 +883,8 @@ fn help_lists_only_options_the_command_accepts_and_vault_only_where_it_selects_o
 /// **`vault --vault NAME list` names the commands that do take `--vault`.**
 /// The group accepts the option so `vault --vault NAME status` reaches
 /// `status`; a subcommand that takes none is refused with exit 2, one line in
-/// a machine format, and a hint that says what applies, in place of Loom's
-/// generic advice, whichever form it takes. The token group declares none and keeps
-/// Loom's plain unknown-option refusal.
+/// a machine format, and a hint that says why. The token group declares none, so
+/// there the refusal is the group's and carries no reason.
 #[test]
 fn vault_between_group_and_a_command_without_it_says_which_commands_take_it() {
     let fixture = Fixture::new("opt-group-hint");
@@ -895,26 +892,25 @@ fn vault_between_group_and_a_command_without_it_says_which_commands_take_it() {
     let takers =
         "vault unregister, vault set, vault status, vault reload, vault rebuild, vault migrate";
     for (command, why) in [
-        ("list", "It lists every registration."),
+        ("list", "vault list lists every registration."),
         (
             "resolve",
-            "It resolves the working directory: use -C DIR to ask about another one.",
+            "vault resolve resolves the working directory: use -C DIR to ask about another one.",
         ),
         (
             "register",
-            "It registers a directory: name the registration with --name.",
+            "vault register registers a directory: name the registration with --name.",
         ),
     ] {
         let args = ["vault", "--vault", "x", command];
-        let hint = format!("vault {command} takes no --vault. {why}");
+        let refusal = format!(
+            "Command \"vault {command}\" does not take \"--vault\". Commands that take it: {takers}."
+        );
         let out = cli(&fixture, port, &args, 2);
         assert!(out.stdout.is_empty(), "{}", out.stdout_text());
         let stderr = out.stderr_text();
-        assert!(stderr.contains(&hint), "{stderr}");
-        assert!(
-            stderr.contains(&format!("The advice above does not apply. The vault commands that take --vault, after the group or the command name, are: {takers}.")),
-            "{stderr}"
-        );
+        assert!(stderr.contains(&refusal), "{stderr}");
+        assert!(stderr.lines().any(|line| line == why), "{stderr}");
 
         let mut json_args = args.to_vec();
         json_args.extend(["--format", "json"]);
@@ -923,24 +919,21 @@ fn vault_between_group_and_a_command_without_it_says_which_commands_take_it() {
         let stderr = out.stderr_text();
         assert_eq!(stderr.lines().count(), 1, "{stderr}");
         let error = &serde_json::from_str::<Value>(&stderr).unwrap()["error"];
-        assert_eq!(error["code"], "unknown-option", "{error}");
+        assert_eq!(error["code"], "misplaced-option", "{error}");
         assert_eq!(error["exitCode"], 2, "{error}");
-        let hints: Vec<&str> = error["hints"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|hint| hint.as_str().unwrap())
-            .collect();
+        assert_eq!(error["message"], refusal.as_str(), "{error}");
         assert!(
-            hints
-                .iter()
-                .any(|h| h.starts_with(&hint) && h.contains(takers)),
+            error["hints"].as_array().unwrap().contains(&why.into()),
             "{error}"
         );
     }
-    // No token command takes --vault: Loom's refusal stands, with no hint.
+    // No token command takes --vault, and the group declares none: the
+    // refusal is the group's.
     let out = cli(&fixture, port, &["token", "--vault", "x", "list"], 2);
-    assert!(out.stderr_text().contains("Unknown option \"--vault\""));
+    assert!(
+        out.stderr_text()
+            .contains("Command \"token\" does not take \"--vault\".")
+    );
 }
 
 /// **`vault --vault NAME status` reaches the vault**, as if written after

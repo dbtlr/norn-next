@@ -696,13 +696,19 @@ fn service_commands_refuse_vault_before_the_group_and_after_the_command() {
         let out = session.run(args);
         assert_eq!(out.status.code(), Some(2), "{args:?}");
         let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(stderr.contains("Unknown option \"--vault\""), "{stderr}");
-        assert!(stderr.contains("takes no --vault."), "{args:?}: {stderr}");
+        assert!(stderr.contains("does not take \"--vault\"."), "{stderr}");
+        assert!(
+            stderr.contains("The service runs the channel's one host"),
+            "{args:?}: {stderr}"
+        );
     }
-    // Between the group and the command, as for `token`: Loom's own refusal.
+    // Between the group and the command, as for `token`: the group refuses it.
     let out = session.run(&["service", "--vault", "notes", "status"]);
     assert_eq!(out.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("Unknown option \"--vault\""));
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .contains("Command \"service\" does not take \"--vault\".")
+    );
     for args in [
         &["service", "status", "--port", "4100"][..],
         &["--config", "x.toml", "service", "install"],
