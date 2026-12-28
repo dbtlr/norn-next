@@ -1065,7 +1065,11 @@ When `fresh.gave` is `refusal` or `nothing_to_change`, there is no new review an
 nothing to approve.
 
 Norn compares with the changes it has received. A note saved a few milliseconds
-before the write, or during it, can be missed.
+before the write, or during it, can be missed. Where that matters, [require which
+notes match](cli.md#guard-a-write-with-the-notes-that-match): a note saved and
+closed before the write was sent is then always counted. One saved during the write
+can still be missed, and so can one that the operating system does not report, such
+as a note another machine saves to a shared folder under `--watch native`.
 
 [Reviews and approvals](approvals.md) is the full contract, and
 [After a lost reply](mcp.md#after-a-lost-reply) says when to send a call again.

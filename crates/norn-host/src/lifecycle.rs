@@ -47,8 +47,8 @@ mod serving;
 
 use crate::approval::Asked;
 pub(crate) use apply::{ApplyAnswer, not_run};
-pub use apply::{ApplyEnd, ApplyEnding, ApplyProgress, PendingApply};
-use apply::{ApplyQueue, QueuedApply, RunningApply};
+pub use apply::{ApplyEnd, ApplyEnding, ApplyProgress, PendingApply, Receive, ReceiveWait};
+use apply::{ApplyQueue, ApplyReply, QueuedApply, RunningApply};
 use background::{BackgroundWake, Scheduler};
 pub use background::{MaintenanceReading, MaintenanceTurn, SchedulerReading};
 use claim::{Claim, Coverage, Leg};
@@ -752,6 +752,25 @@ pub trait EntryOps: Send + Sync + 'static {
         attachment: &mut Self::Attachment,
     ) -> Result<Option<Batch>, JobFailure> {
         self.poll(name, attachment)
+    }
+    /// Begin to wait until the watcher has received every change made before
+    /// this call: what an apply requiring a match set does before its intake,
+    /// since a file saved a moment ago can be the document that came to match
+    /// and be on its way to the watcher still.
+    ///
+    /// The wait ends with why Norn cannot say so, in words, where the time ran
+    /// out or the vault let nothing be told; the apply then refuses each match
+    /// set as not known. A lost watcher or root is a failure, as in any drain.
+    /// The waker of [`EntryOps::set_watch_waker`] is called when a report lets
+    /// the wait go on.
+    ///
+    /// The default holds no watcher that could be behind.
+    fn begin_receiving(
+        &self,
+        _name: &VaultName,
+        _attachment: &mut Self::Attachment,
+    ) -> Result<Receive, JobFailure> {
+        Ok(Receive::Ended(None))
     }
     /// When `attachment`'s claim-bound background clocks next come due — a
     /// clock already past is due now — or `None` where it keeps none.
@@ -3320,6 +3339,12 @@ impl<A: SnapshotSource> EntryState<A> {
         !self.applies.is_empty() && self.fit_to_apply()
     }
 
+    /// Whether the job marked against the entry is an apply that waits for the
+    /// changes made before it, and has nothing to do yet.
+    fn marks_an_apply_not_due(&self) -> bool {
+        matches!(self.claim.marker(), Some(Job::Apply(..))) && !self.applies.head_is_due()
+    }
+
     /// Whether the entry stands on a cause an apply's admission refuses for:
     /// out of service, parked, or untrusted — trust withheld or lost, or
     /// damage published.
@@ -4875,12 +4900,17 @@ fn dispatch_pending_where_free<O: EntryOps>(
 }
 
 /// Take the queue slot for the job `state` marks, under that hold, and send
-/// the job once the hold is given back.
+/// the job once the hold is given back. An apply that waits for the changes made
+/// before it is not sent before it is due: the watcher's report, or a later
+/// tick, has the dispatcher ask again.
 fn dispatch_marked<O: EntryOps>(
     shared: &Arc<Shared<O>>,
     entry: &Arc<Entry<O::Attachment>>,
     mut state: GateHold<'_, EntryState<O::Attachment>>,
 ) -> Result<(), HostError> {
+    if state.marks_an_apply_not_due() {
+        return Ok(());
+    }
     let Some(job) = state.claim.take_slot_for_marked() else {
         return Ok(());
     };
@@ -4934,8 +4964,9 @@ fn dispatch_taken_job<O: EntryOps>(
 
 /// One tick of the dispatcher thread: trim the idle readers, reap the entries
 /// idle at `now`, poll every attached entry's watcher, and send every job a
-/// full queue handed back. None of the four starts background work: the
-/// background scheduler starts maintenance at a wake or a deadline.
+/// full queue handed back or an apply's wait kept. None of the four starts
+/// background work: the background scheduler starts maintenance at a wake or a
+/// deadline.
 ///
 /// **Each step is caught on its own**, so an unwind in one skips neither the
 /// steps after it in this tick nor any later tick: the thread that catches it
@@ -6356,6 +6387,13 @@ impl<O: EntryOps> Host<O> {
     pub fn tallied<T>(&self, run: impl FnOnce() -> T) -> (T, crate::RequestTally) {
         self.requests.measure(run)
     }
+
+    /// Run the rest of a request [`Host::tallied`] ran the first part of: the
+    /// answer of an apply that was waited for in between. It adds to the same
+    /// request's cost.
+    pub fn tallied_rest<T>(&self, run: impl FnOnce() -> T) -> T {
+        self.requests.measure_the_rest(run).0
+    }
 }
 
 #[cfg(feature = "evidence")]
@@ -7358,7 +7396,7 @@ impl<O: EntryOps> Host<O> {
         let asked = asked.into();
         let entry = self.selected_entry(asked.vault())?;
         debug_assert_eq!(name, &entry.registration.name);
-        let (reply, answer) = mpsc::sync_channel(1);
+        let (reply, answered) = ApplyReply::channel();
         let progress = ApplyProgress::default();
         let dispatch = {
             let mut state = entry.gate.lock().expect("entry gate poisoned");
@@ -7413,6 +7451,7 @@ impl<O: EntryOps> Host<O> {
                 reply,
                 progress: progress.clone(),
                 recovery_demand,
+                wait: None,
             });
             // Routine derivation scheduled and not yet running is work the
             // apply's intake does itself, so the apply takes the claim over
@@ -7445,7 +7484,7 @@ impl<O: EntryOps> Host<O> {
         let shared = Arc::downgrade(&self.shared);
         let asked = name.clone();
         Ok(PendingApply::queued(
-            answer,
+            answered,
             progress,
             Box::new(move || unanswered_apply_cause(&shared, &asked)),
         ))
@@ -10670,16 +10709,24 @@ fn take_in_delivered_facts<'entry, O: EntryOps>(
 ///    delivered by then — those the entry had taken in and those the drain
 ///    delivered — as a commit of their own, publishing as a reconcile turn
 ///    does. Nothing delivered after the drain is taken in until the apply's
-///    changeset has committed. An intake that fails answers the apply not
-///    run, with the cause the failure's policy publishes, and so does one
-///    during which a read carried damage to the claim: the damage is
-///    published with the rebuild it owes, in the hold that ends the intake.
-/// 3. The apply itself, through [`EntryOps::apply`]: the one snapshot, the
+///    changeset has committed. An intake that fails answers the apply not run,
+///    with the cause the failure's policy publishes, and so does one during
+///    which a read carried damage to the claim: the damage is published with
+///    the rebuild it owes, in the hold that ends the intake.
+/// 3. For an apply requiring a match set, the wait: until the changes on their
+///    way to the watcher have been received ([`EntryOps::begin_receiving`]),
+///    for a bounded time, and a second intake behind it. **The wait holds no
+///    worker.** The leg ends with the apply back at the head of the queue and
+///    this job marked for it, which keeps the claim, and the dispatcher sends
+///    the job when there is something to do. The entry is `Ready` meanwhile, so
+///    a read owes nothing to the wait, and what comes in stays with the watcher
+///    until the second intake.
+/// 4. The apply itself, through [`EntryOps::apply`]: the one snapshot, the
 ///    plan, the applier, the changeset. The entry stays `Ready` throughout,
 ///    so a read meanwhile answers the state before the apply. A leg that
 ///    fails before its snapshot — its maintainership lost or unconfirmable —
 ///    is answered as a failed intake is.
-/// 4. The end: the facts the watcher delivered meanwhile are taken in, and
+/// 5. The end: the facts the watcher delivered meanwhile are taken in, and
 ///    the claim goes to the next queued apply, or to the reconcile those
 ///    facts — and a changeset that did not commit — owe, or back.
 ///
@@ -10691,7 +10738,7 @@ fn run_apply_job<O: EntryOps>(
     name: VaultName,
     epoch: u64,
 ) -> Option<O::Attachment> {
-    let (attachment, apply, work) = {
+    let (attachment, mut apply, work) = {
         let mut state = entry.gate.lock().expect("entry gate poisoned");
         if !state.claim.stands_at(epoch) {
             return None;
@@ -10719,66 +10766,61 @@ fn run_apply_job<O: EntryOps>(
         give_back_demand(&mut state, apply.recovery_demand, Instant::now());
         state.running_apply = Some(RunningApply::of(&apply));
         state.pin_for_leg(Leg::Job(epoch));
-        let (work, _) = state.pending.take();
+        // The facts known when a wait began are derived already. The rest are
+        // its second intake's.
+        let work = apply.wait.is_none().then(|| state.pending.take().0);
         (attachment, apply, work)
     };
-    let QueuedApply {
-        command,
-        asked,
-        reply,
-        progress,
-        ..
-    } = apply;
-    let reporter = reporter(entry, epoch);
-    let reach = if asked.takes_in_every_change() {
+    let reach = if apply.asked.takes_in_every_change() {
         IntakeReach::Observed
     } else {
         IntakeReach::Settled
     };
-
-    // The intake.
-    let mut attachment = match take_in_delivered_facts(
-        shared,
-        entry,
-        &name,
-        epoch,
-        attachment,
-        work,
-        (IntakeOverflow::Derive, reach),
-    ) {
-        IntakeEnd::Derived(mut state, attachment) => {
-            if !state.owes_a_rung() {
-                state.trust = TrustState::Ready;
-                // Standing Ready ends the version change's answer advisory.
-                state.transition_notice = None;
-            }
-            drop(state);
-            attachment
-        }
-        IntakeEnd::MovedOn(state, attachment) => {
-            answer_unplanned_apply(state, &name, epoch, &reply);
-            return Some(attachment);
-        }
-        IntakeEnd::Failed(state, attachment, failure) => {
-            end_apply_on_failure(
-                shared, entry, state, &name, epoch, attachment, failure, &reply,
-            );
-            return None;
-        }
-        // Damage a read met while the intake held the claim makes the store
-        // unfit to plan against: the intake published it with the rebuild it
-        // owes, and the apply is answered with it unrun. Every other
-        // unfitness is raised by a teardown or a park, which moves the claim
-        // past this leg and is answered above.
-        IntakeEnd::HandedOn(mut state, rebuild) => {
-            state.running_apply = None;
-            let cause = state.apply_cause(&name);
-            drop(state);
-            let _ = reply.send(Err(not_run(cause, None)));
-            dispatch_handoff(shared, entry, epoch, rebuild);
-            return None;
-        }
+    let reply = apply.reply.clone();
+    let intake = |attachment, work| {
+        take_in_for_apply(shared, entry, &name, epoch, attachment, work, reach, &reply)
     };
+    let mut attachment = match work {
+        Some(work) => match intake(attachment, work) {
+            Ok(attachment) => attachment,
+            Err(ended) => return ended,
+        },
+        None => attachment,
+    };
+    if apply.asked.requires_a_match_set() {
+        let receive = match apply.wait.take() {
+            Some(wait) => Ok(wait.advance()),
+            None => shared.ops.begin_receiving(&name, &mut attachment),
+        };
+        match receive {
+            Ok(Receive::Ended(unreceived)) => apply.asked.unreceived = unreceived,
+            Ok(Receive::Waiting(wait)) if !apply.progress.is_abandoned() => {
+                apply.wait = Some(wait);
+                return leave_apply_waiting(shared, entry, &name, epoch, attachment, apply);
+            }
+            // Its caller was answered and wants no more of it. It stands down
+            // before it would publish.
+            Ok(Receive::Waiting(_)) => {
+                apply.asked.unreceived = Some("nobody waits for this write any more".into());
+            }
+            Err(failure) => {
+                return fail_unplanned_apply(
+                    shared, entry, &name, epoch, attachment, failure, &reply,
+                );
+            }
+        }
+        attachment = match intake(attachment, Batch::default()) {
+            Ok(attachment) => attachment,
+            Err(ended) => return ended,
+        };
+    }
+    let QueuedApply {
+        command,
+        asked,
+        progress,
+        ..
+    } = apply;
+    let reporter = reporter(entry, epoch);
 
     let ApplyEnd { answer, heal } =
         match shared
@@ -10787,18 +10829,11 @@ fn run_apply_job<O: EntryOps>(
         {
             Ok(ended) => ended,
             // The leg failed before its snapshot, so nothing was planned,
-            // published or committed. An entry that moved past the leg
-            // meanwhile has published the cause the apply is answered with.
+            // published or committed.
             Err(failure) => {
-                let state = entry.gate.lock().expect("entry gate poisoned");
-                if moved_on_before_planning(&state, epoch) {
-                    answer_unplanned_apply(state, &name, epoch, &reply);
-                    return Some(attachment);
-                }
-                end_apply_on_failure(
-                    shared, entry, state, &name, epoch, attachment, failure, &reply,
+                return fail_unplanned_apply(
+                    shared, entry, &name, epoch, attachment, failure, &reply,
                 );
-                return None;
             }
         };
     // `None` where the apply stood down or met damage: it is answered below
@@ -10852,7 +10887,7 @@ fn run_apply_job<O: EntryOps>(
             _ => Err(progress.unanswered(|| state.apply_cause(&name))),
         };
         drop(state);
-        let _ = reply.send(answer);
+        reply.send(answer);
         return Some(attachment);
     }
     if let Some(heal) = heal {
@@ -10874,7 +10909,7 @@ fn run_apply_job<O: EntryOps>(
                 let state = entry.gate.lock().expect("entry gate poisoned");
                 Err(progress.unanswered(|| state.apply_cause(&name)))
             });
-            let _ = reply.send(answer);
+            reply.send(answer);
             return None;
         }
     };
@@ -10897,11 +10932,131 @@ fn run_apply_job<O: EntryOps>(
     };
     let answer = answer.unwrap_or_else(|| Err(progress.unanswered(|| state.apply_cause(&name))));
     drop(state);
-    let _ = reply.send(answer);
+    reply.send(answer);
     if let Some(job) = next {
         dispatch_handoff(shared, entry, epoch, job);
     }
     None
+}
+
+/// End the leg of an apply whose wait goes on. The apply is the queue's head
+/// again, and its job is marked against the entry and not sent, as one that a
+/// full queue refused: it keeps the claim, and [`dispatch_marked`] sends it once
+/// it is due.
+fn leave_apply_waiting<O: EntryOps>(
+    shared: &Arc<Shared<O>>,
+    entry: &Arc<Entry<O::Attachment>>,
+    name: &VaultName,
+    epoch: u64,
+    attachment: O::Attachment,
+    mut apply: QueuedApply,
+) -> Option<O::Attachment> {
+    let mut state = entry.gate.lock().expect("entry gate poisoned");
+    if moved_on_before_planning(&state, epoch) {
+        // Its file is gone once the caller has its answer.
+        drop(apply.wait);
+        answer_unplanned_apply(state, name, epoch, &apply.reply);
+        return Some(attachment);
+    }
+    state.unpin_leg(Leg::Job(epoch));
+    state.running_apply = None;
+    state.coverage.park_by(epoch, attachment);
+    apply.recovery_demand = record_demand(&mut state, false);
+    state.applies.put_back(apply);
+    // Damage a read met meanwhile is published at once, and answers the apply.
+    if let Some(rebuild) = hand_on_carried_damage(&mut state, name) {
+        drop(state);
+        dispatch_handoff(shared, entry, epoch, rebuild);
+        return None;
+    }
+    let job = state.claim.hand_on(|epoch| Job::Apply(name.clone(), epoch));
+    state.claim.end_job_leg(epoch);
+    state.claim.mark(job);
+    drop(state);
+    // The report can have come before the mark, and its wake with it.
+    let _ = dispatch_pending(shared, entry);
+    None
+}
+
+/// End an apply's job on a failure before anything was planned. An entry that
+/// moved past the leg meanwhile has published the cause the apply is answered
+/// with.
+fn fail_unplanned_apply<O: EntryOps>(
+    shared: &Arc<Shared<O>>,
+    entry: &Arc<Entry<O::Attachment>>,
+    name: &VaultName,
+    epoch: u64,
+    attachment: O::Attachment,
+    failure: JobFailure,
+    reply: &ApplyReply,
+) -> Option<O::Attachment> {
+    let state = entry.gate.lock().expect("entry gate poisoned");
+    if moved_on_before_planning(&state, epoch) {
+        answer_unplanned_apply(state, name, epoch, reply);
+        return Some(attachment);
+    }
+    end_apply_on_failure(
+        shared, entry, state, name, epoch, attachment, failure, reply,
+    );
+    None
+}
+
+/// One intake of an apply's leg, which leaves the entry `Ready` with every fact
+/// the watcher had delivered derived. Where the leg ends in it, the apply is
+/// answered, and the error is what the job returns.
+#[allow(clippy::too_many_arguments)] // The intake's own seven, and the apply's reply.
+fn take_in_for_apply<O: EntryOps>(
+    shared: &Arc<Shared<O>>,
+    entry: &Arc<Entry<O::Attachment>>,
+    name: &VaultName,
+    epoch: u64,
+    attachment: O::Attachment,
+    work: Batch,
+    reach: IntakeReach,
+    reply: &ApplyReply,
+) -> Result<O::Attachment, Option<O::Attachment>> {
+    match take_in_delivered_facts(
+        shared,
+        entry,
+        name,
+        epoch,
+        attachment,
+        work,
+        (IntakeOverflow::Derive, reach),
+    ) {
+        IntakeEnd::Derived(mut state, attachment) => {
+            if !state.owes_a_rung() {
+                state.trust = TrustState::Ready;
+                // Standing Ready ends the version change's answer advisory.
+                state.transition_notice = None;
+            }
+            drop(state);
+            Ok(attachment)
+        }
+        IntakeEnd::MovedOn(state, attachment) => {
+            answer_unplanned_apply(state, name, epoch, reply);
+            Err(Some(attachment))
+        }
+        IntakeEnd::Failed(state, attachment, failure) => {
+            end_apply_on_failure(
+                shared, entry, state, name, epoch, attachment, failure, reply,
+            );
+            Err(None)
+        }
+        // Damage a read met while the intake held the claim makes the store
+        // unfit to plan against: the intake published it with the rebuild it
+        // owes, and the apply is answered with it unrun. Every other
+        // unfitness is raised by a teardown or a park, which moves the claim
+        // past this leg and is answered above.
+        IntakeEnd::HandedOn(mut state, rebuild) => {
+            state.running_apply = None;
+            let cause = state.apply_cause(name);
+            drop(state);
+            reply.send(Err(not_run(cause, None)));
+            dispatch_handoff(shared, entry, epoch, rebuild);
+            Err(None)
+        }
+    }
 }
 
 /// Whether the entry moved past an apply's leg before the apply planned: a
@@ -10917,13 +11072,13 @@ fn answer_unplanned_apply<A: SnapshotSource>(
     mut state: GateHold<'_, EntryState<A>>,
     name: &VaultName,
     epoch: u64,
-    reply: &apply::ApplyReply,
+    reply: &ApplyReply,
 ) {
     state.unpin_leg(Leg::Job(epoch));
     state.running_apply = None;
     let cause = state.apply_cause(name);
     drop(state);
-    let _ = reply.send(Err(not_run(cause, None)));
+    reply.send(Err(not_run(cause, None)));
 }
 
 /// End an apply's job on a failed turn before anything was planned — its
@@ -10939,7 +11094,7 @@ fn end_apply_on_failure<O: EntryOps>(
     epoch: u64,
     attachment: O::Attachment,
     failure: JobFailure,
-    reply: &apply::ApplyReply,
+    reply: &ApplyReply,
 ) {
     state.unpin_leg(Leg::Job(epoch));
     state.running_apply = None;
@@ -10949,7 +11104,7 @@ fn end_apply_on_failure<O: EntryOps>(
         .lock()
         .expect("entry gate poisoned")
         .apply_cause(name);
-    let _ = reply.send(Err(not_run(cause, None)));
+    reply.send(Err(not_run(cause, None)));
 }
 
 #[derive(Clone, Copy)]

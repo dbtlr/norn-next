@@ -144,6 +144,7 @@ pub struct JobEvidence {
     apply_full_scan_steps: AtomicU64,
     /// Approvals looked for in an audit history.
     approval_lookups: AtomicU64,
+    receive_waits: AtomicU64,
     /// What the jobs' rule judgments paid, summed: one total of several
     /// counts, folded whole under its lock when a job ends.
     rule_work: Mutex<RuleWork>,
@@ -364,6 +365,10 @@ pub struct EvidenceReading {
     /// Approvals looked for in an audit history: one for each approved write
     /// whose planning was not the plan approved, and none for any other.
     pub approval_lookups: u64,
+    /// Writes requiring a match set that waited for the watcher to receive the
+    /// changes made before them. Each tried to make one file in its vault's
+    /// root.
+    pub receive_waits: u64,
     /// Snapshots the apply jobs established on the read handles they
     /// minted: one for an apply that read the store, and none for one that
     /// did not.
@@ -553,6 +558,7 @@ impl EvidenceReading {
             approval_lookups: self
                 .approval_lookups
                 .saturating_sub(earlier.approval_lookups),
+            receive_waits: self.receive_waits.saturating_sub(earlier.receive_waits),
             apply_snapshots_opened: self
                 .apply_snapshots_opened
                 .saturating_sub(earlier.apply_snapshots_opened),
@@ -699,6 +705,7 @@ impl JobEvidence {
             apply_mint_statements: get(&self.apply_mint_statements),
             apply_mints: get(&self.apply_mints),
             approval_lookups: get(&self.approval_lookups),
+            receive_waits: get(&self.receive_waits),
             apply_snapshots_opened: get(&self.apply_snapshots_opened),
             apply_statements: get(&self.apply_statements),
             apply_vm_steps: get(&self.apply_vm_steps),
@@ -799,6 +806,11 @@ impl JobEvidence {
     /// its vault's audit history was asked for an earlier call.
     pub(crate) fn count_approval_lookup(&self) {
         self.approval_lookups.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Record that a write requiring a match set waited for its watcher.
+    pub(crate) fn count_receive_wait(&self) {
+        self.receive_waits.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Record what one apply job ran on the snapshots it established, counted

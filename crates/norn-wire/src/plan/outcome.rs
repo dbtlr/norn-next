@@ -115,8 +115,10 @@ pub enum RefusedCheck {
     /// Which documents match is not known, so the plan is refused rather
     /// than trusted: the vault knows no such field, the value does not read
     /// as its type, some document's fields are unknown, a matching file
-    /// changed since it was indexed, or files in the vault changed while the
-    /// plan was being checked.
+    /// changed since it was indexed, files in the vault changed while the
+    /// plan was being checked, or Norn could not tell in time that it had
+    /// received every change made before the write, which it also cannot where
+    /// the vault's root takes no new file.
     #[non_exhaustive]
     MatchSetUnknown {
         /// What the documents are selected by.

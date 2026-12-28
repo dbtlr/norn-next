@@ -1,16 +1,19 @@
 //! The two fixed-size blocking pools host calls run on.
 //!
-//! **Reads and mutations never share threads.** Writes queued behind one
-//! vault's serial apply queue, or an `init` waiting for its vault to reach
-//! Ready, hold mutation-pool threads only, so they cannot hold the threads
-//! reads need on any vault. A vault's mutations take at most one mutation
+//! **Reads and mutations never share threads.** An `init` waiting for its
+//! vault to reach Ready holds a mutation-pool thread only, so it cannot hold
+//! the threads reads need on any vault. **An apply holds no thread while it
+//! waits**, neither in its vault's queue nor for the changes made before it
+//! (`request.rs`): however many vaults have one waiting, a mutation of another
+//! vault finds a thread. A vault's mutations take at most one mutation
 //! thread at a time: the rest wait on that vault's async semaphore, holding no
 //! thread (`semaphore.rs`).
 //!
 //! **The size is fixed and every thread lives as long as the pool**, spawned
 //! when the pool is made: the read pool at the read connections plus four,
 //! the mutation pool at eight. A thread count is then a bar rather than noise,
-//! and no thread is spawned on a request's path.
+//! and no thread is spawned on a request's path, but for the answer of an apply
+//! that waited (`request.rs`).
 //!
 //! **The queue needs no bound of its own.** Every job is a wire request the
 //! route admitted under its in-flight bound, and the job holds that request's

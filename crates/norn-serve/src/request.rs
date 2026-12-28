@@ -33,18 +33,19 @@
 //!
 //! **At the drain's bound each request still running is answered by its
 //! kind** ([`AtBound`]), each answer the drain's `started → answered`: an
-//! apply answers from its abandonment, which its own pool thread makes within
-//! one wait slice (`wire.rs`); a synchronous mutation is answered
-//! `serve/outcome-unknown` by the route, and the answer its host call gives
-//! later is discarded; a read is not answered — its connection closes with
-//! the process — and is marked cut off, so the drain does not wait for it.
+//! apply answers from its abandonment (`wire.rs`); a synchronous mutation is
+//! answered `serve/outcome-unknown` by the route, and the answer its host call
+//! gives later is discarded; a read is not answered — its connection closes
+//! with the process — and is marked cut off, so the drain does not wait for it.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use hyper::body::Bytes;
+use norn_host::PendingApply;
 use norn_wire::{ErrorDetail, ErrorEnvelope, NotReady, VaultName, Verb};
+use tokio::runtime::Handle;
 use tokio::sync::futures::Notified;
 use tokio::sync::oneshot;
 use tokio::time::Instant;
@@ -82,6 +83,9 @@ pub(crate) enum Dispatched {
     /// The host can no longer serve: its worker stopped. Whether the call
     /// took effect is not known.
     HostStopped(String),
+    /// An apply was admitted, and its answer is to come. The route waits for it
+    /// and has [`Dispatch::finish`] encode it, so no request ends in this.
+    Applying(PendingApply),
     /// An answer a per-request dispatcher already composed for its own
     /// protocol. The wire route's dispatcher never
     /// answers it.
@@ -101,6 +105,13 @@ pub(crate) struct Composed {
 pub(crate) trait Dispatch: Send + Sync + 'static {
     /// Parse `body` as `verb`'s params, call the host, and encode its answer.
     fn dispatch(&self, verb: Verb, body: &[u8]) -> Dispatched;
+
+    /// Encode the answer of an apply that [`dispatch`](Self::dispatch) admitted:
+    /// the one it has, or, where the drain's bound has `passed` first, what
+    /// abandoning it answers.
+    fn finish(&self, pending: PendingApply, passed: bool) -> Dispatched {
+        crate::wire::finished(pending, passed)
+    }
 
     /// Optional per-vault stance-change broadcast channel signalled with the
     /// vault name whenever a served vault changes readiness stance, waking
@@ -141,8 +152,8 @@ pub(crate) enum Lane {
 pub(crate) enum AtBound {
     /// A read: its connection closes with the process.
     CloseWithProcess,
-    /// An apply holding a `PendingApply`: its pool thread abandons it and
-    /// answers from the record.
+    /// An apply holding a `PendingApply`: the task that waits for it abandons it
+    /// and answers from the record.
     Abandon,
     /// A synchronous mutation, which holds nothing the route can abandon:
     /// answered `serve/outcome-unknown`.
@@ -226,6 +237,9 @@ pub(crate) struct Run {
 /// the claim then last until that job's host call has returned, or until a
 /// thread has taken the job up and it ran nothing. A queued job's body stays
 /// counted under the in-flight bound with it.
+///
+/// **An admitted apply gives its slot back while it waits**, so that waits
+/// refuse nobody else. There is at most one for each vault, by its turn.
 struct Held {
     verb: Verb,
     body: Bytes,
@@ -234,7 +248,7 @@ struct Held {
     arrived: std::time::Instant,
     dispatcher: Arc<dyn Dispatch>,
     admitted: Admitted,
-    _slot: InFlight,
+    slot: Mutex<Option<InFlight>>,
     _turn: Option<Turn>,
 }
 
@@ -345,7 +359,7 @@ impl Wire {
             arrived,
             dispatcher,
             admitted,
-            _slot: slot,
+            slot: Mutex::new(Some(slot)),
             _turn: turn,
         });
         let mut last_warming: Option<ErrorEnvelope> = None;
@@ -514,6 +528,8 @@ impl Wire {
             let held = Arc::clone(held);
             let counters = Arc::clone(&self.counters);
             let deadline = deadline.into_std();
+            let runtime = Handle::current();
+            let drain = Arc::clone(&self.drain);
             pool.submit(Box::new(move || {
                 // A job taken up past its deadline expires its claim itself:
                 // the timer that would have can fire late, and the request
@@ -545,6 +561,10 @@ impl Wire {
                 let dispatched = standing
                     .and_then(|vault| held.dispatcher.standing_refusal(&vault, held.arrived))
                     .unwrap_or_else(|| held.dispatcher.dispatch(held.verb, &held.body));
+                if let Dispatched::Applying(pending) = dispatched {
+                    runtime.spawn(await_apply(pending, held, answer, drain));
+                    return;
+                }
                 // The host call has returned: this job's share goes before
                 // the answer, so a request that has its answer holds the
                 // only share left.
@@ -598,8 +618,7 @@ impl Wire {
                             }
                         }
                         AtBound::CloseWithProcess => cut_off = Some(self.drain.cut_off()),
-                        // The pool thread answers from the abandonment within
-                        // one wait slice.
+                        // `await_apply` answers from the abandonment.
                         AtBound::Abandon => {}
                     }
                 }
@@ -616,6 +635,43 @@ impl Wire {
                 }
             }
         }
+    }
+}
+
+/// Wait for the answer of an admitted apply, holding no thread, and send it.
+///
+/// **It is a task of its own**, so the request's hold lasts until the apply has
+/// ended, whether or not its client is still there. The answer is encoded on a
+/// thread of the runtime's own: every pool thread can be in a call that will not
+/// return before the host goes, and this answer waits for none of them. There is
+/// one for each vault at most. At the drain's bound it is encoded here, since an
+/// abandonment answers at once.
+async fn await_apply(
+    mut pending: PendingApply,
+    held: Arc<Held>,
+    answer: oneshot::Sender<Dispatched>,
+    drain: Arc<Drain>,
+) {
+    drop(
+        held.slot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take(),
+    );
+    let passed = tokio::select! {
+        biased;
+        () = std::future::poll_fn(|context| pending.poll_answered(context)) => false,
+        () = drain.bound_passed() => true,
+    };
+    let finish = move || {
+        let dispatched = held.dispatcher.finish(pending, passed);
+        drop(held);
+        let _ = answer.send(dispatched);
+    };
+    if passed {
+        finish();
+    } else {
+        tokio::task::spawn_blocking(finish);
     }
 }
 
@@ -1702,10 +1758,10 @@ mod tests {
         );
     }
 
-    /// An apply at the bound is answered by its own pool thread's
-    /// abandonment, so the route only waits for it.
+    /// The route answers no apply at the bound itself: it waits for the call to
+    /// return, or for what abandoning the apply answers.
     #[tokio::test(flavor = "current_thread")]
-    async fn an_apply_at_the_bound_waits_for_its_pool_threads_answer() {
+    async fn an_apply_at_the_bound_waits_for_its_own_answer() {
         let host = Scripted::new([]);
         let wire = Arc::new(draining_wire(host.clone(), Duration::from_millis(20)));
         // Made after the wire, so a failing case closes the hold before the

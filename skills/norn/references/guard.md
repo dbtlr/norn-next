@@ -25,10 +25,10 @@ The set is judged before the plan writes, so leave out notes the plan creates. O
 On `vault/plan-refused`, also inside `vault/approval-refused` as `error.detail.fresh.refusal`, read `detail.checks`:
 
 - `match_set_differs`: `missing` and `unexpected` list the first paths beside a true `total`. Read those notes and decide again. Do not just copy `found` into `expected`.
-- `match_set_unknown`: read `detail`. Fix a misspelled field or the notes it names, or send the plan again after files changed.
+- `match_set_unknown`: read `detail`. Fix a misspelled field, the notes it names or a root that takes no new file. Send the plan again if files changed or Norn did not receive every change in 5 seconds. A large polled vault can refuse every time.
 
 Resend an interrupted plan unchanged. Its own landed changes still count as expected.
 
-A file saved after the last check, or a few milliseconds before the apply, can be missed. Under polling, that grows to about a quarter second plus scan time before the apply.
+A note saved and closed before the write is sent is always counted. One saved after the last check, or just before it, can be missed. So can one the system does not report, such as another machine’s save to a shared folder without polling.
 
 A `fields` match is refused while any note’s fields are unknown: an unreadable note or folder, broken frontmatter or a file that is not UTF-8. A broken note under `paths.validation_exempt` does not refuse it and can hide a match. An unreadable note still matches by name. An unreadable folder also refuses a filename match.

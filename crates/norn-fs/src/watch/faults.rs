@@ -638,8 +638,7 @@ impl StreamArm {
             delivered @ Err(_) => return delivered,
         };
         // A delivery the watcher folds into no batch is not one this arm stands
-        // in place of. inotify asks for `IN_OPEN`, so under live coverage every
-        // document a heal reads arrives here as an access; and every backend
+        // in place of. An access says nothing of a file; and every backend
         // reports paths this vault's coverage plan takes in and its ingest then
         // discards — a sibling of the vault root, an excluded place. An arm
         // spent on one of those would report a stream that failed or overflowed

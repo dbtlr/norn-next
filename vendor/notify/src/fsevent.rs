@@ -64,6 +64,10 @@ bitflags::bitflags! {
 /// to the event handler.
 pub type HistoryDone = Arc<dyn Fn() + Send + Sync>;
 
+/// Called after the last event of each delivery has been handed to the event
+/// handler.
+pub type DeliveryEnd = Arc<dyn Fn() + Send + Sync>;
+
 /// The identifier of the most recent event this host recorded.
 ///
 /// Identifiers come from one per-host source and increase across every attached
@@ -81,6 +85,7 @@ pub struct FsEventWatcher {
     flags: fs::FSEventStreamCreateFlags,
     event_handler: Arc<Mutex<dyn EventHandler>>,
     history_done: HistoryDone,
+    delivery_ended: DeliveryEnd,
     runloop: Option<(cf::CFRunLoopRef, thread::JoinHandle<()>)>,
     recursive_info: HashMap<PathBuf, bool>,
 }
@@ -260,6 +265,7 @@ struct StreamContextInfo {
     event_handler: Arc<Mutex<dyn EventHandler>>,
     history_done: HistoryDone,
     recursive_info: HashMap<PathBuf, bool>,
+    delivery_ended: DeliveryEnd,
 }
 
 // Free the context when the stream created by `FSEventStreamCreate` is released.
@@ -309,6 +315,7 @@ impl FsEventWatcher {
             event_handler,
             fs::kFSEventStreamEventIdSinceNow,
             Arc::new(|| {}),
+            Arc::new(|| {}),
         )
     }
 
@@ -333,15 +340,22 @@ impl FsEventWatcher {
     ///
     /// `since_when` applies to every stream this watcher starts, so a watcher
     /// built here replays the same interval again if its path set changes.
+    ///
+    /// `delivery_ended` runs on the same thread after each delivery. The system
+    /// reports a path that changed twice once, at its later change, so within
+    /// one delivery an event can follow one of a change made after it. All of
+    /// them have reached the handler when the delivery has ended.
     pub fn with_event_history<F: EventHandler>(
         event_handler: F,
         since_when: fs::FSEventStreamEventId,
         history_done: impl Fn() + Send + Sync + 'static,
+        delivery_ended: impl Fn() + Send + Sync + 'static,
     ) -> Result<Self> {
         Self::from_parts(
             Arc::new(Mutex::new(event_handler)),
             since_when,
             Arc::new(history_done),
+            Arc::new(delivery_ended),
         )
     }
 
@@ -349,6 +363,7 @@ impl FsEventWatcher {
         event_handler: Arc<Mutex<dyn EventHandler>>,
         since_when: fs::FSEventStreamEventId,
         history_done: HistoryDone,
+        delivery_ended: DeliveryEnd,
     ) -> Result<Self> {
         Ok(FsEventWatcher {
             paths: unsafe {
@@ -359,6 +374,7 @@ impl FsEventWatcher {
             flags: fs::kFSEventStreamCreateFlagFileEvents | fs::kFSEventStreamCreateFlagNoDefer,
             event_handler,
             history_done,
+            delivery_ended,
             runloop: None,
             recursive_info: HashMap::new(),
         })
@@ -491,6 +507,7 @@ impl FsEventWatcher {
         let context = Box::into_raw(Box::new(StreamContextInfo {
             event_handler: self.event_handler.clone(),
             history_done: self.history_done.clone(),
+            delivery_ended: self.delivery_ended.clone(),
             recursive_info: self.recursive_info.clone(),
         }));
 
@@ -683,6 +700,7 @@ unsafe fn callback_impl(
             event_handler.handle_event(Ok(ev));
         }
     }
+    ((*info).delivery_ended)();
 }
 
 impl Watcher for FsEventWatcher {

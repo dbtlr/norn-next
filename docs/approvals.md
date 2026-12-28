@@ -158,7 +158,9 @@ Norn plans the request as a preview would, then compares.
 
 The last row is about the meaning of a refusal and not its code. It covers every
 `host/` code, and also `vault/transition-withheld`, `vault/root-changed` and
-`vault/write-failed`.
+`vault/write-failed`. A [match set](glossary.md#product-language) that Norn could
+not confirm in time is the exception. It is answered as another plan is, so that
+an earlier attempt is still found.
 
 The comparison is strict: it fails if the plan or the forecast differs in any
 way. For example:
@@ -177,9 +179,32 @@ forecast equal.
 changes that Norn had received when it started. A note saved after that, or just
 before it and not yet received, can join a selection or link to a note that is
 moved or deleted, and the write still goes ahead. A write without an approval has
-the same limit. A plan that requires an exact
-[match set](glossary.md#product-language) is checked once more, just before its
-first write.
+the same limit.
+
+**A plan that requires an exact [match set](glossary.md#product-language) waits
+first.** With an approval or without one, Norn plans such a write only after it has
+received every change made before the write arrived. So a note saved and closed
+before the write was sent is always counted, in the match set and in everything
+else that is planned. Norn looks for new changes once more, just before the first
+write. A note saved after that look can still be missed, as can one saved just
+before it and not yet received. And Norn counts only what the operating system
+reports. A native watcher does not hear of a note that another machine saves to a
+shared folder, and a polled one sees it once it appears on this machine.
+
+The wait ends after five seconds at most. If Norn has not received the changes by
+then, or the vault's root takes no new file for the hidden one that it [waits
+with](architecture.md#read-a-snapshot-check-a-write-against-the-files), it does not
+know which notes match, and the second planning ends in a refusal that says why.
+Nothing is written, and the same call can be sent again. That does not help while
+the root takes no new file, and a polled vault too large to scan in time can refuse
+such a write every time. An approved write is then answered as [any other
+mismatch](#after-a-lost-reply) is. So a repeat of a call that already made its
+change is still told so, although this time the wait failed. A root that is missing
+or was replaced, and a watcher that was lost, end the wait with their own refusal,
+and Norn looks for no earlier attempt.
+
+A preview does not wait for this, so its match set can be a moment behind the
+files. The approved write checks the set again.
 
 **The plan that is compared is the plan that is applied.** Norn does not plan a
 third time. The applier still makes all its own checks, so an edit that arrives
@@ -220,7 +245,7 @@ A caller whose reply to an approved write was lost sends the same call again.
 | It finished, and the approval was given to another request than the second call | `vault/approval-refused`, with the record of the first, its files, and what the fresh planning gave. Nothing is written. |
 | It stopped part-way | `vault/approval-refused`, with the record, what became of each file, and what the fresh planning gave. Nothing is written. |
 | Norn cannot tell | `vault/approval-refused`, with the record if there is one, what Norn saw of each file later, and what the fresh planning gave. Nothing is written. |
-| It wrote nothing, and the vault changed | `vault/approval-refused`, with what the fresh planning gave. |
+| It wrote nothing, and the vault changed or Norn could not confirm the match set | `vault/approval-refused`, with what the fresh planning gave. |
 
 `already_applied` is an answer and not a refusal, since the approved change was
 made. A repeat that carries a resolved plan can get another answer if
@@ -355,6 +380,8 @@ migrate`, where it once sent the whole plan back.
 ## Cost
 
 The preview plans the change, and the approved call plans it once more, as every
-write does. The comparison follows the size of the plan. A lookup happens
-only after a mismatch, uses an index, and does not grow with the number of
-records. One that finds none also reads the marks that recoveries left.
+write does. Only a write that requires a match set also waits for the changes made
+before it: about as long as the watcher takes to report one change, or up to a few
+scans of a vault watched by polling. The comparison follows the size of the plan. A
+lookup happens only after a mismatch, uses an index, and does not grow with the
+number of records. One that finds none also reads the marks that recoveries left.

@@ -454,6 +454,8 @@ fn settle(verb: Verb, ended: Ended, context: &Context) -> Settled {
             context.stopper.worker_stopped(&detail);
             Settled::Refused(outcome_unknown_envelope())
         }
+        // The route has waited for every apply (`request.rs`).
+        Ended::Dispatched(Dispatched::Applying(_)) => Settled::Refused(outcome_unknown_envelope()),
         Ended::Draining => Settled::Refused(draining_envelope()),
         Ended::Busy => Settled::Refused(ErrorEnvelope::new(
             "this request waited past its deadline to be taken up, and nothing ran; send it again",

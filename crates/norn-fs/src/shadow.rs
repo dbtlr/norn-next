@@ -16,6 +16,14 @@
 //! rename and a rename cannot cross filesystems: a fixed global temporary
 //! location is structurally impossible, not merely inconvenient.
 //!
+//! **One kind of file is the exception, and it holds nothing.** The marker that
+//! a write waits with ([`crate::watch::Subscription::receiving`]) is made in
+//! the vault's root, because it has to be a change that the vault's watcher
+//! reports, and in a folder that is sure to be watched. It is empty, its name
+//! leads with a dot, and it is gone once it was reported. Other tools can see
+//! it for that time, which is the price of the proof and is paid only by a
+//! write that requires a match set.
+//!
 //! Two placements, and the device comparison chooses between them:
 //!
 //! - [`Placement::DataRoot`] — the temporary directory inside the derived

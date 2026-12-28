@@ -138,26 +138,34 @@ fn resolved_plan(value: &Value) -> Option<Value> {
     }
 }
 
-/// An apply sent on a connection of its own, answered on the returned
-/// thread with the instant its answer was read.
+/// An apply sent on a connection of its own, whose answer is still to be read.
+/// The host looks out for the client's leaving only on one it is to `keep`.
+#[cfg(all(target_os = "linux", feature = "induced-failure"))]
+fn apply_sent(port: u16, bearer: &str, plan: &Value, keep: bool) -> std::net::TcpStream {
+    use std::io::Write as _;
+    let body = serde_json::to_vec(&json!({ "mode": "apply", "plan": plan })).unwrap();
+    let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let connection = if keep { "keep-alive" } else { "close" };
+    let head = format!(
+        "POST /v1/wire/apply HTTP/1.1\r\nHost: x\r\nConnection: {connection}\r\n\
+         Authorization: Bearer {bearer}\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(head.as_bytes()).unwrap();
+    stream.write_all(&body).unwrap();
+    stream
+}
+
+/// [`apply_sent`], answered on the returned thread with the instant its answer
+/// was read.
 #[cfg(all(target_os = "linux", feature = "induced-failure"))]
 fn send_apply(
     port: u16,
     bearer: &str,
     plan: &Value,
 ) -> std::thread::JoinHandle<Option<(Reply, Instant)>> {
-    use std::io::Write as _;
-    let body = serde_json::to_vec(&json!({ "mode": "apply", "plan": plan })).unwrap();
-    let bearer = bearer.to_string();
+    let mut stream = apply_sent(port, bearer, plan, false);
     std::thread::spawn(move || {
-        let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
-        let head = format!(
-            "POST /v1/wire/apply HTTP/1.1\r\nHost: x\r\nConnection: close\r\nAuthorization: \
-             Bearer {bearer}\r\nContent-Length: {}\r\n\r\n",
-            body.len()
-        );
-        stream.write_all(head.as_bytes()).ok()?;
-        stream.write_all(&body).ok()?;
         let mut answer = Vec::new();
         std::io::Read::read_to_end(&mut stream, &mut answer).ok()?;
         let answered = Instant::now();
@@ -652,6 +660,110 @@ fn a_longer_draining_host_releases_the_lock_for_a_shorter_waiter() {
         closed.elapsed()
     );
     assert_eq!(waiter.terminate().0.code(), Some(0));
+}
+
+/// **A stopping host keeps the channel's lock while an apply can still write**,
+/// also one whose client has gone. The next host then starts after it, and
+/// serves the vault.
+#[test]
+#[cfg(all(target_os = "linux", feature = "induced-failure"))]
+fn an_apply_whose_client_has_gone_keeps_the_next_host_waiting() {
+    let (fixture, mut served, port, bearer, root) = serving("serve-drain-gone");
+    assert_eq!(served.terminate().0.code(), Some(0));
+    let held = fixture.config_dir().join("apply-hold.lock");
+    let gate = support::hold_file_lock(&held);
+    served = fixture.start_with(&["serve"], |command| {
+        command
+            .env("NORN_FS_ARMED_STAGES", "swap@2=hold")
+            .env("NORN_FS_HOLD_LOCK", &held);
+    });
+    served.listening_port();
+    let listening = Instant::now();
+    let plan = the_plan(port, &bearer);
+    let client = apply_sent(port, &bearer, &plan, true);
+    support::wait_for_file_lock(&served, &held);
+    drop(client);
+    served.send(libc::SIGTERM);
+    support::eventually("the listener closing", || {
+        std::net::TcpStream::connect(("127.0.0.1", port)).is_err()
+    });
+    let mut next = fixture.start(&["serve"]);
+    next.line_starting("the channel lock in");
+    // The host's own recheck of the lock, every five seconds, holds it too
+    // until it next wakes. Only past that does it matter who else does.
+    while listening.elapsed() < Duration::from_millis(5_700) {
+        assert!(served.running(), "the held apply keeps the old host alive");
+        assert!(
+            std::net::TcpStream::connect(("127.0.0.1", port)).is_err(),
+            "the next host serves while the old one still applies"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(gate);
+    assert_eq!(served.wait_within(Duration::from_secs(7)).0.code(), Some(0));
+    assert_eq!(next.listening_port(), port);
+    let written = landed(&root);
+    let body = json!({ "vault": notes(), "targets": ["alpha.md"], "columns": [],
+        "collection": null });
+    let read = wire(port, &bearer, "get", &body);
+    assert_eq!(read.status, 200, "{}", read.body_text());
+    assert_eq!(
+        landed(&root),
+        written,
+        "nobody writes after the lock is free"
+    );
+    assert_eq!(next.terminate().0.code(), Some(0));
+}
+
+/// **An apply that ends in the drain is answered by its bound**, though every
+/// thread that runs synchronous mutations is held until later.
+#[test]
+#[cfg(all(target_os = "linux", feature = "induced-failure"))]
+fn an_apply_that_ends_in_the_drain_is_answered_while_every_mutation_thread_is_held() {
+    let (fixture, mut served, port, bearer, root) = serving("serve-drain-crowded");
+    assert_eq!(served.terminate().0.code(), Some(0));
+    let held = fixture.config_dir().join("apply-hold.lock");
+    let gate = support::hold_file_lock(&held);
+    served = fixture.start_with(&["serve"], |command| {
+        command
+            .env("NORN_FS_ARMED_STAGES", "swap@2=hold")
+            .env("NORN_FS_HOLD_LOCK", &held);
+    });
+    served.listening_port();
+    let answering = send_apply(port, &bearer, &the_plan(port, &bearer));
+    support::wait_for_file_lock(&served, &held);
+    let registry = fixture.config_dir().join(".registry.toml.lock");
+    let crowd = support::hold_file_lock(&registry);
+    // One for each thread of the mutation pool.
+    let registering: Vec<_> = (0..8)
+        .map(|at| {
+            let (name, bearer) = (format!("crowd{at}"), bearer.clone());
+            let body =
+                json!({ "registration": { "name": &name, "root": a_vault(&fixture, &name) } });
+            std::thread::spawn(move || wire(port, &bearer, "vault_register", &body))
+        })
+        .collect();
+    support::wait_for_file_lock(&served, &registry);
+    std::thread::sleep(Duration::from_millis(300));
+    let signalled = Instant::now();
+    served.send(libc::SIGTERM);
+    drop(gate);
+    let (reply, answered) = answering
+        .join()
+        .unwrap()
+        .expect("the apply was answered before the host exited");
+    assert_eq!(reply.status, 200, "{}", reply.body_text());
+    assert_eq!(landed(&root), CREATES);
+    assert!(
+        answered.duration_since(signalled) < DRAIN_BOUND + Duration::from_millis(500),
+        "answered {:?} after the signal",
+        answered.duration_since(signalled)
+    );
+    drop(crowd);
+    for registering in registering {
+        registering.join().unwrap();
+    }
+    assert_eq!(served.wait_within(Duration::from_secs(7)).0.code(), Some(0));
 }
 
 /// An invalid drain knob logs a warning falling back to the default rather

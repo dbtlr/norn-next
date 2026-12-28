@@ -408,11 +408,8 @@ async fn serve_on_runtime(
         }
     })?;
 
-    let route = Arc::new(wire::HostRoute::new(
-        host,
-        dirs.clone(),
-        Arc::clone(&lifecycle.drain),
-    ));
+    let (route, host_gone) = wire::HostRoute::new(host, dirs.clone());
+    let route = Arc::new(route);
     let stopper = Arc::new(stop::Stopper::default());
     let wire_state = wire_state(
         &wire_settings,
@@ -535,17 +532,16 @@ async fn serve_on_runtime(
     // when the drain settles meets the close instead: the race every
     // kept-alive connection has with its server's close, which no answer
     // can cover, and which nothing in flight means no outcome is lost to.
+    // An apply whose client has gone is no request in flight, and its task
+    // keeps the host until it ends, at the drain's bound at the latest. That
+    // task runs here, so this thread waits by awaiting.
     connections.abort_all();
     while connections.join_next().await.is_some() {}
-    let (dropped, gone) = std::sync::mpsc::channel();
     std::thread::Builder::new()
         .name("norn-host-drop".into())
-        .spawn(move || {
-            drop(context);
-            let _ = dropped.send(());
-        })
+        .spawn(move || drop(context))
         .map_err(|error| Refusal::new(format!("stopping the host failed: {error}")))?;
-    let _ = gone.recv();
+    let _ = host_gone.await;
     drop(lock);
     Ok(reason)
 }

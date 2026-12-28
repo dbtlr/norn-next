@@ -140,7 +140,6 @@ pub struct RequestReading {
 #[cfg(feature = "evidence")]
 impl RequestEvidence {
     fn absorb(&self, tally: RequestTally) {
-        self.requests.fetch_add(1, Ordering::Relaxed);
         for (field, value) in [
             (&self.statements, tally.statements),
             (&self.vm_steps, tally.vm_steps),
@@ -172,6 +171,13 @@ impl RequestEvidence {
     /// **Not reentrant**, as a read window is not: a request runs one host
     /// call, and the window refuses a second standing on the same thread.
     pub(crate) fn measure<T>(&self, run: impl FnOnce() -> T) -> (T, RequestTally) {
+        self.requests.fetch_add(1, Ordering::Relaxed);
+        self.measure_the_rest(run)
+    }
+
+    /// Run the rest of a request already measured once, as [`Self::measure`]
+    /// does, and count no other request.
+    pub(crate) fn measure_the_rest<T>(&self, run: impl FnOnce() -> T) -> (T, RequestTally) {
         TALLY.set(RequestTally::default());
         let window = ReadWindow::open();
         let answer = run();

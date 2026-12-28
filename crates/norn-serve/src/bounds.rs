@@ -64,10 +64,6 @@ pub(crate) const PREPARE_ANSWER_BOUND: Duration = Duration::from_secs(40);
 /// descriptor it holds.
 pub(crate) const LOCK_RECHECK: Duration = Duration::from_secs(5);
 
-/// The longest slice an apply's wait takes before it reads the drain's
-/// deadline again.
-pub(crate) const APPLY_WAIT_SLICE: Duration = Duration::from_millis(100);
-
 /// The drain bound a host keeps: its setting, clamped to [`DRAIN_CAP`].
 pub(crate) fn drain_bound(setting: Duration) -> Duration {
     setting.min(DRAIN_CAP)

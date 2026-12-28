@@ -134,6 +134,12 @@ pub(crate) trait LinkIndex {
     /// Why the index could not be read.
     type Error;
 
+    /// Why the index may lack a change made before the plan was sent, in
+    /// words, or `None` where it holds every one that was reported.
+    fn lacks_changes(&self) -> Option<&str> {
+        None
+    }
+
     /// Hand `each` every link `probed` names that the plan reaches, and every
     /// link the index holds under a key that could name a target of
     /// `overlay` whose presence changes, with what each resolves to before

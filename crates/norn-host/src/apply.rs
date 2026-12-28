@@ -722,6 +722,8 @@ pub(crate) struct PlanSnapshot<'a> {
     on: ReadOn<'a>,
     judged: Cell<LinkJudgmentCost>,
     similar: Cell<SimilarStemsCost>,
+    /// Why the index may lack a change made before the request, where it may.
+    unreceived: Option<String>,
 }
 
 /// Where a [`PlanSnapshot`] reads.
@@ -754,6 +756,7 @@ impl<'a> PlanSnapshot<'a> {
             on: ReadOn::Held(snapshot),
             judged: Cell::new(LinkJudgmentCost::NONE),
             similar: Cell::new(SimilarStemsCost::default()),
+            unreceived: None,
         }
     }
 
@@ -774,6 +777,15 @@ impl<'a> PlanSnapshot<'a> {
             },
             judged: Cell::new(LinkJudgmentCost::NONE),
             similar: Cell::new(SimilarStemsCost::default()),
+            unreceived: None,
+        }
+    }
+
+    /// This reading of an index that may lack a change, for the reason `why`.
+    pub(crate) fn unreceived(self, why: Option<String>) -> Self {
+        PlanSnapshot {
+            unreceived: why,
+            ..self
         }
     }
 
@@ -981,6 +993,10 @@ impl repair::Following for PlanSnapshot<'_> {
 }
 
 impl LinkIndex for PlanSnapshot<'_> {
+    fn lacks_changes(&self) -> Option<&str> {
+        self.unreceived.as_deref()
+    }
+
     /// The refusal a read meeting it would answer with, as the matcher's.
     type Error = PageRefused;
 

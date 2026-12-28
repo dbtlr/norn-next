@@ -31,7 +31,10 @@ mod observations;
 mod polling;
 mod preconditions;
 mod publication;
+mod received;
 mod respell;
 mod shadows;
 mod unreadable;
+#[cfg(target_os = "linux")]
+mod watch_table;
 mod watcher;

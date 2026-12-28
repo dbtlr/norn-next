@@ -861,7 +861,543 @@ fn a_settle_barrier_returns_after_the_reports_of_writes_made_before_it() {
         .expect("the vault lists")
         .flatten()
         .map(|entry| entry.file_name())
-        .filter(|name| name.to_string_lossy().starts_with(".norn-settled-changes"))
+        .filter(|name| name.to_string_lossy().starts_with(".norn-received-"))
         .collect();
     assert!(leftover.is_empty(), "sentinels left behind: {leftover:?}");
+}
+
+/// What the inotify backend delivers over one vault, and what a case does the
+/// moment something is reported.
+///
+/// The act runs inside a delivery, on the backend's own thread. So it stands
+/// after that report and before the next thing the backend does, by order and
+/// not by timing.
+#[cfg(target_os = "linux")]
+struct NativeReports {
+    _watcher: notify::INotifyWatcher,
+    reports: std::sync::mpsc::Receiver<notify::Result<notify::Event>>,
+    vault: PathBuf,
+}
+
+#[cfg(target_os = "linux")]
+impl NativeReports {
+    /// Act once, inside the first report that names `named` alone.
+    fn over(vault: &Path, named: &str, act: impl FnOnce(&Path) + Send + 'static) -> Self {
+        let named = std::fs::canonicalize(vault).unwrap().join(named);
+        let mut act = Some(act);
+        Self::acting(vault, move |event| {
+            if event.paths == [named.clone()]
+                && let Some(act) = act.take()
+            {
+                act(&named);
+                return true;
+            }
+            false
+        })
+    }
+
+    /// Put `act` to every report; it answers whether it did something there.
+    fn acting(vault: &Path, mut act: impl FnMut(&notify::Event) -> bool + Send + 'static) -> Self {
+        use notify::Watcher;
+
+        let vault = std::fs::canonicalize(vault).unwrap();
+        let (report, reports) = std::sync::mpsc::channel();
+        let mut watcher = notify::INotifyWatcher::new(
+            move |result: notify::Result<notify::Event>| {
+                // A case that ended early has dropped its receiver.
+                let _ = report.send(result.as_ref().map(Clone::clone).map_err(|error| {
+                    notify::Error::new(match &error.kind {
+                        notify::ErrorKind::MaxFilesWatch => notify::ErrorKind::MaxFilesWatch,
+                        other => notify::ErrorKind::Generic(format!("{other:?}")),
+                    })
+                }));
+                if result.is_ok_and(|event| act(&event)) {
+                    let _ = report.send(Ok(notify::Event::new(notify::EventKind::Other)));
+                }
+            },
+            notify::Config::default().with_follow_symlinks(false),
+        )
+        .unwrap();
+        watcher
+            .watch(&vault, notify::RecursiveMode::Recursive)
+            .unwrap();
+        NativeReports {
+            _watcher: watcher,
+            reports,
+            vault,
+        }
+    }
+
+    fn next(&self) -> notify::Result<notify::Event> {
+        self.reports
+            .recv_timeout(budget().work())
+            .expect("the backend to go on delivering")
+    }
+
+    /// Wait until the case has acted: every report after this was delivered
+    /// after the act.
+    fn acted(&self) {
+        // An overflow names no path either, and is told before the act.
+        while !self
+            .next()
+            .is_ok_and(|event| event.paths.is_empty() && !event.need_rescan())
+        {}
+    }
+
+    /// Every path reported to have changed up to the report of a file made
+    /// now, vault-relative, and every error. Reports come in the order the
+    /// changes were made, so what is not here was not reported.
+    fn up_to_now(&self) -> (Vec<PathBuf>, Vec<notify::Error>) {
+        let marker = norn_testkit::scratch::unique_name("marker");
+        std::fs::write(self.vault.join(&marker), b"").unwrap();
+        let (mut paths, mut errors) = (Vec::new(), Vec::new());
+        loop {
+            match self.next() {
+                Err(error) => errors.push(error),
+                Ok(event) if matches!(event.kind, notify::EventKind::Access(_)) => {}
+                Ok(event) => {
+                    for path in event.paths {
+                        let path = path.strip_prefix(&self.vault).unwrap().to_owned();
+                        if path == Path::new(&marker) {
+                            return (paths, errors);
+                        }
+                        paths.push(path);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Wait until a write to `note` is reported at its own path: its folder is
+    /// watched, whenever that came to be.
+    fn comes_to_cover(&self, note: &str) {
+        wait_until(&format!("a write to {note}"), budget(), || {
+            std::fs::write(self.vault.join(note), b"later").unwrap();
+            let (paths, errors) = self.up_to_now();
+            assert!(errors.is_empty(), "{note}: {errors:?}");
+            if paths.contains(&PathBuf::from(note)) {
+                Observed::Met(())
+            } else {
+                Observed::Pending(format!("{paths:?}"))
+            }
+        })
+        .unwrap_or_else(|failure| panic!("{failure}"));
+    }
+}
+
+/// **A note saved in a new folder is reported however soon after its folder.**
+/// A reader that acts on the folder's report may have read the folder before the
+/// note is saved, so the note needs a report of its own, or one of a folder
+/// above it, that comes after the save. The case saves inside the folder's
+/// report, which is as soon as any writer that waits for one could.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_note_saved_as_its_new_folder_is_reported_has_a_later_report() {
+    let made_alone = |vault: &Path, _: &Path| std::fs::create_dir(vault.join("new")).unwrap();
+    let made_as_a_tree =
+        |vault: &Path, _: &Path| std::fs::create_dir_all(vault.join("new/a/b")).unwrap();
+    let moved_in = |vault: &Path, outside: &Path| {
+        std::fs::rename(outside.join("tree"), vault.join("new")).unwrap();
+    };
+    let moved_within =
+        |vault: &Path, _: &Path| std::fs::rename(vault.join("old"), vault.join("new")).unwrap();
+    type Arrival = fn(&Path, &Path);
+    let arrivals: [(&str, Arrival); 4] = [
+        ("made-alone", made_alone),
+        ("made-as-a-tree", made_as_a_tree),
+        ("moved-in", moved_in),
+        ("moved-within", moved_within),
+    ];
+    for (label, arrive) in arrivals {
+        let scratch = Scratch::new(label);
+        let outside = scratch.vault().with_file_name("outside");
+        std::fs::create_dir_all(outside.join("tree/a/b")).unwrap();
+        std::fs::create_dir_all(scratch.vault().join("old/a/b")).unwrap();
+        let notes = ["new/note.md", "new/a/b/note.md"];
+        let native = NativeReports::over(&scratch.vault(), "new", |folder| {
+            std::fs::create_dir_all(folder.join("a/b")).unwrap();
+            std::fs::write(folder.join("note.md"), b"note").unwrap();
+            std::fs::write(folder.join("a/b/note.md"), b"note").unwrap();
+        });
+        arrive(&native.vault, &outside);
+        native.acted();
+        let (paths, errors) = native.up_to_now();
+        assert!(errors.is_empty(), "{label}: {errors:?}");
+        for note in notes {
+            assert!(
+                paths.iter().any(|path| Path::new(note).starts_with(path)),
+                "{label}: no report covers {note}: {paths:?}"
+            );
+            native.comes_to_cover(note);
+        }
+    }
+}
+
+/// **Folders moved, removed and made again in one burst end up watched as they
+/// stand.** The backend meets the whole burst after it is over, so what it reads
+/// of a path is what stands there last, and an older report of that path must
+/// not take the watch away.
+#[cfg(target_os = "linux")]
+#[test]
+fn folders_moved_and_remade_in_one_burst_are_covered_as_they_stand() {
+    let scratch = Scratch::new("folder-burst");
+    for folder in ["old/sub", "swapped", "remade/sub"] {
+        std::fs::create_dir_all(scratch.vault().join(folder)).unwrap();
+    }
+    let native = NativeReports::over(&scratch.vault(), "gate", |gate| {
+        let at = |path: &str| gate.with_file_name(path);
+        std::fs::rename(at("old"), at("moved")).unwrap();
+        std::fs::rename(at("moved"), at("settled")).unwrap();
+        std::fs::rename(at("swapped"), at("aside")).unwrap();
+        std::fs::create_dir(at("swapped")).unwrap();
+        for _ in 0..2 {
+            std::fs::remove_dir_all(at("remade")).unwrap();
+            std::fs::create_dir_all(at("remade/sub")).unwrap();
+        }
+    });
+    std::fs::write(native.vault.join("gate"), b"").unwrap();
+    native.acted();
+    for folder in ["settled/sub", "aside", "swapped", "remade/sub"] {
+        native.comes_to_cover(&format!("{folder}/note.md"));
+    }
+}
+
+/// **A moved folder stays covered when its old name is used again.** Watches
+/// follow the folder and not its name, so a file made and removed at an old
+/// name says nothing of the folder that left it. A subfolder removed before the
+/// move is what once left the old names behind.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_moved_folder_stays_covered_when_its_old_name_is_used_again() {
+    let scratch = Scratch::new("reused-name");
+    let vault = scratch.vault();
+    let kept: Vec<String> = (0..8).map(|index| format!("kept{index}")).collect();
+    for name in &kept {
+        std::fs::create_dir_all(vault.join("old").join(name)).unwrap();
+        std::fs::create_dir_all(vault.join("old").join(format!("not-{name}"))).unwrap();
+    }
+    let native = NativeReports::over(&vault, "unnamed", |_| {});
+    for name in &kept {
+        std::fs::remove_dir(vault.join("old").join(format!("not-{name}"))).unwrap();
+    }
+    native.up_to_now();
+    std::fs::rename(vault.join("old"), vault.join("new")).unwrap();
+    std::fs::create_dir(vault.join("old")).unwrap();
+    native.comes_to_cover("old/note.md");
+    for name in &kept {
+        std::fs::write(vault.join("old").join(name), b"a file").unwrap();
+        std::fs::remove_file(vault.join("old").join(name)).unwrap();
+    }
+    native.up_to_now();
+    for name in &kept {
+        let note = PathBuf::from("new").join(name).join("note.md");
+        std::fs::write(vault.join(&note), b"note").unwrap();
+        let (paths, errors) = native.up_to_now();
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(paths.contains(&note), "{} unreported", note.display());
+    }
+}
+
+/// **A folder no watch can be installed on ends nothing.** One that is gone
+/// again, or denied, when the backend comes to it is reported once, no error
+/// follows, and the folders after it are covered. A denied one is covered once
+/// access returns.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_new_folder_that_cannot_be_watched_is_reported_and_ends_nothing() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mode = |mode| std::fs::Permissions::from_mode(mode);
+    for (label, denied) in [("removed-folder", false), ("denied-folder", true)] {
+        let scratch = Scratch::new(label);
+        let native = NativeReports::over(&scratch.vault(), "gate", move |gate| {
+            let folder = gate.with_file_name("unwatched");
+            std::fs::create_dir(&folder).unwrap();
+            if denied {
+                std::fs::set_permissions(&folder, mode(0o000)).unwrap();
+            } else {
+                std::fs::remove_dir(&folder).unwrap();
+            }
+            std::fs::create_dir(gate.with_file_name("next")).unwrap();
+        });
+        std::fs::write(native.vault.join("gate"), b"").unwrap();
+        native.acted();
+        let folder = native.vault.join("unwatched");
+        if denied && std::fs::read_dir(&folder).is_ok() {
+            eprintln!("this account bypasses directory modes; a denied folder is unasserted");
+            continue;
+        }
+        let (paths, errors) = native.up_to_now();
+        assert!(errors.is_empty(), "{label}: {errors:?}");
+        // Its appearing, and the change that kept the watch off.
+        let reports = paths.iter().filter(|path| *path == Path::new("unwatched"));
+        assert_eq!(reports.count(), 2, "{label}: {paths:?}");
+        assert!(paths.contains(&PathBuf::from("next")), "{label}: {paths:?}");
+        native.comes_to_cover("next/note.md");
+        if denied {
+            std::fs::set_permissions(&folder, mode(0o755)).unwrap();
+            native.comes_to_cover("unwatched/note.md");
+        }
+    }
+}
+
+/// Run the case `name` again in a process whose user may hold `limit` watches,
+/// and answer false; or answer true in that process.
+#[cfg(target_os = "linux")]
+pub(crate) fn under_a_watch_limit(name: &str, limit: usize) -> bool {
+    in_namespaces_of_its_own(
+        name,
+        &format!("echo {limit} > /proc/sys/user/max_inotify_watches"),
+    )
+}
+
+/// Run the case `name` again in a process that is root in user and mount
+/// namespaces of its own, once `setup` has run there, and answer false; or answer
+/// true in that process. No other case meets the limits and mounts made there.
+#[cfg(target_os = "linux")]
+pub(crate) fn in_namespaces_of_its_own(name: &str, setup: &str) -> bool {
+    const INSIDE: &str = "NORN_FS_TEST_IN_NAMESPACES_OF_ITS_OWN";
+    if std::env::var_os(INSIDE).is_some() {
+        return true;
+    }
+    let run = std::process::Command::new("unshare")
+        .args(["--user", "--map-root-user", "--mount", "sh", "-c"])
+        .arg(format!("{setup} && echo inside && exec \"$0\" \"$@\""))
+        .arg(std::env::current_exe().unwrap())
+        .args(["--exact", "--nocapture"])
+        .arg(name)
+        .env(INSIDE, "1")
+        .output();
+    match run {
+        Ok(run) if run.stdout.starts_with(b"inside") => assert!(
+            run.status.success() && String::from_utf8_lossy(&run.stdout).contains("1 passed"),
+            "{}{}",
+            String::from_utf8_lossy(&run.stdout),
+            String::from_utf8_lossy(&run.stderr)
+        ),
+        refused => eprintln!("no namespaces of its own; {name} is unasserted: {refused:?}"),
+    }
+    false
+}
+
+/// **A new folder past the watch limit is reported, and then ends coverage.**
+#[cfg(target_os = "linux")]
+#[test]
+fn a_new_folder_past_the_watch_limit_is_reported_and_then_an_error() {
+    // The root and one folder are all the limit allows.
+    if !under_a_watch_limit(
+        "watcher::a_new_folder_past_the_watch_limit_is_reported_and_then_an_error",
+        2,
+    ) {
+        return;
+    }
+    let scratch = Scratch::new("watch-limit");
+    let native = NativeReports::over(&scratch.vault(), "second", |_| {});
+    std::fs::create_dir(native.vault.join("first")).unwrap();
+    native.comes_to_cover("first/note.md");
+    std::fs::create_dir(native.vault.join("second")).unwrap();
+    native.acted();
+    let (_, errors) = native.up_to_now();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(
+        matches!(errors[0].kind, notify::ErrorKind::MaxFilesWatch),
+        "{errors:?}"
+    );
+}
+
+/// **A folder made where another one stood keeps its own watch.** The folder
+/// before it was moved and then emptied, and those reports come late. They name
+/// what was beneath the folder that left, and say nothing of the new one.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_folder_made_where_another_stood_keeps_its_watch() {
+    let scratch = Scratch::new("replaced-folder");
+    std::fs::create_dir_all(scratch.vault().join("here/sub/deep")).unwrap();
+    let native = NativeReports::over(&scratch.vault(), "gate", |gate| {
+        let at = |path: &str| gate.with_file_name(path);
+        // The backend looks at `there` for this folder and finds the moved one.
+        std::fs::create_dir(at("there")).unwrap();
+        std::fs::remove_dir(at("there")).unwrap();
+        std::fs::rename(at("here"), at("there")).unwrap();
+        std::fs::create_dir_all(at("here/sub/deep")).unwrap();
+        std::fs::remove_dir_all(at("there/sub")).unwrap();
+    });
+    std::fs::write(native.vault.join("gate"), b"").unwrap();
+    native.acted();
+    for folder in ["here/sub/deep", "here/sub", "here", "there"] {
+        native.comes_to_cover(&format!("{folder}/note.md"));
+    }
+}
+
+/// Make more changes than the kernel queues for one watcher.
+///
+/// Called inside a delivery, so nothing is read meanwhile and the queue is
+/// certain to overflow: what the caller changes next is lost.
+#[cfg(target_os = "linux")]
+pub(crate) fn overflow_the_queue(vault: &Path) {
+    let holds: usize = std::fs::read_to_string("/proc/sys/fs/inotify/max_queued_events")
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let names = [vault.join("churn-a"), vault.join("churn-b")];
+    std::fs::write(&names[0], b"").unwrap();
+    // A rename is two reports.
+    for turn in 0..=holds / 2 {
+        std::fs::rename(&names[turn % 2], &names[(turn + 1) % 2]).unwrap();
+    }
+}
+
+/// **Every folder is watched again before an overflow is reported.** Folders
+/// made or moved while the queue was full were never reported, so nothing else
+/// would ever watch them. A reader answers the overflow by reading the vault, so
+/// a note saved as it is told has to be reported by itself.
+#[cfg(target_os = "linux")]
+#[test]
+fn every_folder_is_watched_again_before_an_overflow_is_reported() {
+    let scratch = Scratch::new("overflow");
+    for folder in ["kept/sub", "old/sub", "removed/sub"] {
+        std::fs::create_dir_all(scratch.vault().join(folder)).unwrap();
+    }
+    let notes = [
+        "kept/sub/note.md",
+        "moved/sub/note.md",
+        "new/a/b/note.md",
+        "removed/sub/note.md",
+    ];
+    let vault = std::fs::canonicalize(scratch.vault()).unwrap();
+    let (mut flooded, mut told) = (false, false);
+    let native = NativeReports::acting(&scratch.vault(), move |event| {
+        if !flooded && event.paths == [vault.join("gate")] {
+            overflow_the_queue(&vault);
+            std::fs::create_dir_all(vault.join("new/a/b")).unwrap();
+            std::fs::rename(vault.join("old"), vault.join("moved")).unwrap();
+            std::fs::remove_dir_all(vault.join("removed")).unwrap();
+            std::fs::create_dir_all(vault.join("removed/sub")).unwrap();
+            flooded = true;
+        } else if !told && event.need_rescan() {
+            for note in notes {
+                std::fs::write(vault.join(note), b"note").unwrap();
+            }
+            told = true;
+            return true;
+        }
+        false
+    });
+    std::fs::write(native.vault.join("gate"), b"").unwrap();
+    native.acted();
+    let (paths, errors) = native.up_to_now();
+    assert!(errors.is_empty(), "{errors:?}");
+    for note in notes {
+        assert!(paths.contains(&PathBuf::from(note)), "{note}: {paths:?}");
+    }
+}
+
+/// **Watching the tree again is work the watcher does not report to itself.** A
+/// vault with more than half as many folders as the queue holds changes would
+/// otherwise overflow again with every walk, and never come to rest.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_overflow_in_a_vault_of_many_folders_is_reported_once() {
+    let holds: usize = std::fs::read_to_string("/proc/sys/fs/inotify/max_queued_events")
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let scratch = Scratch::new("overflow-many");
+    for index in 0..=holds / 2 {
+        std::fs::create_dir(scratch.vault().join(format!("folder{index}"))).unwrap();
+    }
+    let vault = std::fs::canonicalize(scratch.vault()).unwrap();
+    let overflows = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = std::sync::Arc::clone(&overflows);
+    let mut flooded = false;
+    let native = NativeReports::acting(&scratch.vault(), move |event| {
+        if !flooded && event.paths == [vault.join("gate")] {
+            overflow_the_queue(&vault);
+            flooded = true;
+        }
+        if event.need_rescan() {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        event.need_rescan()
+    });
+    std::fs::write(native.vault.join("gate"), b"").unwrap();
+    native.acted();
+    for _ in 0..2 {
+        let (_, errors) = native.up_to_now();
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+    assert_eq!(overflows.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+/// **Folders that come and go under the walk are no error.** Each overflow makes
+/// the backend walk the vault while another writer makes and removes trees in it.
+#[cfg(target_os = "linux")]
+#[test]
+fn folders_that_vanish_while_the_tree_is_watched_again_are_no_error() {
+    let scratch = Scratch::new("overflow-vanishing");
+    for index in 0..200 {
+        std::fs::create_dir(scratch.vault().join(format!("folder{index}"))).unwrap();
+    }
+    let vault = std::fs::canonicalize(scratch.vault()).unwrap();
+    let native = NativeReports::acting(&scratch.vault(), move |event| {
+        if event.paths == [vault.join("gate")] && matches!(event.kind, notify::EventKind::Create(_))
+        {
+            overflow_the_queue(&vault);
+        }
+        event.need_rescan()
+    });
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                for index in 0..20 {
+                    let tree = native.vault.join(format!("folder{index}/brief"));
+                    std::fs::create_dir_all(tree.join("a/b")).unwrap();
+                    std::fs::remove_dir_all(&tree).unwrap();
+                }
+            }
+        });
+        for _ in 0..5 {
+            std::fs::write(native.vault.join("gate"), b"").unwrap();
+            native.acted();
+            std::fs::remove_file(native.vault.join("gate")).unwrap();
+        }
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    });
+    let (_, errors) = native.up_to_now();
+    assert!(errors.is_empty(), "{errors:?}");
+    native.comes_to_cover("folder0/note.md");
+}
+
+/// **The watch limit met while the tree is watched again ends coverage**, as it
+/// does for one new folder.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_overflow_that_meets_the_watch_limit_is_reported_and_then_an_error() {
+    if !under_a_watch_limit(
+        "watcher::an_overflow_that_meets_the_watch_limit_is_reported_and_then_an_error",
+        1,
+    ) {
+        return;
+    }
+    let scratch = Scratch::new("overflow-limit");
+    let vault = std::fs::canonicalize(scratch.vault()).unwrap();
+    let native = NativeReports::acting(&scratch.vault(), move |event| {
+        if event.paths == [vault.join("gate")] && matches!(event.kind, notify::EventKind::Create(_))
+        {
+            overflow_the_queue(&vault);
+            std::fs::create_dir(vault.join("lost")).unwrap();
+        }
+        event.need_rescan()
+    });
+    std::fs::write(native.vault.join("gate"), b"").unwrap();
+    native.acted();
+    let (_, errors) = native.up_to_now();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(
+        matches!(errors[0].kind, notify::ErrorKind::MaxFilesWatch),
+        "{errors:?}"
+    );
 }

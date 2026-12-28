@@ -12,7 +12,7 @@ use std::{
         Arc, Mutex,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// Event sent for registered handlers on initial directory scans
@@ -74,7 +74,7 @@ mod data {
         hash::{BuildHasher, Hasher},
         io::{self, Read},
         path::{Path, PathBuf},
-        time::{Instant, SystemTime},
+        time::{Duration, Instant, SystemTime},
     };
     #[cfg(unix)]
     use std::os::unix::fs::MetadataExt;
@@ -115,7 +115,7 @@ mod data {
         build_hasher: Option<RandomState>,
 
         // current timestamp for building Data.
-        now: Instant,
+        pub(super) now: Instant,
     }
 
     impl DataBuilder {
@@ -389,6 +389,43 @@ mod data {
         inode: u64,
     }
 
+    /// A change no older than this is recent, however its filesystem keeps
+    /// time. It leaves room for the two seconds FAT counts in and for a file
+    /// server whose clock runs a little behind.
+    const RECENT: Duration = Duration::from_secs(2);
+
+    impl Stat {
+        /// How long a rewrite could go on leaving every field here as it is, or
+        /// `None` where the entry did not change recently.
+        ///
+        /// File times come from a clock that moves in steps, so two writes
+        /// within one step carry one time. A kernel's steps are milliseconds. A
+        /// filesystem that keeps whole seconds steps by one or two of them. A
+        /// time still to come counts as recent.
+        fn could_hide_a_rewrite(&self) -> Option<Duration> {
+            // The change time where there is one: a writer can set the other back.
+            #[cfg(unix)]
+            let changed = u64::try_from(self.ctime.0)
+                .ok()
+                .map(|seconds| Duration::new(seconds, self.ctime.1 as u32));
+            #[cfg(not(unix))]
+            let changed = self
+                .mtime
+                .and_then(|time| time.duration_since(SystemTime::UNIX_EPOCH).ok());
+            let changed = changed?;
+            let now = SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap_or_default();
+            if now.saturating_sub(changed) > RECENT {
+                None
+            } else if changed.subsec_nanos() == 0 {
+                Some(RECENT)
+            } else {
+                Some(Duration::from_millis(100))
+            }
+        }
+    }
+
     /// Stored data for a one path locations.
     ///
     /// See [`WatchData`] for more detail.
@@ -399,6 +436,11 @@ mod data {
         /// Content's hash value, only available if user request compare file
         /// contents and read successful.
         hash: Option<u64>,
+
+        /// Set while the stat could still hide a rewrite, so that every scan
+        /// reads the content again. A scan that begins after this reads it a
+        /// last time.
+        read_again_until: Option<Instant>,
 
         /// Checked time.
         last_check: Instant,
@@ -418,7 +460,14 @@ mod data {
             };
             // Compare size, mtime, ctime and inode on Unix before reading content:
             // unchanged stat reuses the hash, avoiding vault-wide reads each tick.
-            let hash = match old.filter(|old| old.stat == stat) {
+            // An entry that had only just changed is read again until its times
+            // could no longer hide a rewrite.
+            let old = old.filter(|old| old.stat == stat);
+            let read_again_until = match old {
+                Some(old) => old.read_again_until,
+                None => stat.could_hide_a_rewrite().map(|step| Instant::now() + step),
+            };
+            let hash = match old.filter(|_| read_again_until.is_none()) {
                 Some(old) => old.hash,
                 None => data_builder
                     .build_hasher
@@ -436,6 +485,7 @@ mod data {
             PathData {
                 stat,
                 hash,
+                read_again_until: read_again_until.filter(|until| data_builder.now < *until),
                 last_check: data_builder.now,
             }
         }
@@ -602,7 +652,21 @@ impl PollWatcher {
 
     /// Create a new [`PollWatcher`], configured as needed.
     pub fn new<F: EventHandler>(event_handler: F, config: Config) -> crate::Result<PollWatcher> {
-        Self::with_opt::<_, ()>(event_handler, config, None)
+        Self::with_opt::<_, ()>(event_handler, config, None, |_| {})
+    }
+
+    /// Create a watcher that also calls `scan_ended` after each scan of the
+    /// poll loop, with the instant the scan began.
+    ///
+    /// By then every event of the scan has reached `event_handler`, for every
+    /// watched path. The events themselves do not say so: a scan visits its
+    /// paths, and reports the removals it finds, in no fixed order.
+    pub fn with_scan_end<F: EventHandler>(
+        event_handler: F,
+        config: Config,
+        scan_ended: impl FnMut(Instant) + Send + 'static,
+    ) -> crate::Result<PollWatcher> {
+        Self::with_opt::<_, ()>(event_handler, config, None, scan_ended)
     }
 
     /// Actively poll for changes. Can be combined with a timeout of 0 to perform only manual polling.
@@ -621,7 +685,7 @@ impl PollWatcher {
         config: Config,
         scan_callback: G,
     ) -> crate::Result<PollWatcher> {
-        Self::with_opt(event_handler, config, Some(scan_callback))
+        Self::with_opt(event_handler, config, Some(scan_callback), |_| {})
     }
 
     /// create a new [`PollWatcher`] with all options.
@@ -629,6 +693,7 @@ impl PollWatcher {
         event_handler: F,
         config: Config,
         scan_callback: Option<G>,
+        scan_ended: impl FnMut(Instant) + Send + 'static,
     ) -> crate::Result<PollWatcher> {
         let data_builder =
             DataBuilder::new(event_handler, config.compare_contents(), scan_callback);
@@ -644,12 +709,12 @@ impl PollWatcher {
             message_channel: tx,
         };
 
-        poll_watcher.run(rx);
+        poll_watcher.run(rx, scan_ended);
 
         Ok(poll_watcher)
     }
 
-    fn run(&self, rx: Receiver<()>) {
+    fn run(&self, rx: Receiver<()>, mut scan_ended: impl FnMut(Instant) + Send + 'static) {
         let watches = Arc::clone(&self.watches);
         let data_builder = Arc::clone(&self.data_builder);
         let want_to_stop = Arc::clone(&self.want_to_stop);
@@ -667,16 +732,21 @@ impl PollWatcher {
                     //
                     // FIXME: inconsistent: some place mutex poison cause panic,
                     // some place just ignore.
+                    let mut scanned = None;
                     if let (Ok(mut watches), Ok(mut data_builder)) =
                         (watches.lock(), data_builder.lock())
                     {
                         data_builder.update_timestamp();
+                        scanned = Some(data_builder.now);
 
                         let vals = watches.values_mut();
                         for watch_data in vals {
                             watch_data.rescan(&mut data_builder);
                         }
                         data_builder.scans += 1;
+                    }
+                    if let Some(began) = scanned {
+                        scan_ended(began);
                     }
                     // TODO: v7.0 use delay - (Instant::now().saturating_duration_since(start))
                     if let Some(delay) = delay {

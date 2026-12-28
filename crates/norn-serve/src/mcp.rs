@@ -106,8 +106,9 @@ impl McpCall {
                 })
             }
             // A warming refusal goes back to the readiness retry, a stopped
-            // worker to the stop trigger, and a body that did not parse to the
-            // route's own message, each as on the wire route.
+            // worker to the stop trigger, an admitted apply to the wait for its
+            // answer, and a body that did not parse to the route's own message,
+            // each as on the wire route.
             passed => passed,
         }
     }
@@ -142,6 +143,16 @@ impl Dispatch for McpCall {
         self.translated(started);
         let answer = self.inner.dispatch(verb, &body);
         drop(body);
+        #[cfg(feature = "counters")]
+        let started = std::time::Instant::now();
+        let composed = self.composed(answer);
+        #[cfg(feature = "counters")]
+        self.translated(started);
+        composed
+    }
+
+    fn finish(&self, pending: norn_host::PendingApply, passed: bool) -> Dispatched {
+        let answer = self.inner.finish(pending, passed);
         #[cfg(feature = "counters")]
         let started = std::time::Instant::now();
         let composed = self.composed(answer);
