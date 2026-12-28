@@ -17,8 +17,8 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use crate::durable::{
-    ANCHOR, DurableRefusal, EnvironmentCause, LOG_MISSING, LastingCause, beside_directory,
-    metadata, parent_of, place_beside, synchronize_directory,
+    ANCHOR, DurableRefusal, EnvironmentCause, LOG_MISSING, LastingCause, NEW_REASON,
+    beside_directory, metadata, parent_of, place_beside, synchronize_directory,
 };
 
 /// What the name of the purge mark adds to the database's directory's name.
@@ -33,7 +33,7 @@ pub struct LeftFile {
 
 /// Every file this crate puts beside a database's directory, but the mark.
 fn beside() -> impl Iterator<Item = &'static str> {
-    [ANCHOR, LOG_MISSING]
+    [ANCHOR, LOG_MISSING, NEW_REASON]
         .into_iter()
         .chain(LastingCause::ALL.map(LastingCause::suffix))
 }

@@ -36,10 +36,54 @@ use crate::error::{self, DbError};
 /// a database nothing caps.
 static PAGE_CAP: AtomicU64 = AtomicU64::new(0);
 
+/// A step, and what runs as it is reached.
+type Armed = (&'static str, Box<dyn FnOnce()>);
+
 std::thread_local! {
     /// Whether the next pinned-scalar read reports the database busy. Set only
     /// by [`fail_next_meta_read_as_busy`], and cleared by the read it fails.
     pub(crate) static NEXT_META_READ_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+
+    /// What runs on this thread at a step of a look at a durable database.
+    static AT_A_STEP: std::cell::RefCell<Vec<Armed>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Run `act` as this thread's next look at a durable database reaches `step`,
+/// once: what another connection can do between two reads of a look that takes
+/// no lock.
+///
+/// | Step | What the look has done |
+/// |---|---|
+/// | `main file opened` | read the start of the main file by itself, and not the page of its identity |
+/// | `main file found without an identity` | found no identity in it, and not looked at the log |
+/// | `main file seen` | noted how the main file stands, and not opened the database |
+/// | `pair opened` | made the first read of the database, and not judged it |
+///
+/// Saving another reason to refuse has two steps too: `reason written`, under
+/// another name, and `reason replaced`, where an earlier cause still stands.
+pub fn before(step: &'static str, act: impl FnOnce() + 'static) {
+    AT_A_STEP.with_borrow_mut(|armed| armed.push((step, Box::new(act))));
+}
+
+/// Whether an act armed by [`before`] has not run yet.
+pub fn steps_armed() -> usize {
+    AT_A_STEP.with_borrow(Vec::len)
+}
+
+/// Forget the acts that have not run.
+pub fn disarm_steps() {
+    AT_A_STEP.take();
+}
+
+pub(crate) fn reached(step: &'static str) {
+    let act = AT_A_STEP.with_borrow_mut(|armed| {
+        let at = armed.iter().position(|(armed, _)| *armed == step)?;
+        Some(armed.remove(at).1)
+    });
+    if let Some(act) = act {
+        act();
+    }
 }
 
 /// Hold every database opened in this process from here on to `pages` pages.

@@ -1779,6 +1779,10 @@ First find the cause with `norn doctor`. Then:
 | `lost` | If Norn's data directory is on a volume that is not mounted, mount it. Otherwise treat it as `damaged`. |
 | `newer_format` | Use the Norn build that wrote the history. A recovery by this build cannot help, and a new history is not offered. |
 
+A recovery that is refused as `damaged` or `lost` takes the place of the cause
+found before it. `norn doctor` and every later refusal then tell what that
+recovery found, so go by the newest cause.
+
 For the first four, a write tries again by itself, so repeating the command is
 enough. A recovery shows that it works before you change a note.
 
@@ -1808,14 +1812,20 @@ directory.
    saved after the backup.
 3. Copy the whole directory back from one backup, with every file that is in it.
    A `-wal` file holds saved entries. Never combine files of two backups.
+   Norn refuses the files of two histories put together as `damaged`, and names
+   the one that belongs to another history where it can. It cannot tell every such
+   mistake, nor always a `-wal` file that the copy cut short: see
+   [the limits](audit.md#files-of-two-histories).
 4. Give the directory mode 0700 and each file in it mode 0600.
 5. Recover the history.
 
 Leave the files beside the directory, whose names start with the same ID, as
 they are. `.anchor` says that a history was put there, and always stays.
 `.damaged` and `.lost` keep writes refused, and `.log-missing` keeps the sign
-that entries may be missing. Only a recovery clears those three. Norn cannot tell how old a backup is, so changes recorded
-after it are missing from the history without a further sign than the mark.
+that entries may be missing. Only a recovery clears those three. A Norn that was
+stopped at the wrong moment can also leave `.new-reason`. It says nothing yet, and
+a later recovery clears it. Norn cannot tell how old a backup is, so changes
+recorded after it are missing from the history without a further sign than the mark.
 
 ### Start a new audit history
 

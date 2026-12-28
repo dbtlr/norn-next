@@ -151,10 +151,69 @@ archive being [purged](#reading-the-history).
 - A registration that names a history Norn cannot find has **lost** it. Norn
   refuses the write. It never creates a replacement by itself.
 - The database also holds its own ID. A database with another ID than its
-  registration names is refused as damaged.
+  registration names is refused as damaged. So are
+  [files of two histories](#files-of-two-histories) put together.
 
 An audit setting and the history ID are not part of the registration that
 clients address a vault by. Changing one does not make a saved plan stale.
+
+### Files of two histories
+
+The entries saved last can stand in a history's log, the `-wal` file beside its
+database file. A mistake while a backup is put back can leave the log of one
+history beside the database file of another. **Norn refuses such a pair as
+damaged**, whichever of the two files belongs to the history that was asked for.
+A recovery, a write, a query, an export and the deletion of old records all refuse
+it, and so do `norn doctor` and the installation check, but for the case below.
+None of them changes the database file or its log. SQLite can make or rebuild the
+`-shm` file beside them, which holds nothing of its own. The list of archives names
+such a pair as one that cannot be read.
+
+The refusal says which of the files belongs to another history, and gives that
+history's ID, where the files still show it. Files that cannot be read together
+can lack that sign. They are refused as damaged all the same.
+
+`norn serve --check` and `norn doctor` cannot read the log of a vault's history
+that stands without its `-shm` file. They still refuse a database file of another
+history and say why. Where only the log is another history's, `norn serve --check`
+reports a history that cannot be read, which blocks the switch, and `norn doctor`
+reports nothing. The next change, query, export or recovery gives the reason, and
+both repeat it from then on. The log of an archive is read without that file, so
+the installation check and the list of archives give the reason at once.
+
+The way out is the one for any [damage](#recovery): put the right files back and
+run the recovery again, or start a new history. An archive needs only its right
+files back.
+
+A history whose files belong together is not refused for this. That holds after
+a crash, with a log left behind, and for a complete backup, with or without the
+`-shm` file.
+
+Norn cannot tell five mistakes of this kind:
+
+- **A log last written by an earlier build.** Builds from before this rule could
+  leave a log that does not show whose it is. Such a log beside another
+  history's database file may go unnoticed, and its entries then pass for that
+  history's own. A log shows it once a build with this rule has saved an entry
+  to it.
+- **A log from another backup of the same history.** Both carry the same ID.
+- **A log that holds nothing SQLite can read.** It is empty, or damaged or cut
+  short at its start. Whose it was cannot be told, so Norn uses the database file
+  alone. The next entry it saves writes over the log, and a host that opened the
+  history can remove the log when it stops. The database file is not harmed, but
+  entries that only the history's own log held are missing. A recovery can often
+  tell that much, and then says so. To get them back, stop the host and put the
+  history's own log back before anything is saved.
+- **A database file whose own ID is torn.** A power cut while entries are moved
+  from the log into the file can leave it so. A history's own log still holds that
+  part, so Norn must not refuse the file for it. Beside another history's log, such
+  a file may go unnoticed, and its entries then pass for that history's own.
+- **A file put in place while a host runs.** Norn compares the files when it opens or
+  checks a history. A log that replaces an open one can be removed without a
+  refusal, and one written over it can damage the history. A database file swapped
+  at the moment Norn opens or checks the history may go unnoticed, then and later,
+  and its entries then pass for that history's own. Stop the host before you put
+  files back.
 
 ### Durability
 

@@ -15,7 +15,7 @@
 //!
 //! **This is the crate's one module allowed `unsafe`.** SQLite takes a file
 //! layer only as a C structure of function pointers, and hands out a
-//! connection's own file only as one ([`first_bytes`]).
+//! connection's own file only as one ([`read_at`]).
 #![allow(unsafe_code)]
 
 use std::ffi::{CStr, c_char, c_int};
@@ -72,9 +72,14 @@ pub(crate) fn register() -> Result<(), c_int> {
     })
 }
 
-/// The first bytes of `connection`'s main file as they stand on the disk, with
-/// no lock taken and no log read. What a shorter file does not hold is zero.
-pub(crate) fn first_bytes(connection: &rusqlite::Connection) -> rusqlite::Result<[u8; 48]> {
+/// Fill `bytes` from `connection`'s main file at `offset`, as it stands on the
+/// disk, with no lock taken and no log read. What a shorter file does not hold
+/// is zero.
+pub(crate) fn read_at(
+    connection: &rusqlite::Connection,
+    bytes: &mut [u8],
+    offset: usize,
+) -> rusqlite::Result<()> {
     let failed = |code| rusqlite::Error::SqliteFailure(ffi::Error::new(code), None);
     let mut file: *mut ffi::sqlite3_file = std::ptr::null_mut();
     // SAFETY: the handle is an open connection's, borrowed for this call, and
@@ -95,10 +100,12 @@ pub(crate) fn first_bytes(connection: &rusqlite::Connection) -> rusqlite::Result
     let read = unsafe { file.as_ref().and_then(|file| file.pMethods.as_ref()) }
         .and_then(|methods| methods.xRead)
         .ok_or_else(|| failed(ffi::SQLITE_CANTOPEN))?;
-    let mut bytes = [0_u8; 48];
+    let too_long = |_| failed(ffi::SQLITE_TOOBIG);
+    let length = c_int::try_from(bytes.len()).map_err(too_long)?;
+    let offset = i64::try_from(offset).map_err(too_long)?;
     // SAFETY: the method is the file's own, and the length is the buffer's.
-    match unsafe { read(file, bytes.as_mut_ptr().cast(), 48, 0) } {
-        ffi::SQLITE_OK | ffi::SQLITE_IOERR_SHORT_READ => Ok(bytes),
+    match unsafe { read(file, bytes.as_mut_ptr().cast(), length, offset) } {
+        ffi::SQLITE_OK | ffi::SQLITE_IOERR_SHORT_READ => Ok(()),
         code => Err(failed(code)),
     }
 }

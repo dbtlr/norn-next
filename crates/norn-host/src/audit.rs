@@ -11,7 +11,7 @@
 //! | is usable | the open [`History`] |
 //! | is not there | [`DurableRefusal::Absent`], which is *lost*, and from then on where it was removed |
 //! | is damaged | [`DurableRefusal::Damaged`], from then on |
-//! | carries another ID | [`DurableRefusal::WrongIdentity`], and [`DurableRefusal::Damaged`] from then on |
+//! | carries another ID, or a file of it does | [`DurableRefusal::WrongIdentity`], and [`DurableRefusal::Damaged`] from then on |
 //! | was written by a later build | [`DurableRefusal::Newer`] |
 //! | is named by another registration too | [`DurableRefusal::Environment`] |
 //! | cannot be reached for a cause that can pass | [`DurableRefusal::Environment`], and the next call tries again |
@@ -989,6 +989,9 @@ fn try_lock<T>(mutex: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
 #[cfg(test)]
 #[path = "audit/format_tests.rs"]
 mod format_tests;
+#[cfg(test)]
+#[path = "audit/mixed_tests.rs"]
+mod mixed_tests;
 #[cfg(test)]
 #[path = "audit/tests.rs"]
 mod tests;

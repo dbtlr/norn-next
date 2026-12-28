@@ -19,6 +19,7 @@
 //! The layouts are SQLite's published file format ("The Write-Ahead Log" and
 //! "WAL-Index Format").
 
+use std::collections::BTreeSet;
 use std::io::{ErrorKind, Read};
 use std::path::Path;
 
@@ -51,6 +52,10 @@ struct Held {
     frames: u32,
     /// A commit of this run stands after a frame that does not hold.
     commit_beyond: bool,
+    /// The pages those frames hold.
+    pages: BTreeSet<u32>,
+    /// How many pages the last of those commits leaves the database.
+    size: u32,
 }
 
 impl Held {
@@ -84,6 +89,14 @@ pub(crate) fn lacks_entries(log: &Path, index: &Path) -> std::io::Result<bool> {
         .filter(|(salts, _)| held.salts.is_none_or(|own| own == *salts))
         .map(|(_, written)| written);
     Ok(held.lacks_entries(written))
+}
+
+/// Whether the log at `log` holds every page of the database it leaves, so
+/// that nothing is read from the main file.
+pub(crate) fn holds_every_page(log: &Path) -> std::io::Result<bool> {
+    Ok(held(log)?.is_some_and(|held| {
+        held.size > 0 && (1..=held.size).all(|page| held.pages.contains(&page))
+    }))
 }
 
 /// Whether the log at `log` has content and no frame in it: the header of a
@@ -151,6 +164,7 @@ fn held(log: &Path) -> std::io::Result<Option<Held>> {
     let mut sum = run.sum;
     let mut at = 0;
     let mut holds = true;
+    let mut unfinished = Vec::new();
     while read_whole(&mut file, &mut frame)? {
         at += 1;
         let commits = word(&frame, 4) != 0;
@@ -160,8 +174,13 @@ fn held(log: &Path) -> std::io::Result<Option<Held>> {
             sum = summed(run.big_endian, sum, &frame[FRAME_HEADER..]);
             holds =
                 of_this_run && word(&frame, 0) != 0 && sum == [word(&frame, 16), word(&frame, 20)];
+            if holds {
+                unfinished.push(word(&frame, 0));
+            }
             if holds && commits {
                 found.frames = at;
+                found.size = word(&frame, 4);
+                found.pages.extend(unfinished.drain(..));
             }
         } else if of_this_run && commits {
             found.commit_beyond = true;
