@@ -43,14 +43,15 @@ a principle or architecture constraint before changing either.
   [the skill maintenance and token budget checks](skills/norn/README.md#maintaining-the-skill).
 
 - **Use Loom's guide for CLI code.** When changing `norn-client` or `norn-console`,
-  use the `loom-rust` skill for the Loom crates. Norn's architecture, crate layout
-  and `clippy.toml` take precedence over it. Norn builds and ships through its own
+  use the `loom-rust` skill for the Loom crates. Norn's architecture, crate layout,
+  `clippy.toml` and [CLI guide](docs/cli.md), including its
+  [exit codes](docs/cli.md#cli-outcomes), take precedence over it. Norn builds and ships through its own
   [release process](docs/release.md) and keeps no change fragments, so follow that
   in place of the skill's toolchain and shipping guides and `loom-changelog`.
   Loom generates both skills under `.agents/skills/`. With each Loom crate bump,
-  refresh them by running only `loom init --only skill` from the newest
-  [`loom` release](https://github.com/dbtlr/loomcli/releases), whose version is its
-  own: `metadata.version` in `loom-rust` names the crate version it covers. Put
+  refresh them from the repository root by running only `loom init --only skill`,
+  with the newest [`loom` release](https://github.com/dbtlr/loomcli/releases). Its
+  version is its own: `metadata.version` in `loom-rust` names the crate version it covers. Put
   Norn's own rules here, not in the generated files.
 
 - **No broken windows.** If you find a bug or defect, even if you didn't cause it, it is now *your* responsibility to either fix it or file it. Work with the user to understand which is the right choice.
