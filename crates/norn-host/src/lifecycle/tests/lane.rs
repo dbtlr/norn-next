@@ -61,6 +61,24 @@ fn wait_for_lane_units(ops: &FakeOps, count: usize) {
     .unwrap_or_else(|failure| panic!("{failure}"));
 }
 
+/// Wait until the lane's account holds exactly `count` units. A unit has run
+/// before its turn ends, and the turn is recorded only at its end.
+fn wait_for_recorded_units(host: &Host<Arc<FakeOps>>, count: u64) {
+    wait_until(
+        "the last turn to be recorded",
+        lifecycle_wait_budget(),
+        || {
+            let reading = host.lane_reading();
+            if reading.units == count {
+                Observed::Met(())
+            } else {
+                Observed::pending(format!("{reading:?}"))
+            }
+        },
+    )
+    .unwrap_or_else(|failure| panic!("{failure}"));
+}
+
 /// **Owed lane work starts at its wake without a poll tick, and turns honour
 /// both the turn budget and the one-unit floor.**
 #[test]
@@ -73,7 +91,7 @@ fn owed_lane_work_and_turn_budget_boundaries() {
         owe(&ops, &name, 3);
         host.wake_background();
         wait_for_lane_units(&ops, 3);
-        assert_eq!(host.lane_reading().units, 3, "{:?}", host.lane_reading());
+        wait_for_recorded_units(&host, 3);
         assert_eq!(ops.maintenances.load(Ordering::SeqCst), 0);
         drop((leases, host));
     }
@@ -88,19 +106,7 @@ fn owed_lane_work_and_turn_budget_boundaries() {
         owe(&ops, &name, 12);
         host.wake_background();
         wait_for_lane_units(&ops, 12);
-        wait_until(
-            "the last turn to be recorded",
-            lifecycle_wait_budget(),
-            || {
-                let reading = host.lane_reading();
-                if reading.units == 12 {
-                    Observed::Met(())
-                } else {
-                    Observed::pending(format!("{reading:?}"))
-                }
-            },
-        )
-        .unwrap_or_else(|failure| panic!("{failure}"));
+        wait_for_recorded_units(&host, 12);
         let reading = host.lane_reading();
         let turns = host.shared.lane.turn_log();
         let took = ops.lane_unit_took.lock().unwrap().clone();
@@ -135,19 +141,7 @@ fn owed_lane_work_and_turn_budget_boundaries() {
         owe(&ops, &name, 5);
         host.wake_background();
         wait_for_lane_units(&ops, 5);
-        wait_until(
-            "the last turn to be recorded",
-            lifecycle_wait_budget(),
-            || {
-                let reading = host.lane_reading();
-                if reading.units == 5 {
-                    Observed::Met(())
-                } else {
-                    Observed::pending(format!("{reading:?}"))
-                }
-            },
-        )
-        .unwrap_or_else(|failure| panic!("{failure}"));
+        wait_for_recorded_units(&host, 5);
         let reading = host.lane_reading();
         assert_eq!(
             (reading.turns, reading.most_units_in_a_turn),

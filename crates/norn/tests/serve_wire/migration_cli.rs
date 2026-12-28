@@ -231,11 +231,11 @@ impl Walk {
     /// Waits until the vault answers `find` with exactly `count` of `filter`.
     fn settled(&self, filter: &str, count: usize) {
         support::eventually("the edit to be indexed", || {
-            let found = self.json(
-                &format!("norn --vault notes find {filter} --limit 1024 --format json"),
-                0,
-            );
-            found["report"]["page"]["rows"].as_array().unwrap().len() == count
+            // Exit 3 is a filter that names a note or a field not indexed yet.
+            let find = format!("norn --vault notes find {filter} --limit 1024 --format json");
+            let found = self.json(&format!("{find} || [ $? -eq 3 ]"), 0);
+            found["unsatisfied"] == json!([])
+                && found["report"]["page"]["rows"].as_array().unwrap().len() == count
         });
     }
 
@@ -693,6 +693,7 @@ fn the_path_recipe_prints_every_page_or_nothing() {
     for path in &expected {
         write(&walk.root, &[(path, "---\nstatus: draft\n---\n")]);
     }
+    walk.settled("--eq status:draft", expected.len());
     let page = walk.blocks[0].text.clone();
     let one = walk.run(0);
     assert_eq!(lines(&one), expected[..100]);
@@ -1077,7 +1078,7 @@ fn an_approved_repair_writes_what_was_reviewed_and_refuses_a_changed_vault() {
     assert_eq!(files(&walk.root), before);
 
     write(&walk.root, &[("tasks/c.md", "---\ntype: task\n---\n# C\n")]);
-    walk.settled("--missing status", 3);
+    walk.settled("--eq type:task --missing status", 3);
     let changed = files(&walk.root);
     let approved = |approval: &Value| {
         let mut args = repair.clone();
@@ -1101,7 +1102,7 @@ fn an_approved_repair_writes_what_was_reviewed_and_refuses_a_changed_vault() {
 
     // Without an approval the same call writes at once.
     write(&walk.root, &[("tasks/d.md", "---\ntype: task\n---\n")]);
-    walk.settled("--missing status", 1);
+    walk.settled("--eq type:task --missing status", 1);
     assert_eq!(
         call("repair", &preview["arguments"])["report"]["wrote"],
         json!(["tasks/d.md"])

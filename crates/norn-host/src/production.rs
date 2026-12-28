@@ -8489,7 +8489,7 @@ mod tests {
                 "the pass the death owes began before the reads, so they did not run \
                  while it was owed: the death was recorded after the clock came due"
             );
-            let legs = host.maintenance_reading().legs;
+            let held = host.maintenance_reading();
             let reads = read_for(&host, &name, period);
             assert_eq!(
                 host.ops().death_prune_reading(),
@@ -8498,15 +8498,26 @@ mod tests {
             );
             assert_eq!(
                 host.maintenance_reading().legs,
-                legs,
+                held.legs,
                 "{reads} reads with a pass owed and due ran a maintenance leg"
             );
             release.send(()).unwrap();
             let fifth = wait_for_passes(&host, 5);
             assert_eq!(fifth.passes_begun, 5, "{fifth:?}");
             assert_eq!(fifth.work.deaths_removed, 4, "{fifth:?}");
+            // A pass finishes inside a leg, and the leg is counted after its last
+            // unit. So the count is read once it holds every unit of the pass.
+            let ran = fifth.units - owed.units;
+            let legs = wait_until("the pass's legs to be counted", lifecycle_budget(), || {
+                let reading = host.maintenance_reading();
+                if reading.units - held.units >= ran {
+                    Observed::Met(reading.legs)
+                } else {
+                    Observed::Pending(format!("{reading:?}, and the pass ran {ran} units"))
+                }
+            })
+            .unwrap_or_else(|failure| panic!("{failure}"));
 
-            let legs = host.maintenance_reading().legs;
             let reads = read_for(&host, &name, period * 2);
             assert_eq!(
                 host.ops().death_prune_reading(),
@@ -23594,17 +23605,18 @@ rules:
         write_a_vault_of_documents(&f, 4);
         let (host, _name, _lease) =
             due_soon_host(&f, true, false, false, crate::BACKGROUND_TURN_BUDGET);
+        // The lane records its turn only after the unit has run.
         wait_until("the verification to run", lifecycle_budget(), || {
             let reading = host.ops().inner.verification_reading();
-            if reading.sound >= 1 {
+            let lane = host.lane_reading();
+            if reading.sound >= 1 && lane.units >= 1 {
                 Observed::Met(())
             } else {
-                Observed::Pending(format!("{reading:?}"))
+                Observed::Pending(format!("{reading:?}, {lane:?}"))
             }
         })
         .unwrap_or_else(|failure| panic!("{failure}"));
         assert!(host.scheduler_reading().deadlines >= 1);
-        assert!(host.lane_reading().units >= 1);
         assert_eq!(
             host.maintenance_reading().legs,
             0,
