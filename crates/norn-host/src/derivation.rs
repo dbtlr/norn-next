@@ -77,7 +77,7 @@ use norn_wire::{
 /// pinned corpus from zero and digests every derived row, pinned beside the
 /// version it was taken under, and it fails when the digest moves while this
 /// does not.
-pub const DERIVATION_VERSION: DerivationVersion = DerivationVersion::new(23);
+pub const DERIVATION_VERSION: DerivationVersion = DerivationVersion::new(24);
 
 /// Why a path the vault holds produces no document facts.
 ///
@@ -2017,16 +2017,15 @@ fn map_frontmatter_link(held: norn_text::FieldLink<'_>) -> LinkFact {
 /// anchor carries the readings the text layer's section resolver matches it
 /// by.
 fn map_link(link: norn_text::Link) -> LinkFact {
+    let readings = link.anchor_readings();
     let anchor = match (link.anchor, link.block_ref) {
-        (Some(written), _) => {
-            norn_text::anchor_readings(&written).map(|readings| LinkAnchor::Heading {
-                written,
-                readings: AnchorReadings {
-                    text: readings.text,
-                    marked: readings.marked,
-                },
-            })
-        }
+        (Some(written), _) => readings.map(|readings| LinkAnchor::Heading {
+            written,
+            readings: AnchorReadings {
+                text: readings.text,
+                marked: readings.marked,
+            },
+        }),
         (None, Some(id)) => (!id.is_empty()).then_some(LinkAnchor::Block { id }),
         (None, None) => None,
     };

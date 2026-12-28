@@ -177,7 +177,7 @@ pub enum LinkAnchor {
 }
 
 /// The readings a heading anchor is matched by beside the anchor itself, first
-/// match winning: its text and the heading text past its `#` markers, each
+/// match winning: its text and the one other heading text it may name, each
 /// against a heading's [`HeadingFact::reading`], and then the anchor as
 /// written against a heading's slug, exactly.
 ///
@@ -189,8 +189,10 @@ pub enum LinkAnchor {
 pub struct AnchorReadings {
     /// The anchor as a heading reading.
     pub text: String,
-    /// The heading text past the anchor's `#` markers, as a heading reading,
-    /// where it has such markers.
+    /// The one other heading text the anchor may name, as a heading reading:
+    /// the text past its `#` markers where it has such markers, and otherwise,
+    /// for a wikilink whose anchor was cut at `\|`, the anchor with that
+    /// backslash.
     pub marked: Option<String>,
 }
 

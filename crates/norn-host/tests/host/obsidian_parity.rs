@@ -10,9 +10,10 @@
 //! The compatibility check reads the recorded observations rather than a copy
 //! of them, so it holds whatever the expectations drift to.
 //!
-//! Cases no observation backs stand apart, in `documented/cases.json`, over a
-//! small vault of their own. Each says whether Obsidian's documentation states
-//! it, norn extends the documentation to it, or norn chose it.
+//! The cases of a wikilink's escaped bar stand apart, each set over a small
+//! vault of its own: those Obsidian's documentation states or norn extends it
+//! to, in `documented/cases.json`, and those Obsidian 1.16.2 (Linux) was
+//! observed reading, in `observations/linux-1.16.2`.
 //!
 //! The observations were taken on the baseline tree with the recorded input
 //! delta applied, so the probe is installed as a person installs it — through
@@ -566,7 +567,10 @@ fn documented_vault(label: &str, documented: &Value) -> (Sandbox, PathBuf, attac
     std::fs::write(vault_root.join(".norn/schema.yaml"), attach::SCHEMA)
         .expect("write the vault schema");
     for (name, text) in documented["files"].as_object().expect("a `files` object") {
-        std::fs::write(vault_root.join(name), text.as_str().expect("a file's text"))
+        let path = vault_root.join(name);
+        std::fs::create_dir_all(path.parent().expect("a file's folder"))
+            .expect("create a documented file's folder");
+        std::fs::write(path, text.as_str().expect("a file's text"))
             .expect("write a documented file");
     }
     let vault = attach::Vault::adopt(&root);
@@ -686,5 +690,139 @@ fn norns_move_keeps_the_escaped_bar_of_a_table() {
                 .replace("[[Basic formatting syntax", "[[Markdown basics"),
             "{source}"
         );
+    }
+}
+
+/// The observed cases of `observations/linux-1.16.2`.
+fn escaped_bar_observations() -> Value {
+    read_json(&fixture().join("observations/linux-1.16.2/results.json"))
+}
+
+/// **Norn reads each observed escaped bar as Obsidian did**: it reaches the
+/// note Obsidian opened, and finds the heading or block there. Where the
+/// observation says a heading is missing, which Obsidian does not mark, norn
+/// reports it. Norn reads no tables, so it takes a link that a table's cell cuts
+/// in two for a link.
+#[test]
+fn norn_reads_each_observed_escaped_bar_as_obsidian_did() {
+    let observed = escaped_bar_observations();
+    let (_sandbox, _, vault) = documented_vault("host-obsidian-escaped-bar", &observed);
+    let host = vault.host();
+    let _lease = attach::attach_and_wait(&host, vault.name());
+    let address = VaultAddress::name(vault.name().clone());
+    let anchor_missing = missing_anchor_spans(&host, &address);
+
+    let cases = observed["cases"].as_array().expect("a `cases` array");
+    assert_eq!(cases.len(), 25);
+    let mut failures = Vec::new();
+    for case in cases {
+        let (id, source) = (text_of(case, "id"), text_of(case, "source"));
+        let links = links_of(&host, &address, &source);
+        let [link] = links.as_slice() else {
+            panic!("{id}: not one link in `{source}`");
+        };
+        let expected = match case["opens"].as_str() {
+            None if case["not_a_link"] == true => healthy("Target.md"),
+            None => Answer::Broken,
+            Some(opens) if case["missing_heading"] == true => missing_heading(opens),
+            Some(opens) => healthy(opens),
+        };
+        let answered = answer_of(link, &source, &anchor_missing);
+        if answered != expected {
+            failures.push(format!("{id}: {answered:?}, not {expected:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// **An exact heading wins, and only an escaped bar falls back**: `\\|` names
+/// the heading ending in a backslash alone, `\|` falls back to it, and a plain
+/// bar gains no fallback, so each of those two is reported where only the other
+/// heading is there.
+#[test]
+fn a_link_through_a_bar_reaches_the_heading_its_spelling_names() {
+    let links: String = ["colon", "backslash", "both", "neither"]
+        .map(|note| {
+            format!("[[{note}#Path C:\\|a]] [[{note}#Path C:\\\\|b]] [[{note}#Path C:|c]]\n")
+        })
+        .concat();
+    let files = serde_json::json!({ "files": {
+        "colon.md": "## Path C:\n",
+        "backslash.md": "## Path C:\\\n",
+        "both.md": "## Path C:\n\n## Path C:\\\n",
+        "neither.md": "## Path D:\n",
+        "links.md": links,
+    }});
+    let (_sandbox, _, vault) = documented_vault("host-obsidian-bar-headings", &files);
+    let host = vault.host();
+    let _lease = attach::attach_and_wait(&host, vault.name());
+    let address = VaultAddress::name(vault.name().clone());
+    let answered = host
+        .validate(&ValidateParams::new(address))
+        .expect("a validate is answered");
+    let ValidateReport::Findings { page, .. } = answered.answer.report else {
+        panic!("a validate answered no findings page");
+    };
+    let mut missing: Vec<String> = page
+        .rows
+        .into_iter()
+        .map(|row| {
+            assert_eq!(row.kind, FindingKind::MissingHeading);
+            row.target.expect("a link finding's target")
+        })
+        .collect();
+    missing.sort();
+    assert_eq!(
+        missing,
+        [
+            "backslash#Path C:",
+            "colon#Path C:\\",
+            "neither#Path C:",
+            "neither#Path C:",
+            "neither#Path C:\\",
+        ]
+    );
+}
+
+/// A move respells each observed link to the note and leaves the escaped bar.
+#[test]
+fn norns_move_keeps_each_observed_escaped_bar() {
+    use norn_wire::{
+        ApplyMode, ApplyParams, ApplyReport, AuthoredPlan, DocumentPath, Operation, OperationKind,
+        PlanDocument,
+    };
+    let observed = escaped_bar_observations();
+    let (_sandbox, vault_root, vault) = documented_vault("host-obsidian-bar-move", &observed);
+    let host = vault.host();
+    let _lease = attach::attach_and_wait(&host, vault.name());
+    let plan = AuthoredPlan::new(
+        VaultAddress::name(vault.name().clone()),
+        vec![Operation::new(OperationKind::move_document(
+            DocumentPath::new("Target.md").expect("a path"),
+            DocumentPath::new("Moved.md").expect("a path"),
+        ))],
+    );
+    let report = host
+        .apply(ApplyParams::new(
+            ApplyMode::Apply,
+            PlanDocument::operations(plan),
+        ))
+        .expect("move admitted")
+        .wait()
+        .expect("move answered")
+        .report;
+    assert!(matches!(report, ApplyReport::Applied { .. }), "{report:?}");
+    // A double-quoted property holding `\\\\` writes its link through an escape,
+    // so the link has no place in the source and a move leaves it.
+    for (source, text) in observed["files"].as_object().expect("a `files` object") {
+        if source.starts_with("in/") && source != "in/frontmatter.md" {
+            assert_eq!(
+                std::fs::read_to_string(vault_root.join(source)).expect("the holder"),
+                text.as_str()
+                    .expect("a file's text")
+                    .replace("[[Target", "[[Moved"),
+                "{source}"
+            );
+        }
     }
 }

@@ -2927,6 +2927,7 @@ fn repair_reading(
         ),
         ("suggestion_tags", spent.repair_suggestions.declared_tags),
         ("suggestion_headings", spent.repair_suggestions.headings),
+        ("suggestion_links", spent.repair_suggestions.links),
         ("repair_batches", batch.batches),
         ("validate_statements", batch.validate_statements),
         ("validate_rows_read", batch.validate_rows_read),

@@ -52,17 +52,14 @@ Cross-platform behavior and unobserved link-writing combinations remain outside 
 
 ## Documented cases
 
-[documented/cases.json](documented/cases.json) holds cases that no observation backs. Obsidian’s documentation states some, and Norn extends it or chooses for the others.
-It names the page, the date it was read and what the page states. It holds its own small vault, which the probe does not install.
+[documented/cases.json](documented/cases.json) holds the cases of the escaped bar, over a small vault of their own, which the probe does not install.
+It names the documentation page, the date it was read and what the page states.
 Each case states its basis:
 
 - `documented`: the page shows this form. [Vertical bars in tables](https://obsidian.md/help/advanced-syntax) writes an alias and an image size inside a table as `[[note\|text]]` and `![[image.jpg\|200]]`.
 - `extended`: the same escape on a link to a heading or a block. The page states the rule for aliases and shows no example with either.
-- `chosen`: Norn’s choice where neither the documentation nor a recorded observation says what Obsidian does.
+- `observed`: an observation backs the form, which the case names. The page states the escape for tables only, and [Obsidian 1.16.2 on Linux](observations/linux-1.16.2/README.md) read `[[note\|text]]` outside a table as a link to `note` too.
 
-The chosen case is `[[note\|text]]` outside a table, which Norn also reads as a link to `note`.
-No document in a vault can have a backslash in its path, so the other reading, a link to `note\`, could only be broken.
-If Obsidian does read it that way, Norn misses a broken link.
-A heading can end in a backslash. An aliased link to it, `[[note#Path C:\|text]]`, is then reported as a missing heading, and must be written `[[note#Path C:\\|text]]`.
-With the other choice, Norn could report a link Obsidian opens as broken and repair away an escape its author wrote.
-An observation of this form should replace the choice.
+That observation also shows that a link written `[[note#Path C:\|text]]` reaches a heading `Path C:\`.
+Norn matches the heading `Path C:` first, then tries the backslash. It does not try it for a chain of headings such as `Top#Path C:`, or for an anchor that opens with heading markers.
+In a table cell the backslash must stand once: Obsidian ends the cell at `\\|`.

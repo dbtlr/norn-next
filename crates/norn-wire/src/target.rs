@@ -26,7 +26,9 @@
 //! literal too, as a wikilink's is: `note#100%25` names the heading `100%25`.
 //! Only a Markdown link percent-encodes its fragment, and the text layer
 //! decodes that where the link is parsed, so the one section resolver reads a
-//! target's anchor and a link's alike, as written.
+//! target's anchor and a link's alike, as written. One wikilink has a reading
+//! more: an anchor cut at `\|` may also match with that backslash. A target has
+//! no bar, so it names such a heading with its backslash.
 
 use std::borrow::Cow;
 use std::fmt;

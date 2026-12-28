@@ -43,6 +43,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 use crate::body::overlaps_any;
+use crate::section::{AnchorReadings, anchor_readings, heading_reading};
 use crate::span::{LineCursor, SourceSpan, split_lines_inclusive};
 
 static WIKILINK_RE: LazyLock<Regex> =
@@ -211,6 +212,42 @@ impl Link {
         (start <= end).then_some(start..end)
     }
 
+    /// The readings this link's heading anchor is matched by, or `None` where
+    /// it names no heading: [`anchor_readings`] of [`Link::anchor`], and for
+    /// one kind of wikilink one more.
+    ///
+    /// **A heading anchor cut at an escaped bar is also matched with its
+    /// backslash.** In `[[note#Path C:\|shown]]` the backslash is the bar's
+    /// escape, and a heading `Path C:\` is what Obsidian reaches by it, so
+    /// that spelling takes the second reading's place. An anchor that already
+    /// has a second reading, through a `#` of its own, keeps it and gains
+    /// none. The anchor itself stays `Path C:`, so a heading of exactly that
+    /// name matches first, and a rewrite leaves the author's `\|` alone.
+    pub fn anchor_readings(&self) -> Option<AnchorReadings> {
+        let mut readings = anchor_readings(self.anchor.as_deref()?)?;
+        if readings.marked.is_none() {
+            readings.marked = self.anchor_with_bar_escape().map(heading_reading);
+        }
+        Some(readings)
+    }
+
+    /// A wikilink's heading anchor with the backslash of its `\|` left on, or
+    /// `None` where its bar is not escaped.
+    fn anchor_with_bar_escape(&self) -> Option<&str> {
+        if self.family != LinkFamily::Wikilink {
+            return None;
+        }
+        let inner = self.raw.strip_prefix('!').unwrap_or(&self.raw);
+        let (address, _) = inner
+            .strip_prefix("[[")?
+            .strip_suffix("]]")?
+            .split_once('|')?;
+        if !address.ends_with('\\') {
+            return None;
+        }
+        split_fragment(address.trim()).1
+    }
+
     /// How this link's stem is to be resolved: its protocol when it was
     /// written with one, and otherwise its target's form.
     ///
@@ -310,12 +347,10 @@ pub(crate) fn parse_tokens(text: &str, ignored: &[Range<usize>]) -> Vec<Link> {
 /// escape and is in neither half.
 ///
 /// `\|` is how Obsidian documents an alias or an image size inside a Markdown
-/// table, where a plain bar would end the cell. It reads alike everywhere,
-/// though Obsidian documents it for tables only: this crate reads no tables,
-/// and no document's path holds a backslash, so an address that names only a
-/// path could only be broken with it. A heading can end in a backslash, and a
-/// titled link to it is written with `\\|`, whose first backslash stays in
-/// the address.
+/// table, where a plain bar would end the cell. Obsidian reads it alike
+/// outside a table, so this crate does too and reads no tables. A heading can
+/// end in a backslash: `\\|` keeps one in the address, and
+/// [`Link::anchor_readings`] matches the `\|` spelling to it as well.
 fn split_title(text: &str) -> (&str, Option<&str>) {
     match text.split_once('|') {
         Some((address, title)) => (address.strip_suffix('\\').unwrap_or(address), Some(title)),

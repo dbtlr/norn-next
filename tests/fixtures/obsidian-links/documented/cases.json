@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "evidence": "Obsidian's documentation, or Norn's extension of it or choice beside it, as each case's basis says. No case here was observed in an Obsidian application.",
+  "evidence": "Obsidian's documentation, or Norn's extension of it, as each case's basis says. A case whose basis is `observed` names the observation that backs it; no other case here was observed in an Obsidian application.",
   "source": {
     "page": "Obsidian Help, Advanced formatting syntax, note \"Vertical bars in tables\"",
     "url": "https://obsidian.md/help/advanced-syntax",
@@ -48,7 +48,8 @@
     },
     {
       "id": "D05",
-      "basis": "chosen",
+      "basis": "observed",
+   "observation": "observations/linux-1.16.2",
       "source": "Prose.md",
       "link": "[[Basic formatting syntax\\|prose]]",
       "title": "prose",

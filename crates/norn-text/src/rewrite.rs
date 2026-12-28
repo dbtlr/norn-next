@@ -241,13 +241,14 @@ impl Document<'_> {
                 Some(RewriteSkip::LinkNotRewritable)
             } else if to.contains(['\r', '\n'])
                 || (link.family == LinkFamily::Markdown && to.contains('|'))
-                // A title's bar directly after the anchor would take the
-                // backslash as its escape.
+                // Before a bar the author escaped, a backslash that ends the
+                // anchor would have to be doubled. That bar can stand in a
+                // table, where Obsidian ends the cell at a doubled one.
                 || (link.family == LinkFamily::Wikilink
                     && to.ends_with('\\')
-                    && fragment.as_ref().is_some_and(|range| {
-                        link.raw[range.end..].starts_with(['|', '\\'])
-                    }))
+                    && fragment
+                        .as_ref()
+                        .is_some_and(|range| link.raw[range.end..].starts_with('\\')))
             {
                 Some(RewriteSkip::Unrepresentable)
             } else if link.span.is_none() {
@@ -261,7 +262,18 @@ impl Document<'_> {
             }
             let fragment = fragment.expect("a placed heading fragment");
             let at = link.span.expect("a placed link").byte_offset;
-            let token = splice_all(&link.raw, &[(fragment.clone(), to)]);
+            // A plain bar directly after the anchor takes a backslash before
+            // it as its escape, so an anchor ending in one is written with a
+            // second for the bar to take. No link in a table has a plain bar.
+            let bytes = if link.family == LinkFamily::Wikilink
+                && to.ends_with('\\')
+                && link.raw[fragment.end..].starts_with('|')
+            {
+                format!("{to}\\")
+            } else {
+                to.to_string()
+            };
+            let token = splice_all(&link.raw, &[(fragment.clone(), &bytes)]);
             for &index in indices {
                 if let Ok(count) = &mut written[index] {
                     *count += 1;
@@ -271,11 +283,11 @@ impl Document<'_> {
                 rule,
                 Edit {
                     ordinal,
-                    anchor: true,
+                    anchor: Some(to.to_string()),
                     unvault: false,
                     at,
                     range: at + fragment.start..at + fragment.end,
-                    to: to.to_string(),
+                    to: bytes,
                     token,
                     link,
                     in_frontmatter: at < self.body_start(),
@@ -600,7 +612,7 @@ impl Document<'_> {
             match rule.and_then(|to| Ok((to.respell(&link)?, link.protocol != to.protocol))) {
                 Ok(((at, range, token, to), unvault)) => edits.push(Edit {
                     ordinal,
-                    anchor: false,
+                    anchor: None,
                     unvault,
                     at,
                     range,
@@ -915,8 +927,9 @@ struct Edit {
     /// Where the link stands among the document's links, frontmatter first,
     /// which is the order its skip is reported in.
     ordinal: usize,
-    /// Whether this edit changes the heading fragment rather than the target.
-    anchor: bool,
+    /// The heading anchor the link reads afterwards, for an edit of its
+    /// heading fragment rather than its target.
+    anchor: Option<String>,
     unvault: bool,
     /// The source byte the link's token begins at.
     at: usize,
@@ -1290,7 +1303,7 @@ struct RespelledStem<'t> {
     at: usize,
     stem: Range<usize>,
     to: &'t str,
-    anchor: bool,
+    anchor: Option<&'t str>,
     unvault: bool,
     read_as: Option<(Cow<'t, str>, Cow<'t, str>)>,
 }
@@ -1308,7 +1321,7 @@ impl<'t> Respelling<'t> {
                 at: edit.at,
                 stem: edit.range.clone(),
                 to: &edit.to,
-                anchor: edit.anchor,
+                anchor: edit.anchor.as_deref(),
                 unvault: edit.unvault,
                 read_as: Self::read_as(&edit.link, &edit.token, markdown_starts.contains(&edit.at)),
             })
@@ -1376,14 +1389,14 @@ impl<'t> Respelling<'t> {
     fn target_of(&self, family: LinkFamily, at: usize) -> Option<(&'t str, bool)> {
         let place = *self.named.get(&(family, at))?;
         let stem = self.stems.get(place);
-        (!stem.anchor).then_some((stem.to, stem.unvault))
+        stem.anchor.is_none().then_some((stem.to, stem.unvault))
     }
 
     /// The heading anchor this respelling writes on the named link.
     fn anchor_of(&self, family: LinkFamily, at: usize) -> Option<&'t str> {
         let place = *self.named.get(&(family, at))?;
         let stem = self.stems.get(place);
-        stem.anchor.then_some(stem.to)
+        stem.anchor
     }
 
     /// Where the source byte at `at` stands once every stem ending at or
@@ -1795,7 +1808,7 @@ mod tests {
             if let Ok((at, range, token, target)) = to.respell(&link) {
                 edits.push(Edit {
                     ordinal,
-                    anchor: false,
+                    anchor: None,
                     unvault: false,
                     at,
                     range,

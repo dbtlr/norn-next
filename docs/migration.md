@@ -705,7 +705,8 @@ Write the note's name in the link and keep the alias as display text:
 | `[[AI#^claim\|the claim]]` | `[[Artificial Intelligence#^claim\|the claim]]` |
 
 Keep every heading, block and display text. A link in a table needs the backslash
-in `\|`. Elsewhere write `|` alone, although Norn reads `\|` the same way there.
+in `\|`. Elsewhere write `|` alone, although Obsidian and Norn read `\|` the same
+way there.
 
 **Do not replace these links blindly.** Two notes can share an alias, and only a
 person can say which one a link meant. The rest of this section uses these notes:

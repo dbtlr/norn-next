@@ -222,12 +222,14 @@ fn anchor_rewrite_keeps_the_escaped_bar_of_a_table_cell() {
     assert_eq!(rewritten.rewritten, [Ok(2)]);
     assert_eq!(rewritten.text, table("New Part"));
 
-    // A bar directly after the heading would take a backslash ending it as
-    // its escape. Padding between the two keeps them apart.
+    // A plain bar directly after the heading takes one backslash ending it as
+    // its escape, so the heading's own is written beside it. An escaped bar can
+    // stand in a table, where the doubled backslash would end the cell. Padding
+    // between the two keeps them apart.
     let unrepresentable = Err(RewriteSkip::Unrepresentable);
     for (source, expected, text) in [
         ("[[t#a\\|text]]", unrepresentable, "[[t#a\\|text]]"),
-        ("[[t#a|text]]", unrepresentable, "[[t#a|text]]"),
+        ("[[t#a|text]]", Ok(1), "[[t#b\\\\|text]]"),
         ("[[t#a |text]]", Ok(1), "[[t#b\\ |text]]"),
         ("[[t#a \\|text]]", Ok(1), "[[t#b\\ \\|text]]"),
         ("[[t#a]]", Ok(1), "[[t#b\\]]"),
@@ -237,5 +239,28 @@ fn anchor_rewrite_keeps_the_escaped_bar_of_a_table_cell() {
             .expect("a proven edit");
         assert_eq!(rewritten.rewritten, [expected], "{source}");
         assert_eq!(rewritten.text, text, "{source}");
+    }
+}
+
+/// **A heading ending in a backslash is written before a plain bar**, which
+/// gains the backslash that keeps the heading's own.
+#[test]
+fn anchor_rewrite_writes_a_heading_ending_in_a_backslash_before_a_plain_bar() {
+    let source = "[[a#Old|x]] [[a#Old]] [[a#Old |x]]\n\n## Head [[a#Old|y]]\n";
+    let rewritten = Document::parse(source)
+        .rewrite_anchors(&[AnchorRewrite::new(
+            LinkFamily::Wikilink,
+            "a",
+            "Old",
+            "Path C:\\",
+        )])
+        .expect("a proven edit");
+    assert_eq!(rewritten.rewritten, [Ok(4)]);
+    assert_eq!(
+        rewritten.text,
+        "[[a#Path C:\\\\|x]] [[a#Path C:\\]] [[a#Path C:\\ |x]]\n\n## Head [[a#Path C:\\\\|y]]\n"
+    );
+    for link in Document::parse(&rewritten.text).links() {
+        assert_eq!(link.anchor.as_deref(), Some("Path C:\\"), "{}", link.raw);
     }
 }

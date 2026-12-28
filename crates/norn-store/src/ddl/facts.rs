@@ -71,13 +71,15 @@
 //!
 //! **`anchor_text` and `anchor_marked` are the readings a heading anchor is
 //! matched by** ([`crate::AnchorReadings`]): its text and the heading text
-//! past its `#` markers, each compared with a heading's `reading`; `anchor`
+//! past its `#` markers, each compared with a heading's `reading` (for a
+//! wikilink's anchor with no `#` markers, cut at `\|`, the second is the
+//! anchor with that backslash); `anchor`
 //! itself is compared with a heading's `slug`. The host takes the readings
 //! from the text layer's one section resolver — this crate reads no text —
 //! and hands them over inside the anchor ([`crate::LinkAnchor`]). The readings
 //! stand exactly where a heading anchor does, so none sits beside a block
-//! reference, and `anchor_marked` is `NULL` too where the anchor has no `#`
-//! markers. The table's `CHECK`s hold every link row to those shapes.
+//! reference, and `anchor_marked` is `NULL` too where the anchor has no
+//! second reading. The table's `CHECK`s hold every link row to those shapes.
 //!
 //! **`target` is stored raw**, and compared under `BINARY`: no normalization,
 //! no percent-decoding, no case folding. What a link's target names is

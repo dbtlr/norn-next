@@ -87,6 +87,25 @@ pub(super) fn fixes<R: Reading>(
             });
         groups[group].3.push((at, row));
     }
+    // One operation rewrites every link of the note written so. An escaped bar can
+    // give one of them a heading that the others do not reach, so what each
+    // spelling is also read as is gathered once for all groups.
+    let mut also_read = std::collections::HashMap::<_, Vec<String>>::new();
+    for link in links.values() {
+        let mut work = document.repairing.work.get();
+        work.links += 1;
+        document.repairing.work.set(work);
+        let written = link.heading_anchor_range().map(|range| &link.raw[range]);
+        let Some(written) = written.or(link.anchor.as_deref()) else {
+            continue;
+        };
+        if let Some(marked) = link.anchor_readings().and_then(|readings| readings.marked) {
+            let read = also_read.entry(spelling(link, written)).or_default();
+            if !read.contains(&marked) {
+                read.push(marked);
+            }
+        }
+    }
     let mut headings = std::collections::HashMap::new();
     let mut fixes = Vec::new();
     for (link, address, from, rows) in groups {
@@ -105,11 +124,16 @@ pub(super) fn fixes<R: Reading>(
                     .iter()
                     .map(|heading| similarity::trigrams(&heading.text))
                     .collect();
-                (held, trigrams)
+                let mut readings = std::collections::HashMap::new();
+                for (at, heading) in held.headings.iter().enumerate() {
+                    let reading = norn_text::heading_reading(&heading.text);
+                    readings.entry(reading).or_insert(at);
+                }
+                (held, trigrams, readings)
             });
             headings.insert(target.clone(), held);
         }
-        let Some((held, trigrams)) = &headings[target] else {
+        let Some((held, trigrams, readings)) = &headings[target] else {
             continue;
         };
         let Some(content_hash) = held.content_hash.as_deref() else {
@@ -118,6 +142,25 @@ pub(super) fn fixes<R: Reading>(
             }
             continue;
         };
+        let reached = also_read
+            .get(&spelling(link, from))
+            .into_iter()
+            .flatten()
+            .filter_map(|marked| readings.get(marked))
+            .min()
+            .map(|&at| &held.headings[at]);
+        if let Some(heading) = reached {
+            if document.admits(Confidence::Suggested) {
+                for (at, row) in &rows {
+                    composed.decided[*at] =
+                        Some(skip(row, SkipReason::LinkNotRewritable).with_note(format!(
+                            "another link in the note is written alike and reaches `{}`",
+                            heading.text
+                        )));
+                }
+            }
+            continue;
+        }
         let query = similarity::trigrams(link.anchor.as_deref().expect("a grouped heading anchor"));
         let mut best = similarity::CUTOFF;
         let mut winners = Vec::new();
@@ -193,6 +236,15 @@ pub(super) fn fixes<R: Reading>(
     Ok(())
 }
 
+/// What makes two links of a note be rewritten together: all of their address, and
+/// their anchor as `written`.
+fn spelling<'a>(
+    link: &'a norn_text::Link,
+    written: &'a str,
+) -> (norn_text::LinkFamily, Option<&'a str>, &'a str, &'a str) {
+    (link.family, link.protocol.as_deref(), &link.target, written)
+}
+
 #[cfg(test)]
 #[allow(clippy::disallowed_methods)] // Harness scaffolding: a tree and its derived snapshot.
 mod tests {
@@ -221,16 +273,41 @@ mod tests {
         own: bool,
         schema: &str,
     ) -> Planned {
+        planned_with_its_work(source, target, threshold, own, schema).0
+    }
+
+    /// [`planned_under`], with the logical work it spent.
+    fn planned_with_its_work(
+        source: &str,
+        target: &str,
+        threshold: Confidence,
+        own: bool,
+        schema: &str,
+    ) -> (Planned, crate::evidence::RepairSuggestionsCost) {
         let scratch = norn_testkit::scratch::Scratch::new("repair-closest-heading");
         std::fs::write(scratch.join("holder.md"), source).unwrap();
         if !own {
             std::fs::write(scratch.join("target.md"), target).unwrap();
         }
         let parsed = norn_text::Document::parse(source);
+        let headings: Vec<_> = norn_text::Document::parse(target)
+            .headings()
+            .iter()
+            .map(|heading| norn_text::heading_reading(&heading.text))
+            .collect();
+        let reaches = |link: &norn_text::Link| {
+            link.anchor_readings().is_some_and(|readings| {
+                headings.contains(&readings.text)
+                    || readings
+                        .marked
+                        .is_some_and(|marked| headings.contains(&marked))
+            })
+        };
         let rows: Vec<_> = parsed
             .frontmatter_wikilinks()
             .into_iter()
             .chain(parsed.links())
+            .filter(|link| !reaches(link))
             .enumerate()
             .map(|(ordinal, link)| {
                 let span = link.span.unwrap();
@@ -289,7 +366,51 @@ mod tests {
         )
         .unwrap();
         assert_identified(&rows, &planned.skipped);
-        planned
+        (planned, repairing.work.get())
+    }
+
+    /// **A link that reaches its heading is never rewritten with one that does
+    /// not.** An escaped bar lets `[[target#Drive C:\|a]]` reach `Drive C:\`,
+    /// and one operation selects both by what is written.
+    #[test]
+    fn a_fix_that_would_rewrite_a_healthy_link_is_skipped() {
+        let source = "[[target#Drive C:\\|a]]\n\n[[target#Drive C:]]\n";
+        let target = "## Drive C:\\\n\n## Drive C: 2\n";
+        let planned = planned(source, target, Confidence::Suggested, false);
+        assert!(planned.operations.is_empty(), "{:?}", planned.operations);
+        assert_eq!(planned.skipped.len(), 1);
+        assert_eq!(planned.skipped[0].reason, SkipReason::LinkNotRewritable);
+        assert!(
+            planned.skipped[0]
+                .note
+                .as_deref()
+                .unwrap()
+                .contains(r"`Drive C:\`"),
+            "{:?}",
+            planned.skipped[0].note
+        );
+    }
+
+    /// **Each link of a note is looked at once**, however many broken anchors it
+    /// holds and however they are written.
+    #[test]
+    fn many_broken_anchors_look_at_each_link_once() {
+        for alike in [false, true] {
+            for count in [10, 80] {
+                let source: String = (0..count)
+                    .map(|at| format!("[[target#Hedaing {}\\|a]]\n\n", if alike { 0 } else { at }))
+                    .collect();
+                let (planned, work) = planned_with_its_work(
+                    &source,
+                    "## Heading\n",
+                    Confidence::Suggested,
+                    false,
+                    "version: 1\n",
+                );
+                assert!(planned.skipped.len() + planned.operations.len() > 0);
+                assert_eq!((work.links, work.headings), (count, 1));
+            }
+        }
     }
 
     /// Two spellings of one heading share a fix, and a skipped fix still names

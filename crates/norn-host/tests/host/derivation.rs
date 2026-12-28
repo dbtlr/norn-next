@@ -60,8 +60,8 @@ use norn_wire::{FindingKind, LinkAddressKind, ValidateParams, ValidateReport, Va
 /// The digest the corpus derives to, and the derivation version it was taken
 /// under.
 const PINNED: (DerivationVersion, &str) = (
-    DerivationVersion::new(23),
-    "80829d9de638015674d90f5e15d16d125776f954dca4a55b39878088de14adc4",
+    DerivationVersion::new(24),
+    "09147749f6b54eb4ffd0cb1b1dd2b3062a15a65fb583755344fb56c88896b60a",
 );
 
 /// The vault schema the main corpus is derived under: a field of every
