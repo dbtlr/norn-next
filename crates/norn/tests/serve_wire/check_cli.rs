@@ -299,12 +299,28 @@ fn serve_check_keeps_every_byte_of_a_database_at_rest() {
         .map(|(_, database)| database_files(database));
     drop(engine);
     assert_eq!(served.terminate().0.code(), Some(0));
-    let closed = databases
-        .each_ref()
-        .map(|(_, database)| database_files(database));
-    for files in &closed {
-        assert!(files[0].is_some() && files[1].is_none() && files[2].is_none());
-    }
+    // SQLite removes a log only for a connection that closes alone, so two of
+    // the host's that close at one moment can leave an emptied one. It holds
+    // nothing, and goes here as the last of them would have removed it.
+    let closed = databases.each_ref().map(|(name, database)| {
+        let mut files = database_files(database);
+        let left = files.each_ref().map(|file| file.as_ref().map(Vec::len));
+        assert!(
+            matches!(
+                left,
+                [Some(_), None, None, _] | [Some(_), Some(0), Some(_), _]
+            ),
+            "{name}: {left:?}"
+        );
+        for (companion, suffix) in [(1, "-wal"), (2, "-shm")] {
+            if files[companion].take().is_some() {
+                let mut path = database.as_os_str().to_os_string();
+                path.push(suffix);
+                std::fs::remove_file(path).unwrap();
+            }
+        }
+        files
+    });
     let twice = |arrangement: &str, exit: i32| -> Value {
         let before = databases
             .each_ref()
