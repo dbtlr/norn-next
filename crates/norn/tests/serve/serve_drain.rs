@@ -22,11 +22,17 @@
 
 use crate::support;
 
-use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+#[cfg(target_os = "linux")]
+use std::path::Path;
+use std::path::PathBuf;
+use std::time::Duration;
+#[cfg(target_os = "linux")]
+use std::time::Instant;
 
 use serde_json::{Value, json};
-use support::{Fixture, Reply, Served, exchange_within, free_port};
+#[cfg(target_os = "linux")]
+use support::Served;
+use support::{Fixture, Reply, exchange_within, free_port};
 
 /// Two creates distinguish the first publication from a completed plan;
 /// the write seam's hold keeps the selected stage for the whole drain.
@@ -68,6 +74,7 @@ fn json_of(reply: &Reply) -> Value {
         .unwrap_or_else(|_| panic!("not JSON: {}", reply.body_text()))
 }
 
+#[cfg(target_os = "linux")]
 fn register(port: u16, bearer: &str, root: &Path) -> Reply {
     wire(
         port,
@@ -79,6 +86,7 @@ fn register(port: u16, bearer: &str, root: &Path) -> Reply {
 
 /// A host on a fresh port with a one-second drain bound, and `notes`
 /// registered over a fresh vault.
+#[cfg(target_os = "linux")]
 fn serving(label: &str) -> (Fixture, Served, u16, String, PathBuf) {
     let fixture = Fixture::new(label);
     let port = free_port();

@@ -6,7 +6,9 @@
 use super::cli::cli;
 use super::*;
 use norn_config::machine::tokens::{self, TokenLabel};
-use norn_testkit::process::{Outcome, Run, RunStatus};
+use norn_testkit::process::Outcome;
+#[cfg(target_os = "linux")]
+use norn_testkit::process::{Run, RunStatus};
 
 fn label(text: &str) -> TokenLabel {
     TokenLabel::new(text).unwrap()
