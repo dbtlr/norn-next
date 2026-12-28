@@ -771,7 +771,15 @@ fn setup_during_shutdown_reports_an_unknown_outcome_instead_of_a_refusal() {
 #[cfg(feature = "induced-failure")]
 #[test]
 fn setup_timeout_keeps_the_registration_and_reports_uncertainty_once() {
-    for format in ["json", "jsonl", "table"] {
+    use norn_testkit::process::{Run, RunStatus};
+    use std::time::Duration;
+
+    // A machine that stalls can use up the limit before the starter is staged.
+    // That run shows nothing of the loss under test, so it is made again with
+    // more time.
+    let mut limits = ["2s", "10s", "40s"].into_iter().peekable();
+    let mut formats = ["json", "jsonl", "table"].into_iter().peekable();
+    while let Some(&format) = formats.peek() {
         let fixture = Fixture::new("cli-init-setup-loss");
         let port = free_port();
         let root = a_vault(&fixture, "fresh");
@@ -785,22 +793,20 @@ fn setup_timeout_keeps_the_registration_and_reports_uncertainty_once() {
                 .env("NORN_FS_HOLD_LOCK", &hold);
         });
         assert_eq!(served.listening_port(), port);
-        let out = cli(
-            &fixture,
-            port,
-            &[
-                "-C",
-                "fresh",
-                "init",
-                "--yes",
-                "--timeout",
-                "2s",
-                "--format",
-                format,
-            ],
-            7,
-        );
-        assert!(text(&hits).unwrap().contains("path=.norn/schema.yaml"));
+        let limit = limits.peek().expect("the starter was never staged");
+        let out = Run::new(&fixture.sandbox, &fixture.binary)
+            .args(["--port", &port.to_string(), "-C", "fresh", "init", "--yes"])
+            .args(["--timeout", limit, "--format", format])
+            .deadline(Duration::from_secs(60))
+            .wait()
+            .unwrap();
+        let Some(staged) = text(&hits) else {
+            limits.next();
+            continue;
+        };
+        assert!(staged.contains("path=.norn/schema.yaml"));
+        assert_eq!(out.status, RunStatus::Exited(7), "{}", out.stderr_text());
+        formats.next();
         assert!(!root.join(SCHEMA).exists());
         drop(gate);
         support::eventually("the original starter to land", || {
