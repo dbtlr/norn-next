@@ -1,5 +1,6 @@
 """Isolated, persistent adapters. Only the supplied executable and run root are used."""
 
+import contextlib
 import json
 import os
 import queue
@@ -165,7 +166,10 @@ class Current:
         self.reader.join(timeout=5)
         self.raw.close()
         self.stderr.close()
-        self.process.stdin.close()
+        # A stop that a worker no longer reads is still in the buffer, and closing
+        # tries to send it again.
+        with contextlib.suppress(BrokenPipeError):
+            self.process.stdin.close()
         self.process.stdout.close()
         # Check the whole stream, including a checkpoint arriving after the final query.
         if self.late_stage and sys.exc_info()[0] is None:
