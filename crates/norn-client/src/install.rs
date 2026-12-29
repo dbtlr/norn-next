@@ -191,7 +191,16 @@ pub(crate) struct Replaced {
     /// Its release, where its receipt named one.
     #[serde(skip_serializing_if = "Option::is_none")]
     release: Option<String>,
-    sha256: String,
+    pub(super) sha256: String,
+}
+
+impl Replaced {
+    pub(super) fn words(&self) -> String {
+        match &self.release {
+            Some(release) => format!("managed release {}", literal(release)),
+            None => "an unmanaged copy".to_owned(),
+        }
+    }
 }
 
 /// How a shell finds the installed executable.
@@ -1691,13 +1700,7 @@ fn installed_text(installed: &Installed, ctx: &ViewContext) -> Result<String, Er
         ("SHA-256", installed.sha256.clone()),
     ];
     if let Some(replaced) = &installed.replaced {
-        entries.push((
-            "Replaced",
-            match &replaced.release {
-                Some(release) => format!("managed release {}", literal(release)),
-                None => "an unmanaged copy".to_owned(),
-            },
-        ));
+        entries.push(("Replaced", replaced.words()));
     }
     let mut text = format!(
         "{} norn {} ({})\n\n",

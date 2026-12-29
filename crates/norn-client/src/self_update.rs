@@ -782,16 +782,18 @@ fn offer_words(offer: Offer) -> &'static str {
 fn updated_text(updated: &Updated, ctx: &ViewContext) -> Result<String, Error> {
     // The release installed now: after an update, the one it installed. The
     // JSON's `copy` stays the copy the update started from.
-    let (release, class) = updated
+    let copy = &updated.copy;
+    let (release, class, build) = updated
         .available
         .as_ref()
         .filter(|_| updated.outcome == UpdateOutcome::Updated)
-        .map_or((&updated.copy.release, updated.copy.class), |available| {
-            (&available.release, available.class)
+        .map_or((&copy.release, copy.class, &copy.build), |available| {
+            (&available.release, available.class, &available.build)
         });
     let mut entries = vec![
-        ("Destination", literal(&updated.copy.destination)),
+        ("Destination", literal(&copy.destination)),
         ("Installed", format!("{} ({class})", literal(release))),
+        ("Build", literal(build)),
         (
             "Preference",
             if updated.preference.recorded {
@@ -811,8 +813,23 @@ fn updated_text(updated: &Updated, ctx: &ViewContext) -> Result<String, Error> {
                 offer_words(available.offer)
             ),
         ));
+        entries.push(("Available build", literal(&available.build)));
     }
-    if let Some(why) = &updated.copy.unmanaged {
+    if let Some(sha256) = &updated.sha256 {
+        entries.push(("SHA-256", literal(sha256)));
+    }
+    if let Some(replaced) = &updated.replaced {
+        entries.push((
+            "Replaced",
+            format!(
+                "{}\nbuild {}\nSHA-256 {}",
+                replaced.words(),
+                literal(&copy.build),
+                literal(&replaced.sha256)
+            ),
+        ));
+    }
+    if let Some(why) = &copy.unmanaged {
         entries.push(("Unmanaged", literal(why)));
     }
     let mut text = format!(
