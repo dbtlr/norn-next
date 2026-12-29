@@ -9,7 +9,7 @@
 use loomcli_core::{Alignment, Error, Glyph, RowView, ViewContext, pad};
 use loomcli_plugins::heading::{HeadingConfig, HeadingLevel, heading};
 use loomcli_plugins::records::{Field as RecordField, RecordsConfig, records};
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 /// One row of a record set: its `(label, value)` pairs in order. Values are
 /// text the caller has already made literal. Loom escapes a label's markup
@@ -17,24 +17,27 @@ use serde_json::{Map, Value};
 /// by the caller.
 pub type Entries = Vec<(String, String)>;
 
-type Row = Map<String, Value>;
+/// The values of a row, in the order of its labels.
+type Row = Vec<String>;
 
 /// Loom's records view over rows whose values are already rendered text. A
 /// field with a `format` is its author's to style, so the identifier's value
 /// takes here the `highlight` Loom gives a default one. Loom styles every
 /// other default value `primary`, which the theme leaves as the terminal's
 /// own foreground: those values go unframed, because a frame that changes no
-/// byte still costs Loom's last pass over a page of a thousand records.
+/// byte still costs Loom's last pass over a page of a thousand records. Two
+/// labels can be equal, so each field reads its own value by position.
 fn view(identifier: &str, labels: &[&str]) -> RowView<Row> {
     let fields = labels
         .iter()
-        .map(|label| {
+        .enumerate()
+        .map(|(index, label)| {
             let names = *label == identifier;
-            RecordField::new(label).format(move |value: &Value, _: &Row, context: &ViewContext| {
-                let text = value.as_str().unwrap_or_default();
+            RecordField::new(label).format(move |_: &Value, row: &Row, context: &ViewContext| {
+                let text = &row[index];
                 match names {
                     true => context.style.highlight().apply(text),
-                    false => text.to_owned(),
+                    false => text.clone(),
                 }
             })
         })
@@ -57,12 +60,9 @@ fn row(entries: &[(&str, &str)], context: &ViewContext) -> Row {
     };
     entries
         .iter()
-        .map(|(label, value)| {
-            let value = match &indent {
-                Some(indent) => indented(value, indent),
-                None => (*value).to_owned(),
-            };
-            ((*label).to_owned(), Value::String(value))
+        .map(|(_, value)| match &indent {
+            Some(indent) => indented(value, indent),
+            None => (*value).to_owned(),
         })
         .collect()
 }
@@ -462,6 +462,19 @@ mod tests {
         let context = piped();
         let text = record("a[b]", &[("a[b]", "v".to_owned())], &context).unwrap();
         assert_eq!(context.plain(&text), "a[b]  v\n");
+    }
+
+    /// Two keys can quote to one label, and each line still holds its own
+    /// value.
+    #[test]
+    fn equal_labels_each_keep_their_own_value() {
+        let context = piped();
+        let pairs = [("k", "one"), ("k", "two")];
+        let owned = pairs.map(|(label, value)| (label, value.to_owned()));
+        let text = context.plain(&record("", &owned, &context).unwrap());
+        assert_eq!(text, "k  one\nk  two\n");
+        let text = context.plain(&record_set("", &[entries(&pairs)], &context).unwrap());
+        assert_eq!(text, "k  one\nk  two\n\n1 record\n");
     }
 
     #[test]
