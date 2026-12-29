@@ -35,11 +35,7 @@
 //! both; or it carries a document of the stem across the schema's
 //! ambiguity-ignore set — as the store's own rule reads the set, so a document
 //! a bare link names on one side of its route and not the other. Such a stem's
-//! bare links may be respelled too. **A third is not considered**: a document
-//! at the vault root is named by its bare stem ahead of any other of that
-//! name, so moving it out from beside one leaves the bare link naming several,
-//! and its cascade respells the link. The plan's own judgment refuses the
-//! repair where that breaks a rule (`crate::apply`). A
+//! bare links may be respelled too. A
 //! `vault://` or path-qualified wikilink may be respelled. A link the text
 //! layer cannot place — a flow list's item, an escaped scalar — has no bytes
 //! a rewrite can write over, so every cascade leaves it as written, advised
@@ -47,6 +43,20 @@
 //! link no spelling of the destination reads back for is still counted as
 //! one that may be respelled: which spelling reads back is the resolution's
 //! to find, and counting it keeps the check local.
+//!
+//! **A route off the root is judged by the text its bare links take.** A
+//! document at the vault root is named by its bare stem ahead of any other of
+//! that name, so moving it out from beside one leaves the bare link naming
+//! several, and its cascade respells the link though no stem is recounted.
+//! What it is respelled to is known here ([`Leaving`]), so each holder is
+//! judged with that text at every state it may end in, and the route skips
+//! only where a holder is then judged differently: a note whose links break
+//! nothing still moves. Which spelling names the document alone can turn on
+//! where the batch's other routes land, so **every spelling they leave
+//! possible is judged**. These routes are settled one at a time in batch
+//! order, once every other route is, each on its holders as the ones before it
+//! leave them ([`settle_leaving`]): two links within a rule apart and past it
+//! together move one note and leave the other for the next repair.
 //!
 //! **A route respells its own document's links too.** A relative link the
 //! document holds is respelled toward the file it named, whether that file
@@ -92,21 +102,28 @@
 //! it — and judged once only where a frontmatter field of it holds such a
 //! link. The holder is read because its cascade composes the rewrite from
 //! those bytes, which also tell whether a frontmatter field holds such a
-//! link; one whose links stand in its body alone is never judged.
+//! link; one whose links stand in its body alone is never judged. The routes
+//! off the root add one resolution of their links' candidate spellings and one
+//! judgment of each holder's state per such link and spelling, and none where
+//! those links still name their documents.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use norn_config::schema::{FieldType, RuleWork, VaultSchema};
 use norn_fs::NormalizedPath;
-use norn_store::{AmbiguityIgnore, LinkFamily, PathOverlay, ProbedLink};
-use norn_wire::{DocumentPath, FindingKind, LinkRewrite, Resolves, SkipReason, SkippedFinding};
+use norn_store::{AmbiguityIgnore, LinkFact, LinkFamily, PathOverlay, ProbedLink};
+use norn_wire::{
+    DocumentPath, FindingKind, LinkKey, LinkRewrite, Resolves, SchemaViolation, SkipReason,
+    SkippedFinding,
+};
 
 use super::{Document, Draft, Reckoned, State};
-use crate::applier::standing;
+use crate::applier::{Held, standing, verdict};
 use crate::derivation::{frontmatter_field_links, written_fields};
 use crate::evidence::count_rule_work;
-use crate::planner::links::address;
+use crate::planner::link_spelling::candidate_spellings;
+use crate::planner::links::{address, entry_key, spelled};
 use crate::planner::repair::{Before, Reading, Repairing};
 
 /// A wikilink's address as its frontmatter writes it: its target and its
@@ -123,6 +140,52 @@ enum Holder {
     Outside(DocumentPath),
 }
 
+/// A bare link naming a document its route takes off the vault root from
+/// beside another of its name, which the cascade respells.
+#[derive(Clone)]
+struct Leaving {
+    /// The route, by its draft's position.
+    route: usize,
+    /// Each target the link may be respelled to, shortest first.
+    spellings: Vec<String>,
+}
+
+/// The rewrites respelling each link of `leaving` the frontmatter of `state`
+/// holds where the text layer can place it, each to its spelling at `round`,
+/// or its last where it has fewer.
+fn leaving_rewrites(
+    state: &State,
+    leaving: &BTreeMap<Address, Leaving>,
+    round: usize,
+) -> Vec<LinkRewrite> {
+    let rewrites: BTreeMap<String, LinkRewrite> = frontmatter_field_links(&state.bytes)
+        .into_iter()
+        .filter(|(_, link)| link.span.is_some())
+        .filter_map(|(_, link)| {
+            let written = (link.target.clone(), link.protocol.clone());
+            let spellings = &leaving.get(&written)?.spellings;
+            let to = spellings.get(round).or(spellings.last())?;
+            let rewrite = LinkRewrite::new(
+                state.at.clone(),
+                norn_wire::LinkFamily::Wikilink,
+                address(&link),
+                address(&spelled(&link, to)),
+            );
+            Some((address(&link), rewrite))
+        })
+        .collect();
+    rewrites.into_values().collect()
+}
+
+/// How many rounds judge every spelling of `leaving`.
+fn rounds(leaving: &BTreeMap<Address, Leaving>) -> usize {
+    leaving
+        .values()
+        .map(|leaving| leaving.spellings.len())
+        .max()
+        .unwrap_or(0)
+}
+
 /// What the respell check found: the routes it skips, and, for each batch
 /// document holding a frontmatter wikilink a route may respell, each such
 /// link's address with the routes that may respell it, by the draft's
@@ -132,6 +195,9 @@ pub(in crate::planner::repair) struct Respelled {
     pub(in crate::planner::repair) refused: BTreeMap<usize, SkippedFinding>,
     named: BTreeMap<usize, BTreeMap<Address, BTreeSet<usize>>>,
     own: BTreeMap<usize, Vec<LinkRewrite>>,
+    /// The bare links each batch document holds that a route off the root
+    /// respells, by the draft's position.
+    leaving: BTreeMap<usize, BTreeMap<Address, Leaving>>,
 }
 
 /// The links of one batch document the settled routes may respell.
@@ -142,6 +208,8 @@ pub(in crate::planner::repair) struct Respellable {
     moved: BTreeMap<Address, (DocumentPath, DocumentPath)>,
     /// The rewrites its own route makes of its relative links ([`own_links`]).
     own: Vec<LinkRewrite>,
+    /// The bare links it holds that a settled route off the root respells.
+    leaving: BTreeMap<Address, Leaving>,
 }
 
 impl Respelled {
@@ -174,6 +242,14 @@ impl Respelled {
                 settled.entry(*at).or_default().own = own.clone();
             }
         }
+        for (at, leaving) in &self.leaving {
+            for (address, leaving) in leaving {
+                if moved(&leaving.route).is_some() {
+                    let links = settled.entry(*at).or_default();
+                    links.leaving.insert(address.clone(), leaving.clone());
+                }
+            }
+        }
         settled
     }
 }
@@ -202,6 +278,21 @@ pub(super) fn vetoed(
             ));
         }
     };
+    let mut states: Vec<State> = std::iter::once(state.clone()).chain(left).collect();
+    let landed = states.last().expect("the state itself").clone();
+    for round in 0..rounds(&links.leaving) {
+        let rewrites = leaving_rewrites(&landed, &links.leaving, round);
+        match respelled_own(reckoned, document, &landed, &rewrites) {
+            Ok(respelled) => states.extend(respelled),
+            Err(field) => {
+                return Some(format!(
+                    "with the fix, moving a note its link in `{field}` names would respell that \
+                     link so that a rule judges `{}` differently",
+                    state.at
+                ));
+            }
+        }
+    }
     let fields: Vec<(String, &(DocumentPath, DocumentPath))> =
         frontmatter_field_links(&state.bytes)
             .into_iter()
@@ -214,7 +305,6 @@ pub(super) fn vetoed(
         return None;
     }
     let schema = document.schema();
-    let states: Vec<State> = std::iter::once(state.clone()).chain(left).collect();
     let selector_keys = selector_keys(schema);
     let judged = ValueRead::of(&states, schema, &selector_keys, document.repairing);
     let (field, (from, to)) = fields.into_iter().find(|(field, _)| judged.reads(field))?;
@@ -236,21 +326,37 @@ fn respelled_own(
     state: &State,
     own: &[LinkRewrite],
 ) -> Result<Option<State>, String> {
-    if own.is_empty() {
+    respelled_as(state, own, document.schema(), &reckoned.found, |bytes| {
+        document.assessed(state, &state.at, bytes)
+    })
+}
+
+/// `state` as `rewrites` of its frontmatter links leave it, where `judge`, its
+/// document's judgment of the bytes they compose, finds it judged alike: no
+/// violation introduced, and each finding of `found` holding in both or in
+/// neither. `None` where they change nothing; else the field whose link is
+/// the cause.
+fn respelled_as(
+    state: &State,
+    rewrites: &[LinkRewrite],
+    schema: &VaultSchema,
+    found: &[Option<Held>],
+    judge: impl FnOnce(Arc<[u8]>) -> (State, Vec<SchemaViolation>),
+) -> Result<Option<State>, String> {
+    if rewrites.is_empty() {
         return Ok(None);
     }
     // A batch the text layer cannot prove is the resolution's to refuse, as
     // any move's is.
-    let Ok(rewritten) = crate::planner::edit::rewritten(&state.bytes, own) else {
+    let Ok(rewritten) = crate::planner::edit::rewritten(&state.bytes, rewrites) else {
         return Ok(None);
     };
-    let (left, introduced) = document.assessed(state, &state.at, rewritten.bytes);
+    let (left, introduced) = judge(rewritten.bytes);
     let changed: Vec<Option<&str>> = introduced
         .iter()
         .map(|violation| violation.target.as_deref())
         .chain(
-            reckoned
-                .found
+            found
                 .iter()
                 .flatten()
                 .filter(|finding| {
@@ -264,10 +370,12 @@ fn respelled_own(
     }
     // The field changed, or else one a rule selects by: a finding on another
     // field came or went with that rule.
-    let selecting = selector_keys(document.schema());
+    let selecting = selector_keys(schema);
     let cause = frontmatter_field_links(&state.bytes)
         .into_iter()
-        .filter(|(_, link)| link.span.is_some() && own.iter().any(|own| own.from == address(link)))
+        .filter(|(_, link)| {
+            link.span.is_some() && rewrites.iter().any(|to| to.from == address(link))
+        })
         .map(|(field, _)| field)
         .min_by_key(|field| {
             (
@@ -328,6 +436,11 @@ pub(in crate::planner::repair) fn respelling<R: Reading>(
         }
     }
     let recounted = recounted_stems(&routes, schema);
+    // How many routes land at each place.
+    let mut landings: BTreeMap<NormalizedPath, usize> = BTreeMap::new();
+    for (_, passed) in &routes {
+        *landings.entry(place(&passed.to)).or_default() += 1;
+    }
 
     let mut overlay = PathOverlay::new();
     for (_, passed) in &routes {
@@ -346,6 +459,10 @@ pub(in crate::planner::repair) fn respelling<R: Reading>(
     let mut ambiguous: BTreeSet<(String, Address)> = BTreeSet::new();
     // The routes each holder's links name, by the address the link writes.
     let mut named: BTreeMap<Holder, BTreeMap<Address, BTreeSet<usize>>> = BTreeMap::new();
+    // The bare links a route off the root leaves naming several documents, by
+    // the address each writes, and the addresses each holder writes them by.
+    let mut left_naming: BTreeMap<Address, (usize, LinkFact)> = BTreeMap::new();
+    let mut leaving_holders: BTreeMap<Holder, BTreeSet<Address>> = BTreeMap::new();
     vault.links(&overlay, &probed, &mut |change| {
         if change.link.family != LinkFamily::Wikilink {
             return;
@@ -366,7 +483,19 @@ pub(in crate::planner::repair) fn respelling<R: Reading>(
         let Some(route) = origins.get(&place(path)) else {
             return;
         };
-        if !may_respell(&change.link, &recounted) {
+        let respells = may_respell(&change.link, &recounted);
+        // No route changes how many documents a stem not recounted names, so
+        // whether such a link still names its document is the same whichever
+        // of the batch's other routes are made: but where another lands at the
+        // same place, one of the two documents stays where it stands.
+        let still = |path: &DocumentPath| {
+            let lands = place(path);
+            landings.get(&lands) == Some(&1)
+                && drafts[*route]
+                    .passed()
+                    .is_some_and(|(passed, _)| place(&passed.to) == lands)
+        };
+        if !respells && matches!(&change.after, Resolves::One { path } if still(path)) {
             return;
         }
         // A batch document is named by its draft, wherever the probe held
@@ -378,6 +507,16 @@ pub(in crate::planner::repair) fn respelling<R: Reading>(
             None => vec![Holder::Outside(holder)],
         };
         let written = (change.link.target.clone(), change.link.protocol.clone());
+        if !respells {
+            for holder in holders {
+                let addresses = leaving_holders.entry(holder).or_default();
+                addresses.insert(written.clone());
+            }
+            left_naming
+                .entry(written)
+                .or_insert_with(|| (*route, change.link.clone()));
+            return;
+        }
         for holder in holders {
             named
                 .entry(holder)
@@ -448,7 +587,7 @@ pub(in crate::planner::repair) fn respelling<R: Reading>(
             continue;
         }
         if let Holder::Batch(at) = holder {
-            states.extend(landed.remove(at));
+            states.extend(landed.get(at).cloned());
         }
         let judged = ValueRead::of(&states, schema, &selector_keys, repairing);
         for (field, routes) in fields {
@@ -465,6 +604,35 @@ pub(in crate::planner::repair) fn respelling<R: Reading>(
             }
         }
     }
+    let leaving = leaving(left_naming, &routes, vault)?;
+    let mut leaving_links: BTreeMap<usize, BTreeMap<Holder, BTreeMap<Address, Leaving>>> =
+        BTreeMap::new();
+    for (holder, addresses) in leaving_holders {
+        for address in addresses {
+            let link = leaving[&address].clone();
+            leaving_links
+                .entry(link.route)
+                .or_default()
+                .entry(holder.clone())
+                .or_default()
+                .insert(address, link);
+        }
+    }
+    settle_leaving(
+        drafts,
+        repairing,
+        vault,
+        &leaving_links,
+        &named,
+        &landed,
+        &mut refused,
+    )?;
+    let mut held: BTreeMap<usize, BTreeMap<Address, Leaving>> = BTreeMap::new();
+    for (holder, links) in leaving_links.into_values().flatten() {
+        if let Holder::Batch(at) = holder {
+            held.entry(at).or_default().extend(links);
+        }
+    }
     let named = named
         .into_iter()
         .filter_map(|(holder, addresses)| match holder {
@@ -476,7 +644,224 @@ pub(in crate::planner::repair) fn respelling<R: Reading>(
         refused,
         named,
         own,
+        leaving: held,
     })
+}
+
+/// Refuse each route of `leaving`, off the root, whose bare links respelled
+/// leave a holder judged differently, or bring it under a rule reading by
+/// value a field holding a link of `named` a route still standing may respell.
+/// `leaving` holds each such route's links by their holder, and `landed` the
+/// state each routed document's own links leave it in.
+///
+/// **One route at a time, in batch order**, each on its holders as the routes
+/// already let stand leave them, so links of several routes in one holder are
+/// judged together. Where a link may take several spellings, each is judged,
+/// and the holder is carried to the next route with the longest. A plan a
+/// shorter one would break there is the whole plan's judgment to refuse
+/// (`crate::apply`).
+fn settle_leaving<R: Reading>(
+    drafts: &[Draft<'_>],
+    repairing: &Repairing<'_>,
+    vault: &R,
+    leaving: &BTreeMap<usize, BTreeMap<Holder, BTreeMap<Address, Leaving>>>,
+    named: &BTreeMap<Holder, BTreeMap<Address, BTreeSet<usize>>>,
+    landed: &BTreeMap<usize, State>,
+    refused: &mut BTreeMap<usize, SkippedFinding>,
+) -> Result<(), R::Error> {
+    let schema = repairing.declared.schema();
+    let selector_keys = selector_keys(schema);
+    let mut stands: BTreeMap<&Holder, Vec<State>> = BTreeMap::new();
+    for (route, holders) in leaving {
+        if refused.contains_key(route) {
+            continue;
+        }
+        let mut left: Vec<(&Holder, Vec<State>)> = Vec::new();
+        let mut broken = None;
+        'holders: for (holder, links) in holders {
+            if !stands.contains_key(holder) {
+                let states = match holder {
+                    Holder::Batch(at) => candidate_states(&drafts[*at])
+                        .into_iter()
+                        .chain(landed.get(at).cloned())
+                        .collect(),
+                    Holder::Outside(path) => match vault.before(path)? {
+                        Before::Held(bytes) if holds_placed(&bytes, links) => {
+                            let standing =
+                                standing(path, &bytes, repairing.declared, repairing.case);
+                            vec![State::of(path.clone(), bytes, standing)]
+                        }
+                        Before::Held(_) | Before::Unread => continue,
+                    },
+                };
+                stands.insert(holder, states);
+            }
+            let mut respelled_states = Vec::new();
+            for state in &stands[holder] {
+                let mut last = state.clone();
+                for round in 0..rounds(links) {
+                    let rewrites = leaving_rewrites(state, links, round);
+                    let judged = match holder {
+                        Holder::Batch(at) => {
+                            let reckoned = &drafts[*at]
+                                .compositions()
+                                .expect("a batch holder composes")
+                                .reckoned;
+                            respelled_own(reckoned, &reckoned.document, state, &rewrites)
+                        }
+                        Holder::Outside(path) => {
+                            respelled_as(state, &rewrites, schema, &[], |bytes| {
+                                let judged = verdict(
+                                    &state.standing,
+                                    &state.standing,
+                                    path,
+                                    &bytes,
+                                    repairing.declared,
+                                    repairing.case,
+                                );
+                                let left = State::of(path.clone(), bytes, judged.standing);
+                                (left, judged.introduced)
+                            })
+                        }
+                    };
+                    match judged {
+                        Ok(None) => {}
+                        Ok(Some(respelled)) => {
+                            if let Some(field) = brought_under(
+                                &respelled,
+                                named.get(holder),
+                                refused,
+                                &rewrites,
+                                |states| ValueRead::of(states, schema, &selector_keys, repairing),
+                            ) {
+                                broken = Some((field, state.at.clone()));
+                                break 'holders;
+                            }
+                            last = respelled;
+                        }
+                        Err(field) => {
+                            broken = Some((field, state.at.clone()));
+                            break 'holders;
+                        }
+                    }
+                }
+                respelled_states.push(last);
+            }
+            left.push((holder, respelled_states));
+        }
+        match broken {
+            Some((field, holder)) => {
+                let (passed, _) = drafts[*route]
+                    .passed()
+                    .expect("a route the index names passed its own judgment");
+                refused.insert(*route, breaking_skip(passed, &field, &holder));
+            }
+            None => stands.extend(left),
+        }
+    }
+    Ok(())
+}
+
+/// Whether the frontmatter `bytes` spell holds a link of `links` the text
+/// layer can respell.
+fn holds_placed(bytes: &[u8], links: &BTreeMap<Address, Leaving>) -> bool {
+    frontmatter_field_links(bytes)
+        .into_iter()
+        .any(|(_, link)| link.span.is_some() && links.contains_key(&(link.target, link.protocol)))
+}
+
+/// The field holding a link of `rewrites` where `state`, which they left,
+/// reads by value a field holding a link of `named` that a route not
+/// `refused` may respell; `None` where it reads none.
+fn brought_under<'s>(
+    state: &State,
+    named: Option<&BTreeMap<Address, BTreeSet<usize>>>,
+    refused: &BTreeMap<usize, SkippedFinding>,
+    rewrites: &[LinkRewrite],
+    read: impl FnOnce(&[State]) -> ValueRead<'s>,
+) -> Option<String> {
+    let fields: Vec<String> = respelled(&state.bytes, named?)
+        .filter(|(_, routes)| routes.iter().any(|route| !refused.contains_key(route)))
+        .map(|(field, _)| field)
+        .collect();
+    if fields.is_empty() {
+        return None;
+    }
+    let read = read(std::slice::from_ref(state));
+    fields.iter().any(|field| read.reads(field)).then(|| {
+        frontmatter_field_links(&state.bytes)
+            .into_iter()
+            .find(|(_, link)| rewrites.iter().any(|to| to.to == address(link)))
+            .map(|(field, _)| field)
+            .unwrap_or_default()
+    })
+}
+
+/// The targets each link of `naming`, a bare link its route leaves naming
+/// several documents, may be respelled to, read through `vault`: the cascade
+/// writes the first candidate naming the document alone
+/// ([`candidate_spellings`]). The candidates are read with a document standing
+/// at every place the other `routes` leave and at every place they land, so
+/// one naming the document alone there does so whichever of them are made, and
+/// none after it is ever written; one before it may be.
+fn leaving<R: Reading>(
+    naming: BTreeMap<Address, (usize, LinkFact)>,
+    routes: &[(usize, &super::routes::Passed)],
+    vault: &R,
+) -> Result<BTreeMap<Address, Leaving>, R::Error> {
+    if naming.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let passed: BTreeMap<usize, &super::routes::Passed> = routes.iter().copied().collect();
+    // Each place holds its document on both sides, so no link the index holds
+    // is judged again: only the candidates are.
+    let overlay = routes
+        .iter()
+        .fold(PathOverlay::new(), |overlay, (_, passed)| {
+            overlay
+                .with(stored(&passed.from), true, true)
+                .with(stored(&passed.to), true, true)
+        });
+    let key = |route: usize, link: &LinkFact, spelling: &str| {
+        LinkKey::new(
+            passed[&route].to.clone(),
+            norn_wire::LinkFamily::Wikilink,
+            address(&spelled(link, spelling)),
+        )
+    };
+    let candidates: Vec<(Address, usize, LinkFact, Vec<String>)> = naming
+        .into_iter()
+        .map(|(written, (route, link))| {
+            let to = stored(&passed[&route].to);
+            // The bare stem is the spelling that no longer names it alone.
+            let spellings = candidate_spellings(&to, &link, &to)
+                .into_iter()
+                .filter(|spelling| spelling.contains('/'))
+                .collect();
+            (written, route, link, spellings)
+        })
+        .collect();
+    let keys: Vec<LinkKey> = candidates
+        .iter()
+        .flat_map(|(_, route, link, spellings)| spellings.iter().map(|to| key(*route, link, to)))
+        .collect();
+    let resolved = vault.resolutions(&overlay, &keys)?;
+    Ok(candidates
+        .into_iter()
+        .map(|(written, route, link, mut spellings)| {
+            let lands = vault.place(&passed[&route].to);
+            let alone = spellings.iter().position(|spelling| {
+                matches!(
+                    resolved.get(&entry_key(&key(route, &link, spelling))),
+                    Some(Resolves::One { path }) if vault.place(path) == lands
+                )
+            });
+            if let Some(alone) = alone {
+                spellings.truncate(alone + 1);
+            }
+            (written, Leaving { route, spellings })
+        })
+        .collect())
 }
 
 #[cfg(test)]
@@ -509,6 +894,24 @@ fn respelling_skip(
         format!(
             "moving the document to `{}` would respell its link in `{field}` of `{holder}`, a \
              field the rules read by value",
+            passed.to
+        ),
+    )
+}
+
+/// The skip of the route `passed`, off the root, which would respell the bare
+/// link naming its document in the field `field` of the document at `holder`
+/// so that a rule judges that document differently.
+fn breaking_skip(
+    passed: &super::routes::Passed,
+    field: &str,
+    holder: &DocumentPath,
+) -> SkippedFinding {
+    passed.skipped(
+        SkipReason::RespellsAJudgedLink,
+        format!(
+            "moving the document to `{}` would respell its link in `{field}` of `{holder}` so \
+             that a rule judges `{holder}` differently",
             passed.to
         ),
     )
@@ -1269,6 +1672,56 @@ mod tests {
         }
     }
 
+    /// **A link fix composed after a route off the root is refused only where
+    /// the bare link that route respells is then judged differently**: the
+    /// route stands, and only the fix bringing the note under the limit it
+    /// would pass is skipped.
+    #[test]
+    fn a_link_fix_is_judged_with_the_bare_link_a_route_off_the_root_respells() {
+        for (limit, made) in [(11, true), (10, false)] {
+            let schema = format!(
+                "{}fields:\n  see: {{type: link}}\n",
+                routing(&format!(
+                    "  linked:\n    match: {{frontmatter: {{see: '[[k]]'}}}}\n    max_length:\n      up: {limit}\n"
+                ))
+            );
+            let rows = [
+                misplaced(&["a.md"]).remove(0),
+                FindingRow::new(
+                    2,
+                    FindingKind::TypeMismatch,
+                    Severity::Warning,
+                    DocumentPath::new("h.md").expect("a document path"),
+                    Some("see".to_string()),
+                    None,
+                    CandidateHead::new([], 0).expect("an empty head"),
+                    None,
+                    "a finding",
+                    1,
+                )
+                .with_value(norn_store::value_head("k")),
+            ];
+            let (planned, _) = tallied_rows(
+                &schema,
+                &[
+                    ROOT_TASK,
+                    NAMESAKE,
+                    ("h.md", "---\nup: \"[[a]]\"\nsee: k\n---\n"),
+                    ("k.md", "k\n"),
+                ],
+                &rows,
+            );
+            assert_eq!(moved(&planned), ["a.md"], "{limit}");
+            assert_eq!(planned.operations.len(), 1 + usize::from(made), "{limit}");
+            let refused: Vec<_> = skips(&planned)
+                .into_iter()
+                .map(|(finding, reason, _)| (finding, reason))
+                .collect();
+            let expected = (!made).then_some((2, SkipReason::JudgeWouldRefuse));
+            assert_eq!(refused, Vec::from_iter(expected), "{limit}");
+        }
+    }
+
     /// **Unplaceable frontmatter links, unjudged fields, and body-only holders
     /// (outside or inside the batch) never skip a route or pay rule work.**
     #[test]
@@ -1401,6 +1854,236 @@ mod tests {
                 .collect::<Vec<_>>(),
             [(1, SkipReason::RespellsAJudgedLink)]
         );
+    }
+
+    /// A task at the root, which its route takes to `tasks/`, and the vault's
+    /// other document of its name.
+    const ROOT_TASK: (&str, &str) = ("a.md", "---\ntype: task\n---\n# A\n");
+    const NAMESAKE: (&str, &str) = ("other/a.md", "o\n");
+
+    /// A hub linking `up` to the root task by its bare name.
+    const BARE_HUB: &str = "---\ntype: hub\nup: \"[[a]]\"\n---\n";
+
+    /// The rule limiting a hub's `up` to `limit` characters.
+    fn limited(limit: usize) -> String {
+        format!(
+            "  hubs:\n    match: {{frontmatter: {{type: hub}}}}\n    max_length:\n      up: {limit}\n"
+        )
+    }
+
+    /// **A route taking a root document from beside its namesake skips only
+    /// where the bare link it respells is then judged differently**: `[[a]]`
+    /// becomes `[[tasks/a]]`, eleven characters. Every other route is made,
+    /// and with no namesake the link is never respelled.
+    #[test]
+    fn a_route_off_the_root_is_judged_by_the_bare_link_it_respells() {
+        const SELECTS: &str = "  linked:\n    match: {frontmatter: {up: '[[tasks/a]]'}}\n    required:\n      owner:\n";
+        const CLOSED: &str = "  hubs:\n    match: {frontmatter: {type: hub}}\n    one_of:\n      up: {values: [todo]}\n";
+        let within = limited(11);
+        let past = limited(10);
+        let twin = [NAMESAKE];
+        let extension = "---\ntype: hub\nup: \"[[a.md]]\"\n---\n";
+        let unplaced = "---\ntype: hub\nup: [\"[[a]]\"]\n---\n";
+        let body = "---\ntype: hub\n---\n[[a]]\n";
+        for (case, extra, hub, beside, moves) in [
+            (
+                "within its limit",
+                within.as_str(),
+                BARE_HUB,
+                &twin[..],
+                true,
+            ),
+            ("past its limit", &past, BARE_HUB, &twin, false),
+            ("no namesake", &past, BARE_HUB, &[], true),
+            ("a closed set", CLOSED, BARE_HUB, &twin, false),
+            (
+                "a selector it comes to meet",
+                SELECTS,
+                BARE_HUB,
+                &twin,
+                false,
+            ),
+            (
+                "its extension kept, past",
+                &limited(13),
+                extension,
+                &twin,
+                false,
+            ),
+            (
+                "its extension kept, within",
+                &limited(14),
+                extension,
+                &twin,
+                true,
+            ),
+            ("a link no rewrite can place", &past, unplaced, &twin, true),
+            ("a link in the body", &past, body, &twin, true),
+        ] {
+            let mut documents = vec![ROOT_TASK, ("b.md", ROOT_TASK.1), ("h.md", hub)];
+            documents.extend(beside);
+            let planned = planned(&routing(extra), &documents, &["a.md", "b.md"]);
+            if moves {
+                assert_eq!(moved(&planned), ["a.md", "b.md"], "{case}");
+                assert!(planned.skipped.is_empty(), "{case}: {planned:?}");
+                continue;
+            }
+            assert_eq!(moved(&planned), ["b.md"], "{case}");
+            let [(finding, reason, note)] = skips(&planned)
+                .try_into()
+                .unwrap_or_else(|skips| panic!("{case}: one skip: {skips:?}"));
+            assert_eq!(
+                (finding, reason),
+                (1, SkipReason::RespellsAJudgedLink),
+                "{case}"
+            );
+            assert!(
+                note.contains("`h.md`") && note.contains("`up`"),
+                "{case}: {note}"
+            );
+        }
+    }
+
+    /// **Two such links in one field are judged together**, where each alone
+    /// stays within the limit: one route is made, and the other waits.
+    #[test]
+    fn bare_links_two_routes_respell_in_one_field_are_judged_together() {
+        for (limit, made) in [(23, &["a.md", "b.md"][..]), (22, &["a.md"]), (16, &[])] {
+            let planned = planned(
+                &routing(&limited(limit)),
+                &[
+                    ROOT_TASK,
+                    ("b.md", ROOT_TASK.1),
+                    NAMESAKE,
+                    ("other/b.md", "o\n"),
+                    ("h.md", "---\ntype: hub\nup: \"[[a]] [[b]]\"\n---\n"),
+                ],
+                &["a.md", "b.md"],
+            );
+            assert_eq!(moved(&planned), made, "{limit}");
+            assert_eq!(planned.skipped.len(), 2 - made.len(), "{limit}");
+        }
+    }
+
+    /// **A route skipped for one holder holds no other back**: the second task
+    /// would pass the first hub's limit only beside the first, which the second
+    /// hub's limit skips.
+    #[test]
+    fn a_route_one_holder_skips_is_not_counted_in_another() {
+        let schema = routing(
+            "  hubs:\n    match: {frontmatter: {type: hub}}\n    max_length:\n      up: 22\n  tight:\n    match: {frontmatter: {type: tight}}\n    max_length:\n      up: 10\n",
+        );
+        let planned = planned(
+            &schema,
+            &[
+                ROOT_TASK,
+                ("b.md", ROOT_TASK.1),
+                NAMESAKE,
+                ("other/b.md", "o\n"),
+                ("h.md", "---\ntype: hub\nup: \"[[a]] [[b]]\"\n---\n"),
+                ("t.md", "---\ntype: tight\nup: \"[[a]]\"\n---\n"),
+            ],
+            &["a.md", "b.md"],
+        );
+        assert_eq!(moved(&planned), ["b.md"]);
+        assert_eq!(planned.skipped.len(), 1);
+    }
+
+    /// **A namesake routed to the same place is counted as staying**: the one
+    /// that does not land there leaves the bare link naming two.
+    #[test]
+    fn a_namesake_colliding_with_the_route_is_judged_as_staying() {
+        for (limit, made) in [(11, "a.md"), (10, "other/a.md")] {
+            let planned = planned(
+                &routing(&limited(limit)),
+                &[ROOT_TASK, ("other/a.md", ROOT_TASK.1), ("h.md", BARE_HUB)],
+                &["a.md", "other/a.md"],
+            );
+            assert_eq!(moved(&planned), [made], "{limit}");
+            assert_eq!(planned.skipped.len(), 1, "{limit}");
+        }
+    }
+
+    /// **Where another route decides which spelling names the document, each
+    /// spelling it could take is judged**: `[[p/a]]` names it alone unless the
+    /// other route lands at `q/p/a.md`, and then `[[x/p/a]]` does.
+    #[test]
+    fn each_spelling_another_route_leaves_possible_is_judged() {
+        let schema = |limit: usize, to: &str| {
+            format!(
+                "version: 1\nrules:\n  tasks:\n    match: {{frontmatter: {{type: task}}}}\n    allowed_paths: {{paths: ['x/p/**'], route: 'x/p/'}}\n  kept:\n    match: {{frontmatter: {{type: kept}}}}\n    allowed_paths: {{paths: ['{to}**'], route: '{to}'}}\n{}",
+                limited(limit)
+            )
+        };
+        for (limit, to, moves) in [(7, "q/r/", true), (8, "q/p/", false), (9, "q/p/", true)] {
+            let planned = planned(
+                &schema(limit, to),
+                &[
+                    ROOT_TASK,
+                    ("other/a.md", "---\ntype: kept\n---\n"),
+                    ("h.md", BARE_HUB),
+                ],
+                &["a.md", "other/a.md"],
+            );
+            let expected = if moves {
+                &["a.md", "other/a.md"][..]
+            } else {
+                &["other/a.md"]
+            };
+            assert_eq!(moved(&planned), expected, "{limit} {to}");
+        }
+    }
+
+    /// **A holder of the batch is judged at every state it may end in**, and
+    /// a route whose link brings it under a rule reading by value a field
+    /// another route respells is the one that waits.
+    #[test]
+    fn a_batch_holder_is_judged_with_the_bare_link_respelled_where_it_lands() {
+        let shelved = routing(
+            "  hubs:\n    match: {frontmatter: {type: hub}}\n    allowed_paths: {paths: ['shelf/**'], route: 'shelf/'}\n  shelved:\n    match: {path: 'shelf/**'}\n    max_length:\n      up: 10\n",
+        );
+        let landed = planned(
+            &shelved,
+            &[ROOT_TASK, NAMESAKE, ("h/h.md", BARE_HUB)],
+            &["a.md", "h/h.md"],
+        );
+        assert_eq!(moved(&landed), ["h/h.md"]);
+
+        let selected = planned(
+            &routing(
+                "  linked:\n    match: {frontmatter: {up: '[[tasks/a]]'}}\n    max_length:\n      see: 40\n",
+            ),
+            &[
+                ROOT_TASK,
+                NAMESAKE,
+                ("h.md", "---\nup: \"[[a]]\"\nsee: \"[[loose/b]]\"\n---\n"),
+                ("loose/b.md", ROOT_TASK.1),
+            ],
+            &["a.md", "loose/b.md"],
+        );
+        assert_eq!(moved(&selected), ["loose/b.md"]);
+        assert_eq!(skips(&selected)[0].1, SkipReason::RespellsAJudgedLink);
+    }
+
+    /// **The judgment grows with the holders and no faster**: each more hub
+    /// linking the root task costs the same rule work, and hubs whose link the
+    /// route leaves as written cost none.
+    #[test]
+    fn judging_a_respelled_bare_link_costs_the_same_for_each_holder() {
+        let schema = routing(&limited(40));
+        let paid = |hubs: usize, namesake: bool| {
+            let paths: Vec<String> = (0..hubs).map(|at| format!("hubs/h{at}.md")).collect();
+            let mut documents: Vec<(&str, &str)> = vec![ROOT_TASK];
+            documents.extend(namesake.then_some(NAMESAKE));
+            documents.extend(paths.iter().map(|path| (path.as_str(), BARE_HUB)));
+            let (planned, work) = tallied(&schema, &documents, &["a.md"]);
+            assert_eq!(moved(&planned), ["a.md"], "{hubs}");
+            work.counts().iter().map(|(_, value)| *value).sum::<u64>()
+        };
+        let [none, small, large] = [0, 20, 40].map(|hubs| paid(hubs, true));
+        assert!(small > none, "the holders are judged: {none} {small}");
+        assert_eq!(large - small, small - none);
+        assert_eq!(paid(40, false), paid(0, false));
     }
 
     /// **A body link's respelling never changes the body's tags**: the text
