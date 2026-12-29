@@ -180,6 +180,20 @@ fn the_human_view_shows_each_target_beside_the_path_it_matched() {
     let place = |word: &str| text.find(word).unwrap();
     assert!(place("deep/budget.md") < place("no document matches"));
     assert!(place("no document matches") < place("names 2 documents"));
+
+    let records = got(&fixture, port, "records", &["gone", "plan", "log#Nope"], 3).stdout_text();
+    assert!(
+        records.starts_with(
+            "target  gone\npath    (no document matches)\n\n\
+             target  plan\npath    (names 2 documents)\n\
+             \x20       a/plan.md (suffix a/plan)\n\
+             \x20       b/plan.md (suffix b/plan)\n\
+             hint    find --resolves 'plan'\n\n\
+             target   log#Nope\npath     log.md\nsection  (missing)\n\n\
+             Unsatisfied: "
+        ),
+        "{records}"
+    );
     assert_eq!(served.terminate().0.code(), Some(0));
 }
 
@@ -257,8 +271,10 @@ fn one_target_answers_and_exits_as_it_did() {
         missing["unsatisfied"],
         json!([{"part":"missing_section","section":"Nope"}])
     );
-    let human = got(&fixture, port, "table", &["budget", "--col", "path"], 0).stdout_text();
-    assert_eq!(human.trim_end(), "path  deep/budget.md");
+    for format in ["records", "table"] {
+        let human = got(&fixture, port, format, &["budget", "--col", "path"], 0).stdout_text();
+        assert_eq!(human, "path  deep/budget.md\n", "{format}");
+    }
     got(&fixture, port, "json", &["gone"], 21);
     got(&fixture, port, "json", &["plan"], 22);
     let listed = json_of(&call::<GetParams>(

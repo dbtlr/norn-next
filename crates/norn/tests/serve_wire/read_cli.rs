@@ -308,7 +308,7 @@ fn find_get_describe_and_count_match_the_native_and_mcp_answers() {
     let long = get(&["long", "--col", "body"]);
     assert!(long.contains("Body truncated: showing 65536 of"), "{long}");
     let tags = get(&["tagged", "--col", "tags"]);
-    assert!(tags.contains("(256 of 300)"), "{tags}");
+    assert!(tags.contains("(256 of 300 shown)"), "{tags}");
     let truncated = json_out(&cli(
         &fixture,
         port,
@@ -467,11 +467,11 @@ fn tag_groups_and_a_field_named_tag_have_distinct_labels() {
         "--by",
         "field:tag",
     ];
-    let table = cli(&fixture, port, &args, 0).stdout_text();
-    assert!(table.contains("field:tag"), "{table}");
+    let tally = cli(&fixture, port, &args, 0).stdout_text();
+    assert!(tally.starts_with("  by tag, field:tag\n"), "{tally}");
     assert!(
-        table.contains("category") && table.contains("inline"),
-        "{table}"
+        tally.contains("\"inline\" · \"category\"  ··········  1\n"),
+        "{tally}"
     );
     let projected = cli(
         &fixture,
@@ -589,7 +589,7 @@ fn incomplete_reads_describe_the_problem_and_how_to_correct_it() {
     )
     .stdout_text();
     assert!(
-        partial.contains("No frontmatter fields selected."),
+        partial.contains("\nFields:\n(none)\n\nUnsatisfied: "),
         "{partial}"
     );
     assert_eq!(served.terminate().0.code(), Some(0));
@@ -746,7 +746,7 @@ fn pages_carry_complete_metadata_and_report_a_moved_continuation() {
             0,
         )
         .stdout_text();
-        empty.contains("No documents on this page.")
+        empty.starts_with("0 records\n")
     });
     let human = cli(
         &fixture,
@@ -940,7 +940,7 @@ fn assert_cursor_refused(
         serde_json::from_slice::<Value>(&run("json").stderr).unwrap(),
         refusal
     );
-    let human = run("table").stderr_text();
+    let human = run("records").stderr_text();
     for words in [differs, "retry without the cursor"] {
         assert!(human.contains(words), "{human}");
     }
