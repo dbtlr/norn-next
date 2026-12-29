@@ -105,6 +105,18 @@ fn lines(text: &str) -> Vec<&str> {
     text.lines().collect()
 }
 
+/// What `find` prints for the notes at `paths` where no column is asked for.
+fn found(paths: &[&str]) -> String {
+    let records: String = paths
+        .iter()
+        .map(|path| format!("path  {path}\n\n"))
+        .collect();
+    match paths.len() {
+        1 => format!("{records}1 record\n"),
+        count => format!("{records}{count} records\n"),
+    }
+}
+
 /// One case's host, its vault at the place the guide names, and the blocks of
 /// the sections it walks that it has not taken yet.
 struct Walk {
@@ -356,7 +368,7 @@ fn a_legacy_only_copy_applies_no_rule_and_the_converted_copy_applies_each() {
         "norn --vault notes set --eq type:meeting --path 'meetings/**' --set reviewed=no --dry-run",
         0,
     );
-    assert_eq!(lines(&meetings).len(), 3, "{meetings}");
+    assert!(meetings.ends_with("\n2 changes\n"), "{meetings}");
 
     // A write that adds a violation is refused, and one that adds none is not.
     walk.shell(
@@ -519,7 +531,7 @@ fn text_is_a_field_and_words_are_searched_with_matches() {
     );
     walk.run(0);
     let named = walk.shell("norn --vault notes find --eq text:needle", 0);
-    assert_eq!(lines(&named), ["Path", "field.md"]);
+    assert_eq!(named, found(&["field.md"]));
     std::fs::remove_file(walk.root.join("field.md")).unwrap();
     walk.settled("", 1);
     support::eventually("the field to be unknown", || {
@@ -551,10 +563,7 @@ fn matches_finds_whole_words_and_prefixes_and_no_other_fragment() {
         ],
     );
     let both = walk.run(0);
-    assert_eq!(
-        lines(&both),
-        ["Path", "one.md", "Path", "many.md", "one.md"]
-    );
+    assert_eq!(both, found(&["one.md"]) + &found(&["many.md", "one.md"]));
     let find = |query: &str, exit| -> Vec<String> {
         let found = walk.json(
             &format!("norn --vault notes find --format json --matches '{query}'"),
@@ -858,7 +867,7 @@ fn alias_links_are_found_converted_and_checked() {
     walk.settled("--path escaped.md", 0);
     let left = walk.shell(&find_aliases, 0);
     assert!(lines(&left).iter().all(|line| line.contains("| Mercury |")));
-    assert_eq!(lines(&walk.run(0)), ["Path", "reading.md"]);
+    assert_eq!(walk.run(0), found(&["reading.md"]));
 
     // Two notes of the alias's name: neither the script nor `--links-to` shows
     // the link, and the command the guide gives for it does.
@@ -966,14 +975,11 @@ fn one_field_with_two_meanings_is_split_without_losing_a_value() {
             .contains("source_note: \"[[Handbook]]\"")
     );
     let left = walk.shell("norn --vault notes find --has source", 0);
-    assert_eq!(lines(&left), ["Path", "meetings/both.md"]);
+    assert_eq!(left, found(&["meetings/both.md"]));
     let old = "norn --vault notes find --eq 'source:Phone call'";
     assert!(!walk.inline(old, "", 0).contains("kickoff"));
     let new = "norn --vault notes find --eq 'source_text:Phone call'";
-    assert_eq!(
-        lines(&walk.inline(new, "", 0)),
-        ["Path", "meetings/kickoff.md"]
-    );
+    assert_eq!(walk.inline(new, "", 0), found(&["meetings/kickoff.md"]));
     walk.shell(
         "norn --vault notes set meetings/both.md --remove source --yes",
         0,

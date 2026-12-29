@@ -20,6 +20,7 @@ Your notes stay as they are. Norn changes one only when you ask it to.
 | `find --text needle` | Compares a field called `text`, and can succeed | [Search for words](#replace---text) |
 | `find --not-in` | Retired. Exits 3 with no notes | [Repeat `--not-eq`](#replace---not-in) |
 | `find --format paths` | Retired. Exits 2 | [Read the JSON](#extract-paths) |
+| `records` at a terminal, paths in a pipe | `records` in both, with another layout | [Read JSON in scripts](#change-scripts-that-read-records) |
 | `repair --skip-reason` | Retired. Exits 2 | [Filter the saved preview](#read-skipped-findings) |
 | `links.alias_field` | No successor | [Convert the links](#convert-links-that-use-an-alias) |
 | `vault.repair` as a read-only plan | `repair` writes | [Call `preview`](#move-agents-and-mcp-clients) |
@@ -91,12 +92,17 @@ norn --vault notes find
 ```
 
 ```text
-Path
-archive/old.md
-meetings/kickoff.md
-meetings/review.md
-projects/plan.md
-templates/meeting.md
+path  archive/old.md
+
+path  meetings/kickoff.md
+
+path  meetings/review.md
+
+path  projects/plan.md
+
+path  templates/meeting.md
+
+5 records
 ```
 
 It finds nothing wrong, because it knows no rules:
@@ -106,7 +112,7 @@ norn --vault notes validate
 ```
 
 ```text
-No findings on this page.
+0 records
 Verdict: no matching errors.
 ```
 
@@ -232,12 +238,23 @@ norn --vault notes find --has source_text --col source_text
 ```
 
 ```text
-Path                 type        source
-meetings/both.md     "meeting"   "Mail"
-meetings/kickoff.md  "meeting"   "Phone call"
-research/trains.md   "research"  "[[Handbook]]"
-Path              source_text
-meetings/both.md  "Letter"
+path    meetings/both.md
+type    "meeting"
+source  "Mail"
+
+path    meetings/kickoff.md
+type    "meeting"
+source  "Phone call"
+
+path    research/trains.md
+type    "research"
+source  "[[Handbook]]"
+
+3 records
+path         meetings/both.md
+source_text  "Letter"
+
+1 record
 ```
 
 If no note uses a new name, the second command exits 3 and calls the field
@@ -316,12 +333,31 @@ norn --vault notes describe --facets declared_field --facets path_rule --facets 
 ```
 
 ```text
-Facet           Name          Details
-declared_field  date          field_type=date
-declared_field  project       field_type=link shape=single
-path_rule       archive/**    rule=exclude
-path_rule       templates/**  rule=validation_exempt
-rule            meeting       severity=error match={"frontmatter":{"type":["meeting"]}} required={"date":null,"project":null} target_type={"project":["project"]}
+facet       declared_field
+key         date
+field_type  date
+
+facet       declared_field
+key         project
+field_type  link
+shape       single
+
+facet    path_rule
+pattern  archive/**
+rule     exclude
+
+facet    path_rule
+pattern  templates/**
+rule     validation_exempt
+
+facet        rule
+name         meeting
+severity     error
+match        {"frontmatter":{"type":["meeting"]}}
+required     {"date":null,"project":null}
+target_type  {"project":["project"]}
+
+5 records
 ```
 
 **2. The notes Norn sees.** The archive is gone, and the template is still there:
@@ -331,11 +367,15 @@ norn --vault notes find
 ```
 
 ```text
-Path
-meetings/kickoff.md
-meetings/review.md
-projects/plan.md
-templates/meeting.md
+path  meetings/kickoff.md
+
+path  meetings/review.md
+
+path  projects/plan.md
+
+path  templates/meeting.md
+
+4 records
 ```
 
 **3. The findings.** The template lacks a `date` as well, and is not reported.
@@ -346,8 +386,14 @@ norn --vault notes validate
 ```
 
 ```text
-Severity  Kind                    Path                Target  Message
-error     field/required-missing  meetings/review.md  "date"  `meetings/review.md` disagrees with the vault's schema: a field its rules require is missing
+severity  error
+kind      field/required-missing
+path      meetings/review.md
+target    "date"
+message   `meetings/review.md` disagrees with the vault's schema: a field its rules require is missing
+rules     "meeting"
+
+1 record
 Verdict: at least one matching error was found.
 ```
 
@@ -360,9 +406,12 @@ norn --vault notes set --eq type:meeting --set reviewed=no --dry-run
 
 ```text
 Preview for notes. Nothing written.
-"meetings/kickoff.md"  Set "reviewed" to "no"
-"meetings/review.md"  Set "reviewed" to "no"
-"templates/meeting.md"  Set "reviewed" to "no"
+
+  ~ set field  meetings/kickoff.md       reviewed: "no"
+  ~ set field  meetings/review.md        reviewed: "no"
+  ~ set field  templates/meeting.md      reviewed: "no"
+
+3 changes
 ```
 
 To keep the templates out, add a filter that only the other notes pass, such as
@@ -426,7 +475,10 @@ norn set projects/plan.md --set status=active --dry-run
 
 ```text
 Preview for notes. Nothing written.
-"projects/plan.md"  Set "status" to "active"
+
+  ~ set field  projects/plan.md      status: "active"
+
+1 change
 ```
 
 Replace the variable with a name or a directory:
@@ -439,9 +491,15 @@ norn -C ~/norn-next/journal set projects/plan.md --set status=active --dry-run
 
 ```text
 Preview for journal. Nothing written.
-"projects/plan.md"  Set "status" to "active"
+
+  ~ set field  projects/plan.md      status: "active"
+
+1 change
 Preview for journal. Nothing written.
-"projects/plan.md"  Set "status" to "active"
+
+  ~ set field  projects/plan.md      status: "active"
+
+1 change
 ```
 
 The first line of a preview names the vault. To check a directory without a
@@ -475,10 +533,12 @@ norn --vault notes find --matches needle
 ```
 
 ```text
-Path
-field.md
-Path
-body.md
+path  field.md
+
+1 record
+path  body.md
+
+1 record
 ```
 
 If neither a note nor the schema has a field called `text`, the first command
@@ -504,10 +564,13 @@ norn --vault notes count --not-eq status:done --not-eq status:archived
 ```
 
 ```text
-Path
-active.md
-missing.md
-null.md
+path  active.md
+
+path  missing.md
+
+path  null.md
+
+3 records
 3 documents matched.
 ```
 
@@ -538,11 +601,17 @@ norn --vault notes set --tag-exact area --set reviewed=no --dry-run
 
 ```text
 Preview for notes. Nothing written.
-"area.md"  Set "reviewed" to "no"
-"client.md"  Set "reviewed" to "no"
-"work.md"  Set "reviewed" to "no"
+
+  ~ set field  area.md        reviewed: "no"
+  ~ set field  client.md      reviewed: "no"
+  ~ set field  work.md        reviewed: "no"
+
+3 changes
 Preview for notes. Nothing written.
-"area.md"  Set "reviewed" to "no"
+
+  ~ set field  area.md      reviewed: "no"
+
+1 change
 ```
 
 Neither selects `#area51`.
@@ -560,8 +629,10 @@ norn --vault notes validate --severity warning --summary
 ```
 
 ```text
-Kind         Severity  Findings
-link/broken  warning   1
+  ⚠  1 warning
+
+  warnings by kind
+    link/broken  ··········  1
 Verdict: no matching errors.
 ```
 
@@ -573,9 +644,14 @@ norn --vault notes validate --summary
 ```
 
 ```text
-Kind                    Severity  Findings
-field/required-missing  error     2
-link/broken             warning   1
+  ⚠  1 warning
+  ✘  2 errors
+
+  warnings by kind
+    link/broken  ··········  1
+
+  errors by kind
+    field/required-missing  ··········  2
 Verdict: at least one matching error was found.
 ```
 
@@ -599,6 +675,25 @@ norn --vault notes repair --dry-run --format json |
 
 `repair --threshold` is something else: it chooses how sure a fix must be, not
 which findings to look at.
+
+### Change scripts that read `records`
+
+`records` is again the default human format, at a terminal and also in a pipe.
+**Legacy `find` printed bare paths into a pipe, and this one prints records
+there**, so a script that piped `find` without `--format` reads other text.
+
+The layout differs from the legacy one, as the examples on this page show:
+
+- The path is a labelled line like every other value. Legacy Norn printed it
+  alone and indented the fields under it.
+- One blank line separates two records. Legacy Norn drew a rule line there.
+- The count, such as `3 records`, comes last and not first. An empty answer
+  prints `0 records`. A line about the whole answer, such as the verdict of
+  `validate`, follows the count.
+
+**Do not parse this text in a script.** Read `--format json` or
+`--format jsonl`, whose shapes the [CLI guide](cli.md#output-formats) describes.
+[Norn CLI output standard](cli-output.md) shows the layout of every command.
 
 ### Extract paths
 
@@ -780,10 +875,12 @@ norn --vault notes find --links-to Mars
 ```
 
 ```text
-Path
-myths/Mars.md
-Path
-reading.md
+path  myths/Mars.md
+
+1 record
+path  reading.md
+
+1 record
 ```
 
 Here `[[Mars]]` in `reading.md` opens `myths/Mars.md`. If the planet was meant,
@@ -853,9 +950,15 @@ norn --vault notes new --as capture --var "title=Spring Launch" --dry-run
 
 ```text
 Preview for notes. Nothing written.
-Create "Inbox/note-2.md" with "---\ntitle: Spring Launch\n---\n"
+
+  + create document  Inbox/note-2.md      "---\ntitle: Spring Launch\n---\n"
+
+1 change
 Preview for notes. Nothing written.
-Create "Inbox/spring-launch.md" with ""
+
+  + create document  Inbox/spring-launch.md      ""
+
+1 change
 ```
 
 **The second note does not hold the title.** A variable in the path writes no
@@ -882,7 +985,10 @@ norn --vault notes new --as capture --var "title=Spring Launch" --dry-run
 ```text
 Reloaded "notes". The changed schema was activated. The vault uses default settings.
 Preview for notes. Nothing written.
-Create "Inbox/spring-launch.md" with "---\ntitle: Spring Launch\n---\n"
+
+  + create document  Inbox/spring-launch.md      "---\ntitle: Spring Launch\n---\n"
+
+1 change
 ```
 
 Two titles can give one path: `Spring Launch` and `Spring launch!` both give
