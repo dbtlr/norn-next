@@ -281,3 +281,76 @@ fn a_roll_up_is_a_tally_whose_header_holds_the_total() {
     let one = said(standing, &roll_up(&statuses[1..]));
     assert!(one.starts_with("  1 vault by state\n"), "{one}");
 }
+
+fn rebuild_report(more: Value) -> SelectedRebuild {
+    let mut report = json!({
+        "check": {"name": "notes", "root": "/srv/notes", "schema_source": null,
+            "schema_path": "/srv/notes/.norn/schema.yaml", "poll_backend": null,
+            "semantic": {"state": "enabled"}, "compatibility": "compatible",
+            "findings": [], "work": []},
+        "reason": "requested",
+        "work": [{"work": "rebuild_index", "reason": "a rebuild was asked for"}],
+        "vectors": "kept", "started": false, "observe": "vault_status"});
+    for (key, value) in more.as_object().unwrap() {
+        report[key] = value.clone();
+    }
+    SelectedRebuild {
+        name: VaultName::new("notes").unwrap(),
+        invocation: Some("norn".to_owned()),
+        report: serde_json::from_value(report).unwrap(),
+    }
+}
+
+/// A rebuild says in one sentence what happens, then shows the judgment it
+/// was made from: the work of the rebuild, not only what the judgment owed.
+#[test]
+fn a_rebuild_is_a_status_line_and_the_block_of_its_judgment() {
+    let block = "\n\
+         name           notes\n\
+         compatibility  compatible\n\
+         root           /srv/notes\n\
+         schema_path    /srv/notes/.norn/schema.yaml\n\
+         semantic       on\n\
+         work           rebuild the index from the vault: a rebuild was asked for\n";
+    assert_eq!(
+        said(rebuilt, &rebuild_report(json!({}))),
+        format!(
+            "Dry run for \"notes\": the index is built again from the vault's documents, and its \
+             embeddings are kept. Nothing was discarded.\n{block}"
+        )
+    );
+    assert_eq!(
+        said(rebuilt, &rebuild_report(json!({"started": true}))),
+        format!(
+            "Rebuilding \"notes\": the index is built again from the vault's documents, and its \
+             embeddings are kept. Follow it with `norn vault status --vault notes`.\n{block}"
+        )
+    );
+}
+
+/// A person approving a regeneration sees the file it discards, the build
+/// that computes the embeddings again and each finding of the judgment.
+#[test]
+fn a_rebuild_that_regenerates_shows_the_sidecar_the_target_and_the_findings() {
+    let mut report = rebuild_report(json!({"vectors": "regenerated",
+        "work": [{"work": "rebuild_index", "reason": "an earlier format"},
+            {"work": "discard_embeddings", "reason": "another model"}],
+        "regeneration": {"target": "0.2.0+b", "sidecar": "/d/semantic.sqlite3",
+            "discard": "model other@9", "approval": "regenerate-01"}}));
+    report.report.check.findings = vec![norn_wire::CheckFinding::new(
+        norn_wire::CheckLevel::Warning,
+        "sidecar",
+        "another model wrote it.",
+    )];
+    let text = said(rebuilt, &report);
+    assert!(
+        text.ends_with(
+            "\nwork           rebuild the index from the vault: an earlier format\n\
+             \x20              discard and recompute the embeddings: another model\n\
+             findings       warning (sidecar): another model wrote it.\n\
+             sidecar        /d/semantic.sqlite3\n\
+             target         0.2.0+b\n"
+        ),
+        "{text}"
+    );
+}

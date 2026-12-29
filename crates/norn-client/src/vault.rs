@@ -887,7 +887,20 @@ fn rebuild(client: Client) -> Command<Rebuild, ValueResult<SelectedRebuild>> {
         })
 }
 
-fn rebuilt(selected: &SelectedRebuild, _: &ViewContext) -> Result<String, Error> {
+/// What the rebuild does or would do as a status line, then the judgment it
+/// was made from as a record block, with the rebuild's own work.
+fn rebuilt(selected: &SelectedRebuild, ctx: &ViewContext) -> Result<String, Error> {
+    let report = &selected.report;
+    let mut fields = super::check::registration(&report.check, &report.work);
+    if let Some(regeneration) = &report.regeneration {
+        fields.push(("sidecar", literal(&regeneration.sidecar)));
+        fields.push(("target", literal(&regeneration.target)));
+    }
+    let status = rebuild_status(selected);
+    Ok(format!("{status}\n{}", record("name", &fields, ctx)?))
+}
+
+fn rebuild_status(selected: &SelectedRebuild) -> String {
     let name = literal(selected.name.as_str());
     let report = &selected.report;
     let index = if report
@@ -931,10 +944,10 @@ fn rebuilt(selected: &SelectedRebuild, _: &ViewContext) -> Result<String, Error>
         }
     };
     if report.started {
-        return Ok(format!(
+        return format!(
             "Rebuilding \"{name}\": {index}, and {vectors}.{transition} Follow it with {}.\n",
             next("vault status", "")
-        ));
+        );
     }
     let approval = match &report.regeneration {
         Some(regeneration) => format!(
@@ -949,10 +962,10 @@ fn rebuilt(selected: &SelectedRebuild, _: &ViewContext) -> Result<String, Error>
         ),
         None => String::new(),
     };
-    Ok(format!(
+    format!(
         "Dry run for \"{name}\": {index}, and {vectors}.{transition} Nothing was \
          discarded.{approval}\n"
-    ))
+    )
 }
 
 /// A nested report value as data: JSON text, quoted for the terminal.

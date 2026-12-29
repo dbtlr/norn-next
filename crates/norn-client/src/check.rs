@@ -16,12 +16,14 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use loomcli_core::{Error, ViewContext};
-use norn_console::{Entries, literal, record, record_set, section};
+use norn_console::{literal, record, record_set, section};
 use norn_wire::{
     CheckFinding, CheckLevel, CheckVerdict, Compatibility, CompatibilityReport, EngineSetting,
     InstallationsFileState, LedgerFileState, PlannedWork, RegistrationCheck, RegistryFileState,
     TokenFileState,
 };
+
+use super::vault::{Fields, row};
 
 /// What `serve --check` hands the check entry: the settings file and port a
 /// start would read.
@@ -76,7 +78,11 @@ pub(crate) fn checked(report: &CompatibilityReport, ctx: &ViewContext) -> Result
     text.push_str(&block(&entries, ctx)?);
     text.push('\n');
     text.push_str(&section("Registrations", ctx)?);
-    let rows: Vec<Entries> = report.registrations.iter().map(registration).collect();
+    let rows: Vec<_> = report
+        .registrations
+        .iter()
+        .map(|entry| row(registration(entry, &entry.work)))
+        .collect();
     text.push_str(&record_set("name", &rows, ctx)?);
     let cost = &report.cost;
     text.push_str(&format!(
@@ -145,8 +151,9 @@ fn class_words(class: Compatibility) -> &'static str {
 }
 
 /// One registration's record: its name, how the target finds it, and each
-/// field the registration has something to say under.
-fn registration(registration: &RegistrationCheck) -> Entries {
+/// field the registration has something to say under. `work` is the work the
+/// report plans for it.
+pub(crate) fn registration(registration: &RegistrationCheck, work: &[PlannedWork]) -> Fields {
     let mut entries = vec![
         ("name", literal(registration.name.as_str())),
         (
@@ -176,7 +183,7 @@ fn registration(registration: &RegistrationCheck) -> Entries {
     if let Some(build) = &registration.activated {
         entries.push(("activated", literal(build)));
     }
-    let work: Vec<String> = registration.work.iter().map(work_words).collect();
+    let work: Vec<String> = work.iter().map(work_words).collect();
     if !work.is_empty() {
         entries.push(("work", work.join("\n")));
     }
@@ -185,9 +192,6 @@ fn registration(registration: &RegistrationCheck) -> Entries {
         entries.push(("findings", findings.trim_end().to_owned()));
     }
     entries
-        .into_iter()
-        .map(|(label, value)| (label.to_owned(), value))
-        .collect()
 }
 
 pub(crate) fn work_words(work: &PlannedWork) -> String {
