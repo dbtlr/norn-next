@@ -303,7 +303,7 @@ fn unregistered(report: &UnregisterReport, _: &ViewContext) -> Result<String, Er
 fn archived(archive: &ArchivedHistory) -> String {
     let kept = archive.max_age_days.map_or_else(
         || "until it is purged".to_owned(),
-        |days| format!("for {} days", days.days()),
+        |days| block::kept(Some(days)),
     );
     let mut text = format!(
         "Its audit history is archived as {}. Each record is kept {kept}.\n",

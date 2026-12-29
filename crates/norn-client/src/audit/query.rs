@@ -426,6 +426,7 @@ fn mark_text(mark: &AuditMark) -> String {
             let shown = |side: &str| {
                 let kept = match &facts[side]["max_age_days"] {
                     Value::Null => "forever".to_owned(),
+                    days if *days == 1 => "for 1 day".to_owned(),
                     days => format!("for {} days", data(days)),
                 };
                 let detail = facts[side]["detail"].as_str().unwrap_or("unknown");

@@ -234,6 +234,11 @@ fn a_mark_is_a_sentence() {
         changed.contains("detail metadata, kept forever, now detail full, kept for 30 days"),
         "{changed}"
     );
+    let one_day = mark(
+        "settings",
+        json!({"from": settings("full", json!(30)), "to": settings("full", json!(1))}),
+    );
+    assert!(one_day.ends_with("kept for 1 day."), "{one_day}");
     let recovered = mark(
         "recovery",
         json!({"cause": "no_space", "log_missing": true}),

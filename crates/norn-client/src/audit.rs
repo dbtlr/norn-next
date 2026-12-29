@@ -195,10 +195,7 @@ fn shown(archive: &AuditArchive) -> String {
                 }
                 _ => records.to_string(),
             };
-            let kept = max_age_days.map_or_else(
-                || "forever".to_owned(),
-                |days| format!("for {} days", days.days()),
-            );
+            let kept = super::vault::kept(*max_age_days);
             format!(
                 "  Last vault: \"{}\" at {}\n  Records: {held}\n  Kept: {kept}\n",
                 literal(vault.as_str()),
@@ -464,6 +461,10 @@ mod tests {
             assert!(text.contains(part), "{part}: {text}");
         }
         assert!(!text.contains(char::is_control), "{text:?}");
+        let one_day = ArchiveToPurge::new(archive(0, None, Some(1)), "/data/audit/x", vec![]);
+        let unapproved = refused(AuditPurgeRefusal::unapproved(one_day, "purge-1"));
+        let text = what_would_go(&unapproved, None).unwrap();
+        assert!(text.contains("Kept: for 1 day;"), "{text}");
         let unknown = refused(AuditPurgeRefusal::unknown());
         assert_eq!(what_would_go(&unknown, None), None);
     }

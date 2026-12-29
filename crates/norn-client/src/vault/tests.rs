@@ -101,6 +101,27 @@ fn an_edit_shows_the_block_and_then_its_warning() {
     );
 }
 
+/// The archive a vault leaves says how long its records are kept, in the words
+/// a record's `kept` uses.
+#[test]
+fn an_unregistration_says_how_long_the_archive_is_kept() {
+    let archive = |days: Value| {
+        let archive = json!({"history": "01".repeat(16), "max_age_days": days});
+        archived(&serde_json::from_value(archive).unwrap())
+    };
+    for (days, kept) in [
+        (json!(1), "for 1 day"),
+        (json!(30), "for 30 days"),
+        (Value::Null, "until it is purged"),
+    ] {
+        let text = archive(days);
+        assert!(
+            text.ends_with(&format!("Each record is kept {kept}.\n")),
+            "{text}"
+        );
+    }
+}
+
 #[test]
 fn a_resolution_is_a_status_line_and_a_block() {
     let resolution = |report: Value| Resolution {
