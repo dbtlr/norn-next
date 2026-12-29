@@ -16,9 +16,12 @@
 //! **Only links at fault wait** ([`Settling::over`]). A link whose text a
 //! selector names decides which rules read the holder, so those are settled
 //! first, each beside the ones kept. Every other link changes the value
-//! holding it alone, and a value broken by several keeps as many as it can:
-//! those lengthening it least first, every time it holds one counted, and then
-//! in batch order.
+//! holding it alone. The values broken keep their links in one order: those
+//! lengthening a value least first, every time it holds one counted, and then in
+//! batch order. A link one value has no room for leaves its room in every other,
+//! and is offered to the links still waiting there, so **no link is left waiting
+//! that would fit beside those kept**, for the first [`OFFERS`] rounds of
+//! offers. Which of several such choices moves the most is not sought.
 //!
 //! **A skipped route is followed to what it changes, and no further**: its own
 //! document, which stays, and the holders of links its stem's documents could
@@ -49,9 +52,9 @@ use crate::planner::repair::{Before, Hold, Reading, Repairing};
 /// How many times a skipped route is tried again.
 const RETRIES: usize = 2;
 
-/// How many times the values a holder breaks are read before every link left
-/// in them waits.
-const PASSES: usize = 4;
+/// How many times the room the values of a holder have left is offered to the
+/// links still waiting.
+const OFFERS: usize = 32;
 
 /// The routes off the root, and the links they respell.
 pub(super) struct Settling<'a, 'd, R> {
@@ -678,93 +681,160 @@ impl<'a, 'd, R: Reading> Settling<'a, 'd, R> {
         }
         // The rules reading the holder are settled, so each value broken now
         // is broken by the links it holds.
-        let mut waits: BTreeSet<usize> = BTreeSet::new();
-        let beside = |waits: &BTreeSet<usize>| -> BTreeSet<usize> {
-            let rest = rest.iter().copied().filter(|route| !waits.contains(route));
-            kept.iter().copied().chain(rest).collect()
-        };
-        let mut broken_in: BTreeMap<usize, String> = BTreeMap::new();
-        for pass in 0.. {
-            let Some(respelling) = breaks(&beside(&waits)) else {
+        let mut waits: BTreeMap<usize, String> = BTreeMap::new();
+        let mut free: BTreeSet<usize> = rest.iter().copied().collect();
+        for offer in 0.. {
+            let beside = |routes: &BTreeSet<usize>| breaks(&kept.union(routes).copied().collect());
+            let Some(respelling) = beside(&free) else {
                 break;
             };
-            let values = self.values(writes, &respelling.left);
-            let mut spans: Vec<Span> = values
-                .into_iter()
-                .filter_map(|((field, value), routes)| {
-                    let mut routes: Vec<(i64, usize)> = routes
-                        .into_iter()
-                        .filter(|(route, _)| !selects.contains(route) && !waits.contains(route))
-                        .map(|(route, grown)| (grown, route))
-                        .collect();
-                    routes.sort_unstable();
-                    let routes: Vec<usize> = routes.into_iter().map(|(_, route)| route).collect();
-                    (!routes.is_empty()).then_some(Span {
-                        breaks: routes.len(),
-                        passes: 0,
-                        field,
-                        value,
-                        routes,
-                    })
-                })
-                .collect();
-            if spans.is_empty() || pass >= PASSES {
-                waits.extend(rest.iter().copied());
+            let mut spans = self.spans(writes, &respelling.left, &free);
+            if spans.is_empty() || offer >= OFFERS {
+                waits.extend(free.iter().map(|route| (*route, fields[route].clone())));
                 break;
             }
-            // How many links each value keeps, every value searched at once.
+            // How many links each value has room for, every value searched at
+            // once.
             while spans.iter().any(|span| span.breaks - span.passes > 1) {
-                let mut held = waits.clone();
+                let mut offered = free.clone();
                 for span in &spans {
-                    held.extend(&span.routes[span.middle()..]);
+                    for (_, route) in &span.routes[span.middle()..] {
+                        offered.remove(route);
+                    }
                 }
-                let left = breaks(&beside(&held));
-                let broken = left
-                    .map(|respelling| self.values(writes, &respelling.left))
-                    .unwrap_or_default();
+                let broken = self.broken_values(writes, beside(&offered));
                 for span in &mut spans {
                     if span.breaks - span.passes <= 1 {
                         continue;
                     }
-                    if broken.contains_key(&(span.field.clone(), span.value.clone())) {
+                    if broken.contains_key(&span.at) {
                         span.breaks = span.middle();
                     } else {
+                        // Another value may have held some of these back, so
+                        // only what was offered is known to fit.
+                        let shown = span.routes.iter().filter(|(_, at)| offered.contains(at));
+                        span.room = span.room.max(shown.map(|(grown, _)| grown).sum());
                         span.passes = span.middle();
                     }
                 }
             }
-            for span in spans {
-                for route in &span.routes[span.passes..] {
-                    waits.insert(*route);
-                    broken_in.insert(*route, span.field.clone());
+            // A value with no room for its first link has none for any
+            // lengthening it as much, now or once more are kept.
+            let mut out: BTreeMap<usize, String> = BTreeMap::new();
+            let mut holding: BTreeMap<usize, Vec<(usize, i64)>> = BTreeMap::new();
+            for (at, span) in spans.iter().enumerate() {
+                for (grown, route) in &span.routes {
+                    holding.entry(*route).or_default().push((at, *grown));
+                    if span.passes == 0 && *grown >= span.routes[0].0 {
+                        out.insert(*route, span.at.0.clone());
+                    }
                 }
             }
+            // What each value is known to have room for goes in the one order;
+            // a link sharing no value with those is offered beside them.
+            let mut room: Vec<i64> = spans.iter().map(|span| span.room).collect();
+            let mut taken: BTreeSet<usize> = BTreeSet::new();
+            let mut fits: BTreeSet<usize> = BTreeSet::new();
+            let mut ranked: Vec<usize> = free.iter().copied().collect();
+            ranked.sort_by_key(|route| (most(holding.get(route)), *route));
+            ranked.retain(|route| !out.contains_key(route));
+            let held = |route: &usize| holding.get(route).map(Vec::as_slice).unwrap_or_default();
+            for route in &ranked {
+                if held(route).iter().all(|(at, grown)| *grown <= room[*at]) {
+                    for (at, grown) in held(route) {
+                        room[*at] -= grown;
+                        taken.insert(*at);
+                    }
+                    fits.insert(*route);
+                }
+            }
+            let mut trying: BTreeSet<usize> = BTreeSet::new();
+            for route in ranked.iter().filter(|route| !fits.contains(route)) {
+                if held(route).iter().all(|(at, _)| !taken.contains(at)) {
+                    taken.extend(held(route).iter().map(|(at, _)| *at));
+                    trying.insert(*route);
+                }
+            }
+            if !trying.is_empty() {
+                let offered = fits.union(&trying).copied().collect();
+                let broken = self.broken_values(writes, beside(&offered));
+                for route in trying {
+                    let over = held(&route)
+                        .iter()
+                        .find(|(at, _)| broken.contains_key(&spans[*at].at));
+                    match over {
+                        Some((at, _)) => {
+                            out.insert(route, spans[*at].at.0.clone());
+                        }
+                        None => {
+                            fits.insert(route);
+                        }
+                    }
+                }
+            }
+            free.retain(|route| !fits.contains(route) && !out.contains_key(route));
+            kept.extend(fits);
+            debug_assert!(breaks(&kept).is_none(), "the links kept break nothing");
+            waits.extend(out);
         }
         let selecting = selecting.into_iter().filter(|route| !kept.contains(route));
         selecting
+            .map(|route| (route, fields[&route].clone()))
             .chain(waits)
-            .map(|route| {
-                let field = broken_in.remove(&route);
-                (route, field.unwrap_or_else(|| fields[&route].clone()))
+            .collect()
+    }
+
+    /// Each value `left` breaks that holds a link of a route in `free`, their
+    /// routes in the one order they are kept in: by how much longer one's links
+    /// leave the value they lengthen most, and then batch order.
+    fn spans(&self, writes: &Writes<'_>, left: &State, free: &BTreeSet<usize>) -> Vec<Span> {
+        let mut values = self.values(writes, left);
+        let mut longest: BTreeMap<usize, i64> = BTreeMap::new();
+        for routes in values.values_mut() {
+            routes.retain(|route, _| free.contains(route));
+            for (route, grown) in routes {
+                let most = longest.entry(*route).or_insert(*grown);
+                *most = (*grown).max(*most);
+            }
+        }
+        values
+            .into_iter()
+            .filter(|(_, routes)| !routes.is_empty())
+            .map(|(at, routes)| {
+                let mut routes: Vec<(i64, usize)> = routes
+                    .into_iter()
+                    .map(|(route, grown)| (grown, route))
+                    .collect();
+                routes.sort_by_key(|(_, route)| (longest[route], *route));
+                Span {
+                    at,
+                    breaks: routes.len(),
+                    passes: 0,
+                    room: 0,
+                    routes,
+                }
             })
             .collect()
+    }
+
+    /// The values `respelling` breaks; none where it breaks nothing.
+    fn broken_values(&self, writes: &Writes<'_>, respelling: Option<Respelling>) -> Values {
+        respelling
+            .map(|respelling| self.values(writes, &respelling.left))
+            .unwrap_or_default()
     }
 
     /// Each value of `writes`' holder that `left`, the state its links leave,
     /// holds a new finding on, by its field and the text it held before, with
     /// the routes off the root whose links it holds and how much longer all of
     /// each one's links leave it.
-    fn values(
-        &self,
-        writes: &Writes<'_>,
-        left: &State,
-    ) -> BTreeMap<(String, String), BTreeMap<usize, i64>> {
+    fn values(&self, writes: &Writes<'_>, left: &State) -> Values {
         let respelled: BTreeMap<&str, &Written> = writes
             .written
             .iter()
             .flat_map(|to| [(to.rewrite.to.as_str(), to), (to.rewrite.from.as_str(), to)])
             .collect();
-        let mut values: BTreeMap<(String, String), BTreeMap<usize, i64>> = BTreeMap::new();
+        let mut values = Values::new();
         let new = left
             .holds
             .iter()
@@ -843,20 +913,37 @@ impl<'a, 'd, R: Reading> Settling<'a, 'd, R> {
     }
 }
 
-/// A value several links break together, and how many of them it is known to
-/// keep and to break with, in the order they are kept.
+/// Values a holder's links break: by the field and the text each held before,
+/// the routes off the root whose links it holds, and how much longer all of
+/// each one's leave it.
+type Values = BTreeMap<(String, String), BTreeMap<usize, i64>>;
+
+/// A value several links break together: its field and the text it held, how
+/// much longer each route's links leave it, in the order they are kept, and
+/// how many of them it is searched to keep and known to break with; and how much
+/// longer it was shown to stay unbroken.
 struct Span {
-    field: String,
-    value: String,
-    routes: Vec<usize>,
+    at: (String, String),
+    routes: Vec<(i64, usize)>,
     passes: usize,
     breaks: usize,
+    room: i64,
 }
 
 impl Span {
     fn middle(&self) -> usize {
         self.passes + (self.breaks - self.passes) / 2
     }
+}
+
+/// How much longer a route's links leave the value they lengthen most, of
+/// `held`, the broken values holding one.
+fn most(held: Option<&Vec<(usize, i64)>>) -> i64 {
+    held.into_iter()
+        .flatten()
+        .map(|(_, grown)| *grown)
+        .max()
+        .unwrap_or(0)
 }
 
 /// The target of each wikilink `text` writes.

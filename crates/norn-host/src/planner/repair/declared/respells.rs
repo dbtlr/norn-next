@@ -1608,6 +1608,91 @@ mod tests {
         }
     }
 
+    /// **No link waits that would fit beside those kept**: where one field drops
+    /// a link, the room it leaves in another goes to one still waiting there,
+    /// and where two fields rank the same links apart, one of them is kept.
+    #[test]
+    fn a_link_waits_only_where_no_value_has_room_for_it() {
+        let fields = |up: usize, rel: usize| {
+            format!(
+                "  hubs:\n    match: {{frontmatter: {{type: hub}}}}\n    max_length: {{up: {up}, rel: {rel}}}\n"
+            )
+        };
+        // Moved, a link is six characters longer.
+        for (case, up, rel, hub, made) in [
+            (
+                "ranked apart",
+                29,
+                29,
+                "up: \"[[a]] [[a]] [[b]]\"\nrel: \"[[b]] [[b]] [[a]]\"",
+                &["a.md"][..],
+            ),
+            (
+                "room one field leaves in another",
+                5,
+                17,
+                "up: \"[[a]]\"\nrel: \"[[a]] [[b]]\"",
+                &["b.md"],
+            ),
+            (
+                "a field with no room for its first link, and some for the next",
+                32,
+                41,
+                "up: \"[[a]] [[a]] [[b]] [[a]]\"\nrel: \"[[b]] [[a]] [[b]] [[b]]\"",
+                &["b.md"],
+            ),
+            (
+                "each field sharing a link with the next",
+                17,
+                17,
+                "up:\n  - \"[[a]] [[b]]\"\n  - \"[[b]] [[c]]\"\nrel:\n  - \"[[c]] [[d]]\"\n  - \"[[d]] [[e]]\"",
+                &["a.md", "c.md", "e.md"],
+            ),
+        ] {
+            let roots = ["a.md", "b.md", "c.md", "d.md", "e.md"].map(String::from);
+            let twins = roots.clone().map(|path| format!("other/{path}"));
+            let hub = format!("---\ntype: hub\n{hub}\n---\n");
+            let mut documents = vec![("h.md", hub.as_str())];
+            documents.extend(roots.iter().map(|path| (path.as_str(), ROOT_TASK.1)));
+            documents.extend(twins.iter().map(|path| (path.as_str(), "o\n")));
+            let linked: Vec<&str> = roots
+                .iter()
+                .map(String::as_str)
+                .filter(|path| hub.contains(&format!("[[{}]]", path.trim_end_matches(".md"))))
+                .collect();
+            let planned = planned(&routing(&fields(up, rel)), &documents, &linked);
+            assert_eq!(moved(&planned), made, "{case}");
+            assert_eq!(planned.skipped.len(), linked.len() - made.len(), "{case}");
+        }
+    }
+
+    /// **Offering a value's room again does not multiply the cost**: twice the
+    /// values, each sharing a link with the next, take twice the work.
+    #[test]
+    fn settling_values_that_share_links_grows_with_them_and_no_faster() {
+        let paid = |count: usize| {
+            let mut documents = numbered(count);
+            let items: String = (1..count)
+                .map(|at| format!("  - \"[[n{:02}]] [[n{at:02}]]\"\n", at - 1))
+                .collect();
+            documents.push((
+                "h.md".to_string(),
+                format!("---\ntype: hub\nup:\n{items}---\n"),
+            ));
+            let borrowed: Vec<(&str, &str)> = documents
+                .iter()
+                .map(|(path, text)| (path.as_str(), text.as_str()))
+                .collect();
+            let roots: Vec<String> = (0..count).map(|at| format!("n{at:02}.md")).collect();
+            let routed: Vec<&str> = roots.iter().map(String::as_str).collect();
+            let (planned, work) = tallied(&routing(&limited(21)), &borrowed, &routed);
+            assert_eq!(moved(&planned).len(), count / 2, "{count}");
+            work.counts().iter().map(|(_, value)| *value).sum::<u64>()
+        };
+        let [small, middle, large] = [20, 40, 80].map(paid);
+        assert_eq!(large - middle, 2 * (middle - small));
+    }
+
     /// **A move a link fix makes room for is made with it**, in one repair:
     /// the holder is read with every fix composed before a route waits.
     #[test]
