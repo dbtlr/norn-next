@@ -7,12 +7,12 @@
 //! connection. A read answers one page: continuing is the caller's next
 //! invocation with `--cursor`, never a drain here.
 
-use loomcli_core::{Context, Error, ValueResult};
-use norn_console::literal;
+use loomcli_core::{Context, Error, ValueResult, escape_control_characters};
+use norn_console::{literal, literal_text};
 use norn_wire::{
-    AnswerAdvisory, CandidateHead, ComparedBy, Cursor, ErrorDetail, FieldValue, GroupEntry, Moved,
-    RUNG_DEPTH, ResolutionTarget, RungSkipReason, TransitionDirection, Unsatisfied, VaultAddress,
-    VaultAnswer, Verb,
+    AnswerAdvisory, CandidateHead, ComparedBy, Cursor, ErrorDetail, FieldValue, GroupEntry, Hint,
+    Moved, RUNG_DEPTH, ResolutionTarget, RungSkipReason, Span, TransitionDirection, Unsatisfied,
+    VaultAddress, VaultAnswer, Verb,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -354,6 +354,62 @@ fn field_data(value: &FieldValue) -> String {
     }
 }
 
+/// A record's label for a key that a vault or a caller wrote. Loom escapes a
+/// label's markup itself, so this quotes its control characters alone.
+pub(crate) fn label_text(key: &str) -> String {
+    escape_control_characters(key)
+}
+
+/// The items of a bounded head, joined by `separator`: `(none)` where there
+/// are none, and `(2 of 5 shown)` last where the head was cut.
+pub(crate) fn listed(items: Vec<String>, total: u64, separator: &str) -> String {
+    let shown = items.len() as u64;
+    if total == 0 {
+        return "(none)".to_owned();
+    }
+    let mut text = items.join(separator);
+    if shown < total {
+        if shown > 0 {
+            text.push(if separator == "\n" { '\n' } else { ' ' });
+        }
+        text.push_str(&format!("({shown} of {total} shown)"));
+    }
+    text
+}
+
+/// The documents a target could name, one a line, each with the shortest
+/// suffix that names it alone.
+pub(crate) fn candidates_text(head: &CandidateHead) -> String {
+    let candidates = head.candidates().iter().map(|candidate| {
+        format!(
+            "{} (suffix {})",
+            literal(candidate.path.as_str()),
+            literal(&candidate.suffix)
+        )
+    });
+    listed(candidates.collect(), head.total(), "\n")
+}
+
+/// What to ask to see the whole of a cut answer, as the command that asks it.
+pub(crate) fn hint_text(hint: &Hint) -> String {
+    literal(&match hint {
+        Hint::Resolves { target, .. } => {
+            format!("find --resolves {}", shell_word(&target.to_string()))
+        }
+        other => json!(other).to_string(),
+    })
+}
+
+pub(crate) fn span_text(span: &Span) -> String {
+    format!("{}:{}", span.line, span.column)
+}
+
+/// A text of several lines as a record's value. The line breaks that end it
+/// would leave blank lines inside the record, so they are left out.
+pub(crate) fn lines_text(text: &str) -> String {
+    literal_text(text.trim_end_matches(['\n', '\r']))
+}
+
 /// A group's member: the quoted value, or an unquoted name for a group of
 /// documents with no value to group by, which no quoted text can spell.
 pub(crate) fn group_text(entry: &GroupEntry) -> String {
@@ -473,5 +529,40 @@ mod tests {
                 assert!(text.contains(part), "{part}: {text}");
             }
         }
+    }
+}
+
+/// Answers and contexts for the read views' unit tests.
+#[cfg(test)]
+pub(crate) mod testing {
+    use super::*;
+    use loomcli_core::ViewContext;
+    use loomcli_testing::{ViewValues, view_context};
+    use serde_json::Value;
+
+    /// The complete answer the host would send with `report`.
+    pub(crate) fn answer<T: DeserializeOwned>(report: Value) -> VaultAnswer<T> {
+        partial(report, json!([]))
+    }
+
+    /// [`answer`], with `unsatisfied` parts.
+    pub(crate) fn partial<T: DeserializeOwned>(
+        report: Value,
+        unsatisfied: Value,
+    ) -> VaultAnswer<T> {
+        serde_json::from_value(json!({
+            "reading": {"trust": {"state": "ready"}, "epoch": "e", "generation": 1},
+            "unsatisfied": unsatisfied, "advisories": [], "report": report,
+        }))
+        .expect("a wire answer")
+    }
+
+    /// What `view` prints of `value` in a pipe.
+    pub(crate) fn piped<T>(
+        view: impl Fn(&T, &ViewContext) -> Result<String, Error>,
+        value: &T,
+    ) -> String {
+        let context = view_context(ViewValues::new());
+        context.plain(&view(value, &context).expect("the view renders"))
     }
 }
