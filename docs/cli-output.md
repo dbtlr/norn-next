@@ -294,12 +294,15 @@ write: one line for each change.
   `    →  projects/release-plan.md`.
 - **Order.** Folders made, folders removed, then the plan's operations in
   plan order, each followed by the rewrites it causes, then the lines that
-  have no marker.
+  have no marker. A rewrite with a skipped occurrence has no change line: a
+  message line after the count tells it instead.
 - **Count.** A preview ends with a count line: a blank line, then
   `4 changes` or `1 change`, `dim`. It counts the lines that have a marker,
   which are the plan's operations, the rewrites they cause, and the folders
-  they make or remove. A preview with nothing to change says so in a status
-  line and has no count line. The outcome of a write has no count line.
+  they make or remove. A rewrite with a skipped occurrence is not counted,
+  even where its other occurrences change. A preview with nothing to change
+  says so in a status line and has no count line. The outcome of a write has
+  no count line.
 - **A plan partly in place.** Where some files already hold what the plan
   gives them and others do not, the section header `Original operations`
   stands directly above the change lines. The operations under it, and the
@@ -665,8 +668,10 @@ Preview for notes. Nothing written.
 
 An operation of an authored plan that carries an `id` or a `requires` list
 shows them at the end of its detail, in parentheses. A plan note and an
-operation's note are message lines after the count. A link warning, and a
-document whose link warnings are incomplete, is a warning line.
+operation's note are message lines after the count. So is a link rewrite with a
+skipped occurrence, in place of its change line, because the plan does not say
+whether any other occurrence can change. A link warning, and a document whose
+link warnings are incomplete, is a warning line.
 
 The outcome of a write is a status line, a change line for each file with what
 became of it, and the audit record as a result line.

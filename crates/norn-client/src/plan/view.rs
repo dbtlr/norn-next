@@ -884,17 +884,20 @@ mod tests {
 
     /// Folders come first, then each operation with the rewrites it causes,
     /// then the files left behind. The count is of the lines with a marker,
-    /// and every message line stands directly under it.
+    /// and every message line stands directly under it. The rewrite in `h.md`
+    /// has a skipped occurrence, so a message line alone tells it.
     #[test]
     fn a_preview_is_a_status_line_change_lines_and_their_count() {
         let mut plan = plan(
             json!([{"kind":"move_document","fields":{"from":"src/a.md","to":"dst/a.md"},
                 "footnote":"Tell Kim.",
-                "cascade":[{"path":"h.md","syntax":"wikilink","from":"src/a","to":"dst/a"}]}]),
+                "cascade":[{"path":"h.md","syntax":"wikilink","from":"src/a","to":"dst/a"},
+                    {"path":"k.md","syntax":"wikilink","from":"src/a","to":"dst/a"}]}]),
             vec![
                 transition("src/a.md", "delete"),
                 transition("dst/a.md", "create"),
                 transition("h.md", "edit"),
+                transition("k.md", "edit"),
             ],
         );
         plan["footnote"] = json!("Archive first.");
@@ -913,7 +916,7 @@ mod tests {
   + create folder     dst
   - remove folder     src
   ~ move document     src/a.md   {ARROW}  dst/a.md
-  ~ rewrite wikilink  h.md          "src/a" {ARROW} "dst/a"
+  ~ rewrite wikilink  k.md          "src/a" {ARROW} "dst/a"
     leave behind      src/image.png
 
 4 changes

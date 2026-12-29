@@ -357,6 +357,10 @@ fn approval_distinguishes_skipped_occurrences_inside_a_changed_document() {
                 );
             }
             assert!(preview.contains("\"old.md\" → \"new.md\""), "{preview}");
+            let skipped = |line: &str| {
+                line.contains("rewrite wikilink") && line.contains("\"old\" → \"new\"")
+            };
+            assert!(!preview.lines().any(skipped), "{preview}");
         },
     );
     for file in ["same.md", "different.md"] {

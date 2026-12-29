@@ -254,8 +254,9 @@ pub(super) fn in_words(change: &Change, context: &ViewContext) -> String {
     }
 }
 
-/// The change lines of a preview, and the message lines about them: the note of
-/// an operation, and a link rewrite that reaches only some of its links.
+/// The change lines of a preview, and the message lines beside them: the note
+/// of an operation, and in place of a change line, a link rewrite with a
+/// skipped occurrence.
 pub(super) struct Previewed {
     pub(super) lines: Vec<Change>,
     pub(super) notes: String,
@@ -274,7 +275,8 @@ fn folder_lines(
 }
 
 /// Folders, then the operations in plan order, each followed by the rewrites
-/// it causes, then the files that this plan leaves as they are.
+/// it causes that skip no occurrence, then the files that this plan leaves as
+/// they are.
 pub(super) fn preview_lines(
     plan: &ResolvedPlan,
     forecast: &Forecast,
@@ -288,6 +290,8 @@ pub(super) fn preview_lines(
     let mut notes = String::new();
     // An address can occur in both writable text and an unplaceable
     // frontmatter value. A skip applies to occurrences, not the whole file.
+    // The forecast does not say whether another occurrence is written, so a
+    // sentence tells such a rewrite and no change line claims it.
     let skipped: HashSet<_> = forecast
         .links
         .iter()
@@ -349,13 +353,6 @@ pub(super) fn preview_lines(
             if unchanged.contains(&link.path) {
                 continue;
             }
-            lines.push(rewrite(
-                &link.path,
-                link.syntax,
-                &link.from,
-                &link.to,
-                context,
-            ));
             if skipped.contains(&(&link.path, link.syntax, &link.from)) {
                 notes.push_str(&format!(
                     "{}  Only writable occurrences of {} {} change to {}. Skipped links stay as written.\n",
@@ -364,7 +361,15 @@ pub(super) fn preview_lines(
                     data(&link.from),
                     data(&link.to)
                 ));
+                continue;
             }
+            lines.push(rewrite(
+                &link.path,
+                link.syntax,
+                &link.from,
+                &link.to,
+                context,
+            ));
         }
     }
     let left = forecast.left_behind.iter();
