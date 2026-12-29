@@ -190,7 +190,7 @@ use norn_wire::{
 
 #[cfg(test)]
 pub(crate) use respells::blinded;
-pub(super) use respells::{Respellable, respelling};
+pub(super) use respells::{Left, Respellable, respelling};
 pub(super) use routes::colliding;
 
 use norn_store::PathOverlay;
