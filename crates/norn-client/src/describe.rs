@@ -3,15 +3,16 @@
 use super::dispatch::Client;
 use super::grammar::{PageRequest, Paging};
 use super::reads::SELECT_HELP;
-use super::reads::{self, continuation, notes};
+use super::reads::{self, continuation, label_text, lines_text, notes};
 use super::select::VaultOption;
 use super::usage;
 use loomcli_core::{Command, Context, Error, Inputs, ValueResult, ViewContext};
 use norn_console::{
-    Column, CommandExample, HELP_COMMAND, HelpCommandFacts, TableConfig, literal, table,
+    Column, CommandExample, Entries, HELP_COMMAND, HelpCommandFacts, TableConfig, literal,
+    record_set, table,
 };
 use norn_wire::{DescribeParams, DescribeReport, FacetKind, VaultAddress, VaultAnswer, Verb};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 type Answer = VaultAnswer<DescribeReport>;
 
@@ -76,7 +77,7 @@ pub(super) fn command(client: Client) -> Command<Describe, ValueResult<Answer>> 
         .inputs::<Describe>()
         .result(
             norn_console::page_views(human, |meta| meta["report"].as_object_mut()?.remove("rows"))
-                .view(norn_console::TABLE, loomcli_core::View::new(human)),
+                .view(norn_console::TABLE, loomcli_core::View::new(grid)),
         )
         .action(move |ctx: Context<Describe, ValueResult<Answer>>| {
             let client = client.clone();
@@ -99,15 +100,41 @@ pub(super) fn command(client: Client) -> Command<Describe, ValueResult<Answer>> 
 const NAMES: [&str; 5] = ["key", "name", "pattern", "target", "path"];
 
 fn human(answer: &Answer, ctx: &ViewContext) -> Result<String, Error> {
+    let facets = facets(&answer.report);
+    let rows: Vec<Entries> = facets.iter().map(entries).collect();
+    Ok(record_set("facet", &rows, ctx)? + &closing(answer))
+}
+
+/// A facet as a record: its kind, its name, then every other key it holds.
+fn entries(row: &Value) -> Entries {
+    let Some(map) = row.as_object() else {
+        return Entries::new();
+    };
+    let name = named(map);
+    let leading = ["facet"].into_iter().chain(name);
+    let leading = leading.filter_map(|key| map.get_key_value(key));
+    let rest = map
+        .iter()
+        .filter(|(key, _)| key.as_str() != "facet" && Some(key.as_str()) != name);
+    leading
+        .chain(rest)
+        .filter_map(|(key, value)| {
+            let value = match value {
+                Value::Null => return None,
+                Value::String(text) => lines_text(text),
+                other => literal(&other.to_string()),
+            };
+            Some((label_text(key), value))
+        })
+        .collect()
+}
+
+fn grid(answer: &Answer, ctx: &ViewContext) -> Result<String, Error> {
     let page = &answer.report;
     let mut text = if page.rows.is_empty() {
         "No facets on this page.\n".to_owned()
     } else {
-        let rows: Vec<Value> = page
-            .rows
-            .iter()
-            .map(|facet| serde_json::to_value(facet).unwrap_or_default())
-            .collect();
+        let rows = facets(page);
         let columns = vec![
             Column::new("facet")
                 .header("Facet")
@@ -127,9 +154,28 @@ fn human(answer: &Answer, ctx: &ViewContext) -> Result<String, Error> {
         ];
         table(TableConfig::new().columns(columns)).render(&rows, ctx)?
     };
-    text.push_str(&notes(answer));
-    text.push_str(&continuation(page.next.as_ref(), &page.moved));
+    text.push_str(&closing(answer));
     Ok(text)
+}
+
+/// What follows the facets of either human view.
+fn closing(answer: &Answer) -> String {
+    let page = &answer.report;
+    notes(answer) + &continuation(page.next.as_ref(), &page.moved)
+}
+
+/// The page's facets as data, so one view shows every kind of them.
+fn facets(page: &DescribeReport) -> Vec<Value> {
+    let rows = page.rows.iter();
+    rows.map(|facet| serde_json::to_value(facet).unwrap_or_default())
+        .collect()
+}
+
+/// The key that names a facet, where its shape has one.
+fn named(row: &Map<String, Value>) -> Option<&'static str> {
+    NAMES
+        .into_iter()
+        .find(|key| row.get(*key).is_some_and(Value::is_string))
 }
 
 /// Every other field as `key=value`, values as compact data.
@@ -137,11 +183,9 @@ fn details(row: &Value) -> String {
     let Some(map) = row.as_object() else {
         return String::new();
     };
-    let name = NAMES
-        .iter()
-        .find(|key| map.get(**key).is_some_and(Value::is_string));
+    let name = named(map);
     map.iter()
-        .filter(|(key, _)| key.as_str() != "facet" && Some(&key.as_str()) != name)
+        .filter(|(key, _)| key.as_str() != "facet" && Some(key.as_str()) != name)
         .map(|(key, value)| {
             let value = match value {
                 Value::String(text) => text.clone(),
@@ -189,5 +233,46 @@ mod tests {
         };
         let text = crate::grammar::tests::message(error);
         assert!(text.contains("declared_field"), "{text}");
+    }
+
+    #[test]
+    fn a_facet_is_a_record_named_by_the_key_that_holds_its_name() {
+        use crate::reads::testing::{answer, piped};
+        let rows = serde_json::json!([
+            {"facet": "declared_field", "key": "due", "field_type": "date"},
+            {"facet": "rule", "name": "meeting", "severity": "warning",
+                "match": {"frontmatter": {"type": ["meeting"]}}, "required": {"date": null}},
+            {"facet": "undeclared_tags", "stance": "report"},
+            {"facet": "creation_rule", "name": "task", "target": "tasks/x.md", "variables": [],
+                "frontmatter_defaults": {}, "body": "# Task\n\nText\n"},
+            {"facet": "creation_rule", "name": "bare", "target": "bare/x.md", "variables": ["x"],
+                "frontmatter_defaults": {}, "body": null},
+        ]);
+        let page = |rows: Value| -> Answer {
+            answer(serde_json::json!({"rows": rows, "next": null, "moved": []}))
+        };
+        assert_eq!(
+            piped(human, &page(rows)),
+            "facet       declared_field\nkey         due\nfield_type  date\n\n\
+             facet     rule\nname      meeting\nseverity  warning\n\
+             match     {\"frontmatter\":{\"type\":[\"meeting\"]}}\n\
+             required  {\"date\":null}\n\n\
+             facet   undeclared_tags\nstance  report\n\n\
+             facet                 creation_rule\nname                  task\n\
+             target                tasks/x.md\nvariables             []\n\
+             frontmatter_defaults  {}\n\
+             body                  # Task\n\
+             \x20                     \n\
+             \x20                     Text\n\n\
+             facet                 creation_rule\nname                  bare\n\
+             target                bare/x.md\nvariables             [\"x\"]\n\
+             frontmatter_defaults  {}\n\n\
+             5 records\n"
+        );
+        assert_eq!(piped(human, &page(Value::Array(vec![]))), "0 records\n");
+        assert_eq!(
+            piped(grid, &page(Value::Array(vec![]))),
+            "No facets on this page.\n"
+        );
     }
 }
