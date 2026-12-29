@@ -11831,6 +11831,116 @@ mod round_trip {
         assert!(authored_value(&deep).is_err());
     }
 
+    /// **A value a write carries nests at most 50 lists and maps**, in every
+    /// shape a request sends one in, and a deeper one is refused by that
+    /// number however deep it is. The map of a creation's fields is not a
+    /// level of the values it holds.
+    #[test]
+    fn a_written_value_nests_to_a_fixed_depth_in_every_request() {
+        fn reads<T: serde::de::DeserializeOwned>(json: &str) -> Result<(), String> {
+            serde_json::from_str::<T>(json)
+                .map(drop)
+                .map_err(|error| error.to_string())
+        }
+        type Reader = fn(&str) -> Result<(), String>;
+        let vault = r#""vault":{"by":"name","name":"notes"}"#;
+        let expects = r#"{"condition":"expected_value","path":"a.md","field":"f","expect":{"state":"present","value":VALUE}}"#;
+        let operation = |kind: &str, rest: &str| {
+            format!(
+                r#"{{"plan":"operations",{vault},"operations":[{{"kind":"{kind}","fields":{{"path":"a.md","field":"f","value":VALUE}}{rest}}}]}}"#
+            )
+        };
+        let change = |change: &str| {
+            format!(
+                r#"{{{vault},"mode":"apply","path":"a.md","changes":[{{"change":"{change}","field":"f","value":VALUE}}]}}"#
+            )
+        };
+        let resolved = operation("set_frontmatter", "").replace(
+            r#""plan":"operations""#,
+            r#""plan":"resolved","root":"00000000000103020000000000000002","transitions":[],"conditions":[]"#,
+        );
+        let requests: [(&str, Reader, String); 13] = [
+            (
+                "written",
+                |json| {
+                    AuthoredValue::written(json)
+                        .map(drop)
+                        .map_err(|e| e.to_string())
+                },
+                "VALUE".into(),
+            ),
+            (
+                "set_frontmatter",
+                reads::<PlanDocument>,
+                operation("set_frontmatter", ""),
+            ),
+            (
+                "push_frontmatter",
+                reads::<PlanDocument>,
+                operation("push_frontmatter", ""),
+            ),
+            (
+                "pop_frontmatter",
+                reads::<PlanDocument>,
+                operation("pop_frontmatter", ""),
+            ),
+            ("resolved", reads::<PlanDocument>, resolved),
+            (
+                "create_by_rule",
+                reads::<PlanDocument>,
+                format!(
+                    r#"{{"plan":"operations",{vault},"operations":[{{"kind":"create_by_rule","fields":{{"fields":{{"g":1,"f":VALUE}}}}}}]}}"#
+                ),
+            ),
+            (
+                "a plan's condition",
+                reads::<PlanDocument>,
+                format!(
+                    r#"{{"plan":"operations",{vault},"operations":[{{"kind":"delete_document","fields":{{"path":"a.md"}},"conditions":[{expects}]}}]}}"#
+                ),
+            ),
+            ("condition", reads::<AuthorCondition>, expects.into()),
+            ("set", reads::<SetParams>, change("set")),
+            ("push", reads::<SetParams>, change("push")),
+            ("pop", reads::<SetParams>, change("pop")),
+            (
+                "new",
+                reads::<NewParams>,
+                format!(r#"{{{vault},"mode":"apply","fields":{{"g":1,"f":VALUE}}}}"#),
+            ),
+            (
+                "a new's condition",
+                reads::<NewParams>,
+                format!(r#"{{{vault},"mode":"apply","conditions":[{expects}]}}"#),
+            ),
+        ];
+        let lists = |depth: usize| format!(r#"{}"[{{"{}"#, "[".repeat(depth), "]".repeat(depth));
+        let maps = |depth: usize| format!(r#"{}1{}"#, r#"{"k":"#.repeat(depth), "}".repeat(depth));
+        for (name, read, request) in requests {
+            for spelled in [&lists as &dyn Fn(usize) -> String, &maps] {
+                let sent = |depth| request.replace("VALUE", &spelled(depth));
+                assert_eq!(read(&sent(50)), Ok(()), "{name}");
+                for depth in [51, 126, 5_000] {
+                    let refusal = read(&sent(depth)).expect_err(name);
+                    assert!(refusal.contains("nests at most 50"), "{name}: {refusal}");
+                }
+            }
+            // Values beside one another are not inside one another.
+            let wide = format!("[{}]", vec![lists(49); 3].join(","));
+            assert_eq!(read(&request.replace("VALUE", &wide)), Ok(()), "{name}");
+        }
+    }
+
+    /// A value an answer shows can be one a schema or a file holds, so the
+    /// limit on what a write sends does not make the answer unreadable.
+    #[test]
+    fn a_value_in_an_answer_is_not_held_to_the_depth_of_a_written_one() {
+        let deep = format!("{}1{}", "[".repeat(80), "]".repeat(80));
+        assert!(authored_value(&deep).is_ok());
+        let map = format!(r#"{{"f":{deep}}}"#);
+        assert!(serde_json::from_str::<ValueMap>(&map).is_ok());
+    }
+
     #[test]
     fn a_raw_value_marker_in_authored_data_is_never_interpreted_as_a_number() {
         // Some serde_json versions refuse the marker as the first key of a
@@ -14544,7 +14654,7 @@ mod yaml_plans {
     /// spells otherwise or not at all is kept.
     #[test]
     fn a_json_plan_is_read_as_json() {
-        let deep = format!("{}1{}", "[".repeat(110), "]".repeat(110));
+        let deep = format!("{}1{}", "[".repeat(50), "]".repeat(50));
         for value in [
             r#""plain""#,
             r#""\ud83d\ude00""#,
@@ -14770,19 +14880,22 @@ mod yaml_plans {
         assert_eq!(serde_json::to_string(&read).unwrap(), valued);
     }
 
-    /// A YAML plan nests at most 100 lists and mappings, four of them down to
-    /// an operation's fields.
+    /// A value written in YAML nests as deep as one written in JSON, and a
+    /// deeper one is refused in the same words however deep it is.
     #[test]
     fn a_yaml_value_nests_to_a_fixed_depth() {
         let nested = |depth: usize| format!("{}1{}", "[".repeat(depth), "]".repeat(depth));
         assert_eq!(
-            read(&set_value(&nested(96))),
-            Ok(json_set_value(&nested(96)))
+            read(&set_value(&nested(50))),
+            Ok(json_set_value(&nested(50)))
         );
-        for depth in [97, 125, 5_000] {
+        for depth in [51, 96, 97, 125, 5_000] {
             let refusal = read(&set_value(&nested(depth))).expect_err("too deep");
             let refusal = refusal.to_string();
-            assert!(refusal.contains("nest more than 100 deep"), "{refusal}");
+            assert!(
+                refusal.contains("nests at most 50 lists and maps"),
+                "{refusal}"
+            );
         }
     }
 }

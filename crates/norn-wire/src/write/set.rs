@@ -31,7 +31,7 @@ use crate::document::DocumentPath;
 use crate::plan::document::AuthoredPlan;
 use crate::plan::document::is_false;
 use crate::plan::operation::{AuthorCondition, Operation, OperationKind, written};
-use crate::plan::value::{AuthoredInput, AuthoredValue};
+use crate::plan::value::{AuthoredInput, AuthoredValue, DEEPEST_VALUE};
 use crate::plan::write_target::{WriteTarget, settle_flattened_target};
 use crate::predicate::Predicate;
 use crate::write::at_least_one;
@@ -87,6 +87,8 @@ impl<'de> Deserialize<'de> for FieldChange {
 }
 
 impl AuthoredInput for FieldChange {
+    const DEEPEST: usize = 1 + DEEPEST_VALUE;
+
     fn read_typed<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         #[derive(Deserialize)]
         #[serde(

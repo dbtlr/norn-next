@@ -1145,6 +1145,13 @@ previewing or writing. To preserve every digit of an
 identifier, send a string, for example `--set-json 'id="18446744073709551617"'`
 or `--set id=18446744073709551617`.
 
+### Depth of field values
+
+A frontmatter value sent with `new`, `set`, `--condition` or `apply` can nest
+at most 50 lists and maps. `[[1]]` nests two. The limit applies to plans in
+JSON and YAML, and to resolved plans. Norn refuses a deeper value before
+previewing or writing.
+
 ## Create documents
 
 Give `new` a vault-relative path and the full document text. The host fills
@@ -1356,7 +1363,9 @@ other items' quoting stay as written, except that a list with no comments is
 rewritten whole when its items cannot be edited one by one or the edit would pass
 the size limit of the frontmatter. A fix to a list item, a value's shape or a
 field name that would lose a comment is skipped as `judge_would_refuse` with a
-note that says so, and the rest of the note is still repaired. A removal the
+note that says so, and the rest of the note is still repaired. So is a fix to a
+field whose value would nest [deeper than a plan can
+hold](#depth-of-field-values). A removal the
 schema declares deletes the field together with its comments and is not skipped.
 
 Anything else that explains the skip, such as the value found, the answers that
@@ -1406,7 +1415,10 @@ order and number types. Keep plan files private as they can include document
 content. Apply a saved plan with the norn version that made it or a newer one. An
 older version refuses a plan with a key or an operation it does not know. A newer
 version can refuse a plan too, when the vault holds links it reads differently,
-such as `[[note\|text]]`. Nothing is written. Run the preview again.
+such as `[[note\|text]]`, or when the plan holds a value that nests [deeper than
+50 lists and maps](#depth-of-field-values), which older versions allowed. Nothing
+is written. Run the preview again, with a shallower value where the plan nests
+too deep.
 `apply` accepts one native plan from a file or piped stdin. With `-C DIR`,
 relative plan paths start at `DIR`. The plan names its vault even when the file
 lives elsewhere. An optional `--vault` must match.
@@ -1456,8 +1468,8 @@ are read if it holds one of these:
   `\u2029` inside double quotes.
 
 Norn also refuses a `<<` key, a key that is not text or is written twice,
-`.nan`, `.inf`, a second document, and lists or mappings nested more than 100
-deep. Nothing is written when an input is refused.
+`.nan`, `.inf` and a second document. Nothing is written when an input is
+refused.
 
 A resolved plan is read from JSON only, and one written as YAML is refused.
 Apply the original JSON preview.

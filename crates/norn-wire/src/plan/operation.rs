@@ -139,7 +139,9 @@ use crate::plan::backlinks::Backlinks;
 use crate::plan::forecast::FolderPath;
 use crate::plan::hash::ContentHash;
 use crate::plan::match_set::AuthorMatch;
-use crate::plan::value::{AuthoredInput, AuthoredValue, ValueMap, Variables};
+use crate::plan::value::{
+    AuthoredInput, AuthoredValue, DEEPEST_VALUE, ValueMap, Variables, written_fields, written_value,
+};
 use crate::plan::write_target::{WriteTarget, settle_flattened_target};
 use crate::predicate::Predicate;
 use crate::reload::ControlFile;
@@ -1088,6 +1090,9 @@ impl<'de> Deserialize<'de> for AuthorCondition {
 }
 
 impl AuthoredInput for AuthorCondition {
+    /// The condition, and what it expects.
+    const DEEPEST: usize = 1 + ExpectedField::DEEPEST;
+
     fn read_typed<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         #[derive(Deserialize)]
         #[serde(
@@ -1166,6 +1171,8 @@ impl<'de> Deserialize<'de> for ExpectedField {
 }
 
 impl AuthoredInput for ExpectedField {
+    const DEEPEST: usize = 1 + DEEPEST_VALUE;
+
     fn read_typed<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         #[derive(Deserialize)]
         #[serde(
@@ -1412,7 +1419,7 @@ struct KindFields {
     to: Option<String>,
     #[serde(default, deserialize_with = "written")]
     field: Option<String>,
-    #[serde(default, deserialize_with = "written")]
+    #[serde(default, deserialize_with = "written_value")]
     value: Option<AuthoredValue>,
     #[serde(default, deserialize_with = "written")]
     heading: Option<String>,
@@ -1432,7 +1439,7 @@ struct KindFields {
     rule: Option<String>,
     #[serde(default, deserialize_with = "written")]
     variables: Option<Variables>,
-    #[serde(default, deserialize_with = "written")]
+    #[serde(default, deserialize_with = "written_fields")]
     fields: Option<ValueMap>,
     #[serde(default, deserialize_with = "written")]
     body: Option<String>,

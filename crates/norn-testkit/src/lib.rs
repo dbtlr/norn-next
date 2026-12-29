@@ -19,10 +19,12 @@
 //! [`invalidation`] checks watcher invalidation-root reachability.
 //! [`memory_plan`] is the planning workload both memory lanes run.
 //!
-//! Measurement helpers live in [`counters`], [`heap`], [`image`], [`explain`],
-//! [`work`], [`scale`], [`process`], [`readings`], and [`build_subject`].
-//! [`scratch`] owns collision-free temporary directories; [`isolation`] holds
-//! cross-process leases; [`wait`] bounds in-process polling; [`workflows`]
+//! Measurement helpers live in [`counters`], [`cpu`], [`heap`], [`image`],
+//! [`explain`], [`work`], [`scale`], [`process`], [`readings`], and
+//! [`build_subject`].
+//! [`scratch`] owns collision-free temporary directories; [`ports`] issues TCP
+//! ports below the default ephemeral ranges; [`isolation`] holds cross-process
+//! leases; [`wait`] bounds in-process polling; [`workflows`]
 //! extracts Linux gate steps for `scripts/gate.sh`; [`feature_unification`]
 //! checks that `-p <crate>` test runs and CI shards stay aligned with
 //! `cargo test --workspace` while shipped builds keep dev/fault features off.
@@ -32,6 +34,8 @@ pub mod attestation;
 pub mod build_subject;
 pub mod churn;
 pub mod counters;
+#[cfg(unix)]
+pub mod cpu;
 pub mod equivalence;
 pub mod explain;
 pub mod feature_unification;
@@ -44,6 +48,7 @@ pub mod isolation;
 pub mod memory_plan;
 pub mod obsidian_probe;
 mod poll;
+pub mod ports;
 #[cfg(unix)]
 pub mod process;
 pub mod readings;

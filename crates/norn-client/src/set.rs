@@ -88,7 +88,7 @@ impl Set {
             for pair in pairs {
                 let (key, value) = assignment(pair, option)?;
                 record(key, option)?;
-                let value = serde_json::from_str(value)
+                let value = AuthoredValue::written(value)
                     .map_err(|e| usage(literal(&format!("Use {option} FIELD=JSON. {e}"))))?;
                 changes.push(change(key.to_owned(), value));
             }

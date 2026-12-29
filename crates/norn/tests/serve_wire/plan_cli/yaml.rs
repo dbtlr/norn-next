@@ -60,12 +60,12 @@ fn apply(fixture: &Fixture, port: u16, args: &[&str], stdin: Option<&str>, exit:
     output
 }
 
-fn report(output: &Outcome) -> Value {
+pub(super) fn report(output: &Outcome) -> Value {
     serde_json::from_slice::<Value>(&output.stdout).unwrap()["report"].clone()
 }
 
 /// Every note of the vault with its bytes.
-fn contents(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+pub(super) fn contents(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
     let mut held: Vec<_> = fs::read_dir(root)
         .unwrap()
         .map(|entry| entry.unwrap().path())
@@ -249,19 +249,19 @@ fn the_deepest_yaml_value_is_written_and_a_deeper_one_is_refused() {
             nested(expected)
         )
     };
-    fs::write(cwd.join("deeper.yaml"), plan(97, 1)).unwrap();
+    fs::write(cwd.join("deeper.yaml"), plan(51, 1)).unwrap();
     let refused = apply(&fixture, port, &["deeper.yaml", "--yes"], None, 2);
     let error = refused.stderr_text();
-    assert!(error.contains("nest more than 100 deep"), "{error}");
+    assert!(error.contains("nests at most 50 lists and maps"), "{error}");
     assert_eq!(contents(&root), original);
 
     // A condition that does not hold answers with the plan it was given.
-    fs::write(cwd.join("unmet.yaml"), plan(96, 94)).unwrap();
+    fs::write(cwd.join("unmet.yaml"), plan(50, 50)).unwrap();
     let unmet = apply(&fixture, port, &["unmet.yaml", "--yes"], None, 22);
     plan_error(&unmet, "vault/plan-refused");
     assert_eq!(contents(&root), original);
 
-    let deepest = plan(96, 1)
+    let deepest = plan(50, 1)
         .split("  conditions:")
         .next()
         .unwrap()
