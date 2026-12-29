@@ -329,7 +329,7 @@ fn what_asked_for_a_change_is_recorded_and_nothing_else() {
             .collect()
     };
     let nothing = case.cli(&["audit", "--vault", "notes"], 0).stdout_text();
-    assert!(nothing.contains("no change to this vault yet"), "{nothing}");
+    assert_eq!(nothing, "Norn has recorded no change to this vault yet.\n");
 
     // Nothing of these is a change of Norn's.
     let set = |value: &str| format!("status={value}");
@@ -1235,9 +1235,13 @@ fn a_gap_is_visible_in_every_selection() {
         assert_eq!(found.len(), if filters.is_empty() { 2 } else { 1 });
     }
     assert!(case.entries(&["--until", "2001-01-01"], "10").is_empty());
+    let args = ["audit", "--vault", "notes", "--until", "2001-01-01"];
+    assert_eq!(case.cli(&args, 0).stdout_text(), "0 records\n");
     let words = case.cli(&["audit", "--vault", "notes"], 0).stdout_text();
     assert!(
-        words.contains("Gap: this history took the place of"),
+        words.contains("mark   gap\nat     ")
+            && words.contains("\nfacts  Gap: this history took the place of")
+            && words.ends_with("\n\n2 records\n"),
         "{words}"
     );
 }

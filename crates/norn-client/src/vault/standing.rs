@@ -10,20 +10,46 @@
 //! A command a next step names starts with the invocation's own globals
 //! (`Globals::invocation`), so it reaches the same host; where those cannot
 //! be shown faithfully (`None`), the step is said in words.
-use norn_console::literal;
+use loomcli_core::ViewContext;
+use norn_console::{literal, tally};
 
 use crate::check::work_words;
 use norn_wire::{
     Advisory, Attention, AuditLook, AuditTrouble, ControlFile, ControlFileFailure, Drift,
-    ErrorDetail, ErrorEnvelope, Published, ReloadStage, RollUp, TransitionDirection, TrustState,
-    UntrustedReason, VaultName, VaultTransition,
+    ErrorDetail, ErrorEnvelope, PendingTransition, Published, ReloadStage, RollUp,
+    TransitionDirection, TrustState, UntrustedReason, VaultName,
 };
 use serde::Serialize;
 
-/// The registry roll-up's counts and attention reasons, as `vault status`
-/// and `doctor` show it. `command` starts each command a next step names.
+/// The registry roll-up's counts as tally rows, under a header that holds the
+/// total.
+pub(crate) fn roll_up_tally(roll_up: &RollUp, ctx: &ViewContext) -> String {
+    let vaults = roll_up.vaults();
+    let noun = if vaults == 1 { "vault" } else { "vaults" };
+    let rows = [
+        ("ready", roll_up.ready()),
+        ("warming", roll_up.warming()),
+        ("untrusted", roll_up.untrusted()),
+        ("parked", roll_up.parked()),
+        ("unattached", roll_up.unattached()),
+    ]
+    .map(|(state, count)| (state.to_owned(), count));
+    tally(&format!("{vaults} {noun} by state"), &rows, ctx)
+}
+
+/// One message line for each reason a vault in the roll-up wants attention.
+/// `command` starts each command a next step names.
+pub(crate) fn attention_lines(roll_up: &RollUp, command: Option<&str>) -> String {
+    let attention = roll_up.attention().iter();
+    attention
+        .map(|reason| attention_line(reason, command))
+        .collect()
+}
+
+/// The registry roll-up on one line, then its attention reasons, as `doctor`
+/// shows it.
 pub(crate) fn roll_up_lines(roll_up: &RollUp, command: Option<&str>) -> String {
-    let mut text = format!(
+    let counts = format!(
         "Vaults: {} (ready {}, warming {}, untrusted {}, parked {}, unattached {})\n",
         roll_up.vaults(),
         roll_up.ready(),
@@ -32,10 +58,7 @@ pub(crate) fn roll_up_lines(roll_up: &RollUp, command: Option<&str>) -> String {
         roll_up.parked(),
         roll_up.unattached(),
     );
-    for attention in roll_up.attention() {
-        text.push_str(&attention_line(attention, command));
-    }
-    text
+    counts + &attention_lines(roll_up, command)
 }
 
 /// One roll-up attention reason: the vault, a short label, and what to do.
@@ -412,40 +435,33 @@ pub(in crate::vault) fn advisory_text(
     }
 }
 
-/// What a vault's transition ledger record says: the build that last opened
-/// it safely, and a prepared transition not yet consumed. One line each.
-pub(in crate::vault) fn transition_lines(transition: &VaultTransition) -> String {
-    let mut text = match &transition.activated {
-        Some(build) => format!("Last opened by: norn {}\n", literal(build)),
-        None => "Last opened by: no build has recorded one\n".to_owned(),
+/// A prepared transition not yet consumed: the builds it is between, its
+/// direction and what was known when it was prepared.
+pub(in crate::vault) fn pending_text(pending: &PendingTransition) -> String {
+    let previous = match &pending.previous {
+        Some(build) => format!("norn {}", literal(build)),
+        None => "an unknown build".to_owned(),
     };
-    if let Some(pending) = &transition.pending {
-        let previous = match &pending.previous {
-            Some(build) => format!("norn {}", literal(build)),
-            None => "an unknown build".to_owned(),
-        };
-        let direction = match pending.direction {
-            TransitionDirection::Upgrade => "an upgrade",
-            TransitionDirection::Downgrade => "a downgrade",
-            TransitionDirection::SameVersion => "the same version",
-            TransitionDirection::Unknown => "a change that cannot be ordered",
-        };
-        text.push_str(&format!(
-            "Transition pending: from {previous} to norn {}, {direction}.{}{}\n",
-            literal(&pending.target),
-            if pending.offline {
-                " The root was unavailable when it was prepared."
-            } else {
-                ""
-            },
-            if pending.consent_stands {
-                " Regeneration consent stands."
-            } else {
-                " No regeneration consent stands."
-            },
-        ));
-    }
-    text
+    let direction = match pending.direction {
+        TransitionDirection::Upgrade => "an upgrade",
+        TransitionDirection::Downgrade => "a downgrade",
+        TransitionDirection::SameVersion => "the same version",
+        TransitionDirection::Unknown => "a change that cannot be ordered",
+    };
+    format!(
+        "from {previous} to norn {}, {direction}.{}{}",
+        literal(&pending.target),
+        if pending.offline {
+            " The root was unavailable when it was prepared."
+        } else {
+            ""
+        },
+        if pending.consent_stands {
+            " Regeneration consent stands."
+        } else {
+            " No regeneration consent stands."
+        },
+    )
 }
 
 /// A vault's search engine took itself out of service, with the engine's
@@ -632,26 +648,16 @@ mod tests {
     }
 
     #[test]
-    fn a_transition_record_says_the_last_build_and_the_pending_step() {
-        let record: VaultTransition = serde_json::from_value(json!({
-            "activated": "0.1.0+abc",
-            "pending": {"previous": "0.1.0+abc", "target": "0.2.0+def", "direction": "upgrade",
-                        "offline": true, "consent_stands": false}
+    fn a_pending_transition_says_the_builds_it_is_between() {
+        let pending: PendingTransition = serde_json::from_value(json!({
+            "previous": "0.1.0+abc", "target": "0.2.0+def", "direction": "upgrade",
+            "offline": true, "consent_stands": false
         }))
         .unwrap();
-        let text = transition_lines(&record);
-        for part in [
-            "Last opened by: norn 0.1.0+abc",
-            "Transition pending: from norn 0.1.0+abc to norn 0.2.0+def, an upgrade.",
-            "root was unavailable",
-            "No regeneration consent stands.",
-        ] {
-            assert!(text.contains(part), "{part}: {text}");
-        }
-        let bare = transition_lines(&VaultTransition::new(None, None));
-        assert!(
-            bare.contains("no build has recorded one") && !bare.contains("pending"),
-            "{bare}"
+        assert_eq!(
+            pending_text(&pending),
+            "from norn 0.1.0+abc to norn 0.2.0+def, an upgrade. The root was unavailable when \
+             it was prepared. No regeneration consent stands."
         );
     }
 
