@@ -358,7 +358,7 @@ check the notes the preview lists before you approve it.
 
 Use `--col field:body` for a frontmatter field named `body`. The built-in
 `--col body` selects document text. When a body or nested collection is
-truncated, the human view shows its full size.
+truncated, `records` and `table` show its full size.
 
 Page one collection with `get --collection`, `--limit` and `--cursor`. A
 cursor belongs to the note and collection that produced it, under any name
@@ -719,7 +719,7 @@ and its root, and give no setup guidance or suggested name. A root that exists
 but cannot be listed still resolves as registered; `norn doctor` reports what is
 wrong with it.
 
-The default table quotes text. Two unquoted groups come first and hold the
+`records` and `table` quote text. Two unquoted groups come first and hold the
 documents with no value to group by:
 
 - `(missing)` counts the documents without the field or with it null, the same
@@ -746,25 +746,24 @@ Several `--by` keys count combinations. Add `--summary` to count each key on
 its own instead, with the total, in one request:
 
 ```sh
-norn --vault notes count --summary --by status --by due --type task
+norn --vault notes count --summary --by status --by due --type task --limit 2
 ```
 
 ```text
 42 documents matched.
 
-status             Documents
-(missing)          2
-(no usable value)  0
-"open"             31
-"done"             9
+  by status
+    (missing)          ··········   2
+    (no usable value)  ··········   0
+    "open"             ··········  31
+    "done"             ··········   9
 
-due                Documents
-(missing)          12
-(no usable value)  1
-"2026-03-04"       3
-"2026-01-09"       2
-...
-16 more groups not shown. Raise --limit, or list every group with count --by 'due' and the same filters.
+  by due
+    (missing)          ··········  12
+    (no usable value)  ··········   1
+    "2026-03-04"       ··········   3
+    "2026-01-09"       ··········   2
+24 more groups not shown. Raise --limit, or list every group with count --by 'due' and the same filters.
 Earliest "2026-01-09". Latest "2026-12-31". 2 documents hold something that is not a date.
 ```
 
@@ -823,6 +822,24 @@ comes, [sends the same call again](approvals.md#after-a-lost-reply). A read or p
 loses its connection returns 24, as does a request that could never reach
 the host. See [recovery with a saved plan](#apply-a-saved-plan) and the
 [separate installation check exits](#check-compatibility-before-a-version-change).
+
+## Output formats
+
+`--format` chooses how a command prints its result:
+
+| Format | What it prints | Taken by |
+|---|---|---|
+| `records` | Labelled lines for people. The default at a terminal and in a pipe. | Every command that takes `--format`. |
+| `table` | A grid, only when you ask for it. | `find`, `search`, `get`, `count`, `validate`, `describe`, `vault list` and `token list`. |
+| `json` | One JSON value. | Every command that takes `--format`. |
+| `jsonl` | One JSON value on each line. | Every command that takes `--format`. |
+
+There is no `paths` format. Read the paths from `json` or `jsonl`. A format that
+a command does not take is refused with exit 2.
+
+**In a script, read `json` or `jsonl`.** The layout of `records` and `table` is
+not a contract and can change in any release. The
+[CLI output standard](cli-output.md) shows the layout of each command.
 
 ## Validate documents
 
@@ -1069,8 +1086,9 @@ writes a file, and the outcome after. The answer names the record:
 
 ```text
 Applied to notes.
-Changed projects/plan.md
-Audit record 55fec8cec31ef5c009bd01cbb1a9c480
+
+  ~ changed  projects/plan.md
+Audit record e006c7628f9ec7f8dd3699dbb8dc1656
 ```
 
 In JSON the record is `report.record`, or `error.record` for a change that was
@@ -1235,9 +1253,9 @@ cells.
 Check link warnings alongside the file results, including after `--yes`.
 For example, if `[[old]]` appears in both the body and a YAML flow list
 such as `refs: ["[[old]]"]`, the body can change while the list stays
-intact. Norn reports `Changed` for the file and `skipped_unplaced` for
+intact. Norn reports `changed` for the file and `skipped_unplaced` for
 the link it could not edit. A file where every rewrite was skipped can
-show `Unchanged` with a warning.
+show `unchanged` with a warning.
 
 JSON and JSON Lines put warnings in `report.forecast.links` for previews
 and `report.links` for successful writes. Each warning identifies the
@@ -1294,8 +1312,8 @@ the report says so:
 
 A misplaced note moves where its rule's
 [`route`](templates.md#route-misplaced-notes) sends it, which can use the note's
-own fields. A note skipped as `route_field_unusable` stays where it is. Its row
-names the field, and says whether to correct it or to run the repair again.
+own fields. A note skipped as `route_field_unusable` stays where it is. Its
+record names the field, and says whether to correct it or to run the repair again.
 
 The default threshold, `derived`, includes fixes declared in the schema
 and fixes with a unique answer. Use `declared` for schema fixes alone.
@@ -1303,16 +1321,34 @@ Review guesses carefully before approving a batch with `suggested`.
 The report explains skipped fixes and lists any schema advisories separately.
 An advisory never changes a file.
 
-Each skipped finding has a row with its note, its kind, the field, link or tag it
+Each skipped finding is a record of its note, its kind, the field, link or tag it
 is about and the reason it was skipped:
 
 ```text
-Skipped findings (4)
-  notes/b.md  document/undeclared-tag  tag: draft                    no_declared_fix
-  notes/b.md  link/broken              link: gone                    no_declared_fix
-  tasks/a.md  field/required-missing   field: owner                  no_declared_fix
-  tasks/a.md  field/wrong-target-type  field: project, link: people  no_declared_fix
-    Value "person"
+Skipped findings:
+path    notes/b.md
+kind    document/undeclared-tag
+tag     draft
+reason  no_declared_fix
+
+path    notes/b.md
+kind    link/broken
+link    gone
+reason  no_declared_fix
+
+path    tasks/a.md
+kind    field/required-missing
+field   owner
+reason  no_declared_fix
+
+path    tasks/a.md
+kind    field/wrong-target-type
+field   project
+link    people
+reason  no_declared_fix
+value   "person"
+
+4 records
 ```
 
 A fix changes only the list item or field name it is about. The comments and the
@@ -1324,7 +1360,7 @@ note that says so, and the rest of the note is still repaired. A removal the
 schema declares deletes the field together with its comments and is not skipped.
 
 Anything else that explains the skip, such as the value found, the answers that
-tied or the fix a lower threshold would make, is indented under its row. A finding
+tied or the fix a lower threshold would make, follows in its record. A finding
 about the whole document names no field, link or tag.
 
 To see one of these findings again, copy its field to `--field` or its link to
@@ -1338,7 +1374,7 @@ norn --vault notes validate --target gone
 
 In JSON, each entry of `report.plan.provenance.skipped` holds `finding`, `reason`,
 `path` and `kind`, with `field`, `link` and `tag` where they apply. JSON has the exact
-text to copy, because the table escapes control characters. The path is where the
+text to copy, because `records` escapes control characters. The path is where the
 note stood when the plan was made, even if the same plan moves it. For
 `directory/unreadable`, it is the folder.
 
@@ -1481,7 +1517,7 @@ serving, or any command that reads the vault, if its first attach failed and
 a reload would be refused. `norn vault status --vault NAME` explains the same
 conditions in its state, control files, last reload and warning lines, and
 names only the step that applies to where the vault stands. A settings file
-that does not parse leaves the endpoint unresolved, and the endpoint row shows
+that does not parse leaves the endpoint unresolved, and the `Endpoint` line shows
 the parser's message on its own lines, each under the first.
 
 The host log check names the log's path and is `usable`, `not_created_yet`
@@ -1983,9 +2019,8 @@ target holds `path`, `outside_path`, `earlier_path`, `change`, `fields`,
 `before_hash`, `after_hash`, `result` and `observed`, and `before` and `after`
 where text was asked for. `approval` is the [approval](approvals.md) that the
 request carried, without the time that one can hold, so it can be the beginning
-of the one that was sent. The text output says `approved` beside the command, and
-shows the approval of a record that you name. What does not apply is left out. A mark holds
-`position`, `at`, `mark` and its `facts`. A `command`, `outcome`, `mark` or reason
+of the one that was sent. `records` shows it under the same name. What does not
+apply is left out. A mark holds `position`, `at`, `mark` and its `facts`. A `command`, `outcome`, `mark` or reason
 this build does not know was written by a later one and is shown as it is stored.
 
 A refusal is `host/audit-read-refused`, with the reason in `detail.refused.kind`:
@@ -2058,7 +2093,7 @@ norn audit archives --limit 20 --format json
 Each archive is shown with its history ID, its vault's last name and root, the
 number of records, when the oldest and the newest started, and how long it keeps
 them. A record past the age limit is not counted, also while it is not deleted
-yet. `Records: none` marks an archive that holds no change, such as a history
+yet. `records` of 0 marks an archive that holds no change, such as a history
 that was made and never used. An archive that cannot be read is listed with the
 cause. The list changes no file.
 
@@ -2180,8 +2215,8 @@ that installation, with its user and config directory, because `--config` does
 not choose the token file; otherwise choose another `--port`.
 Attach filenames beginning with a hyphen, as in `--config=-settings.toml`.
 
-While the host builds or checks a vault, the CLI reports progress on stderr
-in human mode. It stops waiting after 60 seconds without progress. `--timeout 30s` caps the whole wait,
+While the host builds or checks a vault, the CLI reports progress on stderr,
+unless the format is `json` or `jsonl`. It stops waiting after 60 seconds without progress. `--timeout 30s` caps the whole wait,
 starting the host included. A host started in the background logs to
 `$XDG_STATE_HOME/norn/serve.log` (by default `~/.local/state/norn/serve.log`),
 which rotates at 5 MiB and keeps one previous file. Development builds use
