@@ -1,6 +1,6 @@
 # Parse CLI output
 
-The human table stays the default on terminals and pipes. Use `--format json` for one report object. For a vault read this matches MCP’s `structuredContent`.
+The default `records` text is for people. Use `--format json` for one report object. For a vault read this matches MCP’s `structuredContent`.
 
 For `--format jsonl`, check the report shape.
 
