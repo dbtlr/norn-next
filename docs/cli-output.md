@@ -153,7 +153,7 @@ due     "2027-01-10"
 
 - **Identifier.** A record of a thing has one identifier, the field that
   names it, such as `path`. Its value is `highlight`. Every other value is
-  `primary`. A record that lists properties, such as the block under
+  `primary`, which is the terminal's own foreground. A record that lists properties, such as the block under
   `Fields:` or an installation block, has no identifier and highlights
   nothing.
 - **Labels.** A label is the JSON key when the line shows that key's value.
@@ -166,6 +166,11 @@ due     "2027-01-10"
   later lines at a terminal only, so off a terminal Norn indents them before
   it hands the value to Loom: a line at column 0 would read as a field of its
   own. This is the one thing Norn adds to the record block.
+- **Rows stay in ASCII where their data is.** A row of a record set marks a
+  severity by its word and not its glyph, and the `audit` list writes a move
+  as `->`. Loom's last pass over a page is many times slower once the page
+  holds one character outside ASCII, so a glyph in every row would cost a
+  page of a thousand rows more than the grid it replaces.
 - **Nothing to show.** A key whose value is null has no line. A value that is
   empty text keeps its line: off a terminal the padded label and the gap
   remain, and at a terminal the line ends at the label.
@@ -338,7 +343,7 @@ More rows. Continue with --cursor 'eyJ…'
   what identifies it: a link by its target as written and, after `→`, the
   document it resolves to, or its health in parentheses when it resolves to
   none or to several; a heading by its marks and text, as in `## Risks`; a
-  block by `^ID`; a finding by its severity glyph, kind, target and message.
+  block by `^ID`; a finding by its severity, kind, target and message.
   Tags are listed on one line. A collection that was cut ends with
   `(2 of 5 shown)`.
 - `body` prints the text, and `(240 of 9000 bytes shown)` after it when it
@@ -379,7 +384,7 @@ headings  # Release plan
           ## Risks
 blocks    ^pinned
 tags      release, planning
-findings  ⚠ link/broken "missing-note": the link names no document
+findings  warning link/broken "missing-note": the link names no document
 
 Fields:
 due     "2027-01-15"
@@ -464,13 +469,13 @@ Earliest "2027-01-10". Latest "2027-01-15".
 
 ### validate
 
-Findings are a record set. `severity` holds the glyph and the word, and the
-identifier is `kind`. A finding also shows its `span`, `hint`, `value`,
+Findings are a record set. `severity` holds the word, in its severity's
+colour, and the identifier is `kind`. A finding also shows its `span`, `hint`, `value`,
 candidates, allowed types and rules when it holds them. The verdict covers
 every page, not only the one shown.
 
 ```text
-severity  ⚠ warning
+severity  warning
 kind      link/broken
 path      projects/plan.md
 target    "missing-note"
@@ -659,7 +664,7 @@ started  2026-12-29T05:30:59.781Z
 outcome  complete
 command  move
 targets  edit notes/welcome.md
-         move projects/roadmap.md → projects/long-view.md
+         move projects/roadmap.md -> projects/long-view.md
          edit projects/plan.md
 
 1 record

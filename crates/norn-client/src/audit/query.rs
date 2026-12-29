@@ -195,7 +195,7 @@ fn human(listed: &Listed, ctx: &ViewContext) -> Result<String, Error> {
         None => "Norn has recorded no change to this vault yet.\n".to_owned(),
         Some(_) => {
             let entries = report.entries.iter().map(|entry| match entry {
-                AuditEntry::Record(record) => record_entries(record, listed.named, ctx),
+                AuditEntry::Record(record) => record_entries(record, listed.named),
                 AuditEntry::Mark(mark) => mark_entries(mark),
                 other => vec![("entry".to_owned(), data(&serde_json::json!(other)))],
             });
@@ -212,7 +212,7 @@ fn data(value: &Value) -> String {
 
 /// One record: what it was and came to, with a line for each target, and
 /// whatever else it holds. One that was `named` is shown with everything.
-fn record_entries(record: &AuditRecord, named: bool, ctx: &ViewContext) -> Entries {
+fn record_entries(record: &AuditRecord, named: bool) -> Entries {
     let mut entries = Entries::new();
     let mut field = |label: &str, value: String| entries.push((label.to_owned(), value));
     field("id", record.id.to_string());
