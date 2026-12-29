@@ -5,6 +5,7 @@
 
 use std::path::Path;
 
+use loomcli_testing::{ViewValues, view_context};
 use norn_testkit::scratch::Scratch;
 
 use super::manager::tests::Scripted;
@@ -640,4 +641,55 @@ async fn launchd_status_is_enabled_at_login_only_with_the_agent_file() {
         runner.finished();
         assert_eq!(login_words(&status.unit), words, "{status:?}");
     }
+}
+
+/// A status line only where a command could change something, then the block,
+/// then what the operator should know.
+#[test]
+fn a_report_is_a_status_line_a_block_and_its_notice() {
+    let context = view_context(ViewValues::new());
+    let block = "Service     norn.service (systemd)\n\
+         Definition  /c/norn.service (installed)\n\
+         At login    enabled\n\
+         Process     stopped\n\
+         Host        none answering at 127.0.0.1:1\n";
+    let told = |action, steps: &[Step], notice: Option<&str>| {
+        let report = Report {
+            action,
+            steps: steps.to_vec(),
+            notice: notice.map(str::to_owned),
+            status: Status {
+                manager: "systemd",
+                service: "norn.service".to_owned(),
+                definition: DefinitionCheck {
+                    path: "/c/norn.service".to_owned(),
+                    state: DefinitionState::Current,
+                },
+                unit: UnitCheck::Known {
+                    enabled: Some(true),
+                    process: ProcessCheck::Stopped,
+                },
+                host: HostCheck::Absent {
+                    address: "127.0.0.1:1".to_owned(),
+                },
+            },
+        };
+        context.plain(&reported(&report, &context).unwrap())
+    };
+    assert_eq!(told(Action::Status, &[], None), block);
+    assert_eq!(
+        told(Action::Stop, &[], None),
+        format!("Service stop: nothing to change.\n\n{block}")
+    );
+    assert_eq!(
+        told(
+            Action::Install,
+            &[Step::Wrote, Step::Reloaded],
+            Some("It waits for a restart.")
+        ),
+        format!(
+            "Service install: wrote the definition, reloaded the manager.\n\n{block}\n\
+             It waits for a restart.\n"
+        )
+    );
 }
