@@ -262,7 +262,7 @@ mod tests {
              target                tasks/x.md\nvariables             []\n\
              frontmatter_defaults  {}\n\
              body                  # Task\n\
-             \x20                     \n\
+             \n\
              \x20                     Text\n\n\
              facet                 creation_rule\nname                  bare\n\
              target                bare/x.md\nvariables             [\"x\"]\n\

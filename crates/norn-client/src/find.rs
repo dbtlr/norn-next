@@ -12,8 +12,8 @@ use super::reads::{FILTER_HELP, SELECT_HELP};
 use super::select::VaultOption;
 use loomcli_core::{Command, Context, Error, Glyph, Inputs, ValueResult, View, ViewContext};
 use norn_console::{
-    Column, CommandExample, Entries, HELP_COMMAND, HelpCommandFacts, Severity as Mark, TABLE,
-    TableConfig, literal, record_set, severity_mark, table,
+    Column, CommandExample, Entries, HELP_COMMAND, HelpCommandFacts, TABLE, TableConfig, literal,
+    record_set, table,
 };
 use norn_wire::{
     Anchor, Column as Projected, Content, ContentHash, DocumentRow, FindParams, FindReport,
@@ -209,7 +209,11 @@ pub(crate) fn header(label: &str) -> String {
     literal(name)
 }
 
-/// The glyphs a page's records share, styled once for all of them.
+/// The marks a page's records share, styled once for all of them. A finding
+/// in a row is marked by the word for its severity, in that severity's
+/// colour, and not by its glyph: one character outside ASCII takes the whole
+/// page off the fast path of Loom's last pass, which cost a page of a
+/// thousand findings about fifteen times as long.
 pub(crate) struct Marks {
     arrow: String,
     warning: String,
@@ -220,8 +224,8 @@ impl Marks {
     pub(crate) fn new(ctx: &ViewContext) -> Self {
         Self {
             arrow: ctx.style.dim().apply(&Glyph::ArrowRight.marked()),
-            warning: severity_mark(Mark::Warning, ctx),
-            error: severity_mark(Mark::Error, ctx),
+            warning: ctx.style.warning().apply("warning"),
+            error: ctx.style.error().apply("error"),
         }
     }
 
@@ -574,12 +578,12 @@ pub(crate) mod tests {
              \x20         (2 of 5 shown)\n\
              blocks    ^pinned\n\
              tags      release, planning (2 of 3 shown)\n\
-             findings  ⚠ link/broken \"missing-note\": the link names no document\n\
-             \x20         ✘ document/unreadable: the file is not UTF-8\n\
+             findings  warning link/broken \"missing-note\": the link names no document\n\
+             \x20         error document/unreadable: the file is not UTF-8\n\
              fields    due=\"2027-01-15\"\n\
              \x20         status=\"active\"\n\
              body      # Release plan\n\
-             \x20         \n\
+             \n\
              \x20         Text\n\n\
              1 record\n"
         );

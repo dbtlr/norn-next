@@ -75,7 +75,7 @@ fn a_record_shows_what_it_holds() {
              outcome     complete\n\
              command     set\n\
              targets     edit a.md (sta\\u001b[2Jtus, due)\n\
-             \x20           move old.md → new.md (status): already\n\
+             \x20           move old.md -> new.md (status): already\n\
              \x20           and 38 more targets: --record shows more\n\
              forced      true\n\
              approval    {approval}\n\

@@ -10,7 +10,7 @@
 //! `--since` and `--until` take back unchanged.
 
 use loomcli_core::{
-    Command, Context, Error, Fresh, Glyph, Inputs, NoInputs, NoResult, ValueResult, ViewContext,
+    Command, Context, Error, Fresh, Inputs, NoInputs, NoResult, ValueResult, ViewContext,
 };
 use norn_console::{Entries, literal, literal_text, page_views, record_set};
 use norn_wire::{
@@ -222,7 +222,7 @@ fn record_entries(record: &AuditRecord, named: bool, ctx: &ViewContext) -> Entri
     }
     field("outcome", literal(&record.outcome));
     field("command", literal(&record.command));
-    let targets = target_lines(record, named, ctx);
+    let targets = target_lines(record, named);
     if !targets.is_empty() {
         field("targets", targets.join("\n"));
     }
@@ -284,10 +284,10 @@ fn record_entries(record: &AuditRecord, named: bool, ctx: &ViewContext) -> Entri
 
 /// A line for each target, with what a `named` record holds of it under it,
 /// and then how many are not shown.
-fn target_lines(record: &AuditRecord, named: bool, ctx: &ViewContext) -> Vec<String> {
+fn target_lines(record: &AuditRecord, named: bool) -> Vec<String> {
     let mut lines = Vec::new();
     for target in &record.targets {
-        lines.push(target_line(record, target, ctx));
+        lines.push(target_line(record, target));
         if named {
             lines.extend(target_details(target));
         }
@@ -324,11 +324,11 @@ pub(crate) fn seen(observed: &str) -> String {
     })
 }
 
-fn target_line(record: &AuditRecord, target: &AuditTarget, ctx: &ViewContext) -> String {
+fn target_line(record: &AuditRecord, target: &AuditTarget) -> String {
     let mut line = literal(&target.change);
     if let Some(earlier) = &target.earlier_path {
-        let arrow = ctx.style.dim().apply(&Glyph::ArrowRight.marked());
-        line.push_str(&format!(" {} {arrow}", literal(earlier.as_str())));
+        // The words main printed, which also keep a page of moves in ASCII.
+        line.push_str(&format!(" {} ->", literal(earlier.as_str())));
     }
     line.push_str(&format!(" {}", literal(target.path.as_str())));
     if let Some(outside) = &target.outside_path {

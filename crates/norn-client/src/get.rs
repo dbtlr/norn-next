@@ -1087,8 +1087,8 @@ mod tests {
         \x20         (2 of 5 shown)\n\
         blocks    ^pinned\n\
         tags      release, planning (2 of 3 shown)\n\
-        findings  ⚠ link/broken \"missing-note\": the link names no document\n\
-        \x20         ✘ document/unreadable: the file is not UTF-8\n\n\
+        findings  warning link/broken \"missing-note\": the link names no document\n\
+        \x20         error document/unreadable: the file is not UTF-8\n\n\
         Fields:\ndue     \"2027-01-15\"\nstatus  \"active\"\n\n\
         Body:\n# Release plan\n\nText\n";
 
@@ -1253,7 +1253,7 @@ mod tests {
         let findings = page("findings");
         assert!(
             findings.starts_with(
-                "Findings of projects/plan.md:\nseverity  ⚠ warning\nkind      link/broken\n"
+                "Findings of projects/plan.md:\nseverity  warning\nkind      link/broken\n"
             ),
             "{findings}"
         );

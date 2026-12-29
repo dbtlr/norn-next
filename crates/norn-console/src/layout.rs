@@ -12,15 +12,19 @@ use loomcli_plugins::records::{Field as RecordField, RecordsConfig, records};
 use serde_json::{Map, Value};
 
 /// One row of a record set: its `(label, value)` pairs in order. Values are
-/// text the caller has already made literal.
+/// text the caller has already made literal. Loom escapes a label's markup
+/// itself, so a label that holds data has only its control characters quoted
+/// by the caller.
 pub type Entries = Vec<(String, String)>;
 
 type Row = Map<String, Value>;
 
 /// Loom's records view over rows whose values are already rendered text. A
-/// field with a `format` is its author's to style, so each value takes here
-/// the style Loom gives a default one: `highlight` under the identifier,
-/// `primary` elsewhere.
+/// field with a `format` is its author's to style, so the identifier's value
+/// takes here the `highlight` Loom gives a default one. Loom styles every
+/// other default value `primary`, which the theme leaves as the terminal's
+/// own foreground: those values go unframed, because a frame that changes no
+/// byte still costs Loom's last pass over a page of a thousand records.
 fn view(identifier: &str, labels: &[&str]) -> RowView<Row> {
     let fields = labels
         .iter()
@@ -30,7 +34,7 @@ fn view(identifier: &str, labels: &[&str]) -> RowView<Row> {
                 let text = value.as_str().unwrap_or_default();
                 match names {
                     true => context.style.highlight().apply(text),
-                    false => context.style.primary().apply(text),
+                    false => text.to_owned(),
                 }
             })
         })
@@ -55,12 +59,24 @@ fn row(entries: &[(&str, &str)], context: &ViewContext) -> Row {
         .iter()
         .map(|(label, value)| {
             let value = match &indent {
-                Some(indent) => value.replace('\n', indent),
+                Some(indent) => indented(value, indent),
                 None => (*value).to_owned(),
             };
             ((*label).to_owned(), Value::String(value))
         })
         .collect()
+}
+
+/// `value` with each line after its first started by `indent`, which begins
+/// with the line break. An empty line stays empty, as it does at a terminal.
+fn indented(value: &str, indent: &str) -> String {
+    let mut lines = value.split('\n');
+    let mut text = lines.next().unwrap_or_default().to_owned();
+    for line in lines {
+        text.push_str(if line.is_empty() { "\n" } else { indent });
+        text.push_str(line);
+    }
+    text
 }
 
 fn borrowed(entries: &[(String, String)]) -> Vec<(&str, &str)> {
@@ -394,7 +410,7 @@ mod tests {
     }
 
     #[test]
-    fn the_identifier_is_highlighted_and_every_other_value_is_primary() {
+    fn the_identifier_is_highlighted_and_every_other_value_keeps_the_foreground() {
         let context = view_context(ViewValues::new().columns(80).color());
         let text = record(
             "path",
@@ -406,10 +422,7 @@ mod tests {
             text.contains(&context.style.highlight().apply("a.md")),
             "{text}"
         );
-        assert!(
-            text.contains(&context.style.primary().apply("draft")),
-            "{text}"
-        );
+        assert!(text.ends_with("  draft\n"), "{text}");
         let label = padded("path", 6, Alignment::Left);
         assert!(text.contains(&context.style.dim().apply(&label)), "{text}");
         assert_eq!(context.plain(&text), "path    a.md\nstatus  draft\n");
@@ -430,6 +443,25 @@ mod tests {
             .unwrap();
             assert_eq!(context.plain(&text), expected);
         }
+    }
+
+    #[test]
+    fn an_empty_line_inside_a_value_stays_empty_off_a_terminal() {
+        let context = piped();
+        let text = record(
+            "id",
+            &[("id", "r1".to_owned()), ("text", "one\n\ntwo".to_owned())],
+            &context,
+        )
+        .unwrap();
+        assert_eq!(context.plain(&text), "id    r1\ntext  one\n\n      two\n");
+    }
+
+    #[test]
+    fn a_label_s_markup_is_escaped_once() {
+        let context = piped();
+        let text = record("a[b]", &[("a[b]", "v".to_owned())], &context).unwrap();
+        assert_eq!(context.plain(&text), "a[b]  v\n");
     }
 
     #[test]

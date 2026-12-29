@@ -175,7 +175,7 @@ pub(crate) fn finding_records(
 fn finding_entries(row: &FindingRow, rule_sets: &[RuleSet], marks: &Marks) -> Entries {
     let quoted = |text: &String| literal(&json!(text).to_string());
     let names = |names: &[String], total| listed(names.iter().map(quoted).collect(), total, ", ");
-    let severity = format!("{} {}", marks.severity(row.severity), row.severity);
+    let severity = marks.severity(row.severity).to_owned();
     // The answer lists its rule sets in the order of their identities.
     let rules = row.rule_set.and_then(|id| {
         let at = rule_sets.binary_search_by_key(&id, |set| set.id).ok()?;
@@ -502,13 +502,13 @@ mod tests {
         let sets = json!([{"id": 7, "rules": ["open-tasks", "tasks"]}]);
         assert_eq!(
             piped(human, &findings(json!([broken, wrong]), sets)),
-            "severity  ⚠ warning\n\
+            "severity  warning\n\
              kind      link/broken\n\
              path      projects/plan.md\n\
              target    \"missing-note\"\n\
              span      19:45\n\
              message   the link names no document\n\n\
-             severity    ✘ error\n\
+             severity    error\n\
              kind        field/wrong-target-type\n\
              path        tasks/a.md\n\
              target      \"project\"\n\
