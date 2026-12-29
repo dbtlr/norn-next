@@ -333,7 +333,10 @@ fn an_operator_recovers_a_history_or_approves_a_new_one() {
         assert!(out.stdout.is_empty(), "{args:?}: {}", out.stdout_text());
     }
     let whole = recover(&[], 0).stdout_text();
-    assert!(whole.contains("Writes: accepted"), "{whole}");
+    assert!(
+        whole.contains("\nWrites              accepted, and recorded\n"),
+        "{whole}"
+    );
     assert_eq!(
         refused(&["--start-new"], 22)["detail"]["refused"]["kind"],
         "recovery_is_enough"
