@@ -1327,7 +1327,9 @@ other items' quoting stay as written, except that a list with no comments is
 rewritten whole when its items cannot be edited one by one or the edit would pass
 the size limit of the frontmatter. A fix to a list item, a value's shape or a
 field name that would lose a comment is skipped as `judge_would_refuse` with a
-note that says so, and the rest of the note is still repaired. A removal the
+note that says so, and the rest of the note is still repaired. So is a fix to a
+field whose value would nest [deeper than a plan can
+hold](#depth-of-field-values). A removal the
 schema declares deletes the field together with its comments and is not skipped.
 
 Anything else that explains the skip, such as the value found, the answers that

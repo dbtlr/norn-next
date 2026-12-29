@@ -29,12 +29,12 @@ use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqA
 
 use crate::plan::document::{AuthoredPlan, PlanDocument};
 use crate::plan::operation::Operation;
-use crate::plan::value::too_deep;
+use crate::plan::value::TooDeep;
 
 /// Where reading a YAML plan stops going deeper, short of where `serde_yaml`
-/// gives up with a reason of its own. Only a value can nest near it, and no
-/// plan holds one that does: the plan reader refuses a value far shallower, in
-/// the same words ([`too_deep`]).
+/// gives up with a reason of its own. No plan the plan reader takes nests near
+/// it. A value is what an author would nest this deep, so the refusal is the
+/// one the plan reader gives a deep value ([`TooDeep`]), wherever it stands.
 const DEEPEST: usize = 100;
 
 /// Why YAML input was not read as authored operations.
@@ -274,7 +274,7 @@ impl<'de> Read<'de> {
     fn enter<E: de::Error>(&mut self) -> Result<(), E> {
         self.depth += 1;
         if self.depth > DEEPEST {
-            return Err(too_deep());
+            return Err(E::custom(TooDeep));
         }
         Ok(())
     }

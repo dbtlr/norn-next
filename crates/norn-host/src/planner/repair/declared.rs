@@ -1250,6 +1250,17 @@ fn holding<'h>(row: &FindingRow, holds: &'h [Held]) -> Option<&'h Held> {
     })
 }
 
+/// The bytes `edit` writes into `bytes` ([`edited`]), or why it cannot be
+/// made. A repair writes a field's whole value, so what stands beside the part
+/// it fixes can nest deeper than a plan can hold: a plan holding it could be
+/// shown and never sent back.
+fn set_into(edit: &OperationKind, bytes: &Arc<[u8]>) -> Result<Arc<[u8]>, String> {
+    if let OperationKind::SetFrontmatter { value, .. } = edit {
+        value.writable().map_err(|deep| deep.to_string())?;
+    }
+    edited(edit, bytes)
+}
+
 /// The value the fields of the document `bytes` spell hold under `name`: none
 /// where the document's fields cannot be read, and none (inside) where it
 /// holds no such field.
@@ -1428,7 +1439,7 @@ impl Document<'_> {
                         .map(|()| bytes)
                         .map_err(|reason| reason.detail(edit))
                 }),
-                _ => edited(edit, &composed),
+                _ => set_into(edit, &composed),
             };
             composed = changed.map_err(|detail| {
                 Box::new(
@@ -2910,6 +2921,30 @@ mod tests {
                     .with_value(norn_store::value_head("bogus"))
             ]
         );
+    }
+
+    /// **A fix whose written list would nest deeper than a plan can hold is
+    /// skipped, saying so.** The operation writes the whole list, so an
+    /// element beside the fixed one decides: at 50 levels the plan holds it,
+    /// and at 51 no caller could send the plan back.
+    #[test]
+    fn a_fix_that_would_write_a_value_deeper_than_a_plan_holds_is_skipped() {
+        let planned = |beside: usize| {
+            let deep = format!("{}1{}", "[".repeat(beside), "]".repeat(beside));
+            let note = format!("---\ntype: task\nstatus: [complete, {deep}]\n---\n");
+            Vault::of(LISTED, &[("a.md", &note)])
+                .plan(&[offending(1, NOT_ONE_OF, "a.md", "status", "complete")])
+        };
+
+        let held = planned(49);
+        assert_eq!(held.operations.len(), 1);
+        assert!(held.skipped.is_empty(), "{:?}", held.skipped);
+
+        let deeper = planned(50);
+        assert!(deeper.operations.is_empty(), "{:?}", deeper.operations);
+        assert_eq!(reasons(&deeper), [(1, SkipReason::JudgeWouldRefuse)]);
+        let note = deeper.skipped[0].note.as_deref().expect("a note");
+        assert!(note.contains("nests at most 50 lists and maps"), "{note}");
     }
 
     /// **Every fixed element of a list rides one operation citing every

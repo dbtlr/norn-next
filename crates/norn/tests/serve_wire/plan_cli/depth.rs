@@ -153,3 +153,61 @@ fn a_deeper_value_is_refused_by_every_command_before_anything_is_written() {
     assert_eq!(contents(&root), original);
     assert_eq!(served.terminate().0.code(), Some(0));
 }
+
+/// A repair of one list item writes the whole list, so an item beside it can
+/// make the value too deep for a plan. Every plan a repair previews can be
+/// applied, and one it cannot make is a skip in the preview and the write
+/// alike.
+#[test]
+fn a_repair_never_previews_a_plan_too_deep_to_apply() {
+    let (fixture, served, port, bearer) = host("cli-repair-depth", "");
+    let root = a_vault(&fixture, "notes");
+    fs::create_dir_all(root.join(".norn")).unwrap();
+    fs::write(
+        root.join(".norn/schema.yaml"),
+        "version: 1\nrules:\n  tasks:\n    match: {frontmatter: {type: task}}\n    one_of:\n      \
+         status: {values: [todo, done], synonyms: {complete: done}}\n",
+    )
+    .unwrap();
+    let task = |beside: usize| {
+        format!(
+            "---\ntype: task\nstatus: [complete, {}]\n---\n",
+            nested(beside)
+        )
+    };
+    let (held, deeper) = (root.join("held.md"), root.join("deeper.md"));
+    fs::write(&held, task(49)).unwrap();
+    fs::write(&deeper, task(50)).unwrap();
+    assert_eq!(register(port, &bearer, "notes", &root).status, 200);
+    let run = |args: &[&str]| {
+        report(&cli(
+            &fixture,
+            port,
+            &[args, &["--format", "json"]].concat(),
+            0,
+        ))
+    };
+    let skip_of_the_deeper = |answer: &Value| {
+        let skipped = answer["plan"]["provenance"]["skipped"].as_array().unwrap();
+        skipped
+            .iter()
+            .find(|skip| skip["path"] == "deeper.md" && skip["value"]["text"] == "complete")
+            .unwrap_or_else(|| panic!("the fix was not skipped: {answer}"))
+            .clone()
+    };
+
+    let previewed = run(&["--vault", "notes", "repair", "--dry-run"]);
+    let skip = skip_of_the_deeper(&previewed);
+    assert_eq!(skip["reason"], "judge_would_refuse", "{skip}");
+    assert!(skip["note"].as_str().unwrap().contains(REFUSAL), "{skip}");
+    let plan = fixture.sandbox.work_dir().join("repair.json");
+    fs::write(&plan, previewed["plan"].to_string()).unwrap();
+    let applied = run(&["apply", "repair.json", "--yes"]);
+    assert_eq!(applied["outcome"], "applied", "{applied}");
+    assert!(fs::read_to_string(&held).unwrap().contains("done"));
+
+    let written = run(&["--vault", "notes", "repair", "--yes"]);
+    assert_eq!(skip_of_the_deeper(&written)["note"], skip["note"]);
+    assert_eq!(fs::read_to_string(&deeper).unwrap(), task(50));
+    assert_eq!(served.terminate().0.code(), Some(0));
+}

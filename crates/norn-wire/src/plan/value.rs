@@ -273,12 +273,30 @@ pub enum AuthoredValue {
 
 impl AuthoredValue {
     /// The value `json` spells for a write to send, or why it is refused: it
-    /// spells none, or it nests more than [`DEEPEST_VALUE`] lists and maps.
+    /// spells none, or it nests deeper than a write can carry ([`TooDeep`]).
     pub fn written(json: &str) -> serde_json::Result<Self> {
         let mut deserializer = serde_json::Deserializer::from_str(json);
         let WrittenValue(value) = WrittenValue::read(&mut deserializer)?;
         deserializer.end()?;
         Ok(value)
+    }
+
+    /// Refuse a value that nests deeper than a write can carry, so that no
+    /// plan is made that could not be sent back.
+    pub fn writable(&self) -> Result<(), TooDeep> {
+        self.fits(DEEPEST_VALUE).then_some(()).ok_or(TooDeep)
+    }
+
+    /// Whether the value nests at most `levels` lists and maps.
+    fn fits(&self, levels: usize) -> bool {
+        let inside = |value: &AuthoredValue| levels > 0 && value.fits(levels - 1);
+        match self {
+            AuthoredValue::List(items) => levels > 0 && items.iter().all(inside),
+            AuthoredValue::Map(map) => {
+                levels > 0 && map.entries().iter().all(|(_, value)| inside(value))
+            }
+            _ => true,
+        }
     }
 
     /// The string `text`.
@@ -415,12 +433,20 @@ const INTEGER_RANGE: &str =
 /// one it was pushed onto a list of.
 pub(crate) const DEEPEST_VALUE: usize = 50;
 
-/// What a refusal says of a value nested deeper than [`DEEPEST_VALUE`].
-pub(crate) fn too_deep<E: de::Error>() -> E {
-    E::custom(format_args!(
-        "a frontmatter value nests at most {DEEPEST_VALUE} lists and maps"
-    ))
+/// A value nested deeper than a write can carry.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TooDeep;
+
+impl fmt::Display for TooDeep {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "a frontmatter value nests at most {DEEPEST_VALUE} lists and maps"
+        )
+    }
 }
+
+impl std::error::Error for TooDeep {}
 
 /// The JSON reader promotes `-0` and some overflowing integers to floats.
 /// Check the scalar tokens of this one authored value before that can happen,
@@ -440,7 +466,7 @@ fn check_tokens(raw: Box<RawValue>, deepest: usize) -> serde_json::Result<String
             b'[' | b'{' => {
                 depth += 1;
                 if depth > deepest {
-                    return Err(too_deep());
+                    return Err(de::Error::custom(TooDeep));
                 }
                 offset += 1;
                 continue;

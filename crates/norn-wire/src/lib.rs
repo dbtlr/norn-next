@@ -782,7 +782,7 @@ pub use plan::outcome::{
 };
 pub use plan::root::RootIdentity;
 pub use plan::value::{
-    AuthoredValue, DuplicateKey, FiniteFloat, NonFiniteFloat, ValueMap, Variables,
+    AuthoredValue, DuplicateKey, FiniteFloat, NonFiniteFloat, TooDeep, ValueMap, Variables,
 };
 pub use plan::write_target::WriteTarget;
 pub use plan::yaml::{YamlPlanRefusal, read_yaml_plan};
