@@ -215,8 +215,8 @@ A grouped count: a header, then one row for each group.
 ```text
   by status
     (missing)  ··········  3
-    "draft"    ··········  2
     "active"   ··········  1
+    "draft"    ··········  2
 ```
 
 - The header is `dim` and bold, at two spaces.
@@ -439,9 +439,10 @@ health   healthy
 
 ```text
   by type, status
+    "meeting" · "draft"   ··········  1
+    "project" · "active"  ··········  1
     "task" · "backlog"    ··········  1
     "task" · "done"       ··········  1
-    "project" · "active"  ··········  1
 ```
 
 - With `--summary`, the status line, then tally rows for each key. A line
@@ -587,7 +588,7 @@ Preview for notes. Nothing written.
   + create folder     work
   - remove folder     tasks
   ~ move document     tasks/fix-bug.md   →  work/fix-bug.md
-  ~ rewrite wikilink  notes/welcome.md      "fix-bug" → "work/fix-bug"
+  ~ rewrite wikilink  notes/welcome.md      "tasks/fix-bug" → "work/fix-bug"
 
 4 changes
 ```
