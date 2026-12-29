@@ -669,17 +669,21 @@ fn stopped_inside(store: &Store, kind: VerificationPoint, nth: usize, after: Dur
     });
     let (began, working) = entry.recv_timeout(Duration::from_secs(15)).unwrap();
     let begun = statement_after(kind);
-    let in_flight = loop {
-        // A statement another one runs for itself is recorded behind `-- `.
-        let recorded = induced_failure::statements_begun();
-        if recorded
+    // A statement another one runs for itself is recorded behind `-- `.
+    let recorded = || {
+        induced_failure::statements_begun()
             .iter()
             .any(|sql| !sql.starts_with("-- ") && sql.contains(begun))
-        {
+    };
+    let in_flight = loop {
+        if recorded() {
             break true;
         }
         if verifying.is_finished() {
-            break false;
+            // The verification can begin the statement and end between the
+            // reading above and this check, so what it left is read once
+            // more. A statement found here ended before any stop was sent.
+            break recorded();
         }
         thread::sleep(Duration::from_micros(200));
     };
