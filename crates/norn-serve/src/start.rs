@@ -439,6 +439,14 @@ async fn drain(verified: &mut Verified, pace: Pace) -> DrainReply {
 /// as no mainstream server refuses its IPv4 port over another program's IPv6
 /// one. A dual-stack `[::]` listener does receive IPv4 connections, and the
 /// IPv4 wildcard bind meets it already.
+///
+/// **On macOS another user's connection holds its port too.** A process of
+/// another user with an outgoing connection from the port refuses this bind,
+/// although nothing listens there, and keeps refusing it while the connection
+/// is open. The kernel gives outgoing connections only ports in the ephemeral
+/// range, so below it only a program that names its source port can cause this.
+/// Norn's default ports are below that range's platform default, and the
+/// settings warn about a configured port in it.
 pub(crate) fn probe(endpoint: SocketAddr) -> std::io::Result<()> {
     let (socket, wildcard) = match endpoint {
         SocketAddr::V4(_) => (TcpSocket::new_v4()?, Ipv4Addr::UNSPECIFIED.into()),
@@ -468,7 +476,13 @@ pub(crate) async fn verified_host_at(
 mod tests {
     use std::net::TcpListener;
 
+    use norn_testkit::ports::{bind_unissued, bind_unissued_wildcard};
+
     use super::*;
+
+    // Both probe cases take their ports from `norn_testkit::ports`: on a
+    // kernel-chosen port another user's connection can refuse the probe on
+    // macOS, as its documentation says.
 
     fn endpoint_of(listener: &TcpListener) -> SocketAddr {
         SocketAddr::new(
@@ -503,7 +517,7 @@ mod tests {
     /// `SO_REUSEPORT`: the two steps together refuse it on every platform.
     #[test]
     fn the_probe_refuses_a_listener_on_loopback_or_the_wildcard() {
-        let loopback = TcpListener::bind("127.0.0.1:0").unwrap();
+        let loopback = bind_unissued();
         #[cfg(target_os = "linux")]
         {
             let error = probe(endpoint_of(&loopback)).expect_err("a loopback listener passed");
@@ -514,7 +528,7 @@ mod tests {
             "a loopback listener passed both the probe and the bind"
         );
 
-        let wildcard = TcpListener::bind("0.0.0.0:0").unwrap();
+        let wildcard = bind_unissued_wildcard();
         let error = probe(endpoint_of(&wildcard)).expect_err("a wildcard listener passed");
         assert_eq!(error.kind(), std::io::ErrorKind::AddrInUse);
 
@@ -529,7 +543,7 @@ mod tests {
     /// server's end in TIME_WAIT on the endpoint's port.
     #[test]
     fn the_probe_passes_a_socket_in_time_wait() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = bind_unissued();
         let endpoint = endpoint_of(&listener);
         let client = std::net::TcpStream::connect(endpoint).unwrap();
         let (server, _) = listener.accept().unwrap();
