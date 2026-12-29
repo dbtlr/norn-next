@@ -56,7 +56,7 @@ use loomcli_core::{Command, Context, Error, Inputs, ValueResult, ViewContext};
 use loomcli_validators::one_of;
 use norn_config::ConfigDirs;
 use norn_config::installations::{self, InstallLock, Preference, Receipt, Standing};
-use norn_console::{CommandExample, HELP_COMMAND, HelpCommandFacts, literal, record};
+use norn_console::{CommandExample, HELP_COMMAND, HelpCommandFacts, literal};
 use norn_trust::{Class, Target, Version};
 use norn_wire::{HelloLaunch, TransitionReceipt};
 use serde::Serialize;
@@ -782,16 +782,18 @@ fn offer_words(offer: Offer) -> &'static str {
 fn updated_text(updated: &Updated, ctx: &ViewContext) -> Result<String, Error> {
     // The release installed now: after an update, the one it installed. The
     // JSON's `copy` stays the copy the update started from.
-    let (release, class) = updated
+    let copy = &updated.copy;
+    let (release, class, build) = updated
         .available
         .as_ref()
         .filter(|_| updated.outcome == UpdateOutcome::Updated)
-        .map_or((&updated.copy.release, updated.copy.class), |available| {
-            (&available.release, available.class)
+        .map_or((&copy.release, copy.class, &copy.build), |available| {
+            (&available.release, available.class, &available.build)
         });
     let mut entries = vec![
-        ("Destination", literal(&updated.copy.destination)),
+        ("Destination", literal(&copy.destination)),
         ("Installed", format!("{} ({class})", literal(release))),
+        ("Build", literal(build)),
         (
             "Preference",
             if updated.preference.recorded {
@@ -811,39 +813,55 @@ fn updated_text(updated: &Updated, ctx: &ViewContext) -> Result<String, Error> {
                 offer_words(available.offer)
             ),
         ));
+        entries.push(("Available build", literal(&available.build)));
     }
-    if let Some(why) = &updated.copy.unmanaged {
+    if let Some(sha256) = &updated.sha256 {
+        entries.push(("SHA-256", literal(sha256)));
+    }
+    if let Some(replaced) = &updated.replaced {
+        entries.push((
+            "Replaced",
+            format!(
+                "{} ({})\nbuild {}\nSHA-256 {}",
+                replaced.words(),
+                copy.class,
+                literal(&copy.build),
+                literal(&replaced.sha256)
+            ),
+        ));
+    }
+    if let Some(why) = &copy.unmanaged {
         entries.push(("Unmanaged", literal(why)));
     }
     let mut text = format!(
-        "{} norn {}\n",
+        "{} norn {}\n\n",
         outcome_words(updated.outcome),
         literal(release)
     );
-    text.push_str(&record("Destination", &entries, ctx)?);
-    for ignored in &updated.search.ignored {
-        text.push_str(&format!(
-            "Ignored {}: {}\n",
+    text.push_str(&super::check::block(&entries, ctx)?);
+    let ignored = updated.search.ignored.iter().map(|ignored| {
+        format!(
+            "Ignored {}: {}",
             literal(&ignored.tag),
             literal(&ignored.reason)
-        ));
-    }
+        )
+    });
+    let mut lines: Vec<String> = ignored.collect();
     if let Some(recovered) = &updated.recovered {
-        text.push_str(&format!("{}\n", literal(recovered)));
-    }
-    if let Some(transition) = &updated.transition {
-        text.push_str(&super::prepare::prepared(transition, ctx)?);
+        lines.push(literal(recovered));
     }
     if let Some(HostChange::TakenOver { previous, serving }) = &updated.host {
-        text.push_str(&format!(
-            "The host of build {} drained, and build {} now serves this channel.\n",
+        lines.push(format!(
+            "The host of build {} drained, and build {} now serves this channel.",
             literal(previous),
             literal(serving)
         ));
     }
     if let Some(advice) = &updated.advice {
-        text.push_str(&format!("{}\n", literal(advice)));
+        lines.push(literal(advice));
     }
+    let transition = updated.transition.as_ref();
+    text.push_str(&super::prepare::after_block(transition, &lines, ctx)?);
     Ok(text)
 }
 

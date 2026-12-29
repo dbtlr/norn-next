@@ -1,26 +1,34 @@
 //! Project the wire report and typed recovery details onto the shared console.
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use loomcli_core::{Error, ViewContext};
-use norn_console::literal;
+use norn_console::{Change, Marker, change_count, change_lines, literal, section};
 use norn_wire::{
     AmbiguousEnd, ApplyReport, AttemptedFile, Backlinks, ChangeRecord, ChangesetOutcome,
     ControlFile, DocumentPath, DocumentPathHead, EarlierAttempt, ErrorDetail, ErrorEnvelope,
     Forecast, FreshPlanning, InterruptionCause, LinkAdvisory, LinkFamily, OperationKind,
-    PlanCondition, PlanMatch, RecordedAttempt, RefusedCheck, RepairAdvisories, ResolvedPlan,
-    Resolves, SchemaViolation, SkippedCandidates, SkippedFinding, TargetResult, UnresolvedReason,
-    ValueHead, VaultAddress, Verb,
+    PlanCondition, PlanMatch, RecordedAttempt, RefusedCheck, ResolvedPlan, Resolves,
+    SchemaViolation, UnresolvedReason, ValueHead, VaultAddress, Verb,
 };
 use serde::Serialize;
 
 use super::fault::fault_text;
-use super::{Answer, changes};
+use super::lines::{applied_lines, attempt_lines, preview_lines};
+use super::{Answer, changes, provenance};
 use crate::reads::{continuation, notes, target_hint};
 
-fn value_text(head: &ValueHead) -> String {
+/// A value a finding judged. A cut one gives its hash too, which alone tells
+/// it from another value with the same start. It stays on one line, because a
+/// caller quotes the control characters of the whole text.
+pub(super) fn value_text(head: &ValueHead) -> String {
     let mut text = raw(&head.text());
     if head.is_truncated() {
-        text.push_str(" (truncated)");
+        text.push_str(&format!(
+            " ({} of {} bytes shown, {})",
+            head.text().len(),
+            head.byte_length(),
+            head.hash()
+        ));
     }
     text
 }
@@ -103,7 +111,11 @@ fn interruption_text(plan: &ResolvedPlan, cause: &InterruptionCause) -> String {
 /// What the audit history holds of the change `error` answers, where it says
 /// so.
 pub(crate) fn refused_record_text(error: &ErrorEnvelope) -> Option<String> {
-    let record = error.record()?;
+    refused_record(error.record()?)
+}
+
+/// What the audit history holds of a refused change, as `record` says.
+pub(crate) fn refused_record(record: &ChangeRecord) -> Option<String> {
     Some(match (&record.id, &record.unsaved) {
         (Some(id), None) => format!("Audit record {id}."),
         (Some(id), Some(unsaved)) => format!(
@@ -119,22 +131,25 @@ pub(crate) fn refused_record_text(error: &ErrorEnvelope) -> Option<String> {
     })
 }
 
-/// What the audit history holds of a change that was applied, as its own
-/// line.
-fn applied_record_text(record: &ChangeRecord) -> String {
-    let mut text = record
-        .id
-        .as_ref()
-        .map_or_else(String::new, |id| format!("Audit record {id}\n"));
-    if let Some(unsaved) = &record.unsaved {
-        text.push_str(&format!(
-            "Warning: the change was made, and its outcome is not recorded ({}): {}. Norn saves it \
-             before the vault's next write.\n",
-            unsaved.cause,
-            literal(unsaved.detail.trim_end_matches('.'))
-        ));
-    }
-    text
+/// The audit record of a change, as a result line.
+fn record_line(record: Option<&ChangeRecord>) -> String {
+    record
+        .and_then(|record| record.id.as_ref())
+        .map_or_else(String::new, |id| format!("Audit record {id}\n"))
+}
+
+/// The warning for a change whose outcome the audit history does not hold yet.
+fn unsaved_warning(record: Option<&ChangeRecord>) -> String {
+    record
+        .and_then(|record| record.unsaved.as_ref())
+        .map_or_else(String::new, |unsaved| {
+            format!(
+                "Warning: the change was made, and its outcome is not recorded ({}): {}. Norn saves it \
+                 before the vault's next write.\n",
+                unsaved.cause,
+                literal(unsaved.detail.trim_end_matches('.'))
+            )
+        })
 }
 
 /// One file of an earlier call: its paths, its change and what became of it.
@@ -157,15 +172,22 @@ fn attempted_text(file: &AttemptedFile) -> String {
 }
 
 /// A change that an earlier call with the same approval made.
-fn already_applied(attempt: &RecordedAttempt) -> String {
+fn already_applied(attempt: &RecordedAttempt, context: &ViewContext) -> String {
     let mut text = "This change is already made. An earlier call with the same approval made it, \
                     and this one wrote nothing.\n"
         .to_owned();
-    for file in &attempt.files {
-        text.push_str(&format!("{}\n", attempted_text(file)));
-    }
+    text.push_str(&separated(&attempt_lines(attempt), context));
     text.push_str(&format!("Audit record {}\n", attempt.record));
     text
+}
+
+/// Change lines after the blank line that follows a status line, or nothing
+/// where there is no line.
+fn separated(lines: &[Change], context: &ViewContext) -> String {
+    match lines.is_empty() {
+        true => String::new(),
+        false => format!("\n{}", change_lines(lines, context)),
+    }
 }
 
 /// Why the plan a person approved was not applied, and the next step.
@@ -391,15 +413,15 @@ fn counted(head: &DocumentPathHead) -> String {
     }
 }
 
-fn raw(value: &impl Serialize) -> String {
+pub(super) fn raw(value: &impl Serialize) -> String {
     serde_json::to_string(value).expect("wire data serializes")
 }
 
-fn data(value: &impl Serialize) -> String {
+pub(super) fn data(value: &impl Serialize) -> String {
     literal(&raw(value))
 }
 
-fn family(syntax: LinkFamily) -> &'static str {
+pub(super) fn family(syntax: LinkFamily) -> &'static str {
     match syntax {
         LinkFamily::Wikilink => "wikilink",
         LinkFamily::Markdown => "Markdown link",
@@ -536,21 +558,6 @@ fn operation(kind: &OperationKind) -> String {
     }
 }
 
-/// An operation on one line, after the note its target names.
-fn targeted(kind: &OperationKind) -> String {
-    let described = literal(&operation(kind));
-    match kind.target().and_then(|target| target.as_path()) {
-        Some(path) => format!("{}  {described}", data(path)),
-        None => described,
-    }
-}
-
-fn list<T: Serialize>(text: &mut String, label: &str, items: &[T]) {
-    for item in items {
-        text.push_str(&format!("{label} {}\n", data(item)));
-    }
-}
-
 fn destination(resolution: &Resolves) -> String {
     match resolution {
         Resolves::One { path } => data(path),
@@ -616,36 +623,110 @@ fn link_warnings(
     }
 }
 
-// The wire's schema path names a role. Only a resolved registration
-// tells us which file the role actually addresses.
-fn target_name(plan: &ResolvedPlan, path: &DocumentPath) -> String {
+/// The file `path` addresses, or none for a registered schema whose source the
+/// plan does not name. The wire's schema path names a role, and only a resolved
+/// registration tells which file the role addresses.
+fn target_path<'a>(plan: &'a ResolvedPlan, path: &'a DocumentPath) -> Option<&'a str> {
     if path.as_str() == norn_config::IN_VAULT_SCHEMA_PATH {
         let VaultAddress::Resolved { registration, .. } = &plan.vault else {
-            return "the registered schema".into();
+            return None;
         };
         if let Some(source) = &registration.schema_source {
-            return raw(source);
+            return Some(source.as_str());
         }
     }
-    raw(path)
+    Some(path.as_str())
 }
 
-fn preview(plan: &ResolvedPlan, forecast: &Forecast) -> String {
-    let mut text = format!(
+const REGISTERED_SCHEMA: &str = "the registered schema";
+
+/// The file `path` addresses as a sentence quotes it.
+fn target_name(plan: &ResolvedPlan, path: &DocumentPath) -> String {
+    target_path(plan, path).map_or_else(|| REGISTERED_SCHEMA.into(), |path| raw(&path))
+}
+
+/// The file `path` addresses as the target of a change line.
+pub(super) fn change_target(plan: &ResolvedPlan, path: &DocumentPath) -> String {
+    literal(target_path(plan, path).unwrap_or(REGISTERED_SCHEMA))
+}
+
+/// What a report says in each part of its rendering, in the order they print.
+struct Parts {
+    /// The status line, the change lines and what completes them: the count
+    /// of a preview, or the audit record of a write.
+    data: String,
+    /// Message lines that follow all the data.
+    messages: String,
+}
+
+impl Parts {
+    /// A rendering that a status line leads.
+    fn led_by(status: String) -> Self {
+        Parts {
+            data: status,
+            messages: String::new(),
+        }
+    }
+}
+
+fn preview(
+    plan: &ResolvedPlan,
+    forecast: &Forecast,
+    context: &ViewContext,
+) -> Result<Parts, Error> {
+    let mut parts = Parts::led_by(format!(
         "Preview for {}. Nothing written.\n",
         plan.vault.registered_name()
-    );
+    ));
+    let unchanged = !changes(plan, forecast);
+    if unchanged {
+        parts.data.push_str("Nothing to change.\n");
+    }
+    let previewed = preview_lines(plan, forecast, context);
+    if unchanged || forecast.landed.is_empty() {
+        parts.data.push_str(&separated(&previewed.lines, context));
+    } else {
+        // The lines are the plan's intent, some of it already in place.
+        parts.data.push('\n');
+        parts
+            .data
+            .push_str(&section("Original operations", context)?);
+        parts
+            .data
+            .push_str(&change_lines(&previewed.lines, context));
+    }
+    // The sentence above already says that no line is a change.
+    if !unchanged {
+        let marked = previewed
+            .lines
+            .iter()
+            .filter(|line| line.marker != Marker::None);
+        parts.data.push_str(&change_count(marked.count(), context));
+    }
+    if let VaultAddress::Resolved { registration, .. } = &plan.vault
+        && let Some(source) = &registration.schema_source
+        && plan.operations.iter().any(|op| {
+            matches!(
+                op.kind,
+                OperationKind::WriteControlFile {
+                    file: ControlFile::Schema,
+                    ..
+                }
+            )
+        })
+    {
+        parts
+            .data
+            .push_str(&format!("Registered schema source {}\n", data(source)));
+    }
     if let Some(note) = &plan.footnote {
-        text.push_str(&format!("Plan note {}\n", data(note)));
+        parts
+            .messages
+            .push_str(&format!("Plan note {}\n", data(note)));
     }
-    if !changes(plan, forecast) {
-        text.push_str("Nothing to change.\n");
-    }
-    list(&mut text, "Would create folder", &forecast.folders_made);
-    list(&mut text, "Would remove folder", &forecast.folders_removed);
-    list(&mut text, "Would leave behind", &forecast.left_behind);
+    parts.messages.push_str(&previewed.notes);
     link_warnings(
-        &mut text,
+        &mut parts.messages,
         plan,
         &forecast.links,
         forecast
@@ -653,265 +734,11 @@ fn preview(plan: &ResolvedPlan, forecast: &Forecast) -> String {
             .as_deref()
             .unwrap_or_default(),
     );
-    // An address can occur in both writable text and an unplaceable
-    // frontmatter value. A skip applies to occurrences, not the whole file.
-    let mut skipped = HashSet::new();
-    for advisory in &forecast.links {
-        if matches!(
-            advisory,
-            LinkAdvisory::SkippedAmbiguous { .. }
-                | LinkAdvisory::SkippedUnrepresentable { .. }
-                | LinkAdvisory::SkippedTargetHasTwin { .. }
-                | LinkAdvisory::SkippedWouldCorruptFrontmatter { .. }
-                | LinkAdvisory::SkippedNotRewritable { .. }
-                | LinkAdvisory::SkippedUnplaced { .. }
-        ) {
-            let link = advisory.link();
-            skipped.insert((&link.holder, link.syntax, &link.address));
-        }
-    }
-    let mut unchanged = HashSet::new();
-    if !forecast.landed.is_empty() {
-        // The forecast keeps the plan's transition order. An operation can
-        // span several targets, so show progress separately from its intent.
-        let mut landed = forecast.landed.iter().peekable();
-        for transition in &plan.transitions {
-            let found = landed.next_if_eq(&&transition.path).is_some();
-            let state = if transition.before.same_content(&transition.after) {
-                unchanged.insert(&transition.path);
-                "Unchanged"
-            } else if found {
-                "Already landed"
-            } else {
-                "Pending"
-            };
-            text.push_str(&format!(
-                "{state} {}\n",
-                literal(&target_name(plan, &transition.path))
-            ));
-        }
-        if !changes(plan, forecast) {
-            return text;
-        }
-        text.push_str("Original operations\n");
-    }
-    for op in &plan.operations {
-        if plan.provenance.is_some()
-            && let Some(id) = &op.id
-        {
-            text.push_str(&format!("{}  ", data(id)));
-        }
-        text.push_str(&targeted(&op.kind));
-        text.push('\n');
-        if let Some(note) = &op.footnote {
-            text.push_str(&format!("  Operation note {}\n", data(note)));
-        }
-        for rewrite in &op.cascade {
-            // A skipped link can still be in the requested cascade. Its
-            // advisory above explains why the holder's bytes stay the same.
-            if unchanged.contains(&rewrite.path) {
-                continue;
-            }
-            if skipped.contains(&(&rewrite.path, rewrite.syntax, &rewrite.from)) {
-                text.push_str(&format!(
-                    "{}  Only writable occurrences of {} {} change to {}. Skipped links stay as written.\n",
-                    data(&rewrite.path), family(rewrite.syntax), data(&rewrite.from), data(&rewrite.to)
-                ));
-                continue;
-            }
-            text.push_str(&format!(
-                "{}  Rewrite {} {} to {}\n",
-                data(&rewrite.path),
-                family(rewrite.syntax),
-                data(&rewrite.from),
-                data(&rewrite.to)
-            ));
-        }
-    }
-    text
-}
-
-/// The widest path or subject the skipped rows align to where the output has
-/// no width of its own, such as a pipe.
-const UNSIZED_ALIGNMENT: usize = 80;
-
-/// The findings a repair left alone, one row each: the note, the finding's
-/// kind, the field, link or tag it is about, and why it was skipped, with the
-/// evidence it carries beneath. A column no finding fills is left out.
-///
-/// The rows align up to a quarter of the terminal for a path and for a
-/// subject, which leaves an ordinary row on one line. A longer one prints
-/// whole and pushes out the rest of its own row alone, so the block's size
-/// follows its text and not its rows times its longest link.
-fn skipped_findings(text: &mut String, skipped: &[SkippedFinding], context: &ViewContext) {
-    if skipped.is_empty() {
-        return;
-    }
-    let rows: Vec<[String; 3]> = skipped
-        .iter()
-        .map(|skip| {
-            let field = skip.field.iter().map(|field| ("field", field));
-            let link = skip.link.iter().map(|link| ("link", link));
-            let tag = skip.tag.iter().map(|tag| ("tag", tag));
-            [
-                match &skip.path {
-                    Some(path) => literal(path.as_str()),
-                    // A plan saved before skips named their notes.
-                    None => format!("finding {}", skip.finding),
-                },
-                skip.kind
-                    .map(|kind| literal(kind.as_str()))
-                    .unwrap_or_default(),
-                field
-                    .chain(link)
-                    .chain(tag)
-                    .map(|(label, value)| format!("{label}: {}", literal(value)))
-                    .collect::<Vec<_>>()
-                    .join(", "),
-            ]
-        })
-        .collect();
-    let aligned = context
-        .columns
-        .filter(|columns| *columns > 0)
-        .map_or(UNSIZED_ALIGNMENT, |columns| usize::from(columns) / 4);
-    // A kind is one of Norn's own short words, so it always aligns.
-    let columns: Vec<(usize, usize)> = [(0, aligned), (1, usize::MAX), (2, aligned)]
-        .into_iter()
-        .filter(|(column, _)| rows.iter().any(|row| !row[*column].is_empty()))
-        .map(|(column, widest)| {
-            let widths = rows.iter().map(|row| context.width(&row[column]));
-            let width = widths.filter(|width| *width <= widest).max();
-            (column, width.unwrap_or_default())
-        })
-        .collect();
-    text.push_str(&format!("Skipped findings ({})\n", skipped.len()));
-    for (row, skip) in rows.iter().zip(skipped) {
-        for (column, width) in &columns {
-            let cell = &row[*column];
-            let padding = " ".repeat(width.saturating_sub(context.width(cell)));
-            text.push_str(&format!("  {cell}{padding}"));
-        }
-        text.push_str(&format!("  {}\n", literal(&word(&skip.reason))));
-        for line in skip_evidence(skip) {
-            text.push_str(&format!("    {line}\n"));
-        }
-    }
-}
-
-/// What a skip carries beside its row, one line for each part present.
-fn skip_evidence(skip: &SkippedFinding) -> Vec<String> {
-    let mut lines = Vec::new();
-    if let Some(value) = &skip.value {
-        lines.push(format!("Value {}", literal(&value_text(value))));
-    }
-    match &skip.candidates {
-        Some(SkippedCandidates::Documents { head, .. }) => {
-            let paths = head.candidates().iter().map(|one| data(&one.path));
-            lines.push(format!("Candidates {}", bounded(paths, head.total())));
-        }
-        Some(SkippedCandidates::Values { head, .. }) => {
-            let values = head.candidates().iter().map(|one| {
-                let value = literal(&value_text(&one.value));
-                match &one.rule {
-                    Some(rule) => format!("{value} by rule {}", data(rule)),
-                    None => value,
-                }
-            });
-            lines.push(format!("Candidates {}", bounded(values, head.total())));
-        }
-        Some(other) => lines.push(format!("Candidates {}", data(other))),
-        None => {}
-    }
-    if let Some(head) = &skip.required_fields {
-        let fields = head.fields().iter().map(|one| match &one.default {
-            Some(default) => {
-                format!(
-                    "{} default {}",
-                    data(&one.field),
-                    literal(&value_text(default))
-                )
-            }
-            None => data(&one.field),
-        });
-        lines.push(format!("Required fields {}", bounded(fields, head.total())));
-    }
-    if let Some(proposed) = &skip.proposed {
-        lines.push(format!("Proposed {}", targeted(&proposed.kind)));
-    }
-    lines.extend(skip.note.as_deref().map(literal));
-    lines
-}
-
-/// The head of a list, saying how many there are where it holds fewer.
-fn bounded(shown: impl Iterator<Item = String>, total: u64) -> String {
-    let shown: Vec<String> = shown.collect();
-    let text = shown.join(", ");
-    if shown.len() as u64 == total {
-        text
-    } else {
-        format!("{text} ({} of {total})", shown.len())
-    }
-}
-
-/// A closed vocabulary's member as the word it is on the wire, unquoted.
-fn word(member: &impl Serialize) -> String {
-    raw(member).trim_matches('"').to_owned()
-}
-
-fn repair_notes(text: &mut String, plan: &ResolvedPlan, context: &ViewContext) {
-    let Some(source) = &plan.provenance else {
-        return;
-    };
-    text.push_str(&format!(
-        "Repair from finding generation {}.\n",
-        source.finding_generation
-    ));
-    for citation in &source.citations {
-        for fix in &citation.findings {
-            text.push_str(&format!(
-                "{}  Finding {}  Confidence {}",
-                data(&citation.operation),
-                fix.finding,
-                data(&fix.confidence)
-            ));
-            if let Some(value) = &fix.value {
-                text.push_str("  Original value ");
-                text.push_str(&literal(&value_text(value)));
-            }
-            text.push('\n');
-            for note in &fix.notes {
-                text.push_str(&format!("  {}\n", literal(note)));
-            }
-        }
-    }
-    list(text, "Planning condition", &plan.conditions);
-    skipped_findings(text, &source.skipped, context);
-    match &source.advisories {
-        Some(RepairAdvisories::Omitted(reason)) => {
-            text.push_str(&format!("Repair advisories omitted ({}).\n", data(reason)));
-        }
-        Some(RepairAdvisories::Computed(head)) => {
-            text.push_str(&format!(
-                "Repair advisories ({} of {}).\n",
-                head.items().len(),
-                head.total()
-            ));
-            list(text, "Advisory", head.items());
-        }
-        Some(other) => text.push_str(&format!("Repair advisories {}\n", data(other))),
-        None => {}
-    }
-    if let Some(remaining) = source.remaining {
-        text.push_str(&format!(
-            "Selected findings outside this batch ({remaining} remaining).\n"
-        ));
-    }
-    text.push_str(&continuation(source.cursor.as_deref(), &[]));
+    Ok(parts)
 }
 
 pub(super) fn human(answer: &Answer, context: &ViewContext) -> Result<String, Error> {
-    let mut text = apply_text(&answer.report, context)?;
+    let mut text = apply_text(&answer.report, &notes(answer), context)?;
     // A standalone apply has no automatic activation step. The migration
     // command renders its own reload outcome beside the nested report.
     if let ApplyReport::Applied { plan, .. } = &answer.report
@@ -919,15 +746,19 @@ pub(super) fn human(answer: &Answer, context: &ViewContext) -> Result<String, Er
     {
         text.push_str("Run vault reload on the same vault to activate the control files.\n");
     }
-    text.push_str(&notes(answer));
     Ok(text)
 }
 
 /// The native landing or forecast, also used inside a control-file report.
-pub(crate) fn apply_text(report: &ApplyReport, context: &ViewContext) -> Result<String, Error> {
-    let (mut text, forced, plan) = match report {
+/// `warnings` are the caller's own message lines, printed with the report's.
+pub(crate) fn apply_text(
+    report: &ApplyReport,
+    warnings: &str,
+    context: &ViewContext,
+) -> Result<String, Error> {
+    let (mut parts, forced, plan) = match report {
         ApplyReport::Previewed { plan, forecast, .. } => {
-            (preview(plan, forecast), &forecast.forced, plan)
+            (preview(plan, forecast, context)?, &forecast.forced, plan)
         }
         ApplyReport::Applied {
             plan,
@@ -941,85 +772,479 @@ pub(crate) fn apply_text(report: &ApplyReport, context: &ViewContext) -> Result<
             record,
             ..
         } => {
-            let mut text = format!("Applied to {}.\n", plan.vault.registered_name());
-            for (index, target) in targets.iter().enumerate() {
-                // The host reports results in transition order. Only specialize
-                // a published change when the corresponding path agrees.
-                let transition = plan
-                    .transitions
-                    .get(index)
-                    .filter(|t| t.path == target.path);
-                let result = match target.result {
-                    TargetResult::Wrote => match transition {
-                        Some(t) if t.after.hash().is_none() => "Deleted",
-                        Some(t) if t.before.hash().is_none() => "Created",
-                        _ => "Changed",
-                    },
-                    TargetResult::Found
-                        if transition.is_some_and(|t| t.before.same_content(&t.after)) =>
-                    {
-                        "Unchanged"
-                    }
-                    TargetResult::Found => "Already landed",
-                    _ => "Applied",
-                };
-                text.push_str(&format!(
-                    "{result} {}\n",
-                    literal(&target_name(plan, &target.path))
-                ));
+            let mut parts =
+                Parts::led_by(format!("Applied to {}.\n", plan.vault.registered_name()));
+            let lines = applied_lines(plan, targets, folders_made, folders_removed);
+            parts.data.push_str(&separated(&lines, context));
+            parts.data.push_str(&record_line(record.as_ref()));
+            if *changeset == ChangesetOutcome::Healing {
+                parts.messages.push_str("The index is healing.\n");
             }
-            list(&mut text, "Created folder", folders_made);
-            list(&mut text, "Removed folder", folders_removed);
+            parts.messages.push_str(&unsaved_warning(record.as_ref()));
             if let Some(links) = links {
                 link_warnings(
-                    &mut text,
+                    &mut parts.messages,
                     plan,
                     links,
                     incomplete_link_holders.as_deref().unwrap_or_default(),
                 );
             }
-            if *changeset == ChangesetOutcome::Healing {
-                text.push_str("The index is healing.\n");
-            }
-            if let Some(record) = record {
-                text.push_str(&applied_record_text(record));
-            }
-            (text, forced, plan)
+            (parts, forced, plan)
         }
-        ApplyReport::AlreadyApplied { attempt, .. } => return Ok(already_applied(attempt)),
+        ApplyReport::AlreadyApplied { attempt, .. } => {
+            return Ok(already_applied(attempt, context) + warnings);
+        }
         _ => return Err(crate::dispatch::unavailable("Unrecognized apply report.")),
     };
-    // The preview's operation names the role, while the landing already
-    // lists the destination alongside the result.
-    if matches!(report, ApplyReport::Previewed { .. })
-        && let VaultAddress::Resolved { registration, .. } = &plan.vault
-        && let Some(source) = &registration.schema_source
-        && plan.operations.iter().any(|op| {
-            matches!(
-                op.kind,
-                OperationKind::WriteControlFile {
-                    file: ControlFile::Schema,
-                    ..
-                }
-            )
-        })
-    {
-        text.push_str(&format!("Registered schema source {}\n", data(source)));
-    }
-    repair_notes(&mut text, plan, context);
     for violation in forced {
-        text.push_str(&format!(
+        parts.messages.push_str(&format!(
             "Warning: forced schema violation. {}\n",
             literal(&violation_text(violation))
         ));
     }
-    Ok(text)
+    parts.messages.push_str(warnings);
+    let Some(source) = &plan.provenance else {
+        return Ok(parts.data + &parts.messages);
+    };
+    let records = provenance::records(plan, source, context)?;
+    parts.data.push_str(&records.text);
+    for condition in &plan.conditions {
+        parts
+            .messages
+            .push_str(&format!("Planning condition {}\n", data(condition)));
+    }
+    parts
+        .messages
+        .push_str(&provenance::advisories_text(source));
+    parts
+        .messages
+        .push_str(&continuation(source.cursor.as_deref(), &[]));
+    // A count line takes its message lines directly under it. A record block
+    // has none, so a blank line ends it.
+    if !records.counted && !parts.messages.is_empty() {
+        parts.data.push('\n');
+    }
+    Ok(parts.data + &parts.messages)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use loomcli_testing::{ViewValues, view_context};
     use norn_wire::{RootIdentity, VaultName};
+    use serde_json::{Value, json};
+
+    const ARROW: &str = "→";
+
+    fn hash(digit: &str) -> String {
+        format!("sha256:{}", digit.repeat(64))
+    }
+
+    /// The states of a file that is changed, made, deleted or left alone.
+    fn transition(path: &str, change: &str) -> Value {
+        let file = |digit| json!({"state":"present","hash":hash(digit)});
+        let absent = json!({"state":"absent"});
+        let (before, after) = match change {
+            "create" => (absent, file("1")),
+            "delete" => (file("0"), absent),
+            "same" => (file("0"), file("0")),
+            _ => (file("0"), file("1")),
+        };
+        json!({"path":path,"before":before,"after":after})
+    }
+
+    fn plan(operations: Value, transitions: Vec<Value>) -> Value {
+        json!({"plan":"resolved","vault":{"by":"name","name":"notes"},
+            "root":RootIdentity::from_device_and_inode(1, 2),
+            "operations":operations,"transitions":transitions,"conditions":[]})
+    }
+
+    fn forecast(more: Value) -> Value {
+        let mut forecast = json!({"drifted":[],"folders_made":[],"folders_removed":[],
+            "forced":[],"rule_sets":[],"links":[],"left_behind":[]});
+        for (key, value) in more.as_object().unwrap() {
+            forecast[key] = value.clone();
+        }
+        forecast
+    }
+
+    fn shown(report: Value) -> String {
+        let context = view_context(ViewValues::new());
+        let report: ApplyReport = serde_json::from_value(report).unwrap();
+        context.plain(&apply_text(&report, "", &context).unwrap())
+    }
+
+    fn previewed(plan: &Value, more: Value) -> String {
+        shown(json!({"outcome":"previewed","plan":plan,"forecast":forecast(more)}))
+    }
+
+    fn set_status() -> Value {
+        json!({"kind":"set_frontmatter","fields":{"path":"a.md","field":"status","value":"done"}})
+    }
+
+    /// Folders come first, then each operation with the rewrites it causes,
+    /// then the files left behind. The count is of the lines with a marker,
+    /// and every message line stands directly under it. The rewrite in `h.md`
+    /// has a skipped occurrence, so a message line alone tells it.
+    #[test]
+    fn a_preview_is_a_status_line_change_lines_and_their_count() {
+        let mut plan = plan(
+            json!([{"kind":"move_document","fields":{"from":"src/a.md","to":"dst/a.md"},
+                "footnote":"Tell Kim.",
+                "cascade":[{"path":"h.md","syntax":"wikilink","from":"src/a","to":"dst/a"},
+                    {"path":"k.md","syntax":"wikilink","from":"src/a","to":"dst/a"}]}]),
+            vec![
+                transition("src/a.md", "delete"),
+                transition("dst/a.md", "create"),
+                transition("h.md", "edit"),
+                transition("k.md", "edit"),
+            ],
+        );
+        plan["footnote"] = json!("Archive first.");
+        let text = previewed(
+            &plan,
+            json!({"folders_made":["dst"],"folders_removed":["src"],
+                "left_behind":["src/image.png"],
+                "links":[{"advisory":"skipped_unplaced",
+                    "link":{"holder":"h.md","syntax":"wikilink","address":"src/a"}}]}),
+        );
+        assert_eq!(
+            text,
+            format!(
+                r#"Preview for notes. Nothing written.
+
+  + create folder     dst
+  - remove folder     src
+  ~ move document     src/a.md   {ARROW}  dst/a.md
+  ~ rewrite wikilink  k.md          "src/a" {ARROW} "dst/a"
+    leave behind      src/image.png
+
+4 changes
+Plan note "Archive first."
+move document src/a.md  Operation note "Tell Kim."
+"h.md"  Only writable occurrences of wikilink "src/a" change to "dst/a". Skipped links stay as written.
+Link warning in "h.md": wikilink "src/a" (skipped_unplaced)
+"#
+            )
+        );
+    }
+
+    /// The files of an interrupted plan say how far it came, without a marker
+    /// and outside the count.
+    #[test]
+    fn an_interrupted_plan_shows_what_landed_and_what_is_pending() {
+        let plan = plan(
+            json!([set_status(), {"kind":"create_document","fields":{"path":"b.md","content":"B"}}]),
+            vec![
+                transition("a.md", "edit"),
+                transition("b.md", "create"),
+                transition("c.md", "same"),
+            ],
+        );
+        assert_eq!(
+            previewed(&plan, json!({"landed":["a.md","c.md"]})),
+            r#"Preview for notes. Nothing written.
+
+Original operations
+  ~ set field        a.md      status: "done"
+  + create document  b.md      "B"
+    already landed   a.md
+    pending          b.md
+    unchanged        c.md
+
+2 changes
+"#
+        );
+    }
+
+    #[test]
+    fn a_preview_with_nothing_to_change_has_no_count_line() {
+        let empty = plan(json!([]), vec![]);
+        assert_eq!(
+            previewed(&empty, json!({})),
+            "Preview for notes. Nothing written.\nNothing to change.\n"
+        );
+        let landed = plan(json!([set_status()]), vec![transition("a.md", "edit")]);
+        assert_eq!(
+            previewed(&landed, json!({"landed":["a.md"]})),
+            "Preview for notes. Nothing written.\nNothing to change.\n\n    \
+             already landed  a.md\n"
+        );
+    }
+
+    fn applied(plan: &Value, more: Value) -> String {
+        let mut report = json!({"outcome":"applied","plan":plan,"changeset":"committed",
+            "targets":[],"folders_made":[],"folders_removed":[],"forced":[],"rule_sets":[],
+            "record":{"id":"00112233445566778899aabbccddeeff"}});
+        for (key, value) in more.as_object().unwrap() {
+            report[key] = value.clone();
+        }
+        shown(report)
+    }
+
+    /// A write says what became of each folder and file, with its audit
+    /// record directly under them and no count.
+    #[test]
+    fn a_write_is_a_status_line_its_outcomes_and_the_audit_record() {
+        let plan = plan(
+            json!([]),
+            vec![
+                transition("a.md", "edit"),
+                transition("new/b.md", "create"),
+                transition("c.md", "same"),
+                transition("old/d.md", "delete"),
+                transition("e.md", "edit"),
+            ],
+        );
+        let results = [
+            ("a.md", "wrote"),
+            ("new/b.md", "wrote"),
+            ("c.md", "found"),
+            ("old/d.md", "wrote"),
+            ("e.md", "found"),
+        ];
+        let targets: Vec<Value> = results
+            .iter()
+            .map(|(path, result)| json!({"path":path,"result":result}))
+            .collect();
+        let text = applied(
+            &plan,
+            json!({"targets":targets,"folders_made":["new"],"folders_removed":["old"],
+                "changeset":"healing",
+                "links":[{"advisory":"left_broken",
+                    "link":{"holder":"h.md","syntax":"markdown","address":"old/d.md"}}],
+                "incomplete_link_holders":["a.md"]}),
+        );
+        assert_eq!(
+            text,
+            r#"Applied to notes.
+
+  + created folder  new
+  - removed folder  old
+  ~ changed         a.md
+  + created         new/b.md
+    unchanged       c.md
+  - deleted         old/d.md
+    already landed  e.md
+Audit record 00112233445566778899aabbccddeeff
+The index is healing.
+Link warnings incomplete for "a.md". The original text was unavailable.
+Link warning in "h.md": Markdown link "old/d.md" (left_broken)
+"#
+        );
+        assert_eq!(
+            applied(&plan, json!({})),
+            "Applied to notes.\nAudit record 00112233445566778899aabbccddeeff\n"
+        );
+    }
+
+    fn value_head(text: &str) -> Value {
+        json!({"text":text,"byte_length":text.len(),"hash":hash("0")})
+    }
+
+    /// A repair adds its block, the findings its operations fix and the ones
+    /// it left alone, each with its evidence, then what it noticed.
+    #[test]
+    fn a_repair_shows_what_it_fixes_and_what_it_leaves_alone() {
+        let mut operation = set_status();
+        operation["id"] = json!("repair-1");
+        let mut plan = plan(json!([operation]), vec![transition("a.md", "edit")]);
+        plan["provenance"] = json!({"finding_generation":3,"remaining":4,
+            "citations":[{"operation":"repair-1","findings":[{"finding":7,
+                "confidence":"declared","value":value_head("complete"),
+                "notes":["first","second"]}]}],
+            "skipped":[
+                {"finding":1,"reason":"no_declared_fix","path":"[bold]b.md","kind":"link/broken",
+                    "link":"a\npath\u{1b}[31m"},
+                {"finding":2,"reason":"tie","path":"b.md","kind":"field/not-one-of","field":"x",
+                    "value":value_head("dome"),
+                    "candidates":{"of":"values","head":{"total":7,"candidates":[
+                        {"value":value_head("done"),"rule":"closed"},
+                        {"value":value_head("dose")}]}},
+                    "note":"one\ntwo"},
+                {"finding":3,"reason":"ambiguous_link","path":"b.md","kind":"link/ambiguous",
+                    "link":"twin","candidates":{"of":"documents","head":{"total":2,"candidates":[
+                        {"path":"a/twin.md","suffix":"a/twin"},
+                        {"path":"b/twin.md","suffix":"b/twin"}]}}},
+                {"finding":4,"reason":"brings_in_required_fields","path":"b.md",
+                    "kind":"field/required-missing","field":"kind",
+                    "required_fields":{"total":2,"fields":[
+                        {"field":"due"},{"field":"status","default":value_head("todo")}]}},
+                {"finding":5,"reason":"below_threshold","path":"b.md",
+                    "kind":"document/undeclared-tag","tag":"t",
+                    "proposed":{"kind":"rewrite_tag",
+                        "fields":{"path":"b.md","from":"t","to":"u"}}},
+                {"finding":6,"reason":"unreadable"}],
+            "advisories":{"omitted":"narrowed"}});
+        let records = format!(
+            r#"
+finding_generation  3
+remaining           4
+
+Citations:
+operation   repair-1
+change      set field a.md status: "done"
+finding     7
+confidence  declared
+value       "complete"
+notes       first
+            second
+
+1 record
+
+Skipped findings:
+path    [bold]b.md
+kind    link/broken
+link    a\u000apath\u001b[31m
+reason  no_declared_fix
+
+path        b.md
+kind        field/not-one-of
+field       x
+reason      tie
+value       "dome"
+candidates  "done" by rule "closed", "dose" (2 of 7)
+note        one\u000atwo
+
+path        b.md
+kind        link/ambiguous
+link        twin
+reason      ambiguous_link
+candidates  "a/twin.md", "b/twin.md"
+
+path             b.md
+kind             field/required-missing
+field            kind
+reason           brings_in_required_fields
+required_fields  "due", "status" default "todo"
+
+path      b.md
+kind      document/undeclared-tag
+tag       t
+reason    below_threshold
+proposed  rewrite tag b.md "t" {ARROW} "u"
+
+finding  6
+reason   unreadable
+
+6 records
+Repair advisories omitted ("narrowed").
+"#
+        );
+        assert_eq!(
+            previewed(&plan, json!({})),
+            format!(
+                "Preview for notes. Nothing written.\n\n  ~ set field  a.md      \
+                 status: \"done\"\n\n1 change\n{records}"
+            )
+        );
+        assert_eq!(
+            applied(&plan, json!({"targets":[{"path":"a.md","result":"wrote"}]})),
+            format!(
+                "Applied to notes.\n\n  ~ changed  a.md\n\
+                 Audit record 00112233445566778899aabbccddeeff\n{records}"
+            )
+        );
+    }
+
+    /// One list repair can answer a finding for each element it replaces, so
+    /// its change is said once and each record names the operation.
+    #[test]
+    fn a_repair_says_its_change_once_for_all_the_findings_it_answers() {
+        let mut plan = plan(
+            json!([{"id":"repair-1","kind":"set_frontmatter",
+                "fields":{"path":"a.md","field":"tags","value":["x","y","z"]}}]),
+            vec![transition("a.md", "edit")],
+        );
+        let finding = |id| json!({"finding":id,"confidence":"declared"});
+        plan["provenance"] = json!({"finding_generation":3,"skipped":[],
+            "citations":[{"operation":"repair-1",
+                "findings":[finding(7), finding(8), finding(9)]}]});
+        let text = previewed(&plan, json!({}));
+        assert!(
+            text.ends_with(
+                r#"
+Citations:
+operation   repair-1
+change      set field a.md tags: ["x","y","z"]
+finding     7
+confidence  declared
+
+operation   repair-1
+finding     8
+confidence  declared
+
+operation   repair-1
+finding     9
+confidence  declared
+
+3 records
+"#
+            ),
+            "{text}"
+        );
+    }
+
+    /// A cut value says how much of it is shown and its hash, which alone
+    /// tells it from another value with the same start.
+    #[test]
+    fn a_cut_value_in_a_repair_states_its_size_and_hash() {
+        let mut plan = plan(json!([]), vec![]);
+        let cut = json!({"text":"x".repeat(256),"byte_length":400,"hash":hash("0")});
+        plan["provenance"] = json!({"finding_generation":3,"citations":[],"skipped":[
+            {"finding":1,"reason":"no_declared_fix","path":"b.md","field":"x","value":cut}]});
+        let text = previewed(&plan, json!({}));
+        let line = format!(
+            "value   \"{}\" (256 of 400 bytes shown, {})\n",
+            "x".repeat(256),
+            hash("0")
+        );
+        assert!(text.contains(&line), "{text}");
+    }
+
+    /// A record block has no count line, so a blank line ends it before the
+    /// message lines.
+    #[test]
+    fn a_repair_without_records_separates_its_messages_from_its_block() {
+        let mut plan = plan(json!([]), vec![]);
+        plan["provenance"] = json!({"finding_generation":3,"citations":[],"skipped":[],
+            "remaining":0,"advisories":{"computed":{"total":1,"items":[
+                {"kind":"schema_hygiene",
+                    "hygiene":{"case":"rule_matches_nothing","rule":"stale"}}]}}});
+        let text = previewed(&plan, json!({}));
+        assert!(
+            text.ends_with(
+                "Nothing to change.\n\nfinding_generation  3\nremaining           0\n\n\
+                 Repair advisories (1 of 1).\nAdvisory {\"kind\":\"schema_hygiene\",\
+                 \"hygiene\":{\"case\":\"rule_matches_nothing\",\"rule\":\"stale\"}}\n"
+            ),
+            "{text}"
+        );
+        plan["provenance"]["advisories"].take();
+        plan["provenance"]
+            .as_object_mut()
+            .unwrap()
+            .remove("advisories");
+        let text = previewed(&plan, json!({}));
+        assert!(text.ends_with("remaining           0\n"), "{text}");
+    }
+
+    /// A control file is told by where it stands, and the source of a schema
+    /// outside the vault is a result line.
+    #[test]
+    fn a_control_file_names_the_file_that_is_written() {
+        let operation = json!([{"kind":"write_control_file",
+            "fields":{"file":"schema","content":"version: 1\n"}}]);
+        let mut plan = plan(operation, vec![transition(".norn/schema.yaml", "edit")]);
+        plan["vault"] = json!({"by":"resolved","registration":{
+            "name":"notes","root":"/n","schema_source":"/s/other.yaml"}});
+        assert_eq!(
+            previewed(&plan, json!({})),
+            "Preview for notes. Nothing written.\n\n\
+             \x20 ~ write control file  /s/other.yaml      \"version: 1\\n\"\n\n\
+             1 change\nRegistered schema source \"/s/other.yaml\"\n"
+        );
+    }
 
     /// A refused approval says why and what to do next: preview again where the
     /// plan differs, nothing where the change already stands, and the refusal's
@@ -1096,9 +1321,19 @@ mod tests {
         assert!(!text.contains('\u{1b}'), "{text:?}");
         let text = told(EarlierAttempt::unchecked(Some(id), None, "it runs"));
         assert!(text.starts_with("Audit record 0101"), "{text}");
-        let text = already_applied(&attempt);
-        assert!(text.starts_with("This change is already made."), "{text}");
-        assert!(text.contains("\nAudit record 0101"), "{text}");
+        let context = view_context(ViewValues::new());
+        let text = context.plain(&already_applied(&attempt, &context));
+        assert_eq!(
+            text,
+            format!(
+                "This change is already made. An earlier call with the same approval made it, \
+                 and this one wrote nothing.\n\n\
+                 \x20 ~ move  old.md   {ARROW}  new.md (unknown, it matched the planned state)\n\
+                 \x20   edit  b.md        at /s\\u001b.yaml, not written\n\
+                 Audit record {}\n",
+                "01".repeat(16)
+            )
+        );
     }
 
     /// A change is told with its record, and one whose outcome is not saved
@@ -1107,12 +1342,15 @@ mod tests {
     fn a_change_is_told_with_its_record() {
         let id = norn_wire::RecordId::new("00112233445566778899aabbccddeeff").unwrap();
         let why = norn_wire::UnsavedOutcome::new(norn_wire::AuditFault::NoSpace, "disk full");
+        let saved = ChangeRecord::saved(id.clone());
         assert_eq!(
-            applied_record_text(&ChangeRecord::saved(id.clone())),
+            record_line(Some(&saved)),
             "Audit record 00112233445566778899aabbccddeeff\n"
         );
+        assert_eq!(unsaved_warning(Some(&saved)), "");
         let unsaved = ChangeRecord::unsaved(Some(id), why.clone());
-        let text = applied_record_text(&unsaved);
+        assert_eq!(record_line(Some(&unsaved)), record_line(Some(&saved)));
+        let text = unsaved_warning(Some(&unsaved));
         assert!(
             text.contains("the change was made") && text.contains("no_space): disk full."),
             "{text}"

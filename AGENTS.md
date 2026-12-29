@@ -54,6 +54,10 @@ a principle or architecture constraint before changing either.
   version is its own: `metadata.version` in `loom-rust` names the crate version it covers. Put
   Norn's own rules here, not in the generated files.
 
+- **Compose human output from the output standard.** The
+  [CLI output standard](docs/cli-output.md) governs what a command prints. Build
+  the human output of a new or changed command from its primitives.
+
 - **No broken windows.** If you find a bug or defect, even if you didn't cause it, it is now *your* responsibility to either fix it or file it. Work with the user to understand which is the right choice.
 - **Never push to main.** All work should be done in a branch or worktree and pushed as a PR. The PR is the user review gate
 - **Small meaningful commits.** Create useful checkpoints on long tasks, that indicate a working point in time.

@@ -8,9 +8,13 @@ use norn_wire::{
 use serde::Serialize;
 
 mod fault;
+mod lines;
+mod provenance;
 mod view;
 use view::human;
-pub(super) use view::{apply_text, recovery, recovery_advice, refusal, refused_record_text};
+pub(super) use view::{
+    apply_text, recovery, recovery_advice, refusal, refused_record, refused_record_text,
+};
 
 use super::dispatch::{Client, Effect, Link};
 use super::select::{Selection, VaultOption};

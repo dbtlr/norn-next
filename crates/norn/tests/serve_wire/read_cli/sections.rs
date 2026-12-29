@@ -118,24 +118,42 @@ fn named_sections_answer_alike_on_every_surface() {
         "late\n\n"
     );
 
-    let text = got(
-        &fixture,
-        port,
-        "table",
-        &["risky", "log", "--section", "Risks", "--section", "Day"],
-        3,
-    )
-    .stdout_text();
-    for expected in [
-        "Section Risks: ## Risks",
-        "late",
-        "Section Day: (missing)",
-        "Section Risks: (missing)",
-        "Section Day: (ambiguous: 2 headings match)",
-        "2 headings match \"Day\" for the target \"log\"",
-        "use its slug from --collection headings --format json",
+    for (format, places) in [
+        (
+            "table",
+            [
+                "Section Risks: ## Risks",
+                "Section Day: (missing)",
+                "Section Risks: (missing)",
+                "Section Day: (ambiguous: 2 headings match)",
+            ],
+        ),
+        (
+            "records",
+            [
+                "\nsection  Risks\nheading  ## Risks\n",
+                "\n\nsection  Day (missing)\n\n",
+                "\n\nsection  Risks (missing)\n\n",
+                "\n\nsection  Day (ambiguous: 2 headings match)\n\nUnsatisfied: ",
+            ],
+        ),
     ] {
-        assert!(text.contains(expected), "{expected}: {text}");
+        let text = got(
+            &fixture,
+            port,
+            format,
+            &["risky", "log", "--section", "Risks", "--section", "Day"],
+            3,
+        )
+        .stdout_text();
+        let told = [
+            "late",
+            "2 headings match \"Day\" for the target \"log\"",
+            "use its slug from --collection headings --format json",
+        ];
+        for expected in places.iter().chain(&told) {
+            assert!(text.contains(expected), "{format} {expected}: {text}");
+        }
     }
     assert_eq!(served.terminate().0.code(), Some(0));
 }

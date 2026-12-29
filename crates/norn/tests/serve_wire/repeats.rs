@@ -214,14 +214,21 @@ fn a_record_shows_the_approval_it_carried() {
     let exported = std::fs::read_to_string(exported).unwrap();
     assert_eq!(exported.matches(approval.as_str().unwrap()).count(), 1);
     let listed = case.cli(&["audit", "--vault", "notes"], 0).stdout_text();
-    let heads: Vec<_> = listed
-        .lines()
-        .filter(|line| line.contains("  complete  "))
-        .collect();
-    assert!(
-        heads[0].contains("apply, approved") && heads[1].contains("  edit  "),
+    let shown = |record: &str| -> std::collections::BTreeMap<String, String> {
+        let fields = record.lines().filter_map(|line| line.split_once("  "));
+        fields
+            .map(|(label, value)| (label.to_owned(), value.trim_start().to_owned()))
+            .collect()
+    };
+    let records: Vec<_> = listed.split("\n\n").map(shown).collect();
+    assert_eq!(records[0]["command"], "apply", "{listed}");
+    assert_eq!(
+        records[0]["approval"],
+        approval.as_str().unwrap(),
         "{listed}"
     );
+    assert_eq!(records[1]["command"], "edit", "{listed}");
+    assert!(!records[1].contains_key("approval"), "{listed}");
     let id = approved["id"].as_str().unwrap();
     let named = case.cli(&["audit", "--vault", "notes", "--record", id], 0);
     let named = named.stdout_text();

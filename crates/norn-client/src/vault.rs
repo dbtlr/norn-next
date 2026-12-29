@@ -24,17 +24,16 @@ use std::path::PathBuf;
 use loomcli_core::{Command, Context, Error, GroupCommand, Inputs, Opt, ValueResult, ViewContext};
 use loomcli_validators::one_of;
 use norn_console::{
-    Column, CommandExample, HELP_COMMAND, HelpCommandFacts, TableConfig, literal, report_views,
-    table,
+    Column, CommandExample, Entries, HELP_COMMAND, HelpCommandFacts, TableConfig, literal, record,
+    record_set, report_views, table,
 };
 use norn_wire::{
-    ArchivedHistory, AuditDetail, AuditMaxAge, AuditSettings, Directory, ErrorDetail,
-    ErrorEnvelope, ListParams, ListReport, PlannedWork, PollBackend, Published, RebuildParams,
-    RebuildReason, RebuildReport, RegisterParams, RegisterReport, Registration, ReloadOutcome,
-    ReloadParams, ReloadReport, ResolveParams, ResolveReport, SchemaSource, StatusParams,
-    StatusReport, TrustState, UnregisterParams, UnregisterReport, UnsavedMark, VaultAddress,
-    VaultChange, VaultName, VaultReplace, VaultRoot, VaultSetAuditParams, VaultSetAuditReport,
-    VaultSetParams, VaultSetReport, VectorImpact, Verb,
+    ArchivedHistory, AuditDetail, AuditMaxAge, Directory, ErrorDetail, ErrorEnvelope, ListParams,
+    ListReport, PlannedWork, PollBackend, RebuildParams, RebuildReason, RebuildReport,
+    RegisterParams, RegisterReport, Registration, ReloadOutcome, ReloadParams, ReloadReport,
+    ResolveParams, ResolveReport, SchemaSource, StatusParams, StatusReport, UnregisterParams,
+    UnregisterReport, UnsavedMark, VaultAddress, VaultChange, VaultName, VaultReplace, VaultRoot,
+    VaultSetAuditParams, VaultSetAuditReport, VaultSetParams, VaultSetReport, VectorImpact, Verb,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -43,10 +42,14 @@ use super::dispatch::{Client, Effect, shell_word};
 use super::select::{self, Selection, VaultOption};
 use super::{Globals, usage};
 
+mod block;
 mod migrate;
 mod standing;
 
-pub(super) use standing::{engine_stopped_text, follow_up, refusal_next_step, roll_up_lines};
+pub(super) use block::{Fields, kept, row};
+pub(super) use standing::{
+    attention_lines, engine_stopped_text, follow_up, refusal_next_step, roll_up_tally,
+};
 
 const GLOBALS: &str = "See norn --help for global options.";
 
@@ -209,12 +212,12 @@ fn suggestion(
     Some(format!("If the directory is unregistered, run {command}"))
 }
 
-fn registered(report: &RegisterReport, _: &ViewContext) -> Result<String, Error> {
+fn registered(report: &RegisterReport, ctx: &ViewContext) -> Result<String, Error> {
+    let fields = block::standing_registration(&report.registration, &report.published);
     Ok(format!(
-        "Registered \"{}\".\n{}{}",
+        "Registered \"{}\".\n\n{}",
         literal(report.registration.name.as_str()),
-        registration_lines(&report.registration),
-        state_line(&report.published)
+        record("name", &fields, ctx)?,
     ))
 }
 
@@ -300,7 +303,7 @@ fn unregistered(report: &UnregisterReport, _: &ViewContext) -> Result<String, Er
 fn archived(archive: &ArchivedHistory) -> String {
     let kept = archive.max_age_days.map_or_else(
         || "until it is purged".to_owned(),
-        |days| format!("for {} days", days.days()),
+        |days| block::kept(Some(days)),
     );
     let mut text = format!(
         "Its audit history is archived as {}. Each record is kept {kept}.\n",
@@ -334,7 +337,10 @@ fn list(client: Client) -> Command<loomcli_core::NoInputs, ValueResult<ListRepor
     Command::new("list")
         .description("List every registration.")
         .extend([HELP_COMMAND.value(help("Registrations are listed by name.", &["vault list"]))])
-        .result(report_views(listed, ListReport::clone))
+        .result(
+            report_views(listed, ListReport::clone)
+                .view(norn_console::TABLE, loomcli_core::View::new(grid)),
+        )
         .action(
             move |ctx: Context<loomcli_core::NoInputs, ValueResult<ListReport>>| {
                 let client = client.clone();
@@ -358,6 +364,12 @@ fn list(client: Client) -> Command<loomcli_core::NoInputs, ValueResult<ListRepor
 }
 
 fn listed(report: &ListReport, ctx: &ViewContext) -> Result<String, Error> {
+    let rows = report.registrations.iter().map(block::registration);
+    let rows: Vec<Entries> = rows.map(block::row).collect();
+    record_set("name", &rows, ctx)
+}
+
+fn grid(report: &ListReport, ctx: &ViewContext) -> Result<String, Error> {
     if report.registrations.is_empty() {
         return Ok("No vaults are registered.\n".to_owned());
     }
@@ -539,51 +551,38 @@ fn set(client: Client) -> Command<Set, ValueResult<Edited>> {
         })
 }
 
-fn edited(edited: &Edited, _: &ViewContext) -> Result<String, Error> {
-    Ok(match edited {
-        Edited::Registration(report) => format!(
-            "Registration of \"{}\" now stands as:\n{}{}{}",
-            literal(report.registration.name.as_str()),
-            registration_lines(&report.registration),
-            state_line(&report.published),
-            unsaved_mark_line(report.unsaved_mark.as_ref()),
+fn edited(edited: &Edited, ctx: &ViewContext) -> Result<String, Error> {
+    let (status, fields, unsaved) = match edited {
+        Edited::Registration(report) => (
+            format!(
+                "Registration of \"{}\" now stands as:",
+                literal(report.registration.name.as_str())
+            ),
+            block::standing_registration(&report.registration, &report.published),
+            &report.unsaved_mark,
         ),
-        Edited::Audit(report) => format!(
-            "Audit settings of \"{}\" on this machine:\n{}{}",
-            literal(report.registration.name.as_str()),
-            audit_lines(&report.audit),
-            unsaved_mark_line(report.unsaved_mark.as_ref()),
-        ),
-    })
-}
-
-/// A vault's audit settings, as `vault set` and `vault status` show them.
-fn audit_lines(audit: &AuditSettings) -> String {
-    let detail = match audit.detail {
-        AuditDetail::Metadata => "metadata (no field values or note text)",
-        AuditDetail::Full => "full (stores the whole text of each changed note)",
+        Edited::Audit(report) => {
+            let mut fields = block::registration(&report.registration);
+            fields.extend(block::audit(&report.audit));
+            let name = literal(report.registration.name.as_str());
+            let status = format!("Audit settings of \"{name}\" on this machine:");
+            (status, fields, &report.unsaved_mark)
+        }
     };
-    let kept = match audit.max_age_days {
-        None => "forever".to_owned(),
-        Some(limit) if limit.days() == 1 => "for 1 day".to_owned(),
-        Some(limit) => format!("for {} days", limit.days()),
-    };
-    let history = audit
-        .history
-        .as_ref()
-        .map_or("none yet", |history| history.as_str());
-    format!("Audit detail: {detail}\nAudit records kept: {kept}\nAudit history: {history}\n")
+    let mut text = format!("{status}\n\n{}", record("name", &fields, ctx)?);
+    if let Some(mark) = unsaved {
+        text.push_str(&format!("\n{}", unsaved_mark_line(mark)));
+    }
+    Ok(text)
 }
 
 /// That the change was made and the vault's audit history does not say so.
-fn unsaved_mark_line(unsaved: Option<&UnsavedMark>) -> String {
-    unsaved.map_or_else(String::new, |mark| {
-        format!(
-            "Warning: the change was made, and the audit history has no mark of it ({}): {}\n",
-            mark.cause,
-            literal(&mark.detail)
-        )
-    })
+fn unsaved_mark_line(mark: &UnsavedMark) -> String {
+    format!(
+        "Warning: the change was made, and the audit history has no mark of it ({}): {}\n",
+        mark.cause,
+        literal(&mark.detail)
+    )
 }
 
 // ---- resolve -----------------------------------------------------------
@@ -636,18 +635,17 @@ fn resolve(client: Client) -> Command<loomcli_core::NoInputs, ValueResult<Resolu
         )
 }
 
-fn resolved(resolution: &Resolution, _: &ViewContext) -> Result<String, Error> {
+fn resolved(resolution: &Resolution, ctx: &ViewContext) -> Result<String, Error> {
     let directory = literal(resolution.directory.as_str());
     Ok(match &resolution.report {
         ResolveReport::Registered { registration, .. } => format!(
-            "{directory} is in vault \"{}\".\n{}",
+            "{directory} is in vault \"{}\".\n\n{}",
             literal(registration.name.as_str()),
-            registration_lines(registration)
+            record("name", &block::registration(registration), ctx)?,
         ),
         ResolveReport::None { suggested_name, .. } => format!(
-            "No registered vault contains {directory}.\nSuggested name: \"{}\"\n\
-             {}\n",
-            literal(suggested_name.as_str()),
+            "No registered vault contains {directory}.\n\n{}\n{}\n",
+            record("name", &[("name", literal(suggested_name.as_str()))], ctx)?,
             literal(&resolution.setup)
         ),
         other => format!("{}\n", literal(&json!(other).to_string())),
@@ -713,56 +711,27 @@ fn status(client: Client) -> Command<Status, ValueResult<Standing>> {
         })
 }
 
-fn standing(answer: &Standing, _: &ViewContext) -> Result<String, Error> {
+fn standing(answer: &Standing, ctx: &ViewContext) -> Result<String, Error> {
     let command = answer.invocation.as_deref();
-    let mut text = String::new();
-    match &answer.report {
+    Ok(match &answer.report {
         StatusReport::Vault { status, .. } => {
-            let name = &status.registration.name;
-            let published = &status.published;
-            text.push_str(&registration_lines(&status.registration));
-            text.push_str(&state_line(published));
-            if let Some(reason) = &status.reads_refusing {
-                text.push_str(&format!(
-                    "Reads refusing: {}. {}\n",
-                    literal(reason).trim_end_matches('.'),
-                    standing::READS_REFUSING_NEXT
-                ));
-            }
-            text.push_str(&format!(
-                "Control files: {}\n",
-                standing::drift_text(name, &status.drift, published, command)
-            ));
-            if let Some(failure) = &status.last_reload_failure {
-                text.push_str(&format!(
-                    "Last reload failed: {}\n",
-                    standing::reload_failed_text(name, failure, Some(published), command)
-                ));
-            }
-            if let Some(transition) = &status.transition {
-                text.push_str(&standing::transition_lines(transition));
-            }
-            if let Some(audit) = &status.audit {
-                text.push_str(&audit_lines(audit));
-            }
-            if let Some(trouble) = &status.audit_trouble {
-                text.push_str(&format!(
-                    "{}: {}\n",
-                    standing::audit_trouble_label(trouble),
-                    standing::audit_trouble_text(name, trouble, command)
-                ));
+            let mut text = record("name", &block::status(status, command), ctx)?;
+            if !status.advisories.is_empty() {
+                text.push('\n');
             }
             for advisory in &status.advisories {
                 text.push_str(&format!(
                     "Warning: {}\n",
-                    standing::advisory_text(name, advisory, command)
+                    standing::advisory_text(&status.registration.name, advisory, command)
                 ));
             }
+            text
         }
-        StatusReport::RollUp { roll_up, .. } => text.push_str(&roll_up_lines(roll_up, command)),
-        other => text.push_str(&format!("{}\n", data(&json!(other)))),
-    }
-    Ok(text)
+        StatusReport::RollUp { roll_up, .. } => {
+            standing::roll_up_tally(roll_up, ctx) + &standing::attention_lines(roll_up, command)
+        }
+        other => format!("{}\n", data(&json!(other))),
+    })
 }
 
 // ---- reload ------------------------------------------------------------
@@ -918,7 +887,32 @@ fn rebuild(client: Client) -> Command<Rebuild, ValueResult<SelectedRebuild>> {
         })
 }
 
-fn rebuilt(selected: &SelectedRebuild, _: &ViewContext) -> Result<String, Error> {
+/// What the rebuild does or would do as a status line, then the judgment it
+/// was made from as a record block, with the rebuild's own work and what the
+/// status line leaves out.
+fn rebuilt(selected: &SelectedRebuild, ctx: &ViewContext) -> Result<String, Error> {
+    let report = &selected.report;
+    let mut fields = super::check::registration(&report.check, &report.work);
+    let judged = &report.check.work;
+    if judged.iter().any(|work| !report.work.contains(work)) {
+        let work: Vec<String> = judged.iter().map(super::check::work_words).collect();
+        fields.push(("first-use work", work.join("\n")));
+    }
+    let reason = json!(report.reason);
+    fields.push(("reason", literal(reason.as_str().unwrap_or_default())));
+    if let Some(regeneration) = &report.regeneration {
+        fields.push(("sidecar", literal(&regeneration.sidecar)));
+        fields.push(("target", literal(&regeneration.target)));
+    }
+    // The status line of a started rebuild names `vault status`.
+    if !(report.started && report.observe == Verb::VaultStatus) {
+        fields.push(("observe", report.observe.as_str().to_owned()));
+    }
+    let status = rebuild_status(selected);
+    Ok(format!("{status}\n{}", record("name", &fields, ctx)?))
+}
+
+fn rebuild_status(selected: &SelectedRebuild) -> String {
     let name = literal(selected.name.as_str());
     let report = &selected.report;
     let index = if report
@@ -962,10 +956,10 @@ fn rebuilt(selected: &SelectedRebuild, _: &ViewContext) -> Result<String, Error>
         }
     };
     if report.started {
-        return Ok(format!(
+        return format!(
             "Rebuilding \"{name}\": {index}, and {vectors}.{transition} Follow it with {}.\n",
             next("vault status", "")
-        ));
+        );
     }
     let approval = match &report.regeneration {
         Some(regeneration) => format!(
@@ -980,50 +974,16 @@ fn rebuilt(selected: &SelectedRebuild, _: &ViewContext) -> Result<String, Error>
         ),
         None => String::new(),
     };
-    Ok(format!(
+    format!(
         "Dry run for \"{name}\": {index}, and {vectors}.{transition} Nothing was \
          discarded.{approval}\n"
-    ))
-}
-
-// ---- shared human lines -------------------------------------------------
-
-fn registration_lines(registration: &Registration) -> String {
-    let schema = registration
-        .schema_source
-        .as_ref()
-        .map_or_else(|| "(in-vault default)".to_owned(), |s| literal(s.as_str()));
-    let watch = registration
-        .poll_backend
-        .map_or_else(|| "native".to_owned(), |b| b.to_string());
-    format!(
-        "Vault: {}\nRoot: {}\nSchema: {schema}\nWatch: {watch}\n",
-        literal(registration.name.as_str()),
-        literal(registration.root.as_str()),
     )
-}
-
-fn state_line(published: &Published) -> String {
-    let value = json!(published);
-    match published {
-        Published::State {
-            state: TrustState::Untrusted { reason, .. },
-            ..
-        } => format!("State: untrusted. {}\n", standing::untrusted_text(reason)),
-        Published::State { .. } => match value["state"]["state"].as_str() {
-            Some(state) => format!("State: {}\n", literal(state)),
-            None => format!("State: {}\n", data(&value["state"])),
-        },
-        Published::Parked { refusal, .. } => format!(
-            "State: parked ({}): {}\n",
-            json!(refusal.code()).as_str().unwrap_or_default(),
-            literal(refusal.message())
-        ),
-        _ => format!("State: {}\n", data(&value)),
-    }
 }
 
 /// A nested report value as data: JSON text, quoted for the terminal.
 pub(super) fn data(value: &Value) -> String {
     literal(&value.to_string())
 }
+
+#[cfg(test)]
+mod tests;

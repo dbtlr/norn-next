@@ -762,8 +762,7 @@ fn doctor_without_a_host_reports_the_installation_and_launches_nothing() {
         "Config directory",
         "Token file",
         "Endpoint",
-        "Registry",
-        "unavailable",
+        "\n\nRegistry\nReport unavailable: ",
         "norn serve",
     ] {
         assert!(human.contains(expected), "{expected}: {human}");

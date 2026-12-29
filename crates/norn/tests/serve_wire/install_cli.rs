@@ -1844,7 +1844,8 @@ fn the_launcher_verifies_before_it_runs_anything_and_installs_the_latest_stable(
 
     let out = launcher.run(&fixture, &signers, &["--bin-dir", bin.to_str().unwrap()], 0);
     assert!(
-        out.stdout_text().contains("Installed norn 0.51.0"),
+        out.stdout_text()
+            .contains("Installed norn 0.51.0 (stable)\n\nDestination  "),
         "{}",
         out.stdout_text()
     );

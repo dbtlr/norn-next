@@ -96,7 +96,7 @@ flags = ["find", "--eq", "project:$1 $2 $3 $4"]
     let out = cli(&fixture, port, &args, 0);
     let text = out.stdout_text();
     assert!(
-        text.lines().any(|line| line.trim() == "flags.md") && !text.contains("alpha.md"),
+        text.starts_with("path  flags.md\n") && !text.contains("alpha.md"),
         "{text}"
     );
     assert_eq!(served.terminate().0.code(), Some(0));

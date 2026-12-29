@@ -11,11 +11,11 @@ use super::select::VaultOption;
 use super::usage;
 use loomcli_core::{Command, Context, Error, Inputs, ValueResult, ViewContext};
 use norn_console::{
-    Column, CommandExample, HELP_COMMAND, HelpCommandFacts, TableConfig, literal, table,
+    Column, CommandExample, HELP_COMMAND, HelpCommandFacts, TableConfig, literal, table, tally,
 };
 use norn_wire::{
     CountPage, CountParams, CountReport, CountSummary, DateSummary, GroupEntry, GroupKey,
-    KeySummary, Tally, VaultAddress, Verb,
+    KeySummary, Tally, VaultAddress, VaultAnswer, Verb,
 };
 use serde_json::json;
 
@@ -100,9 +100,10 @@ pub(super) fn command(client: Client) -> Command<Count, ValueResult<Shown<CountR
         .description("Count documents, grouped by fields or tags.")
         .extend([HELP_COMMAND.value(help)])
         .inputs::<Count>()
-        .result(norn_console::page_views(human, |meta| {
-            meta["report"].as_object_mut()?.remove("rows")
-        }))
+        .result(
+            norn_console::page_views(human, |meta| meta["report"].as_object_mut()?.remove("rows"))
+                .view(norn_console::TABLE, loomcli_core::View::new(grid)),
+        )
         .action(
             move |ctx: Context<Count, ValueResult<Shown<CountReport>>>| {
                 let client = client.clone();
@@ -125,16 +126,55 @@ pub(super) fn command(client: Client) -> Command<Count, ValueResult<Shown<CountR
 
 fn human(shown: &Shown<CountReport>, ctx: &ViewContext) -> Result<String, Error> {
     let answer = &shown.answer;
-    let mut text = match &answer.report {
+    let text = match &answer.report {
+        CountReport::Tallies(page) if shown.labels.is_empty() || page.rows.is_empty() => {
+            tallies(&shown.labels, page, ctx)?
+        }
+        CountReport::Tallies(page) => tally_rows(&shown.labels.join(", "), &page.rows, ctx),
+        CountReport::Summary(summary) => {
+            summary
+                .keys
+                .iter()
+                .fold(matched(summary.total), |text, key| {
+                    let word = literal(&by_word(&key.by));
+                    text + "\n" + &tally_rows(&word, &key_groups(key), ctx) + &under_key(key)
+                })
+        }
+        _ => String::new(),
+    };
+    Ok(text + &closing(answer))
+}
+
+/// Tally rows under `by KEYS`, a group of several keys joined by the glyph
+/// that separates them.
+fn tally_rows(keys: &str, rows: &[Tally], ctx: &ViewContext) -> String {
+    let rows: Vec<(String, u64)> = rows
+        .iter()
+        .map(|row| {
+            let members: Vec<String> = row.group.iter().map(group_text).collect();
+            (members.join(" · "), row.count)
+        })
+        .collect();
+    tally(&format!("by {keys}"), &rows, ctx)
+}
+
+fn grid(shown: &Shown<CountReport>, ctx: &ViewContext) -> Result<String, Error> {
+    let answer = &shown.answer;
+    let text = match &answer.report {
         CountReport::Tallies(page) => tallies(&shown.labels, page, ctx)?,
         CountReport::Summary(summary) => summarized(summary, ctx)?,
         _ => String::new(),
     };
-    text.push_str(&notes(answer));
+    Ok(text + &closing(answer))
+}
+
+/// What follows the groups of either human view.
+fn closing(answer: &VaultAnswer<CountReport>) -> String {
+    let mut text = notes(answer);
     if let Some(page) = answer.report.page() {
         text.push_str(&continuation(page.next.as_ref(), &page.moved));
     }
-    Ok(text)
+    text
 }
 
 fn matched(total: u64) -> String {
@@ -192,10 +232,15 @@ fn summarized(summary: &CountSummary, ctx: &ViewContext) -> Result<String, Error
     Ok(text)
 }
 
-/// One key: the documents with no value to group by, its largest groups, how
-/// many more there are, and the range of a date field.
+/// One key's groups as a grid, and the lines under them.
 fn key_text(key: &KeySummary, ctx: &ViewContext) -> Result<String, Error> {
-    let word = by_word(&key.by);
+    let word = literal(&by_word(&key.by));
+    Ok(group_table([word], &key_groups(key), ctx)? + &under_key(key))
+}
+
+/// One key's groups: the documents with no value to group by, then its
+/// largest groups.
+fn key_groups(key: &KeySummary) -> Vec<Tally> {
     let mut rows = vec![Tally::new([GroupEntry::missing()], key.missing)];
     // A tag grouping has no such group.
     if key.by != GroupKey::tag() {
@@ -205,18 +250,23 @@ fn key_text(key: &KeySummary, ctx: &ViewContext) -> Result<String, Error> {
         ));
     }
     rows.extend(key.groups.iter().cloned());
-    let mut text = group_table([literal(&word)], &rows, ctx)?;
+    rows
+}
+
+/// How many more groups a key has, and the range of a date field.
+fn under_key(key: &KeySummary) -> String {
+    let mut text = String::new();
     if key.groups_omitted > 0 {
         text.push_str(&format!(
             "{} not shown. Raise --limit, or list every group with count --by {} and the same filters.\n",
             counted(key.groups_omitted, "more group"),
-            literal(&shell_word(&word))
+            literal(&shell_word(&by_word(&key.by)))
         ));
     }
     if let Some(dates) = &key.dates {
         text.push_str(&dates_text(dates));
     }
-    Ok(text)
+    text
 }
 
 fn dates_text(dates: &DateSummary) -> String {
@@ -344,5 +394,71 @@ mod tests {
             },
         )
         .await;
+    }
+
+    use crate::reads::testing::{answer, piped};
+    use serde_json::Value;
+
+    fn shown(labels: &[&str], report: Value) -> Shown<CountReport> {
+        Shown {
+            labels: labels.iter().map(|label| (*label).to_owned()).collect(),
+            answer: answer(report),
+        }
+    }
+
+    fn page(rows: Value) -> Value {
+        json!({"rows": rows, "next": null, "moved": [],
+            "counted_at": {"epoch": "e", "generation": 1}})
+    }
+
+    fn value(text: &str) -> Value {
+        json!({"kind": "value", "value": text})
+    }
+
+    #[test]
+    fn groups_are_tally_rows_under_the_keys_with_their_values_joined() {
+        let rows = json!([
+            {"group": [value("task"), {"kind": "missing"}], "count": 12},
+            {"group": [value("project"), value("active")], "count": 1},
+        ]);
+        assert_eq!(
+            piped(human, &shown(&["type", "status"], page(rows))),
+            "  by type, status\n\
+             \x20   \"task\" · (missing)    ··········  12\n\
+             \x20   \"project\" · \"active\"  ··········   1\n"
+        );
+        assert_eq!(
+            piped(human, &shown(&["type"], page(json!([])))),
+            "No groups on this page.\n"
+        );
+        let total = json!([{"group": [], "count": 8}]);
+        assert_eq!(
+            piped(human, &shown(&[], page(total))),
+            "8 documents matched.\n"
+        );
+    }
+
+    #[test]
+    fn a_summary_tallies_each_key_with_its_sentences_directly_under_it() {
+        let summary = json!({"total": 3, "keys": [
+            {"by": {"by": "field", "key": "due"}, "missing": 1, "no_usable_value": 0,
+                "groups": [{"group": [value("2027-01-10")], "count": 2}], "groups_omitted": 4,
+                "dates": {"earliest": "2027-01-10", "latest": "2027-01-15", "not_a_date": 0}},
+            {"by": {"by": "tag"}, "missing": 3, "no_usable_value": 0, "groups": [],
+                "groups_omitted": 0, "dates": null},
+        ]});
+        assert_eq!(
+            piped(human, &shown(&["due", "tag"], summary)),
+            "3 documents matched.\n\n\
+             \x20 by due\n\
+             \x20   (missing)          ··········  1\n\
+             \x20   (no usable value)  ··········  0\n\
+             \x20   \"2027-01-10\"       ··········  2\n\
+             4 more groups not shown. Raise --limit, or list every group with count --by \
+             'due' and the same filters.\n\
+             Earliest \"2027-01-10\". Latest \"2027-01-15\".\n\n\
+             \x20 by tag\n\
+             \x20   (missing)  ··········  3\n"
+        );
     }
 }

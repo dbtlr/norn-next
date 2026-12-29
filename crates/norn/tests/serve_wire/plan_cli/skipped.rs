@@ -54,21 +54,20 @@ fn about(answer: &Value) -> Vec<Value> {
         .collect()
 }
 
-/// The skipped findings block of a human answer, its title included.
-fn block(text: &str) -> Vec<&str> {
-    text.lines()
-        .skip_while(|line| !line.starts_with("Skipped findings"))
-        .enumerate()
-        .take_while(|(at, line)| *at == 0 || line.starts_with("  "))
-        .map(|(_, line)| line)
-        .collect()
+/// The skipped findings of a human answer, from their header to their count.
+fn block(text: &str) -> &str {
+    let from = text
+        .find("Skipped findings:\n")
+        .unwrap_or_else(|| panic!("no skipped findings: {text}"));
+    let end = text[from..].find(" records\n").expect("a count of records");
+    &text[from..from + end + " records\n".len()]
 }
 
 /// **Every surface names each skipped finding's note, kind and field, link or
 /// tag, and names it alike**: a preview, a direct repair and a saved plan applied
 /// unchanged, on the CLI and MCP, where the batch also fixes a finding and
 /// where it skips every one. Two rows of one reason on different notes are told
-/// apart by the row alone.
+/// apart by the record alone.
 #[test]
 fn a_skipped_finding_names_its_note_kind_and_subject_alike_on_every_surface() {
     let (fixture, served, port, bearer, root) = vault("cli-skipped");
@@ -123,33 +122,77 @@ fn a_skipped_finding_names_its_note_kind_and_subject_alike_on_every_surface() {
         links[1].clone(),
         links[2].clone(),
     ];
-    let mixed_block = [
-        "Skipped findings (8)",
-        "  notes/b.md  link/broken                    link: gone                        no_declared_fix",
-        "  notes/c.md  document/frontmatter-unclosed                                    unreadable",
-        "  tasks/a.md  field/required-missing         field: owner                      no_declared_fix",
-        "  tasks/a.md  field/required-missing         field: reviewer                   no_declared_fix",
-        "  tasks/a.md  document/undeclared-tag        tag: stray                        no_declared_fix",
-        "  tasks/a.md  field/wrong-target-type        field: project, link: person#Bio  no_declared_fix",
-        "    Value \"person\"",
-        "  tasks/a.md  link/broken                    link: gone                        no_declared_fix",
-        "  tasks/a.md  link/broken                    link: lost#Part                   no_declared_fix",
-    ];
-    let links_block = [
-        "Skipped findings (3)",
-        "  notes/b.md  link/broken  link: gone       no_declared_fix",
-        "  tasks/a.md  link/broken  link: gone       no_declared_fix",
-        "  tasks/a.md  link/broken  link: lost#Part  no_declared_fix",
-    ];
+    let mixed_block = r#"Skipped findings:
+path    notes/b.md
+kind    link/broken
+link    gone
+reason  no_declared_fix
+
+path    notes/c.md
+kind    document/frontmatter-unclosed
+reason  unreadable
+
+path    tasks/a.md
+kind    field/required-missing
+field   owner
+reason  no_declared_fix
+
+path    tasks/a.md
+kind    field/required-missing
+field   reviewer
+reason  no_declared_fix
+
+path    tasks/a.md
+kind    document/undeclared-tag
+tag     stray
+reason  no_declared_fix
+
+path    tasks/a.md
+kind    field/wrong-target-type
+field   project
+link    person#Bio
+reason  no_declared_fix
+value   "person"
+
+path    tasks/a.md
+kind    link/broken
+link    gone
+reason  no_declared_fix
+
+path    tasks/a.md
+kind    link/broken
+link    lost#Part
+reason  no_declared_fix
+
+8 records
+"#;
+    let links_block = "Skipped findings:
+path    notes/b.md
+kind    link/broken
+link    gone
+reason  no_declared_fix
+
+path    tasks/a.md
+kind    link/broken
+link    gone
+reason  no_declared_fix
+
+path    tasks/a.md
+kind    link/broken
+link    lost#Part
+reason  no_declared_fix
+
+3 records
+";
     let run = |args: &[&str]| cli(&fixture, port, &[&["--vault", "notes"], args].concat(), 0);
     for (flags, kinds, writes, expected, shown) in [
-        (&[][..], json!([]), true, &mixed[..], &mixed_block[..]),
+        (&[][..], json!([]), true, &mixed[..], mixed_block),
         (
             &["--kind", "link/*"][..],
             json!(["link/*"]),
             false,
             &links[..],
-            &links_block[..],
+            links_block,
         ),
     ] {
         let repair = [&["repair"], flags].concat();
@@ -295,8 +338,9 @@ fn a_plan_saved_without_the_new_keys_prints_and_applies_and_an_unknown_key_is_re
     let shown = cli(&fixture, port, &["apply", "plan.json", "--dry-run"], 0);
     let shown = shown.stdout_text();
     let rows = block(&shown);
-    assert_eq!(rows[0], "Skipped findings (8)", "{shown}");
-    assert_eq!(rows[1], format!("  finding {first}  no_declared_fix"));
+    let head = format!("Skipped findings:\nfinding  {first}\nreason   no_declared_fix\n\n");
+    assert!(rows.starts_with(&head), "{shown}");
+    assert!(rows.ends_with("\n\n8 records\n"), "{shown}");
 
     let mut surprising = plan.clone();
     surprising["provenance"]["skipped"][0]["surprise"] = json!(true);
@@ -323,12 +367,11 @@ fn a_plan_saved_without_the_new_keys_prints_and_applies_and_an_unknown_key_is_re
     assert_eq!(served.terminate().0.code(), Some(0));
 }
 
-/// **Text from the vault never leaves its row.** A line break, an escape
+/// **Text from the vault never leaves its value.** A line break, an escape
 /// sequence or the console's own markup in a path, a field, a link or a note
-/// prints as text, wide letters keep the columns, and each part of a skip's
-/// evidence stands on its own line beneath it.
+/// prints as text, and each part of a skip's evidence is a line of its record.
 #[test]
-fn hostile_text_stays_on_its_row_and_the_evidence_prints_beneath_it() {
+fn hostile_text_stays_in_its_value_and_the_evidence_prints_in_its_record() {
     let (fixture, served, port, bearer) = host("cli-skipped-text", "");
     let root = a_vault(&fixture, "notes");
     assert_eq!(register(port, &bearer, "notes", &root).status, 200);
@@ -343,7 +386,7 @@ fn hostile_text_stays_on_its_row_and_the_evidence_prints_beneath_it() {
     let head = |text: &str| json!({"text":text,"byte_length":text.len(),"hash":format!("sha256:{}", "0".repeat(64))});
     plan["provenance"] = json!({"finding_generation":1,"citations":[],"skipped":[
         {"finding":1,"reason":"no_declared_fix","path":"[bold]日本.md","kind":"link/broken",
-            "link":"a\nSkipped findings (9)\u{1b}[31m"},
+            "link":"a\n9 records\u{1b}[31m"},
         {"finding":2,"reason":"tie","path":"b.md","kind":"field/not-one-of","field":"x\ry",
             "value":head("dome\nx"),
             "candidates":{"of":"values","head":{"total":7,"candidates":[
@@ -370,82 +413,61 @@ fn hostile_text_stays_on_its_row_and_the_evidence_prints_beneath_it() {
     assert!(!text.contains(['\u{1b}', '\r']), "{text:?}");
     assert_eq!(
         block(&text),
-        [
-            "Skipped findings (5)",
-            r"  [bold]日本.md  link/broken             link: a\u000aSkipped findings (9)\u001b[31m  no_declared_fix",
-            r"  b.md           field/not-one-of        field: x\u000dy                              tie",
-            r#"    Value "dome\nx""#,
-            r#"    Candidates "done" by rule "closed", "dose" (2 of 7)"#,
-            r"    first\u000asecond",
-            "  b.md           link/ambiguous          link: twin                                   ambiguous_link",
-            r#"    Candidates "a/twin.md", "b/twin.md""#,
-            "  b.md           field/required-missing  field: kind                                  brings_in_required_fields",
-            r#"    Required fields "due", "status" default "todo""#,
-            "  b.md           field/shape-mismatch    field: tags                                  below_threshold",
-            r#"    Proposed "b.md"  Set "tags" to ["x"]"#,
-        ],
+        r#"Skipped findings:
+path    [bold]日本.md
+kind    link/broken
+link    a\u000a9 records\u001b[31m
+reason  no_declared_fix
+
+path        b.md
+kind        field/not-one-of
+field       x\u000dy
+reason      tie
+value       "dome\nx"
+candidates  "done" by rule "closed", "dose" (2 of 7)
+note        first\u000asecond
+
+path        b.md
+kind        link/ambiguous
+link        twin
+reason      ambiguous_link
+candidates  "a/twin.md", "b/twin.md"
+
+path             b.md
+kind             field/required-missing
+field            kind
+reason           brings_in_required_fields
+required_fields  "due", "status" default "todo"
+
+path      b.md
+kind      field/shape-mismatch
+field     tags
+reason    below_threshold
+proposed  set field b.md tags: ["x"]
+
+5 records
+"#,
         "{text}"
     );
     assert_eq!(served.terminate().0.code(), Some(0));
 }
 
-/// **One long link costs its own row and no other.** The rows beside it keep
-/// their columns, and the long link prints whole.
+/// **A long link prints whole and moves nothing but itself**, in a pipe and at
+/// a terminal narrower than the link.
 #[test]
-fn a_long_link_overruns_its_own_row_and_widens_no_other() {
+fn a_long_link_prints_whole_and_moves_no_other_value() {
     let (fixture, served, port, bearer) = host("cli-skipped-long", "");
-    let root = a_vault(&fixture, "notes");
-    assert_eq!(register(port, &bearer, "notes", &root).status, 200);
-    let set = ["set", "alpha.md", "--set", "status=done", "-C", "notes"];
-    let preview = cli(
-        &fixture,
-        port,
-        &[&set[..], &["--format", "json"]].concat(),
-        0,
-    );
-    let mut plan = json_out(&preview)["report"]["plan"].clone();
-    let long = "x".repeat(4096);
-    let skip = |finding: u64, path: &str, link: &str| json!({"finding":finding,"reason":"no_declared_fix","path":path,"kind":"link/broken","link":link});
-    plan["provenance"] = json!({"finding_generation":1,"citations":[],"skipped":[
-        skip(1, "a.md", &long), skip(2, "notes/b.md", "gone"), skip(3, "c.md", "missing"),
-    ]});
-    std::fs::write(
-        fixture.sandbox.work_dir().join("plan.json"),
-        plan.to_string(),
-    )
-    .unwrap();
-    let out = cli(&fixture, port, &["apply", "plan.json", "--dry-run"], 0);
-    let text = out.stdout_text();
-    assert_eq!(
-        block(&text),
-        [
-            "Skipped findings (3)".to_string(),
-            format!("  a.md        link/broken  link: {long}  no_declared_fix"),
-            "  notes/b.md  link/broken  link: gone     no_declared_fix".to_string(),
-            "  c.md        link/broken  link: missing  no_declared_fix".to_string(),
-        ],
-    );
-    assert_eq!(served.terminate().0.code(), Some(0));
-}
-
-/// **At a terminal, a path and a subject align to a quarter of its width
-/// each**, here 30 of 120 columns, and a longer one overruns alone.
-#[test]
-fn a_terminal_bounds_the_columns_a_long_link_can_widen() {
-    let (fixture, served, port, bearer) = host("cli-skipped-terminal", "");
     let root = fixture.sandbox.work_dir().join("notes");
     std::fs::create_dir_all(root.join(".norn")).unwrap();
-    // `link: ` is part of the column, so these fill it and pass it by one.
-    let (fits, over) = ("f".repeat(24), "o".repeat(25));
+    let long = "o".repeat(150);
     for (path, text) in [
         (".norn/schema.yaml", SCHEMA.to_string()),
         (
             "a.md",
             "---\ntype: task\nowner: x\nreviewer: x\n---\n".to_string(),
         ),
-        ("b.md", format!("[[{over}]]\n")),
-        ("c.md", format!("[[{fits}]]\n")),
-        ("d.md", "[[gone]]\n".to_string()),
+        ("b.md", format!("[[{long}]]\n")),
+        ("c.md", "[[gone]]\n".to_string()),
     ] {
         std::fs::write(root.join(path), text).unwrap();
     }
@@ -454,20 +476,22 @@ fn a_terminal_bounds_the_columns_a_long_link_can_widen() {
         let args = &json!({"vault":address("notes")});
         skipped(&mcp_preview(port, &bearer, "repair", args))
             .as_array()
-            .is_some_and(|skips| skips.len() == 3)
+            .is_some_and(|skips| skips.len() == 2)
     });
+    let shown = |link: &str| {
+        format!(
+            "Skipped findings:\n\
+             path    b.md\nkind    link/broken\nlink    {link}\nreason  no_declared_fix\n\n\
+             path    c.md\nkind    link/broken\nlink    gone\nreason  no_declared_fix\n\n\
+             2 records\n"
+        )
+    };
     let args = ["repair", "--vault", "notes"];
+    let piped = cli(&fixture, port, &[&args[..], &["--dry-run"]].concat(), 0).stdout_text();
+    assert_eq!(block(&piped), shown(&long), "{piped}");
     super::terminal::terminal(&fixture, port, &args, false, 5, Some("\r"), |text| {
-        let text = text.replace('\r', "");
-        assert_eq!(
-            block(&text)[1..4],
-            [
-                format!("  b.md  link/broken  link: {over}  no_declared_fix"),
-                format!("  c.md  link/broken  link: {fits}  no_declared_fix"),
-                format!("  d.md  link/broken  link: gone{:20}  no_declared_fix", ""),
-            ],
-            "{text}"
-        );
+        let text = super::terminal::plain(text);
+        assert_eq!(block(&text), shown(&long), "{text}");
     });
     assert_eq!(served.terminate().0.code(), Some(0));
 }

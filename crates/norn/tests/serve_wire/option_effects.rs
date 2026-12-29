@@ -637,7 +637,7 @@ fn a_vault_a_path_a_field_and_a_kind_are_spelled_one_way_in_every_command() {
     )
     .stdout_text();
     assert!(
-        human.contains(&format!("\"{path}\"")) && human.contains("\"status\""),
+        human.contains(path) && human.contains("status: \"done\""),
         "{human}"
     );
     assert_eq!(served.terminate().0.code(), Some(0));
@@ -708,6 +708,15 @@ fn help_lists_the_same_options_short_and_long_and_describes_a_shared_option_once
             if DESCRIBED_DIFFERENTLY.contains(&option.as_str()) {
                 continue;
             }
+            // The words end with the formats a command takes, and only one
+            // whose answer is comparable rows takes the grid.
+            let description = match option.as_str() {
+                "format" => description
+                    .strip_suffix(" records, json, jsonl, table.")
+                    .or_else(|| description.strip_suffix(" records, json, jsonl."))
+                    .unwrap_or_else(|| panic!("`{path}` offers other formats: {description}")),
+                _ => description.as_str(),
+            };
             match seen.insert(option, (path, description)) {
                 Some((first, text)) if text != description => panic!(
                     "--{option} is described differently by `{first}` ({text}) and `{path}` ({description})"
@@ -1088,12 +1097,14 @@ fn the_human_and_machine_formats_render_one_report() {
             );
         }
 
-        let shown = with("table").stdout_text();
-        for row in &rows {
-            assert!(
-                shown.contains(&identity(row)),
-                "{args:?}: human output lacks {row}\n{shown}"
-            );
+        for format in ["records", "table"] {
+            let shown = with(format).stdout_text();
+            for row in &rows {
+                assert!(
+                    shown.contains(&identity(row)),
+                    "{args:?}: {format} output lacks {row}\n{shown}"
+                );
+            }
         }
     }
     assert_eq!(served.terminate().0.code(), Some(0));

@@ -69,7 +69,7 @@ use norn_config::ConfigDirs;
 use norn_config::installations::{
     self, ActivateError, Copy, InstallLock, Preference, Receipt, Replacing, Standing,
 };
-use norn_console::{CommandExample, HELP_COMMAND, HelpCommandFacts, literal, record};
+use norn_console::{CommandExample, HELP_COMMAND, HelpCommandFacts, literal};
 use norn_trust::{Class, Expectation, Target, TrustPolicy, Version};
 use norn_wire::{
     CheckVerdict, CompatibilityReport, ErrorDetail, ErrorEnvelope, HelloLaunch, PlannedWork,
@@ -191,7 +191,16 @@ pub(crate) struct Replaced {
     /// Its release, where its receipt named one.
     #[serde(skip_serializing_if = "Option::is_none")]
     release: Option<String>,
-    sha256: String,
+    pub(super) sha256: String,
+}
+
+impl Replaced {
+    pub(super) fn words(&self) -> String {
+        match &self.release {
+            Some(release) => format!("managed release {}", literal(release)),
+            None => "an unmanaged copy".to_owned(),
+        }
+    }
 }
 
 /// How a shell finds the installed executable.
@@ -1691,55 +1700,51 @@ fn installed_text(installed: &Installed, ctx: &ViewContext) -> Result<String, Er
         ("SHA-256", installed.sha256.clone()),
     ];
     if let Some(replaced) = &installed.replaced {
-        entries.push((
-            "Replaced",
-            match &replaced.release {
-                Some(release) => format!("managed release {}", literal(release)),
-                None => "an unmanaged copy".to_owned(),
-            },
-        ));
+        entries.push(("Replaced", replaced.words()));
     }
     let mut text = format!(
-        "{} norn {} ({})\n",
+        "{} norn {} ({})\n\n",
         outcome_words(installed.outcome),
         literal(&installed.release),
         installed.class
     );
-    text.push_str(&record("Destination", &entries, ctx)?);
+    text.push_str(&super::check::block(&entries, ctx)?);
+    // What was done, then what to watch for, then what to do next.
+    let mut lines = Vec::new();
     if let Some(recovered) = &installed.recovered {
-        text.push_str(&format!("{}\n", literal(recovered)));
+        lines.push(literal(recovered));
     }
-    if let Some(transition) = &installed.transition {
-        text.push_str(&super::prepare::prepared(transition, ctx)?);
+    if let Some(directory) = &installed.github_path {
+        lines.push(format!(
+            "Appended {} to GITHUB_PATH for the steps after this one.",
+            literal(directory)
+        ));
     }
     if let Some(shadow) = &installed.path.shadowed_by {
-        text.push_str(&format!(
-            "PATH runs {} first, not the installed copy.\n",
+        lines.push(format!(
+            "PATH runs {} first, not the installed copy.",
             literal(shadow)
         ));
     }
     if let Some(line) = &installed.path.guidance {
-        text.push_str(&format!(
+        lines.push(format!(
             "The directory is not on PATH. Add this line to your shell's startup file, or run \
-             it for this shell:\n  {}\n",
+             it for this shell:\n  {}",
             literal(line)
         ));
     }
-    if let Some(directory) = &installed.github_path {
-        text.push_str(&format!(
-            "Appended {} to GITHUB_PATH for the steps after this one.\n",
-            literal(directory)
-        ));
-    }
     if let Some(host) = &installed.host {
-        text.push_str(&format!("{}\n", literal(&host.advice)));
+        lines.push(literal(&host.advice));
     }
+    let transition = installed.transition.as_ref();
+    text.push_str(&super::prepare::after_block(transition, &lines, ctx)?);
     Ok(text)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use loomcli_testing::{ViewValues, view_context};
     use norn_wire::{
         CheckCost, InstallationsFileState, LedgerFileState, MachineCheck, RegistryFileState,
         TokenFileState,
@@ -1776,6 +1781,93 @@ mod tests {
             registrations,
             CheckCost::default(),
         )
+    }
+
+    fn installed() -> Installed {
+        Installed {
+            outcome: Outcome::Installed,
+            destination: "/home/sam/bin/norn".into(),
+            release: "0.52.0".into(),
+            build: "0.52.0+b".into(),
+            class: "stable",
+            target: "t",
+            sha256: "ab".into(),
+            replaced: None,
+            recovered: None,
+            transition: None,
+            path: PathAdvice {
+                on_path: true,
+                shadowed_by: None,
+                guidance: None,
+            },
+            github_path: None,
+            host: None,
+        }
+    }
+
+    const BLOCK: &str = "Installed norn 0.52.0 (stable)\n\
+         \n\
+         Destination  /home/sam/bin/norn\n\
+         Build        0.52.0+b\n\
+         Target       t\n\
+         SHA-256      ab\n";
+
+    #[test]
+    fn an_installation_with_nothing_to_add_is_its_status_line_and_block() {
+        let context = view_context(ViewValues::new());
+        let text = installed_text(&installed(), &context).unwrap();
+        assert_eq!(context.plain(&text), BLOCK);
+    }
+
+    #[test]
+    fn what_an_installation_adds_follows_its_block_as_message_lines() {
+        let context = view_context(ViewValues::new());
+        let mut report = Installed {
+            recovered: Some("An interrupted installation was finished.".into()),
+            path: PathAdvice {
+                on_path: false,
+                shadowed_by: Some("/usr/bin/norn".into()),
+                guidance: Some("export PATH=/home/sam/bin:\"$PATH\"".into()),
+            },
+            github_path: Some("/home/sam/bin".into()),
+            host: Some(RunningHost {
+                build: "0.51.0+a".into(),
+                launch: HelloLaunch::Auto,
+                advice: "A host still serves.".into(),
+            }),
+            ..installed()
+        };
+        let lines = "An interrupted installation was finished.\n\
+             Appended /home/sam/bin to GITHUB_PATH for the steps after this one.\n\
+             PATH runs /usr/bin/norn first, not the installed copy.\n\
+             The directory is not on PATH. Add this line to your shell's startup file, or run \
+             it for this shell:\n  export PATH=/home/sam/bin:\"$PATH\"\n\
+             A host still serves.\n";
+        let text = installed_text(&report, &context).unwrap();
+        assert_eq!(context.plain(&text), format!("{BLOCK}\n{lines}"));
+
+        report.transition = Some(TransitionReceipt::new(
+            "0.52.0+b",
+            vec![norn_wire::PreparedRecord::new(
+                norn_wire::VaultName::new("notes").unwrap(),
+                Some("0.51.0+a".into()),
+                "0.52.0+b",
+                norn_wire::TransitionDirection::Upgrade,
+                false,
+                false,
+            )],
+        ));
+        let text = installed_text(&report, &context).unwrap();
+        assert_eq!(
+            context.plain(&text),
+            format!(
+                "{BLOCK}\nPrepared the change to build 0.52.0+b\n\
+                 name        notes\n\
+                 transition  upgrade from 0.51.0+a\n\
+                 \n\
+                 1 record\n{lines}"
+            )
+        );
     }
 
     fn v(text: &str) -> Version {

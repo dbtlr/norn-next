@@ -12,7 +12,7 @@
 use loomcli_core::{
     Command, Context, Error, Fresh, Inputs, NoInputs, NoResult, ValueResult, ViewContext,
 };
-use norn_console::{literal, literal_text, page_views};
+use norn_console::{Entries, literal, literal_text, page_views, record_set};
 use norn_wire::{
     AuditEntry, AuditMark, AuditMoment, AuditOutcome, AuditParams, AuditRecord, AuditReport,
     AuditSelection, AuditTarget, AuditText, RecordId, Verb,
@@ -189,21 +189,18 @@ pub(super) async fn list(client: Client, ctx: Context<List, Listing>) -> Result<
     client.finish(&ctx, 0).await
 }
 
-fn human(listed: &Listed, _: &ViewContext) -> Result<String, Error> {
+fn human(listed: &Listed, ctx: &ViewContext) -> Result<String, Error> {
     let report = &listed.report;
-    let mut text = match (&report.history, report.entries.is_empty()) {
-        (None, _) => "Norn has recorded no change to this vault yet.\n".to_owned(),
-        (_, true) => "No record and no mark matches.\n".to_owned(),
-        _ => report
-            .entries
-            .iter()
-            .map(|entry| match entry {
-                AuditEntry::Record(record) => record_text(record, listed.named),
-                AuditEntry::Mark(mark) => mark_text(mark),
-                other => format!("{}\n", data(&serde_json::json!(other))),
-            })
-            .collect::<Vec<_>>()
-            .join("\n"),
+    let mut text = match report.history {
+        None => "Norn has recorded no change to this vault yet.\n".to_owned(),
+        Some(_) => {
+            let entries = report.entries.iter().map(|entry| match entry {
+                AuditEntry::Record(record) => record_entries(record, listed.named),
+                AuditEntry::Mark(mark) => mark_entries(mark),
+                other => vec![("entry".to_owned(), data(&serde_json::json!(other)))],
+            });
+            record_set("id", &entries.collect::<Vec<_>>(), ctx)?
+        }
     };
     text.push_str(&continuation(report.next.as_ref(), &[]));
     Ok(text)
@@ -213,20 +210,84 @@ fn data(value: &Value) -> String {
     literal(&value.to_string())
 }
 
-/// One record: what it was and came to, then a line for each target. One that
-/// was `named` is shown with everything it holds.
-fn record_text(record: &AuditRecord, named: bool) -> String {
-    let forced = if record.forced { ", forced" } else { "" };
-    let approved = record.approval.as_ref().map_or("", |_| ", approved");
-    let mut lines = vec![format!(
-        "{}  {}  {}{forced}{approved}  {}",
-        record.started,
-        literal(&record.outcome),
-        literal(&record.command),
-        record.id
-    )];
+/// One record: what it was and came to, with a line for each target, and
+/// whatever else it holds. One that was `named` is shown with everything.
+fn record_entries(record: &AuditRecord, named: bool) -> Entries {
+    let mut entries = Entries::new();
+    let mut field = |label: &str, value: String| entries.push((label.to_owned(), value));
+    field("id", record.id.to_string());
+    field("started", record.started.to_string());
+    if let Some(ended) = record.ended.filter(|_| named) {
+        field("ended", ended.to_string());
+    }
+    field("outcome", literal(&record.outcome));
+    field("command", literal(&record.command));
+    let targets = target_lines(record, named);
+    if !targets.is_empty() {
+        field("targets", targets.join("\n"));
+    }
+    if record.forced {
+        field("forced", true.to_string());
+    }
+    if let Some(approval) = &record.approval {
+        field("approval", literal(approval.as_str()));
+    }
+    if let Some(cause) = &record.cause {
+        field("cause", data(&serde_json::json!(cause)));
+    }
+    if let Some(settled) = record.settled {
+        field(
+            "settled",
+            format!(
+                "The host stopped before it saved the outcome. It looked at the files at \
+                 {settled}."
+            ),
+        );
+    }
+    if !record.skipped.is_empty() {
+        let skipped = record.skipped.iter();
+        let skipped = skipped.map(|(reason, count)| format!("{count} {}", literal(reason)));
+        field("skipped", skipped.collect::<Vec<_>>().join("\n"));
+    }
+    for (label, folders) in [
+        ("folders_made", &record.folders_made),
+        ("folders_removed", &record.folders_removed),
+    ] {
+        if !folders.is_empty() {
+            let mut shown: Vec<_> = folders.iter().map(|folder| literal(folder)).collect();
+            if !named && folders.len() >= LISTED_FOLDERS {
+                shown.push(format!(
+                    "(a list shows {LISTED_FOLDERS} at most: --record {})",
+                    record.id
+                ));
+            }
+            field(label, shown.join("\n"));
+        }
+    }
+    if record.holds_text {
+        field(
+            "holds_text",
+            match named {
+                true => true.to_string(),
+                false => format!("true: --record {}", record.id),
+            },
+        );
+    }
+    if named {
+        field("position", record.position.to_string());
+        field("build", literal(&record.build));
+        field("root", data_of(&record.root));
+        field("detail", record.detail.to_string());
+    }
+    entries
+}
+
+/// A line for each target, with what a `named` record holds of it under it,
+/// and then how many are not shown.
+fn target_lines(record: &AuditRecord, named: bool) -> Vec<String> {
+    let mut lines = Vec::new();
     for target in &record.targets {
-        lines.push(format!("  {}", target_line(record, target)));
+        lines.push(target_line(record, target));
         if named {
             lines.extend(target_details(target));
         }
@@ -238,55 +299,9 @@ fn record_text(record: &AuditRecord, named: bool) -> String {
         } else {
             "--record shows more"
         };
-        lines.push(format!("  and {left_out} more targets: {how}"));
+        lines.push(format!("and {left_out} more targets: {how}"));
     }
-    if let Some(cause) = &record.cause {
-        lines.push(format!("  Cause: {}", data(&serde_json::json!(cause))));
-    }
-    if let Some(settled) = record.settled {
-        lines.push(format!(
-            "  The host stopped before it saved the outcome. It looked at the files at {settled}."
-        ));
-    }
-    if !record.skipped.is_empty() {
-        let skipped = record.skipped.iter();
-        let skipped = skipped.map(|(reason, count)| format!("{count} {}", literal(reason)));
-        let skipped = skipped.collect::<Vec<_>>().join(", ");
-        lines.push(format!("  Findings skipped: {skipped}"));
-    }
-    for (what, folders) in [
-        ("made", &record.folders_made),
-        ("removed", &record.folders_removed),
-    ] {
-        if !folders.is_empty() {
-            let shown: Vec<_> = folders.iter().map(|folder| literal(folder)).collect();
-            let cut = match !named && folders.len() >= LISTED_FOLDERS {
-                true => format!(
-                    " (a list shows {LISTED_FOLDERS} at most: --record {})",
-                    record.id
-                ),
-                false => String::new(),
-            };
-            lines.push(format!("  Folders {what}: {}{cut}", shown.join(", ")));
-        }
-    }
-    if named {
-        if let Some(ended) = record.ended {
-            lines.push(format!("  Ended: {ended}"));
-        }
-        if let Some(approval) = &record.approval {
-            lines.push(format!("  Approval: {}", literal(approval.as_str())));
-        }
-        lines.push(format!("  Norn: {}", literal(&record.build)));
-        lines.push(format!("  Vault root identity: {}", data_of(&record.root)));
-        lines.push(format!("  Audit detail: {}", record.detail));
-    } else if record.holds_text {
-        lines.push(format!(
-            "  Holds the text of its files: --record {}",
-            record.id
-        ));
-    }
-    lines.join("\n") + "\n"
+    lines
 }
 
 /// A value that serializes as one string.
@@ -312,6 +327,7 @@ pub(crate) fn seen(observed: &str) -> String {
 fn target_line(record: &AuditRecord, target: &AuditTarget) -> String {
     let mut line = literal(&target.change);
     if let Some(earlier) = &target.earlier_path {
+        // `->` and not an arrow glyph, which keeps a page of moves in ASCII.
         line.push_str(&format!(" {} ->", literal(earlier.as_str())));
     }
     line.push_str(&format!(" {}", literal(target.path.as_str())));
@@ -334,7 +350,8 @@ fn target_line(record: &AuditRecord, target: &AuditTarget) -> String {
     line
 }
 
-/// The hashes and the text of a target of a record that was named.
+/// The hashes and the text of a target of a record that was named. They are
+/// indented under the target's line, so no line of a note reads as a target.
 fn target_details(target: &AuditTarget) -> Vec<String> {
     let hash = |hash: &Option<norn_wire::ContentHash>| hash.as_ref().map(data_of);
     let mut lines = Vec::new();
@@ -343,11 +360,15 @@ fn target_details(target: &AuditTarget) -> Vec<String> {
         ("After", hash(&target.after_hash), &target.after),
     ] {
         if let Some(hash) = hash {
-            lines.push(format!("    {when}: {hash}"));
+            lines.push(format!("  {when}: {hash}"));
         }
         if let Some(text) = text {
-            lines.push(format!("    {when}, {}:", length(text)));
-            lines.push(literal_text(text.text.trim_end_matches('\n')));
+            lines.push(format!("  {when}, {}:", length(text)));
+            let text = literal_text(text.text.trim_end_matches('\n'));
+            lines.extend(text.lines().map(|line| match line.is_empty() {
+                true => String::new(),
+                false => format!("    {line}"),
+            }));
         }
     }
     lines
@@ -366,7 +387,16 @@ fn length(text: &AuditText) -> String {
     }
 }
 
-/// One mark, in words where this build knows its kind.
+/// One mark: its kind first, when it was saved, and what it says.
+fn mark_entries(mark: &AuditMark) -> Entries {
+    vec![
+        ("mark".to_owned(), literal(&mark.mark)),
+        ("at".to_owned(), mark.at.to_string()),
+        ("facts".to_owned(), mark_text(mark)),
+    ]
+}
+
+/// What a mark says, in words where this build knows its kind.
 fn mark_text(mark: &AuditMark) -> String {
     let facts = serde_json::json!(mark.facts);
     let fact = |name: &str| match &facts[name] {
@@ -396,6 +426,7 @@ fn mark_text(mark: &AuditMark) -> String {
             let shown = |side: &str| {
                 let kept = match &facts[side]["max_age_days"] {
                     Value::Null => "forever".to_owned(),
+                    days if *days == 1 => "for 1 day".to_owned(),
                     days => format!("for {} days", data(days)),
                 };
                 let detail = facts[side]["detail"].as_str().unwrap_or("unknown");
@@ -403,7 +434,7 @@ fn mark_text(mark: &AuditMark) -> String {
             };
             format!("Audit settings: {}, now {}.", shown("from"), shown("to"))
         }
-        kind => format!("Mark {}: {}", literal(kind), data(&facts)),
+        _ => data(&facts),
     };
     if let Some(unsaved) = facts["unsaved"]
         .as_array()
@@ -414,7 +445,7 @@ fn mark_text(mark: &AuditMark) -> String {
             data(&serde_json::json!(unsaved))
         ));
     }
-    format!("{}  {said}\n", mark.at)
+    said
 }
 
 #[cfg(test)]

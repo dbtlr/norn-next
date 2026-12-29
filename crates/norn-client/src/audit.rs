@@ -9,11 +9,14 @@
 //! whole ID: neither a vault's name nor a path reaches one.
 
 use loomcli_core::{Command, Context, Error, Inputs, ValueResult, ViewContext};
-use norn_console::{CommandExample, HELP_COMMAND, HelpCommandFacts, literal, report_views};
+use norn_console::{
+    CommandExample, Entries, HELP_COMMAND, HelpCommandFacts, literal, record, record_set,
+    report_views,
+};
 use norn_wire::{
-    ArchiveContents, ArchiveToPurge, AuditArchive, AuditArchivesParams, AuditArchivesReport,
-    AuditPurgeParams, AuditPurgeRefusal, AuditPurgeReport, ErrorDetail, ErrorEnvelope, HistoryId,
-    Verb,
+    ArchiveContents, ArchiveFile, ArchiveToPurge, AuditArchive, AuditArchivesParams,
+    AuditArchivesReport, AuditPurgeParams, AuditPurgeRefusal, AuditPurgeReport, ErrorDetail,
+    ErrorEnvelope, HistoryId, Verb,
 };
 
 use super::dispatch::{Client, Effect};
@@ -132,23 +135,48 @@ fn archives(client: Client) -> Command<Archives, ValueResult<AuditArchivesReport
         )
 }
 
-fn listed(report: &AuditArchivesReport, _: &ViewContext) -> Result<String, Error> {
-    let mut text = match report.archives.is_empty() {
-        true => "No archived audit histories.\n".to_owned(),
-        false => report
-            .archives
-            .iter()
-            .map(shown)
-            .collect::<Vec<_>>()
-            .join("\n"),
-    };
+fn listed(report: &AuditArchivesReport, ctx: &ViewContext) -> Result<String, Error> {
+    let rows = report.archives.iter().map(fields).map(super::vault::row);
+    let rows: Vec<Entries> = rows.collect();
+    let mut text = record_set("history", &rows, ctx)?;
     if let Some(next) = &report.next {
-        text.push_str(&format!("\nMore archives. Continue with --cursor {next}\n"));
+        text.push_str(&format!("More archives. Continue with --cursor {next}\n"));
     }
     Ok(text)
 }
 
-/// One archive, as a list and an unapproved purge show it.
+/// One archive as the fields of a record. One that holds no record has no
+/// dates, and one that cannot be read says why.
+fn fields(archive: &AuditArchive) -> super::vault::Fields {
+    let mut fields = vec![("history", archive.history.to_string())];
+    match &archive.contents {
+        ArchiveContents::Readable {
+            vault,
+            root,
+            records,
+            oldest_unix_ms,
+            newest_unix_ms,
+            max_age_days,
+            ..
+        } => {
+            fields.extend([
+                ("vault", format!("\"{}\"", literal(vault.as_str()))),
+                ("root", literal(&root.as_path().to_string_lossy())),
+                ("records", records.to_string()),
+            ]);
+            fields.extend(oldest_unix_ms.map(|oldest| ("from", utc(oldest))));
+            fields.extend(newest_unix_ms.map(|newest| ("to", utc(newest))));
+            fields.push(("kept", super::vault::kept(*max_age_days)));
+        }
+        ArchiveContents::Unreadable { cause, detail, .. } => {
+            fields.extend([("cause", cause.to_string()), ("detail", literal(detail))]);
+        }
+        other => fields.push(("contents", super::vault::data(&serde_json::json!(other)))),
+    }
+    fields
+}
+
+/// One archive, as the refusal of an unapproved purge shows it.
 fn shown(archive: &AuditArchive) -> String {
     let about = match &archive.contents {
         ArchiveContents::Readable {
@@ -167,10 +195,7 @@ fn shown(archive: &AuditArchive) -> String {
                 }
                 _ => records.to_string(),
             };
-            let kept = max_age_days.map_or_else(
-                || "forever".to_owned(),
-                |days| format!("for {} days", days.days()),
-            );
+            let kept = super::vault::kept(*max_age_days);
             format!(
                 "  Last vault: \"{}\" at {}\n  Records: {held}\n  Kept: {kept}\n",
                 literal(vault.as_str()),
@@ -275,11 +300,7 @@ fn what_would_go(error: &ErrorEnvelope, endpoint: Option<&str>) -> Option<String
 }
 
 fn told(archive: &ArchiveToPurge) -> String {
-    let files: Vec<_> = archive
-        .files
-        .iter()
-        .map(|file| format!("{} ({} bytes)", literal(&file.name), file.bytes))
-        .collect();
+    let files: Vec<_> = archive.files.iter().map(file).collect();
     format!(
         "{}  Directory: {}\n  Files: {}\n",
         shown(&archive.archive),
@@ -288,10 +309,23 @@ fn told(archive: &ArchiveToPurge) -> String {
     )
 }
 
-fn purged(report: &AuditPurgeReport, _: &ViewContext) -> Result<String, Error> {
+fn file(file: &ArchiveFile) -> String {
+    format!("{} ({} bytes)", literal(&file.name), file.bytes)
+}
+
+fn purged(report: &AuditPurgeReport, ctx: &ViewContext) -> Result<String, Error> {
     Ok(match report {
         AuditPurgeReport::Purged { deleted, .. } => {
-            format!("Purged. These are deleted for good:\n{}", told(deleted))
+            let mut fields = fields(&deleted.archive);
+            fields.push(("directory", literal(&deleted.directory)));
+            if !deleted.files.is_empty() {
+                let files: Vec<_> = deleted.files.iter().map(file).collect();
+                fields.push(("files", files.join("\n")));
+            }
+            format!(
+                "Purged. These are deleted for good:\n\n{}",
+                record("history", &fields, ctx)?
+            )
         }
         AuditPurgeReport::Finished { history, .. } => format!(
             "Finished an earlier purge of history {history}. What was left of it is deleted.\n"
@@ -302,7 +336,8 @@ fn purged(report: &AuditPurgeReport, _: &ViewContext) -> Result<String, Error> {
 
 #[cfg(test)]
 mod tests {
-    use norn_wire::{ArchiveFile, ArchivedRecords, AuditFault, AuditMaxAge, VaultName, VaultRoot};
+    use loomcli_testing::{ViewValues, view_context};
+    use norn_wire::{ArchivedRecords, AuditFault, AuditMaxAge, VaultName, VaultRoot};
 
     use super::*;
 
@@ -325,31 +360,80 @@ mod tests {
         )
     }
 
-    /// A person reads which vault, how much, how long and what is wrong, and
-    /// nothing a path could do to a terminal.
+    /// What `human` prints of `value`, uncoloured.
+    fn said<T>(human: fn(&T, &ViewContext) -> Result<String, Error>, value: &T) -> String {
+        let context = view_context(ViewValues::new());
+        context.plain(&human(value, &context).unwrap())
+    }
+
+    /// The list is a record set: an archive with no record has no dates, one
+    /// that cannot be read says why, and nothing a path holds reaches the
+    /// terminal.
     #[test]
-    fn an_archive_is_shown_in_words() {
-        let used = shown(&archive(
-            2,
-            Some((1_753_900_000_123, 1_753_900_060_000)),
-            Some(30),
-        ));
-        for part in [
-            "01010101",
-            "\"notes\" at /srv/no",
-            "2, from 2025-07-30 18:26:40 UTC to 2025-07-30 18:27:40 UTC",
-            "for 30 days",
-        ] {
-            assert!(used.contains(part), "{part}: {used}");
-        }
-        assert!(!used.contains('\u{1b}'), "{used:?}");
-        let unused = shown(&archive(0, None, None));
-        assert!(unused.contains("Records: none") && unused.contains("Kept: forever"));
-        let torn = shown(&AuditArchive::unreadable(id(), AuditFault::Damaged, "torn"));
-        assert!(torn.contains("Cannot be read (damaged): torn"), "{torn}");
+    fn a_list_of_archives_is_a_record_set() {
+        let used = archive(2, Some((1_753_900_000_123, 1_753_900_060_000)), Some(30));
+        let torn = AuditArchive::unreadable(id(), AuditFault::Damaged, "torn\u{1b}[2J");
+        let archives = vec![used, archive(0, None, Some(1)), torn];
+        let id = id();
+        assert_eq!(
+            said(
+                listed,
+                &AuditArchivesReport::new(archives, Some(id.clone()))
+            ),
+            format!(
+                "history  {id}\n\
+                 vault    \"notes\"\n\
+                 root     /srv/no\\u001b[2Jtes\n\
+                 records  2\n\
+                 from     2025-07-30 18:26:40 UTC\n\
+                 to       2025-07-30 18:27:40 UTC\n\
+                 kept     for 30 days\n\
+                 \n\
+                 history  {id}\n\
+                 vault    \"notes\"\n\
+                 root     /srv/no\\u001b[2Jtes\n\
+                 records  0\n\
+                 kept     for 1 day\n\
+                 \n\
+                 history  {id}\n\
+                 cause    damaged\n\
+                 detail   torn\\u001b[2J\n\
+                 \n\
+                 3 records\n\
+                 More archives. Continue with --cursor {id}\n"
+            )
+        );
+        let none = AuditArchivesReport::new(Vec::new(), None);
+        assert_eq!(said(listed, &none), "0 records\n");
         for (clock, told) in [(-5, "-5 ms"), (i64::MAX, "9223372036854775807 ms")] {
             assert_eq!(utc(clock), told);
         }
+    }
+
+    /// A purge shows the archive it deleted with its directory and each file.
+    #[test]
+    fn a_purge_shows_what_it_deleted() {
+        let files = vec![
+            ArchiveFile::new("history.sqlite3", 4096),
+            ArchiveFile::new("odd\u{1b}[2J", 7),
+        ];
+        let deleted = ArchiveToPurge::new(archive(0, None, None), "/data/audit/x", files);
+        assert_eq!(
+            said(purged, &AuditPurgeReport::purged(deleted)),
+            format!(
+                "Purged. These are deleted for good:\n\
+                 \n\
+                 history    {}\n\
+                 vault      \"notes\"\n\
+                 root       /srv/no\\u001b[2Jtes\n\
+                 records    0\n\
+                 kept       forever\n\
+                 directory  /data/audit/x\n\
+                 files      history.sqlite3 (4096 bytes)\n\
+                 \x20          odd\\u001b[2J (7 bytes)\n",
+                id()
+            )
+        );
     }
 
     /// An unapproved purge shows what would go and the endpoint it was asked
@@ -357,7 +441,7 @@ mod tests {
     #[test]
     fn a_refused_purge_shows_what_would_go() {
         let would_delete = ArchiveToPurge::new(
-            archive(0, None, None),
+            archive(2, Some((1_753_900_000_123, 1_753_900_060_000)), Some(30)),
             "/data/audit/x",
             vec![ArchiveFile::new("odd\u{1b}[2J", 7)],
         );
@@ -366,10 +450,21 @@ mod tests {
         };
         let unapproved = refused(AuditPurgeRefusal::unapproved(would_delete, "purge-1"));
         let text = what_would_go(&unapproved, Some("norn --port 4100")).unwrap();
-        for part in ["/data/audit/x", "(7 bytes)", "norn --port 4100"] {
+        for part in [
+            "Last vault: \"notes\" at /srv/no",
+            "Records: 2, from 2025-07-30 18:26:40 UTC to 2025-07-30 18:27:40 UTC",
+            "Kept: for 30 days",
+            "/data/audit/x",
+            "(7 bytes)",
+            "norn --port 4100",
+        ] {
             assert!(text.contains(part), "{part}: {text}");
         }
         assert!(!text.contains(char::is_control), "{text:?}");
+        let one_day = ArchiveToPurge::new(archive(0, None, Some(1)), "/data/audit/x", vec![]);
+        let unapproved = refused(AuditPurgeRefusal::unapproved(one_day, "purge-1"));
+        let text = what_would_go(&unapproved, None).unwrap();
+        assert!(text.contains("Kept: for 1 day;"), "{text}");
         let unknown = refused(AuditPurgeRefusal::unknown());
         assert_eq!(what_would_go(&unknown, None), None);
     }

@@ -970,7 +970,9 @@ fn an_oversized_download_reports_the_saved_nightly_preference() {
     assert_eq!(updated["preference"]["recorded"], false);
 }
 
-/// **The text report after an update shows the release now installed.**
+/// **The text report after an update shows the release now installed, with
+/// the bytes and builds the JSON form holds.** The same update runs twice from
+/// one starting state, once in each form.
 #[test]
 fn the_text_report_of_an_update_shows_the_new_release_as_installed() {
     let case = Case::new("self-update-text");
@@ -978,6 +980,10 @@ fn the_text_report_of_an_update_shows_the_new_release_as_installed() {
     let newer = case.release("0.52.0");
     case.install(&old);
     listing(&case.fixture, &[&newer, &old]);
+    let receipts = case.receipts();
+    let json = report(&case.update(&[], 0));
+    std::fs::write(case.copy(), &old.executable).unwrap();
+    std::fs::write(installations(&case.fixture), receipts).unwrap();
 
     let out = Run::new(&case.fixture.sandbox, case.copy())
         .env("NORN_TEST_TRUST_ROOTS", case.signers.roots())
@@ -997,8 +1003,21 @@ fn the_text_report_of_an_update_shows_the_new_release_as_installed() {
             .unwrap_or_else(|| panic!("no {label} row: {text}"))
             .to_owned()
     };
-    assert_eq!(text.lines().next(), Some("Updated norn 0.52.0"), "{text}");
+    assert!(
+        text.starts_with("Updated norn 0.52.0\n\nDestination  "),
+        "{text}"
+    );
     assert_eq!(row("Installed"), "0.52.0 (stable)", "{text}");
+    assert_eq!(row("Build"), json["available"]["build"], "{text}");
+    assert_eq!(row("Available build"), json["available"]["build"], "{text}");
+    assert_eq!(row("SHA-256"), json["sha256"], "{text}");
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let replaced = format!(
+        "Replaced managed release 0.51.0 (stable) build {} SHA-256 {}",
+        json["copy"]["build"].as_str().unwrap(),
+        json["replaced"]["sha256"].as_str().unwrap()
+    );
+    assert!(words.join(" ").contains(&replaced), "{text}");
     assert_eq!(case.installed(), newer.executable);
 }
 

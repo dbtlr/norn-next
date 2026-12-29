@@ -449,16 +449,31 @@ fn serve_check_exits_by_its_verdict_and_creates_nothing() {
     .unwrap();
     let before = tree(fixture.sandbox.root());
 
+    let out = check(&fixture, &["--format", "json"], 0);
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let cost = &report["cost"];
     let out = check(&fixture, &[], 0);
     let human = out.stdout_text();
     assert!(human.contains("ready (exit 0)"), "{human}");
-    assert!(human.contains("notes: lossless work"), "{human}");
-    assert!(
-        human.contains("work: build the index from the vault"),
+    let (_, registrations) = human.split_once("\n\nRegistrations\n").expect(&human);
+    assert_eq!(
+        registrations,
+        format!(
+            "name           notes\n\
+             compatibility  lossless work\n\
+             root           {root}\n\
+             schema_path    {root}/.norn/schema.yaml\n\
+             semantic       absent\n\
+             work           build the index from the vault\n\
+             \n\
+             1 record\n\
+             Read 1 registrations, 1 roots, {} control files and {} databases.\n",
+            cost["control_files_read"],
+            cost["databases_inspected"],
+            root = notes.display()
+        ),
         "{human}"
     );
-    let out = check(&fixture, &["--format", "json"], 0);
-    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(report["verdict"], "ready");
     assert_eq!(report["machine"]["tokens"], "absent");
     assert_eq!(report["registrations"][0]["work"][0]["work"], "build_index");

@@ -73,11 +73,20 @@ fn direct_set_sends_one_write_and_keeps_text_and_json_distinct() {
     let before = std::fs::read(root.join("alpha.md")).unwrap();
     let output = cli(&fixture, port, &[&args[..], &["--dry-run"]].concat(), 0);
     let text = output.stdout_text();
-    for part in [
-        "Preview", "notes", "alpha.md", "code", "001", "done", "true", "three", "status",
-    ] {
-        assert!(text.contains(part), "{part}: {text}");
-    }
+    assert_eq!(
+        text,
+        r#"Preview for notes. Nothing written.
+
+  ~ set field     alpha.md      code: "001"
+  ~ set field     alpha.md      done: true
+  + append value  alpha.md      tags: "three"
+  + append value  alpha.md      tags: "four"
+  - remove value  alpha.md      items: "obsolete"
+  - remove field  alpha.md      status
+
+6 changes
+"#
+    );
     assert_eq!(std::fs::read(root.join("alpha.md")).unwrap(), before);
     #[cfg(feature = "counters")]
     let counters = counted::counters(port, &bearer);
@@ -183,7 +192,7 @@ fn apply_preserves_the_returned_plan_including_map_order_number_types_and_regist
     assert_ne!(std::fs::read(root.join("alpha.md")).unwrap(), original);
     let again = cli(&fixture, port, &["apply", "plan.json", "--yes"], 0);
     assert!(
-        again.stdout_text().contains("Already landed"),
+        again.stdout_text().contains("already landed"),
         "{}",
         again.stdout_text()
     );
@@ -408,10 +417,9 @@ fn a_recovery_forecast_names_the_targets_already_at_their_after_state() {
     assert_eq!(answer["report"]["forecast"]["landed"], json!(["alpha.md"]));
     assert_eq!(answer["report"]["plan"], applied["report"]["plan"]);
     let out = cli(&fixture, port, &["apply", "done.json"], 0);
-    assert!(
-        out.stdout_text().contains("Nothing to change"),
-        "{}",
-        out.stdout_text()
+    assert_eq!(
+        out.stdout_text(),
+        "Preview for notes. Nothing written.\nNothing to change.\n\n    already landed  alpha.md\n"
     );
     assert_eq!(served.terminate().0.code(), Some(0));
 }
@@ -617,10 +625,9 @@ fn caller_recovers_an_interrupted_apply_and_finishes_only_what_remains() {
     std::fs::write(&file, detail["plan"].to_string()).unwrap();
     let preview = cli(&fixture, port, &["apply", "write.json", "--dry-run"], 0).stdout_text();
     assert!(
-        preview.contains("Already landed")
-            && preview.contains("first.md")
-            && preview.contains("Pending \"locked/second.md\"")
-            && !preview.contains("Pending \"first.md\""),
+        preview.contains("\n\nOriginal operations\n  + create document  first.md ")
+            && preview.contains("\n    already landed   first.md\n")
+            && preview.contains("\n    pending          locked/second.md\n"),
         "{preview}"
     );
     let applied = cli(&fixture, port, &args, 0);

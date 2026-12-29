@@ -45,7 +45,7 @@ use norn_config::machine::service::{
 };
 use norn_config::machine::settings::SettingsError;
 use norn_config::machine::tokens;
-use norn_console::{CommandExample, HELP_COMMAND, HelpCommandFacts, literal, record, report_views};
+use norn_console::{CommandExample, HELP_COMMAND, HelpCommandFacts, literal, report_views};
 use norn_wire::{HelloFailure, HelloLaunch, HelloState};
 use serde::Serialize;
 
@@ -1035,14 +1035,14 @@ fn reported(report: &Report, ctx: &ViewContext) -> Result<String, Error> {
     if report.action != Action::Status {
         let steps: Vec<&str> = report.steps.iter().map(|step| step.words()).collect();
         text.push_str(&if steps.is_empty() {
-            format!("Service {}: nothing to change.\n", report.action.name())
+            format!("Service {}: nothing to change.\n\n", report.action.name())
         } else {
-            format!("Service {}: {}.\n", report.action.name(), steps.join(", "))
+            format!(
+                "Service {}: {}.\n\n",
+                report.action.name(),
+                steps.join(", ")
+            )
         });
-    }
-    if let Some(notice) = &report.notice {
-        text.push_str(&literal(notice));
-        text.push('\n');
     }
     let entries = [
         (
@@ -1054,7 +1054,10 @@ fn reported(report: &Report, ctx: &ViewContext) -> Result<String, Error> {
         ("Process", process_words(&status.unit)),
         ("Host", host_words(&status.host)),
     ];
-    text.push_str(&record("Service", &entries, ctx)?);
+    text.push_str(&super::check::block(&entries, ctx)?);
+    if let Some(notice) = &report.notice {
+        text.push_str(&format!("\n{}\n", literal(notice)));
+    }
     Ok(text)
 }
 

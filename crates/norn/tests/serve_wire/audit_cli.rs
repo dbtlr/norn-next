@@ -58,7 +58,8 @@ fn audit_settings_are_set_shown_and_refused_whole() {
     assert_eq!(status()["audit"], chosen);
     let human = cli(&fixture, port, &["vault", "status", "--vault", "notes"], 0).stdout_text();
     assert!(
-        human.contains("Audit detail: full") && human.contains("kept: for 30 days"),
+        human.contains("  full (stores the whole text of each changed note)\nkept  ")
+            && human.contains("  for 30 days\n"),
         "{human}"
     );
 
@@ -108,7 +109,9 @@ fn audit_settings_are_set_shown_and_refused_whole() {
     )
     .stdout_text();
     assert!(
-        human.contains("Audit detail: metadata") && human.contains("kept: forever"),
+        human.starts_with("Audit settings of \"notes\" on this machine:\n\nname    notes\n")
+            && human
+                .ends_with("\naudit   metadata (no field values or note text)\nkept    forever\n"),
         "{human}"
     );
     assert_eq!(status()["audit"], defaults);
@@ -330,7 +333,10 @@ fn an_operator_recovers_a_history_or_approves_a_new_one() {
         assert!(out.stdout.is_empty(), "{args:?}: {}", out.stdout_text());
     }
     let whole = recover(&[], 0).stdout_text();
-    assert!(whole.contains("Writes: accepted"), "{whole}");
+    assert!(
+        whole.contains("\nWrites              accepted, and recorded\n"),
+        "{whole}"
+    );
     assert_eq!(
         refused(&["--start-new"], 22)["detail"]["refused"]["kind"],
         "recovery_is_enough"
@@ -442,7 +448,7 @@ fn an_operator_lists_archives_and_purges_one() {
         }
     };
     let none = cli(&fixture, port, &["audit", "archives"], 0).stdout_text();
-    assert!(none.contains("No archived audit histories"), "{none}");
+    assert_eq!(none, "0 records\n");
 
     let archive = |name: &str| {
         let root = a_vault(&fixture, name);
@@ -485,9 +491,10 @@ fn an_operator_lists_archives_and_purges_one() {
     for part in [
         one.as_str(),
         &other,
-        "\"notes\"",
-        "Records: 1, from",
-        "Kept: forever",
+        "\nvault    \"notes\"\n",
+        "\nrecords  1\nfrom     ",
+        "\nkept     forever\n",
+        "\n\n2 records\n",
     ] {
         assert!(words.contains(part), "{part}: {words}");
     }
@@ -551,10 +558,14 @@ fn an_operator_lists_archives_and_purges_one() {
         &["audit", "purge", &one, "--approve", approval],
         0,
     );
+    let done = done.stdout_text();
     assert!(
-        done.stdout_text().contains("Purged"),
-        "{}",
-        done.stdout_text()
+        done.starts_with(&format!(
+            "Purged. These are deleted for good:\n\nhistory    {one}\n"
+        )) && done.contains(&format!("\ndirectory  {}\n", path.display()))
+            && done.contains("\nfiles      ")
+            && done.contains("history.sqlite3 ("),
+        "{done}"
     );
     assert!(!path.exists());
     let again = json(&["audit", "purge", &one, "--approve", approval], 21);

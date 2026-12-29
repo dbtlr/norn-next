@@ -209,7 +209,7 @@ mod rewrites {
         assert!(
             landing
                 .lines()
-                .any(|line| line.starts_with("Changed ") && line.contains("other.yaml"))
+                .any(|line| line.starts_with("  ~ changed  ") && line.contains("other.yaml"))
                 && !landing.contains(SCHEMA),
             "{landing}"
         );

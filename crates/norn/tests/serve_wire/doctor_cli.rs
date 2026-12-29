@@ -61,21 +61,43 @@ fn doctor_reports_the_installation_beside_the_hosts_registry_report() {
     // The human view renders both halves as two reports.
     let out = cli(&fixture, port, &["doctor"], 0);
     let human = out.stdout_text();
-    for expected in [
-        "Installation",
-        "Config directory",
-        "Token file",
-        "Endpoint",
-        &format!("127.0.0.1:{port}"),
-        "Registry",
-        "Vaults: 1",
-        "sound",
-    ] {
-        assert!(human.contains(expected), "{expected}: {human}");
+    let (installation, registry) = human.split_once("\n\nRegistry\n").expect(&human);
+    let labels = ["Config directory", "Token file", "Host log", "Endpoint"];
+    let mut lines = installation.lines();
+    assert_eq!(lines.next(), Some("Installation"), "{human}");
+    for label in labels {
+        let line = lines.next().unwrap_or_default();
+        assert!(line.starts_with(label), "{label}: {human}");
     }
-    let installation_at = human.find("Installation").unwrap();
-    let registry_at = human.find("Registry").unwrap();
-    assert!(installation_at < registry_at, "{human}");
+    assert_eq!(lines.next(), None, "{human}");
+    assert!(
+        installation.contains(&format!("127.0.0.1:{port} answers")),
+        "{human}"
+    );
+    let state = |name: &str| native["roll_up"][name].as_u64().unwrap();
+    assert_eq!(
+        registry,
+        format!(
+            "  1 vault by state\n\
+             \x20   ready       ··········  {}\n\
+             \x20   warming     ··········  {}\n\
+             \x20   untrusted   ··········  {}\n\
+             \x20   parked      ··········  {}\n\
+             \x20   unattached  ··········  {}\n\
+             \n\
+             name   notes\n\
+             state  section not delivered, engine off.\n\
+             \n\
+             1 record\n\
+             Registry: sound\n",
+            state("ready"),
+            state("warming"),
+            state("untrusted"),
+            state("parked"),
+            state("unattached"),
+        ),
+        "{human}"
+    );
 
     // doctor does not declare --vault: the grammar refuses it on either side.
     for args in [
@@ -115,8 +137,10 @@ fn doctor_renders_a_registry_problem_and_still_exits_zero() {
     assert_eq!(report["registry"]["report"], native);
     let out = cli(&fixture, port, &["doctor"], 0);
     let human = out.stdout_text();
-    assert!(human.contains("root missing"), "{human}");
-    assert!(human.contains("notes"), "{human}");
+    assert!(
+        human.ends_with("\n1 record\nProblem: root missing: notes\n"),
+        "{human}"
+    );
     assert_eq!(served.terminate().0.code(), Some(0));
 }
 
@@ -185,7 +209,7 @@ fn doctor_explains_what_wants_attention_in_sentences() {
             )),
         "{human}"
     );
-    for line in attention {
+    for line in &attention {
         assert!(!line.contains('{') && !line.contains("\"kind\""), "{line}");
     }
 
@@ -199,9 +223,14 @@ fn doctor_explains_what_wants_attention_in_sentences() {
     // Status knows the broken vault is not serving, so it names the read
     // alone: a reload would be refused.
     let status = cli(&fixture, port, &["vault", "status", "--vault", "broken"], 0).stdout_text();
+    let field = |label: &str| {
+        let lines = status.lines().filter_map(|line| line.split_once("  "));
+        let mut values = lines.filter(|(found, _)| *found == label);
+        values.next().expect(label).1.trim_start().to_owned()
+    };
     assert!(
-        status.contains("Last reload failed: the vault schema cannot be read")
-            && status.contains(
+        field("last_reload_failure").starts_with("the vault schema cannot be read")
+            && field("last_reload_failure").ends_with(
                 "Fix the schema. The vault is not serving, so the next command that reads it \
                  picks the fix up."
             )
@@ -211,15 +240,21 @@ fn doctor_explains_what_wants_attention_in_sentences() {
     // The untrusted state names the control file that refused, and the step
     // is that file's, never the disk's.
     assert!(
-        status
-            .contains("State: untrusted. The schema was refused: the vault schema cannot be read")
-            && status
-                .contains("Make the schema readable, then run any command that reads the vault.")
+        field("state")
+            .starts_with("untrusted. The schema was refused: the vault schema cannot be read")
+            && field("state")
+                .ends_with("Make the schema readable, then run any command that reads the vault.")
             && !status.contains("free disk space"),
         "{status}"
     );
     assert!(!status.contains('{'), "{status}");
     let roll_up = cli(&fixture, port, &["vault", "status"], 0).stdout_text();
+    // The roll-up of every vault prints the lines `doctor` prints.
+    let told: Vec<&str> = roll_up
+        .lines()
+        .filter(|line| line.starts_with("Attention: "))
+        .collect();
+    assert_eq!(told, attention, "{roll_up}");
     for text in [&human, &roll_up] {
         for line in text.lines().filter(|line| line.contains("--vault")) {
             assert!(line.contains(&command), "{line}");

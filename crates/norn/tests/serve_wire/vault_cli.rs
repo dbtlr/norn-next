@@ -183,13 +183,20 @@ fn registry_commands_round_trip_and_keep_name_refusals_typed() {
         &["vault", "register", path_arg(&other), "--name", &suggested],
         0,
     );
-    assert!(
-        out.stdout_text().contains(&suggested),
-        "{}",
-        out.stdout_text()
+    let block = |name: &str, root: &Path| {
+        format!(
+            "name    {name}\nroot    {}\nschema  (in-vault default)\nwatch   native\n",
+            path_arg(&root.canonicalize().unwrap())
+        )
+    };
+    let added = block(&suggested, &other);
+    assert_eq!(
+        out.stdout_text(),
+        format!("Registered \"{suggested}\".\n\n{added}state   unattached\n")
     );
 
-    // Structured listing is the native report; the human view names both.
+    // Structured listing is the native report; the human view is a record for
+    // each, and `table` a grid of them.
     let native = json_of(&call::<ListParams>(
         port,
         &bearer,
@@ -204,9 +211,14 @@ fn registry_commands_round_trip_and_keep_name_refusals_typed() {
     ));
     assert_eq!(listed, native);
     let human = cli(&fixture, port, &["vault", "list"], 0).stdout_text();
+    let mut blocks = [("notes", &root), (&suggested, &other)];
+    blocks.sort();
+    let [first, second] = blocks.map(|(name, root)| block(name, root));
+    assert_eq!(human, format!("{first}\n{second}\n2 records\n"));
+    let grid = cli(&fixture, port, &["vault", "list", "--format", "table"], 0).stdout_text();
     assert!(
-        human.contains("notes") && human.contains(&suggested),
-        "{human}"
+        grid.contains("Schema") && grid.contains(&suggested) && !grid.contains("records"),
+        "{grid}"
     );
 
     let set = json_out(&cli(
@@ -263,7 +275,9 @@ fn registry_commands_round_trip_and_keep_name_refusals_typed() {
     .stdout_text();
     assert!(human.contains("discarded"), "{human}");
     let human = cli(&fixture, port, &["vault", "list"], 0).stdout_text();
-    assert!(human.contains("No vaults are registered."), "{human}");
+    assert_eq!(human, "0 records\n");
+    let grid = cli(&fixture, port, &["vault", "list", "--format", "table"], 0).stdout_text();
+    assert_eq!(grid, "No vaults are registered.\n");
     assert_eq!(served.terminate().0.code(), Some(0));
 }
 
@@ -387,10 +401,13 @@ fn an_unregistered_directory_is_missing_with_init_guidance() {
         0,
     )
     .stdout_text();
-    assert!(
-        human.contains(&suggested)
-            && human.contains(&format!("norn --port {port} -C {quoted} init")),
-        "{human}"
+    assert_eq!(
+        human,
+        format!(
+            "No registered vault contains {}.\n\nname  {suggested}\n\n\
+             Run norn --port {port} -C {quoted} init\n",
+            path_arg(&dir)
+        )
     );
 
     // An ordinary vault command there is missing, naming the directory and
@@ -675,6 +692,13 @@ fn status_reads_and_reload_tells_a_dry_run_from_activation() {
         &json!({}),
     ));
     assert_eq!(roll_up, native);
+    let human = cli(&fixture, port, &["vault", "status"], 0).stdout_text();
+    assert_eq!(
+        human,
+        "  1 vault by state\n    ready       ··········  0\n    warming     ··········  0\n    \
+         untrusted   ··········  0\n    parked      ··········  0\n    unattached  \
+         ··········  1\n"
+    );
     // A named status observes without attaching.
     for _ in 0..2 {
         let status = json_out(&cli(
@@ -690,10 +714,22 @@ fn status_reads_and_reload_tells_a_dry_run_from_activation() {
         );
     }
     let human = cli(&fixture, port, &["vault", "status", "--vault", "notes"], 0).stdout_text();
-    assert!(
-        human.contains("notes") && human.contains("unattached"),
-        "{human}"
-    );
+    let fields: Vec<_> = human
+        .lines()
+        .filter_map(|line| line.split_once("  "))
+        .map(|(label, value)| (label, value.trim_start()))
+        .collect();
+    for field in [
+        ("name", "notes"),
+        ("state", "unattached"),
+        ("control_files", "None are active yet."),
+        ("engine", "off"),
+        ("section", "undelivered"),
+        ("audit", "metadata (no field values or note text)"),
+        ("kept", "forever"),
+    ] {
+        assert!(fields.contains(&field), "{field:?}: {human}");
+    }
 
     await_ready(port, &bearer, "notes");
     std::fs::create_dir_all(root.join(".norn")).unwrap();
@@ -934,12 +970,15 @@ fn advice_never_embeds_a_settings_path_holding_a_control_character() {
 }
 
 #[test]
-fn a_listed_root_is_one_literal_table_cell() {
+fn a_listed_root_is_one_literal_value() {
     let (fixture, served, port, bearer) = host("cli-root-cell", "");
     let root = a_vault(&fixture, "path\u{1b}[31mred\nline");
     assert_eq!(register(port, &bearer, "notes", &root).status, 200);
-    let human = cli(&fixture, port, &["vault", "list"], 0).stdout_text();
-    assert!(human.contains(r"path\u001b[31mred\u000aline"), "{human:?}");
+    for format in ["records", "table"] {
+        let args = ["vault", "list", "--format", format];
+        let human = cli(&fixture, port, &args, 0).stdout_text();
+        assert!(human.contains(r"path\u001b[31mred\u000aline"), "{human:?}");
+    }
     let report = json_out(&cli(
         &fixture,
         port,
@@ -1047,7 +1086,7 @@ fn named_status_explains_why_the_vault_is_untrusted() {
     assert_eq!(reason["kind"], "schema_unreadable");
     let human = cli(&fixture, port, &named, 0).stdout_text();
     assert!(
-        human.contains("State: untrusted. This version of norn cannot read the vault's schema: ")
+        human.contains("  untrusted. This version of norn cannot read the vault's schema: ")
             && human.contains(reason["detail"].as_str().unwrap())
             && human.contains("Correct the schema or upgrade norn."),
         "{human}"
@@ -1436,9 +1475,8 @@ fn a_first_attach_over_a_broken_config_names_the_config() {
     }
     let status = cli(&fixture, port, &["vault", "status", "--vault", "notes"], 0).stdout_text();
     assert!(
-        status.contains(
-            "State: untrusted. The vault config was refused: the vault config is invalid"
-        ) && status.contains("Fix the vault config, then run any command that reads the vault."),
+        status.contains("  untrusted. The vault config was refused: the vault config is invalid")
+            && status.contains("Fix the vault config, then run any command that reads the vault."),
         "{status}"
     );
     assert!(!status.contains("free disk space"), "{status}");
