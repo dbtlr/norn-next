@@ -11,6 +11,7 @@
 //! verification reaches no verdict, and its copy is gone on every way out.
 
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -531,15 +532,44 @@ fn a_stopped_verification_reaches_no_verdict_wherever_it_stops() {
     assert!(!copy_left(&copy_of(&scratch)), "the unwind left the copy");
 }
 
-/// A store large enough that each step of its verification takes a while,
-/// and how much of its thread's time each of the three statements a stop is
-/// aimed at used in a verification nothing stopped: the page check, the copy
-/// and the copy's full-text check, each from the point before it to the point
-/// after it.
+/// How much of its thread's time each of the three statements a stop is aimed
+/// at uses in a verification of `store` that nothing stops: the page check,
+/// the copy and the copy's full-text check, each from the point before it to
+/// the point after it.
 ///
 /// **The thread's time, not the time that passed.** A busy machine makes a
 /// verification wait to run, and a wall clock would count the wait as the
 /// statement's length.
+fn unstopped_steps(store: &Store) -> [(VerificationPoint, usize, Duration); 3] {
+    let mut marks = Vec::new();
+    assert!(matches!(
+        store
+            .verification_source()
+            .verify(|at| marks.push((at, thread_time()))),
+        Verification::Sound
+    ));
+    let ended = thread_time();
+    let at = |kind: VerificationPoint| marks.iter().position(|(seen, _)| *seen == kind).unwrap();
+    let page_check = marks[1].1 - marks[0].1;
+    let copy = marks[at(VerificationPoint::CopyCheck)].1 - marks[at(VerificationPoint::Copy)].1;
+    let copy_check = ended - marks[at(VerificationPoint::CopyCheck)].1;
+    [
+        (VerificationPoint::Check, 1, page_check),
+        (VerificationPoint::Copy, 1, copy),
+        (VerificationPoint::CopyCheck, 1, copy_check),
+    ]
+}
+
+/// How many unstopped verifications a statement's work is taken from.
+const BASELINES: usize = 3;
+
+/// A store large enough that each step of its verification takes a while,
+/// and the work of each statement a stop is aimed at ([`unstopped_steps`]).
+///
+/// **The work is the least of several runs.** The same statement costs more
+/// of its thread's time on a busy machine, never less, so the least is the
+/// nearest reading of the work itself. One high reading would let a
+/// statement that ran to its end pass for one cut short.
 fn a_store_with_long_steps(
     scratch: &Scratch,
 ) -> (Store, [(VerificationPoint, usize, Duration); 3]) {
@@ -560,24 +590,12 @@ fn a_store_with_long_steps(
         }
         written += 1_500;
         request.finish();
-        let mut marks = Vec::new();
-        assert!(matches!(
-            store
-                .verification_source()
-                .verify(|at| marks.push((at, thread_time()))),
-            Verification::Sound
-        ));
-        let ended = thread_time();
-        let at =
-            |kind: VerificationPoint| marks.iter().position(|(seen, _)| *seen == kind).unwrap();
-        let page_check = marks[1].1 - marks[0].1;
-        let copy = marks[at(VerificationPoint::CopyCheck)].1 - marks[at(VerificationPoint::Copy)].1;
-        let copy_check = ended - marks[at(VerificationPoint::CopyCheck)].1;
-        steps = [
-            (VerificationPoint::Check, 1, page_check),
-            (VerificationPoint::Copy, 1, copy),
-            (VerificationPoint::CopyCheck, 1, copy_check),
-        ];
+        steps = unstopped_steps(&store);
+        for _ in 1..BASELINES {
+            for (least, (_, _, took)) in steps.iter_mut().zip(unstopped_steps(&store)) {
+                least.2 = least.2.min(took);
+            }
+        }
         if steps
             .iter()
             .all(|&(_, _, took)| took >= Duration::from_millis(30))
@@ -594,22 +612,42 @@ fn a_store_with_long_steps(
     (store, steps)
 }
 
-/// One stop of a verification from another thread.
+/// A part of the text SQLite records as it begins the statement that follows
+/// the first point of `kind`: the page check, the copy or the copy's
+/// full-text check.
+fn statement_after(kind: VerificationPoint) -> &'static str {
+    match kind {
+        VerificationPoint::Check => "PRAGMA integrity_check",
+        VerificationPoint::Copy => "VACUUM INTO",
+        VerificationPoint::CopyCheck => "'integrity-check'",
+        VerificationPoint::Row => unreachable!("no stop is aimed at a row"),
+    }
+}
+
+/// One stop of a verification from another thread, sent once the statement
+/// it is aimed at had begun.
 struct Stopped {
-    /// How long after the verification entered the statement the stop was
-    /// sent. The statement cannot have worked for longer than this before
-    /// the stop, and a busy machine wakes the stopper late.
+    /// How long after the verification passed the statement's point the stop
+    /// had been sent. The statement cannot have worked for longer than this
+    /// before the stop, and a busy machine wakes the stopper late.
     asked: Duration,
-    /// How much of its thread's time the verification used from entering the
-    /// statement until it returned.
+    /// How much of its thread's time the verification used from the
+    /// statement's point until it returned.
     worked: Duration,
     /// How long that took to pass, for the reader of a failure.
     passed: Duration,
     verdict: Verification,
 }
 
-/// Stop a verification of `store` from this thread, `after` it enters the
+/// Stop a verification of `store` from this thread, `after` SQLite begins the
 /// statement that follows the `nth` point of `kind`.
+///
+/// **The stopper waits for the statement itself.** A point comes before its
+/// statement, and before the copy's full-text check the copy is opened first,
+/// which takes a while. A stop sent then is met before the statement begins
+/// and shows nothing of a stop in flight. The statement record says when
+/// SQLite began it, so the record must be on and this process must run
+/// nothing else.
 fn stopped_inside(store: &Store, kind: VerificationPoint, nth: usize, after: Duration) -> Stopped {
     let source = store.verification_source();
     let stop = source.stop_handle();
@@ -620,6 +658,9 @@ fn stopped_inside(store: &Store, kind: VerificationPoint, nth: usize, after: Dur
             if at == kind {
                 seen += 1;
                 if seen == nth {
+                    // Forget what began before the point, so the record
+                    // holds only what the verification begins from here.
+                    induced_failure::statements_begun();
                     entered.send((Instant::now(), thread_time())).unwrap();
                 }
             }
@@ -627,10 +668,31 @@ fn stopped_inside(store: &Store, kind: VerificationPoint, nth: usize, after: Dur
         (verdict, thread_time(), Instant::now())
     });
     let (began, working) = entry.recv_timeout(Duration::from_secs(15)).unwrap();
-    thread::sleep(after.saturating_sub(began.elapsed()));
-    let asked = began.elapsed();
+    let begun = statement_after(kind);
+    let in_flight = loop {
+        // A statement another one runs for itself is recorded behind `-- `.
+        let recorded = induced_failure::statements_begun();
+        if recorded
+            .iter()
+            .any(|sql| !sql.starts_with("-- ") && sql.contains(begun))
+        {
+            break true;
+        }
+        if verifying.is_finished() {
+            break false;
+        }
+        thread::sleep(Duration::from_micros(200));
+    };
+    thread::sleep(after);
     stop.stop();
+    // Read once the stop is sent: a stopper that lost its processor just
+    // before sending it sent it late, and must read as late.
+    let asked = began.elapsed();
     let (verdict, worked, returned) = verifying.join().unwrap();
+    assert!(
+        in_flight,
+        "the verification ended with {verdict:?} and never began the statement after {kind:?}"
+    );
     Stopped {
         asked,
         worked: worked - working,
@@ -643,24 +705,53 @@ fn stopped_inside(store: &Store, kind: VerificationPoint, nth: usize, after: Dur
 const STOP_ARRANGEMENTS: usize = 5;
 
 /// **A stop meets the statement in flight**: the page check, the copy and the
-/// copy's full-text check alike. Stopped from another thread a tenth of the
-/// way into each, the verification returns without a verdict having done far
-/// less than the statement's work, and the copy is gone.
+/// copy's full-text check alike. Stopped from another thread once each has
+/// begun, the verification returns without a verdict having done far less
+/// than the statement's work, and the copy is gone.
 ///
 /// **The work is the verification thread's own time.** After a stop that
-/// thread runs for under a millisecond, but on a busy machine it can wait
-/// hundreds of milliseconds to run at all, and the thread that joins it can
-/// wake later still. Time that passed would charge the stop for both.
+/// thread usually runs for under a millisecond, but on a busy machine it can
+/// wait hundreds of milliseconds to run at all, and the thread that joins it
+/// can wake later still. Time that passed would charge the stop for both.
 ///
-/// **A stop sent too late to judge is arranged again.** The stopper sleeps
-/// for a tenth of the statement and can wake much later, even after the
-/// statement has ended. A statement that ran on is then no evidence against
-/// the stop, so that run is not judged. A machine that wakes the stopper late
-/// every time fails the case by naming that. A stop sent in the statement's
-/// first quarter is always judged, and its bound is the one a stop on time
+/// **A stop sent too late to judge is arranged again.** The stopper can wake
+/// much later than it meant to, even after the statement has ended. A
+/// statement that ran on is then no evidence against the stop, so that run is
+/// not judged. A machine that wakes the stopper late every time fails the
+/// case by naming that. A stop sent within a quarter of the statement's work
+/// of its point is always judged, and its bound is the one a stop on time
 /// has.
+///
+/// The statement record is process-wide, so the case runs alone in a child.
 #[test]
 fn a_stop_from_another_thread_interrupts_the_statement_in_flight() {
+    const CHILD: &str = "NORN_VERIFICATION_STOP_CHILD";
+    const COMPLETED: &str = "verification stop completed";
+    if std::env::var_os(CHILD).is_none() {
+        let child = Command::new(std::env::current_exe().expect("this suite's executable"))
+            .args([
+                "--exact",
+                "verification::a_stop_from_another_thread_interrupts_the_statement_in_flight",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .expect("running the isolated stop");
+        assert!(
+            child.status.success(),
+            "the stop failed:\n{}\n{}",
+            String::from_utf8_lossy(&child.stdout),
+            String::from_utf8_lossy(&child.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&child.stdout).contains(COMPLETED),
+            "the isolated child did not complete the stop:\n{}",
+            String::from_utf8_lossy(&child.stdout)
+        );
+        return;
+    }
+
+    induced_failure::record_statements_begun();
     let scratch = Scratch::new("source-interrupted");
     let (store, steps) = a_store_with_long_steps(&scratch);
     for (kind, nth, took) in steps {
@@ -687,20 +778,26 @@ fn a_stop_from_another_thread_interrupts_the_statement_in_flight() {
             );
             assert!(
                 !in_time,
-                "a stop {:?} into the statement after {kind:?}, which works for {took:?}, \
-                 returned after {:?} of work, {:?} after the statement began",
+                "a stop {:?} after the point of the statement after {kind:?}, which works for \
+                 {took:?}, returned after {:?} of work, {:?} after that point",
                 stopped.asked, stopped.worked, stopped.passed
             );
             late.push(stopped.asked);
             assert!(
                 late.len() < STOP_ARRANGEMENTS,
-                "the stop meant for {:?} into the statement after {kind:?}, which works for \
-                 {took:?}, was sent {late:?} into it: this machine woke the stopper too late \
-                 every time, which says nothing of the stop",
-                took / 10
+                "the stop for the statement after {kind:?}, which works for {took:?}, was sent \
+                 {late:?} after its point: this machine woke the stopper too late every time, \
+                 which says nothing of the stop"
             );
         }
     }
+    induced_failure::stop_recording_statements();
+    report_completion(COMPLETED);
+}
+
+#[allow(clippy::disallowed_macros)] // Machine-consumed child completion signal.
+fn report_completion(marker: &str) {
+    println!("{marker}");
 }
 
 /// Verification copy lifecycle: leftover files cleared before copy/discard,
