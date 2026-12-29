@@ -15,7 +15,7 @@
 //! ordered it; without it the request and its answer are byte for byte what
 //! they would be without the option. The client reconstructs nothing.
 use super::dispatch::Client;
-use super::find::{cell, header, label};
+use super::find::{Marks, cell, header, label, labelled, projected};
 use super::grammar::{FIELD_FLAG_HELP, Filters, PageRequest, Paging, Projection};
 use super::reads::{self, FILTER_HELP, SELECT_HELP, Shown, continuation, notes};
 use super::select::VaultOption;
@@ -23,11 +23,12 @@ use super::usage;
 use loomcli_core::{Command, Context, Error, Inputs, ValueResult, ViewContext};
 use loomcli_validators::one_of;
 use norn_console::{
-    Column as View, CommandExample, HELP_COMMAND, HelpCommandFacts, TableConfig, literal, table,
+    Column as View, CommandExample, Entries, HELP_COMMAND, HelpCommandFacts, TableConfig, literal,
+    record_set, table,
 };
 use norn_wire::{
     Column, Freshness, Hit, HitExplanation, LadderDeclaration, Rung, RungReport, RungSelection,
-    RungSet, Score, SearchParams, SearchReport, VaultAddress, Verb,
+    RungSet, Score, SearchParams, SearchReport, VaultAddress, VaultAnswer, Verb,
 };
 use serde_json::json;
 
@@ -170,7 +171,7 @@ pub(super) fn command(client: Client) -> Command<Search, ValueResult<Shown<Searc
             norn_console::page_views(human, |meta| {
                 meta["report"]["page"].as_object_mut()?.remove("rows")
             })
-            .view(norn_console::TABLE, loomcli_core::View::new(human)),
+            .view(norn_console::TABLE, loomcli_core::View::new(grid)),
         )
         .action(
             move |ctx: Context<Search, ValueResult<Shown<SearchReport>>>| {
@@ -193,9 +194,34 @@ pub(super) fn command(client: Client) -> Command<Search, ValueResult<Shown<Searc
 }
 
 fn human(shown: &Shown<SearchReport>, ctx: &ViewContext) -> Result<String, Error> {
+    let columns = labelled(&shown.labels, &["score", "explanation"]);
+    let marks = Marks::new(ctx);
+    let rows: Vec<Entries> = shown
+        .answer
+        .report
+        .page
+        .rows
+        .iter()
+        .map(|hit| {
+            let mut entries = vec![
+                ("path".to_owned(), literal(hit.path.as_str())),
+                ("score".to_owned(), hit.score.to_string()),
+            ];
+            if let Some(reached) = &hit.explanation {
+                entries.push(("explanation".to_owned(), explanation(reached)));
+            }
+            if let Some(row) = &hit.document {
+                entries.extend(projected(row, &columns, &marks));
+            }
+            entries
+        })
+        .collect();
+    Ok(record_set("path", &rows, ctx)? + &closing(&shown.answer))
+}
+
+fn grid(shown: &Shown<SearchReport>, ctx: &ViewContext) -> Result<String, Error> {
     let answer = &shown.answer;
-    let report = &answer.report;
-    let page = &report.page;
+    let page = &answer.report.page;
     let explained = page.rows.iter().any(|hit| hit.explanation.is_some());
     let mut text = if page.rows.is_empty() {
         "No documents on this page.\n".to_owned()
@@ -231,7 +257,16 @@ fn human(shown: &Shown<SearchReport>, ctx: &ViewContext) -> Result<String, Error
         }
         table(TableConfig::new().columns(columns)).render(&page.rows, ctx)?
     };
-    text.push_str(&ladder(&report.ladder));
+    text.push_str(&closing(answer));
+    Ok(text)
+}
+
+/// What follows the hits of either human view: how they were ranked, then
+/// what the answer carries beside them.
+fn closing(answer: &VaultAnswer<SearchReport>) -> String {
+    let report = &answer.report;
+    let page = &report.page;
+    let mut text = ladder(&report.ladder);
     if let Some(k) = page.rows.iter().find_map(|hit| match &hit.explanation {
         Some(HitExplanation::Fused { k, .. }) => Some(*k),
         _ => None,
@@ -242,7 +277,7 @@ fn human(shown: &Shown<SearchReport>, ctx: &ViewContext) -> Result<String, Error
     }
     text.push_str(&notes(answer));
     text.push_str(&continuation(page.next.as_ref(), &page.moved));
-    Ok(text)
+    text
 }
 
 /// A wire word, as the wire spells it.
@@ -487,5 +522,55 @@ mod tests {
             },
         )
         .await;
+    }
+
+    use crate::reads::testing::{answer, piped};
+    use serde_json::Value;
+
+    fn shown(labels: &[&str], rows: Value) -> Shown<SearchReport> {
+        Shown {
+            labels: labels.iter().map(|label| (*label).to_owned()).collect(),
+            answer: answer(json!({
+                "ladder": {"rungs": [{"rung": "lexical"}], "repeatable": true},
+                "page": {"rows": rows, "next": null, "moved": []},
+                "rule_sets": [],
+            })),
+        }
+    }
+
+    #[test]
+    fn a_hit_is_a_record_with_its_score_its_explanation_then_its_columns() {
+        let fields = json!({"state": "known", "value": {
+            "score": {"kind": "scalar", "raw": "9"},
+            "status": {"kind": "scalar", "raw": "draft"}}});
+        let hit = json!({"path": "a.md", "score": 0.5,
+            "document": {"path": "a.md", "fields": fields},
+            "explanation": {"ranking": "fused", "method": "reciprocal_rank", "k": 60,
+                "contributions": [{"rung": "lexical", "rank": 1, "contribution": 0.25},
+                    {"rung": "vector", "rank": 2, "contribution": 0.25}],
+                "score": 0.5}});
+        let labels = ["field:score", "field:explanation", "field:status"];
+        assert_eq!(
+            piped(human, &shown(&labels, json!([hit]))),
+            "path               a.md\n\
+             score              0.5\n\
+             explanation        lexical rank 1 adds 0.25, vector rank 2 adds 0.25\n\
+             field:score        \"9\"\n\
+             field:explanation  (absent)\n\
+             status             \"draft\"\n\n\
+             1 record\n\
+             Ranked by lexical.\n\
+             Each rung that ranked a hit adds 1 / (60 + rank) to its score.\n"
+        );
+    }
+
+    #[test]
+    fn a_search_that_finds_nothing_counts_no_record_and_names_its_ranking() {
+        let none = shown(&[], json!([]));
+        assert_eq!(piped(human, &none), "0 records\nRanked by lexical.\n");
+        assert_eq!(
+            piped(grid, &none),
+            "No documents on this page.\nRanked by lexical.\n"
+        );
     }
 }

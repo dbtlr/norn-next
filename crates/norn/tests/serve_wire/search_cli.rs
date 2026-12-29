@@ -276,14 +276,14 @@ fn search_pages_end_with_metadata_and_report_unsatisfied_parts_and_refusals() {
     let (empty, rows) = from_lines(&run(&["search", "nowhere"], 0));
     assert_eq!((rows, empty["unsatisfied"].clone()), (0, json!([])));
     assert!(empty["report"]["ladder"].is_object());
-    let table = cli(
+    let human = cli(
         &fixture,
         port,
         &["--vault", "notes", "search", "nowhere"],
         0,
     )
     .stdout_text();
-    assert!(table.contains("No documents on this page."), "{table}");
+    assert_eq!(human, "0 records\nRanked by lexical.\n");
 
     // A query of no word and an unknown field answer, and exit 3.
     let (wordless, rows) = from_lines(&run(&["search", "!!!"], 3));

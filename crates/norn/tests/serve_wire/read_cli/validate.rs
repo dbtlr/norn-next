@@ -275,7 +275,10 @@ fn the_filtered_verdict_decides_exits_zero_three_and_four_with_both_facts_kept()
         "{past}"
     );
     assert_eq!(past["report"]["has_errors"], true);
-    assert!(human(&["validate", "--path", "none/**"], 0).contains("No findings on this page."));
+    assert_eq!(
+        human(&["validate", "--path", "none/**"], 0),
+        "0 records\nVerdict: no matching errors.\n"
+    );
     assert_eq!(served.terminate().0.code(), Some(0));
 }
 
