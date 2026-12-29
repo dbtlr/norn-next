@@ -50,12 +50,15 @@ Two layers have different promises:
   them: a finding's `id`, `generation` and `rule_set`, and the `rule_sets`
   list.
 - A span's `byte_offset`. Its line and column are shown.
-- In a plan: the file hashes and conditions of its transitions, the root
-  identity, and a preview's approval, which the command line carries itself.
+- In a plan: the file hashes of its transitions, the conditions it must
+  meet, the root identity, and a preview's approval, which the command line
+  carries itself. A repair shows its planning conditions.
 - Inside a document's record, the keys of a collection item beyond the ones
   that identify it. `get --collection` shows every key of each item.
-- In the `audit` list: a file's hashes, the build, the root identity and the
-  audit detail. `audit --record` shows them.
+- In the `audit` list: when a record ended, its position, a file's hashes
+  and stored text, the build, the root identity and the audit detail.
+  `audit --record` shows them. The ID of the history that was read is shown
+  by `vault status`.
 
 ## Formats
 
@@ -256,6 +259,9 @@ write: one line for each change.
   no detail ends at its target. The action, the target and the detail are
   `primary`. A before and after inside one detail is written
   `before → after`.
+- **Names and values.** A path, a folder and a field name are printed bare.
+  A value, a text, a heading, a tag and the text of a link are each one JSON
+  string or value, so a space at either end shows and a line break is `\n`.
 - **No marker.** A line that describes no change, such as an unchanged file,
   has a space in place of the marker.
 - **A long target.** A target wider than 48 columns prints whole and pushes
@@ -264,11 +270,12 @@ write: one line for each change.
   detail to the next line at four spaces, and a `→` moves with it:
   `    →  projects/release-plan.md`.
 - **Order.** Folders made, folders removed, then the plan's operations in
-  plan order, each followed by the rewrites it causes.
+  plan order, each followed by the rewrites it causes, then the lines that
+  have no marker.
 - **Count.** A preview ends with a count line: a blank line, then
   `4 changes` or `1 change`, `dim`. It counts the lines that have a marker. A
-  preview with no change prints `0 changes`. The outcome of a write has no
-  count line.
+  preview with nothing to change says so in a status line and has no count
+  line. The outcome of a write has no count line.
 
 ### Message lines
 
@@ -281,7 +288,7 @@ prose in a rendering.
 | Result | `Ranked by lexical.`, `Audit record f32d01342a3550002720178642b995cc` |
 | Verdict | `Verdict: no matching errors.` |
 | Unsatisfied part | `Unsatisfied: Unknown field "nosuch". Check its spelling.` |
-| Warning | `Warning: forced schema violation. …` |
+| Warning | `Warning: forced schema violation. …`, `Attention: notes: …` |
 | Continuation | `More rows. Continue with --cursor 'eyJ…'` |
 | Next step | `Next: have your agent turn the schema's commented hints into declarations.` |
 
@@ -292,6 +299,12 @@ prose in a rendering.
 - A line after the data stands directly under it, or under its count line,
   with no blank line. After a record block or a body, which have no count
   line, one blank line comes first.
+- A warning line starts with the words that say what it is about:
+  `Warning:` for an answer, `Attention:` for a vault, `Problem:` for the
+  registry, `Machine:` for a machine file, `Link warning in` for a link, and
+  in `serve --check` the level of a finding, such as `warning (registry):`.
+  Where a warning names a file and a remedy, each follows on its own line,
+  indented under the sentence.
 
 ## Commands
 
@@ -524,7 +537,9 @@ watch   native
 print a status line where they have one, then the registration as one record
 block with the same labels. `vault register`, `vault set` and `vault status`
 add the vault's `state`, and `vault status` one field for each thing the host
-holds for the vault. `vault resolve` shows no state.
+holds for the vault, such as `control_files`, `engine`, `activated`, `audit`,
+`kept` and `history`. `vault resolve` shows no state, and neither does a
+`vault set` that changes only audit settings.
 
 ```text
 Registered "notes".
@@ -597,9 +612,10 @@ Preview for notes. Nothing written.
 | A file the change leaves behind | | `leave behind` | the file | |
 | A file of an interrupted plan | | `unchanged`, `already landed`, `pending` | the file | |
 
-A text in a detail is one JSON string, so a line break is `\n`. A link
-warning, and a document whose link warnings are incomplete, is a warning
-line.
+An operation of an authored plan that carries an `id` or a `requires` list
+shows them at the end of its detail, in parentheses. A plan note and an
+operation's note are message lines after the count. A link warning, and a
+document whose link warnings are incomplete, is a warning line.
 
 The outcome of a write is a status line, a change line for each file with what
 became of it, and the audit record as a result line.
@@ -621,10 +637,12 @@ Audit record f32d01342a3550002720178642b995cc
 - A change that was already made prints a status line, its files as change
   lines and the audit record.
 - A repair adds, after the change lines: a record block with the generation
-  of the findings it read and the number of selected findings that remain; a
-  record set, under a section header, of the findings it left alone, with
-  `path` as the identifier and the reason and evidence of each; its
-  advisories as message lines; and the continuation line.
+  of the findings it read and the number of selected findings that remain;
+  under `Citations:`, a record set of the findings each operation answers,
+  with `operation` as the identifier; under `Skipped findings:`, a record
+  set of the findings it left alone, with `path` as the identifier and the
+  reason and evidence of each; its planning conditions and advisories as
+  message lines; and the continuation line.
 - `init` in a directory that no registration contains prints a status line,
   a record block with the suggested `name` and what accepting would do, and
   the next step.
@@ -648,12 +666,14 @@ targets  edit notes/welcome.md
 ```
 
 - A record also shows, when it holds them: `forced`, `approval`, `cause`,
-  `settled`, the findings a repair skipped, the folders made and removed, the
-  number of targets not shown, and that it holds the text of its files.
+  `settled`, the findings a repair `skipped`, the folders made and removed,
+  the number of targets not shown, and under `holds_text` that it holds the
+  text of its files. A target's line adds what Norn saw of it later and its
+  path outside the vault.
 - A mark, such as a gap in the history, is a record whose first field is
-  `mark`.
-- `--record` adds every field the record holds, and for each target what
-  Norn saw of it later and its path outside the vault.
+  `mark`, with `at` and its sentence under `facts`.
+- `--record` adds every field the record holds, and under each target's
+  line, indented, its hashes and stored text.
 - A vault with no history prints one status line and no count.
 
 `audit archives` is a record set. The identifier is `history`. An archive
@@ -696,15 +716,15 @@ or after a status line. Their labels are plain phrases.
 `doctor` adds the registry: the vaults by state as tally rows, the engines as
 a record set whose identifier is `name`, and the state of the registry as a
 result line. A vault that needs attention, a registry problem and a machine
-finding are warning lines, and a registry that cannot be reached is a status
-line in place of the tally. `doctor --recover-audit` prints a status line,
+finding are warning lines after it, and a registry that cannot be reached is a
+status line in place of the tally. `doctor --recover-audit` prints a status line,
 one record block and its warnings.
 
 ```text
 Installation
 Config directory  /home/sam/.config/norn (present)
 Token file        present, holding a token to connect with
-Host log          /home/sam/.local/state/norn/serve.log (present)
+Host log          /home/sam/.local/state/norn/serve.log (usable)
 Endpoint          127.0.0.1:28472 answers: a verified host, started explicitly, build 1.0.0+0a1b2c3d
 
 Registry
@@ -723,7 +743,10 @@ Registry: sound
 ```
 
 `serve --check` and `serve --prepare` add the registrations as a record set
-whose identifier is `name`.
+whose identifier is `name`. `serve --check` shows each one's `compatibility`
+and the paths and settings its report holds, and `serve --prepare` each one's
+`transition`. Inside `install` and `self-update`, the sentence that names the
+prepared build is the section header of that record set.
 
 ## Add a command
 
