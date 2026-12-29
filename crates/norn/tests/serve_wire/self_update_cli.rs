@@ -1013,7 +1013,7 @@ fn the_text_report_of_an_update_shows_the_new_release_as_installed() {
     assert_eq!(row("SHA-256"), json["sha256"], "{text}");
     let words: Vec<&str> = text.split_whitespace().collect();
     let replaced = format!(
-        "Replaced managed release 0.51.0 build {} SHA-256 {}",
+        "Replaced managed release 0.51.0 (stable) build {} SHA-256 {}",
         json["copy"]["build"].as_str().unwrap(),
         json["replaced"]["sha256"].as_str().unwrap()
     );

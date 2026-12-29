@@ -822,8 +822,9 @@ fn updated_text(updated: &Updated, ctx: &ViewContext) -> Result<String, Error> {
         entries.push((
             "Replaced",
             format!(
-                "{}\nbuild {}\nSHA-256 {}",
+                "{} ({})\nbuild {}\nSHA-256 {}",
                 replaced.words(),
+                copy.class,
                 literal(&copy.build),
                 literal(&replaced.sha256)
             ),
