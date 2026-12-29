@@ -213,7 +213,8 @@ pub(crate) fn header(label: &str) -> String {
 /// in a row is marked by the word for its severity, in that severity's
 /// colour, and not by its glyph: one character outside ASCII takes the whole
 /// page off the fast path of Loom's last pass, which cost a page of a
-/// thousand findings about fifteen times as long.
+/// thousand findings about fifteen times as long. A resolved link is the
+/// exception: it is written with `→`, so a page of links is not ASCII.
 pub(crate) struct Marks {
     arrow: String,
     warning: String,

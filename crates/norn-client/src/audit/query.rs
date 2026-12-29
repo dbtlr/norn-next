@@ -327,7 +327,7 @@ pub(crate) fn seen(observed: &str) -> String {
 fn target_line(record: &AuditRecord, target: &AuditTarget) -> String {
     let mut line = literal(&target.change);
     if let Some(earlier) = &target.earlier_path {
-        // The words main printed, which also keep a page of moves in ASCII.
+        // `->` and not an arrow glyph, which keeps a page of moves in ASCII.
         line.push_str(&format!(" {} ->", literal(earlier.as_str())));
     }
     line.push_str(&format!(" {}", literal(target.path.as_str())));

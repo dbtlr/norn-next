@@ -46,8 +46,9 @@ fn colour(index: u8, sixteen: Ansi16Color) -> loomcli_core::Style {
 }
 
 /// The colours of the six tokens every rendering names, as
-/// `docs/cli-output.md` lists them. Values keep the terminal's own
-/// foreground, so the mapping gives `primary` none.
+/// `docs/cli-output.md` lists them, and of Loom's `info`, which has the
+/// colour of `highlight`. Values keep the terminal's own foreground, so the
+/// mapping gives `primary` none.
 pub fn theme() -> Plugin {
     loomcli_plugins::theme::theme(
         ThemeMapping::new()

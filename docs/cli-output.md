@@ -30,8 +30,9 @@ Two layers have different promises:
    cursor, each warning and each unsatisfied part are facts.
    [What records leaves out](#what-records-leaves-out) is a closed list, and
    anything else that `json` holds and `records` omits is a defect.
-5. **One blank line separates two parts, never two.** Text under `Body:` is a
-   document's own and keeps its blank lines.
+5. **One blank line separates two parts, never two.** A document's own text
+   keeps its blank lines wherever it is printed: under `Body:`, as the value
+   of `body`, and as stored text in `audit --record`.
 6. **A record set states its size.** It ends with a count line.
 7. **Quiet by default.** No banner and no celebration. The result is the
    output.
@@ -53,6 +54,16 @@ Two layers have different promises:
 - In a plan: the file hashes of its transitions, the conditions it must
   meet, the root identity, and a preview's approval, which the command line
   carries itself. A repair shows its planning conditions.
+- The hash and byte length of a finding's value that is shown whole. A cut
+  value shows both.
+- The finding kind and the rules of a forced schema violation. `validate`
+  shows them once the change is written.
+- The line breaks that end a body or a template, where the text is a field's
+  value.
+- The fingerprints in a `vault reload` answer. `vault status` shows those that
+  are active.
+- In `self-update`, how many releases the search listed and how many manifests
+  it fetched.
 - Inside a document's record, the keys of a collection item beyond the ones
   that identify it. `get --collection` shows every key of each item.
 - In the `audit` list: when a record ended, its position, a file's hashes
@@ -100,14 +111,14 @@ every rendering names a token, never a colour.
 | Token | Used for | 256-colour | 16-colour |
 |---|---|---|---|
 | `primary` | Values and sentences. The terminal's own foreground. | none | none |
-| `dim` | Labels, leaders, section headers, the count line. | 244 | bright black |
+| `dim` | Labels, leaders, section headers, the count line, the header of a grid. | 244 | bright black |
 | `highlight` | The one value worth the eye: a record's identifier, a tally's count. | 67 | bright blue |
 | `success` | The pass glyph and the `+` marker. | 108 | green |
-| `warning` | The warning glyph and the `~` marker. | 178 | yellow |
-| `error` | The error glyph and the `-` marker. | 167 | red |
+| `warning` | The warning glyph, the `~` marker and the severity word `warning` in a record. | 178 | yellow |
+| `error` | The error glyph, the `-` marker and the severity word `error` in a record. | 167 | red |
 
-- A severity token colours its glyph or marker only. The rest of the line
-  keeps its own token.
+- A severity token colours its glyph, its marker, or the severity word in a
+  record. The rest of the line keeps its own token.
 - Colour follows Loom's policy: on at a terminal that supports it unless
   `NO_COLOR` has a value, and on in a pipe too when `FORCE_COLOR` has a
   value. `json` and `jsonl` are never coloured.
@@ -130,7 +141,8 @@ every rendering names a token, never a colour.
 
 No other glyph, no emoji and no box drawing appears in `records`. Each of
 `✔`, `⚠` and `✘` stands beside a word or a count, so a terminal that cannot
-draw it loses nothing.
+draw it loses nothing. On a terminal that Loom knows cannot draw a glyph, Loom
+prints its substitute, such as `‼` for `⚠`.
 
 ## Primitives
 
@@ -170,7 +182,9 @@ due     "2027-01-10"
   severity by its word and not its glyph, and the `audit` list writes a move
   as `->`. Loom's last pass over a page is many times slower once the page
   holds one character outside ASCII, so a glyph in every row would cost a
-  page of a thousand rows more than the grid it replaces.
+  page of a thousand rows more than the grid it replaces. A resolved link in
+  `find`, `search` and `get` is the exception: it is written with `→`, so a
+  page of links is not ASCII.
 - **Nothing to show.** A key whose value is null has no line. A value that is
   empty text keeps its line: off a terminal the padded label and the gap
   remain, and at a terminal the line ends at the label.
@@ -279,9 +293,9 @@ write: one line for each change.
   have no marker.
 - **Count.** A preview ends with a count line: a blank line, then
   `4 changes` or `1 change`, `dim`. It counts the lines that have a marker,
-  which are the plan's operations and the folders they make or remove. A
-  preview with nothing to change says so in a status line and has no count
-  line. The outcome of a write has no count line.
+  which are the plan's operations, the rewrites they cause, and the folders
+  they make or remove. A preview with nothing to change says so in a status
+  line and has no count line. The outcome of a write has no count line.
 - **A plan partly in place.** Where some files already hold what the plan
   gives them and others do not, the section header `Original operations`
   stands directly above the change lines. The operations under it, and the
@@ -350,8 +364,8 @@ More rows. Continue with --cursor 'eyJ…'
   document it resolves to, or its health in parentheses when it resolves to
   none or to several; a heading by its marks and text, as in `## Risks`; a
   block by `^ID`; a finding by its severity, kind, target and message.
-  Tags are listed on one line. A collection that was cut ends with
-  `(2 of 5 shown)`.
+  Tags are listed on one line. A collection with no item prints `(none)`, and
+  one that was cut ends with `(2 of 5 shown)`.
 - `body` prints the text, and `(240 of 9000 bytes shown)` after it when it
   was cut.
 - No matching document prints `0 records`.
@@ -670,7 +684,9 @@ Audit record f32d01342a3550002720178642b995cc
   with `operation` as the identifier; under `Skipped findings:`, a record
   set of the findings it left alone, with `path` as the identifier and the
   reason and evidence of each; its planning conditions and advisories as
-  message lines; and the continuation line.
+  message lines; and the continuation line. In a repair that was applied, the
+  audit record line comes before these parts, directly under the change
+  lines, or under the status line when no file changed.
 - `init` in a directory that no registration contains prints a status line,
   a record block with the suggested `name` and what accepting would do, and
   the next step.
@@ -739,13 +755,15 @@ created  2026-12-29 05:30:29 UTC
 
 `doctor`, `serve --check`, `serve --prepare`, `install`, `self-update`,
 `service` and `--version` each print one record block under a section header
-or after a status line. Their labels are plain phrases.
+or after a status line. `service status` prints its record block alone. Their
+labels are plain phrases.
 
 `doctor` adds the registry: the vaults by state as tally rows, the engines as
-a record set whose identifier is `name`, and the state of the registry as a
-result line. A vault that needs attention, a registry problem and a machine
-finding are warning lines after it, and a registry that cannot be reached is a
-status line in place of the tally. `doctor --recover-audit` prints a status line,
+a record set whose identifier is `name`, then the state of the registry. A
+sound registry has a result line. A registry with problems has a `Problem:`
+line for each instead. A vault that needs attention and a machine finding are
+warning lines too, and a registry that cannot be reached is a status line in
+place of the tally. `doctor --recover-audit` prints a status line,
 one record block and its warnings.
 
 ```text
@@ -794,7 +812,7 @@ prepared build is the section header of that record set.
 ## Not allowed
 
 - A grid, a rule line or box drawing in `records`.
-- Two blank lines in a row, outside text under `Body:`.
+- Two blank lines in a row, outside a document's own text.
 - A progress bar or a spinner in a result. Progress goes to stderr, at a
   terminal only.
 - Colour in `json` or `jsonl`.
