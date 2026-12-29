@@ -587,7 +587,9 @@ impl<V: VaultView, I: Following + ?Sized> Reading for Over<'_, V, I> {
 /// ([`declared`]). A route then skips where its link cascade may respell a
 /// link in a field a rule reads by value, judged on every state its holder
 /// may end in, so the answer depends on no other route's ([`declared`]'s
-/// respell check); and where its destination collides with an earlier route
+/// respell check); where a bare link it respells, moving a document off the
+/// vault root from beside another of its name, leaves a holder judged
+/// differently as the plan ends it; and where its destination collides with an earlier route
 /// of the batch the plan makes, in batch order. Each document then takes the
 /// composition its route's fate decides, and its link fixes compose onto it
 /// last, resolved over the routes so settled, as every link a fix writes is
