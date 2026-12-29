@@ -311,12 +311,14 @@ fn a_rebuild_is_a_status_line_and_the_block_of_its_judgment() {
          root           /srv/notes\n\
          schema_path    /srv/notes/.norn/schema.yaml\n\
          semantic       on\n\
-         work           rebuild the index from the vault: a rebuild was asked for\n";
+         work           rebuild the index from the vault: a rebuild was asked for\n\
+         reason         requested\n";
     assert_eq!(
         said(rebuilt, &rebuild_report(json!({}))),
         format!(
             "Dry run for \"notes\": the index is built again from the vault's documents, and its \
-             embeddings are kept. Nothing was discarded.\n{block}"
+             embeddings are kept. Nothing was discarded.\n{block}\
+             observe        vault_status\n"
         )
     );
     assert_eq!(
@@ -348,8 +350,42 @@ fn a_rebuild_that_regenerates_shows_the_sidecar_the_target_and_the_findings() {
             "\nwork           rebuild the index from the vault: an earlier format\n\
              \x20              discard and recompute the embeddings: another model\n\
              findings       warning (sidecar): another model wrote it.\n\
+             reason         requested\n\
              sidecar        /d/semantic.sqlite3\n\
-             target         0.2.0+b\n"
+             target         0.2.0+b\n\
+             observe        vault_status\n"
+        ),
+        "{text}"
+    );
+}
+
+/// The block shows the check's own work only where the rebuild's work leaves
+/// some of it out, and names the verb to follow a rebuild with wherever the
+/// status line does not.
+#[test]
+fn a_rebuild_shows_the_work_and_the_verb_that_nothing_else_names() {
+    let mut report = rebuild_report(json!({"reason": "version_transition", "started": true}));
+    report.report.check.work = report.report.work.clone();
+    let text = said(rebuilt, &report);
+    assert!(
+        text.ends_with("\nreason         version_transition\n"),
+        "{text}"
+    );
+    assert!(!text.contains("first-use work"), "{text}");
+
+    report
+        .report
+        .check
+        .work
+        .push(PlannedWork::ComputeEmbeddings);
+    report.report.observe = Verb::VaultList;
+    let text = said(rebuilt, &report);
+    assert!(
+        text.ends_with(
+            "\nfirst-use work  rebuild the index from the vault: a rebuild was asked for\n\
+             \x20               compute embeddings\n\
+             reason          version_transition\n\
+             observe         vault_list\n"
         ),
         "{text}"
     );

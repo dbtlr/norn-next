@@ -888,13 +888,25 @@ fn rebuild(client: Client) -> Command<Rebuild, ValueResult<SelectedRebuild>> {
 }
 
 /// What the rebuild does or would do as a status line, then the judgment it
-/// was made from as a record block, with the rebuild's own work.
+/// was made from as a record block, with the rebuild's own work and what the
+/// status line leaves out.
 fn rebuilt(selected: &SelectedRebuild, ctx: &ViewContext) -> Result<String, Error> {
     let report = &selected.report;
     let mut fields = super::check::registration(&report.check, &report.work);
+    let judged = &report.check.work;
+    if judged.iter().any(|work| !report.work.contains(work)) {
+        let work: Vec<String> = judged.iter().map(super::check::work_words).collect();
+        fields.push(("first-use work", work.join("\n")));
+    }
+    let reason = json!(report.reason);
+    fields.push(("reason", literal(reason.as_str().unwrap_or_default())));
     if let Some(regeneration) = &report.regeneration {
         fields.push(("sidecar", literal(&regeneration.sidecar)));
         fields.push(("target", literal(&regeneration.target)));
+    }
+    // The status line of a started rebuild names `vault status`.
+    if !(report.started && report.observe == Verb::VaultStatus) {
+        fields.push(("observe", report.observe.as_str().to_owned()));
     }
     let status = rebuild_status(selected);
     Ok(format!("{status}\n{}", record("name", &fields, ctx)?))

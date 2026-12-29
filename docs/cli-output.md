@@ -602,8 +602,11 @@ hold no list of changes, so a status line says what happened or would happen.
 `vault rebuild` and its dry run print a status line that says what happens to
 the index and the embeddings, then the check of the vault as one record block,
 with the labels `serve --check` gives a registration. `work` lists the work of
-the rebuild. A rebuild that discards embeddings adds the `sidecar` file it
-discards and the `target` build that computes them again.
+the rebuild, `first-use work` the work of the check where the rebuild's leaves
+some of it out, and `reason` why the rebuild runs. A rebuild that discards
+embeddings adds the `sidecar` file it discards and the `target` build that
+computes them again. `observe` names the command that follows a rebuild where
+the status line does not.
 
 ```text
 Dry run for "notes": the index is built again from the vault's documents, and the vault runs no semantic engine. Nothing was discarded.
@@ -614,6 +617,8 @@ root           /home/sam/notes
 schema_path    /home/sam/notes/.norn/schema.yaml
 semantic       absent
 work           rebuild the index from the vault: a rebuild was asked for
+reason         requested
+observe        vault_status
 ```
 
 ### Previews and writes
