@@ -35,7 +35,7 @@ use crate::plan::document::is_false;
 use crate::plan::operation::{
     AuthorCondition, Operation, OperationKind, settle_written_properties, written,
 };
-use crate::plan::value::{ValueMap, Variables};
+use crate::plan::value::{ValueMap, Variables, written_fields};
 
 /// What a `new` creates: the document at a path, the document a creation
 /// rule makes, or an inbox capture.
@@ -331,7 +331,7 @@ struct NewKeys {
     #[serde(default, deserialize_with = "written")]
     variables: Option<Variables>,
     /// The frontmatter fields the document is created with. Not with `path`.
-    #[serde(default, deserialize_with = "written")]
+    #[serde(default, deserialize_with = "written_fields")]
     fields: Option<ValueMap>,
     /// The document's body. Not with `path`.
     #[serde(default, deserialize_with = "written")]

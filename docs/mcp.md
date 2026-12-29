@@ -418,6 +418,9 @@ For `apply`, the `plan` argument takes either of two objects.
   and required keys. The host checks every nested value, including the
   transitions and conditions.
 
+A frontmatter value can nest [at most 50 lists and
+maps](cli.md#depth-of-field-values).
+
 When sending [JSON field values](cli.md#numbers-in-json-field-values),
 quote numeric identifiers to preserve their digits. Integers must fit the
 signed 64-bit range, including in conditions and plans. Preserve number

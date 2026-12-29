@@ -70,7 +70,6 @@ use norn_wire::{
 use super::elements::{self, Offending, Proposed, Replacement};
 use super::{Document, Fix, Fixing, State, cited, field_of, head, skip, value_candidates};
 use crate::applier::Held;
-use crate::planner::edit::edited;
 
 /// The value a field declared `shape` holds once re-shaped, or `None` where
 /// no re-shape is proved unique: a scalar under a list is the one item of a
@@ -227,7 +226,7 @@ pub(super) fn reshape(
     };
     let set = document.set(&state.at, field, reshaped.clone());
     let candidates = candidate_of(&reshaped);
-    let bytes = edited(&set, &state.bytes).map_err(|detail| {
+    let bytes = super::set_into(&set, &state.bytes).map_err(|detail| {
         Box::new(
             skip(row, SkipReason::JudgeWouldRefuse)
                 .with_candidates(candidates.clone())
