@@ -47,7 +47,7 @@ impl New {
         }
         for pair in &self.set_json {
             let (key, value) = assignment(pair, "--set-json")?;
-            let value = serde_json::from_str(value)
+            let value = AuthoredValue::written(value)
                 .map_err(|e| usage(literal(&format!("Use --set-json FIELD=JSON. {e}"))))?;
             fields.push((key.to_owned(), value));
         }

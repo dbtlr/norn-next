@@ -854,6 +854,9 @@ fn apply_returns_the_root_or_shape_refusal_without_replanning() {
     assert_eq!(served.terminate().0.code(), Some(0));
 }
 
+#[path = "plan_cli/depth.rs"]
+mod depth;
+
 #[path = "plan_cli/documents.rs"]
 mod documents;
 

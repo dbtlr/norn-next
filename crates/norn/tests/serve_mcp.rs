@@ -1063,6 +1063,63 @@ fn authored_json_in_mcp_limits_field_integers_and_preserves_request_ids() {
     assert_eq!(served.terminate().0.code(), Some(0));
 }
 
+/// **The deepest value a write takes is previewed, approved and written**, and
+/// each answer reads back. One level deeper is refused by the preview and by
+/// the write, naming the limit, with nothing written.
+#[test]
+fn a_value_nests_to_a_fixed_depth_through_preview_and_apply() {
+    let (fixture, served, port, bearer) = host("mcp-value-depth");
+    let root = a_vault(&fixture, "notes");
+    let path = root.join("alpha.md");
+    let original = std::fs::read(&path).unwrap();
+    let mut client = Client::legacy(port, &bearer);
+    client.call(
+        "vault_register",
+        json!({"registration": {"name": "notes", "root": root}}),
+    );
+    let plan = |depth: usize| {
+        let value = (0..depth).fold(json!(1), |inner, _| json!([inner]));
+        json!({"plan": {
+            "plan": "operations",
+            "vault": {"by": "name", "name": "notes"},
+            "operations": [{
+                "kind": "set_frontmatter",
+                "fields": {"path": "alpha.md", "field": "deep", "value": value},
+            }],
+        }})
+    };
+    let preview = |arguments: &Value| json!({"action": "apply", "arguments": arguments});
+
+    for (tool, arguments) in [("preview", preview(&plan(51))), ("apply", plan(51))] {
+        let refused = client.call(tool, arguments);
+        assert_eq!(refused["isError"], true, "{refused}");
+        let error = &refused["structuredContent"]["error"];
+        assert_eq!(error["detail"]["code"], "serve/bad-request", "{error}");
+        assert!(
+            error["message"]
+                .as_str()
+                .unwrap()
+                .contains("nests at most 50 lists and maps"),
+            "{error}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+    }
+
+    let previewed = client.call("preview", preview(&plan(50)));
+    assert_ne!(previewed["isError"], true, "{previewed}");
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    let mut approved = plan(50);
+    approved["approve"] = previewed["structuredContent"]["report"]["review"]["approval"].clone();
+    approved["answer"] = json!("full");
+    let applied = client.call("apply", approved);
+    assert_eq!(
+        applied["structuredContent"]["report"]["outcome"], "applied",
+        "{applied}"
+    );
+    assert_ne!(std::fs::read(&path).unwrap(), original);
+    assert_eq!(served.terminate().0.code(), Some(0));
+}
+
 /// **A forecast is labelled a forecast in both channels.** The full preview of
 /// every write names its forecast as one, under the `forecast` key the wire
 /// report carries, in `structuredContent` and in the text block alike, and

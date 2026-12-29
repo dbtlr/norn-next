@@ -19,6 +19,13 @@
 //! A fraction or exponent always makes a float. Every format refuses `NaN`
 //! and infinity. A map keeps the order its keys are written in and refuses
 //! a key written twice.
+//!
+//! **A value a write carries nests at most [`DEEPEST_VALUE`] lists and maps.**
+//! A read spends two levels of JSON on each level of a value, and an answer
+//! holds a plan inside more of its own, so a deeper value could be written and
+//! then not shown. The limit is on what a request sends, never on
+//! [`AuthoredValue`] itself: an answer also shows values that a schema's
+//! template holds, which nest as deep as their author wrote them.
 
 use std::borrow::Cow;
 use std::fmt;
@@ -150,6 +157,14 @@ impl ValueMap {
         Ok(map)
     }
 
+    /// The map `value` is, refusing any other value.
+    fn held_by<E: de::Error>(value: AuthoredValue) -> Result<Self, E> {
+        match value {
+            AuthoredValue::Map(map) => Ok(map),
+            _ => Err(E::custom("a written map is an object")),
+        }
+    }
+
     /// Append `value` under `key`, refusing a key the map already holds.
     fn insert(&mut self, key: String, value: AuthoredValue) -> Result<(), DuplicateKey> {
         if self.0.iter().any(|(held, _)| *held == key) {
@@ -257,6 +272,15 @@ pub enum AuthoredValue {
 }
 
 impl AuthoredValue {
+    /// The value `json` spells for a write to send, or why it is refused: it
+    /// spells none, or it nests more than [`DEEPEST_VALUE`] lists and maps.
+    pub fn written(json: &str) -> serde_json::Result<Self> {
+        let mut deserializer = serde_json::Deserializer::from_str(json);
+        let WrittenValue(value) = WrittenValue::read(&mut deserializer)?;
+        deserializer.end()?;
+        Ok(value)
+    }
+
     /// The string `text`.
     pub fn string(text: impl Into<String>) -> Self {
         AuthoredValue::String(text.into())
@@ -386,17 +410,48 @@ impl<'de> Deserialize<'de> for Variables {
 const INTEGER_RANGE: &str =
     "expected a signed 64-bit integer. To preserve every digit, quote identifiers.";
 
+/// The most lists and maps a frontmatter value sent in a write holds one
+/// inside another. Every read answers for a note holding such a value, and for
+/// one it was pushed onto a list of.
+pub(crate) const DEEPEST_VALUE: usize = 50;
+
+/// What a refusal says of a value nested deeper than [`DEEPEST_VALUE`].
+pub(crate) fn too_deep<E: de::Error>() -> E {
+    E::custom(format_args!(
+        "a frontmatter value nests at most {DEEPEST_VALUE} lists and maps"
+    ))
+}
+
 /// The JSON reader promotes `-0` and some overflowing integers to floats.
-/// Check the scalar tokens of this one authored value before that can happen.
+/// Check the scalar tokens of this one authored value before that can happen,
+/// and that its lists and objects nest at most `deepest` deep before a reader
+/// recurses into them.
 /// RawValue has checked the structure and reads each string (including escapes)
 /// whole. Keep the original object order and repeated keys for the typed reader.
-fn check_integers(raw: Box<RawValue>) -> serde_json::Result<String> {
+fn check_tokens(raw: Box<RawValue>, deepest: usize) -> serde_json::Result<String> {
     let mut json = String::from(Box::<str>::from(raw));
     let mut offset = 0;
-    while let Some(start) =
-        json[offset..].find(|c: char| matches!(c, '"' | '-') || c.is_ascii_digit())
+    let mut depth = 0;
+    while let Some(start) = json[offset..]
+        .find(|c: char| matches!(c, '"' | '-' | '[' | '{' | ']' | '}') || c.is_ascii_digit())
     {
         offset += start;
+        match json.as_bytes()[offset] {
+            b'[' | b'{' => {
+                depth += 1;
+                if depth > deepest {
+                    return Err(too_deep());
+                }
+                offset += 1;
+                continue;
+            }
+            b']' | b'}' => {
+                depth -= 1;
+                offset += 1;
+                continue;
+            }
+            _ => {}
+        }
         let token =
             <&RawValue>::deserialize(&mut serde_json::Deserializer::from_str(&json[offset..]))?
                 .get();
@@ -419,6 +474,10 @@ fn check_integers(raw: Box<RawValue>) -> serde_json::Result<String> {
 /// the JSON spelling ahead of that buffer too. Only use this for shapes whose
 /// only numbers are authored values.
 pub(crate) trait AuthoredInput: Sized {
+    /// The most lists and objects the JSON of this shape nests: the shape's
+    /// own down to the value it carries, and [`DEEPEST_VALUE`].
+    const DEEPEST: usize;
+
     fn read_typed<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error>;
 
     fn read_tagged<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -474,7 +533,7 @@ impl<'de, T: AuthoredInput> Visitor<'de> for RawOrTyped<T> {
 
     fn visit_map<A: MapAccess<'de>>(self, entries: A) -> Result<T, A::Error> {
         let raw = Box::<RawValue>::deserialize(MapAccessDeserializer::new(entries))?;
-        let json = check_integers(raw).map_err(de::Error::custom)?;
+        let json = check_tokens(raw, T::DEEPEST).map_err(de::Error::custom)?;
         T::read_typed(&mut serde_json::Deserializer::from_str(&json)).map_err(de::Error::custom)
     }
 }
@@ -592,9 +651,52 @@ impl<'de> Deserialize<'de> for AuthoredValue {
 }
 
 impl AuthoredInput for AuthoredValue {
+    /// A value an answer shows is limited by the JSON reader alone.
+    const DEEPEST: usize = usize::MAX;
+
     fn read_typed<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         AuthoredValueVisitor.deserialize(deserializer)
     }
+}
+
+/// A value as a write carries it.
+struct WrittenValue(AuthoredValue);
+
+impl AuthoredInput for WrittenValue {
+    const DEEPEST: usize = DEEPEST_VALUE;
+
+    fn read_typed<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        AuthoredValue::read_typed(deserializer).map(WrittenValue)
+    }
+}
+
+/// The fields a creation carries, each holding a value of its own.
+struct WrittenFields(ValueMap);
+
+impl AuthoredInput for WrittenFields {
+    const DEEPEST: usize = 1 + DEEPEST_VALUE;
+
+    fn read_typed<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        AuthoredValue::read_typed(deserializer)
+            .and_then(ValueMap::held_by)
+            .map(WrittenFields)
+    }
+}
+
+/// A request's key holding a value, where it was written.
+pub(crate) fn written_value<'de, D>(deserializer: D) -> Result<Option<AuthoredValue>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    WrittenValue::read(deserializer).map(|WrittenValue(value)| Some(value))
+}
+
+/// A request's key holding a creation's fields, where it was written.
+pub(crate) fn written_fields<'de, D>(deserializer: D) -> Result<Option<ValueMap>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    WrittenFields::read(deserializer).map(|WrittenFields(fields)| Some(fields))
 }
 
 impl<'de> Deserialize<'de> for ValueMap {
@@ -603,10 +705,7 @@ impl<'de> Deserialize<'de> for ValueMap {
     where
         D: Deserializer<'de>,
     {
-        match AuthoredValue::deserialize(deserializer)? {
-            AuthoredValue::Map(map) => Ok(map),
-            _ => Err(de::Error::custom("a written map is an object")),
-        }
+        AuthoredValue::deserialize(deserializer).and_then(ValueMap::held_by)
     }
 }
 
@@ -625,7 +724,7 @@ impl JsonSchema for AuthoredValue {
     fn json_schema(generator: &mut SchemaGenerator) -> Schema {
         let value = generator.subschema_for::<AuthoredValue>();
         json_schema!({
-            "description": "A frontmatter value. A number without a fraction or exponent must fit a signed 64-bit integer. Bare -0 means integer zero. A fraction or exponent makes a finite float. Quote identifiers to preserve every digit. A map keeps the order of its keys and holds each key once.",
+            "description": "A frontmatter value. A number without a fraction or exponent must fit a signed 64-bit integer. Bare -0 means integer zero. A fraction or exponent makes a finite float. Quote identifiers to preserve every digit. A map keeps the order of its keys and holds each key once. A value sent in a write nests at most 50 lists and maps.",
             "type": ["null", "boolean", "integer", "number", "string", "array", "object"],
             "items": value,
             "additionalProperties": value,

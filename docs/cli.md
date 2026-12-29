@@ -1127,6 +1127,13 @@ previewing or writing. To preserve every digit of an
 identifier, send a string, for example `--set-json 'id="18446744073709551617"'`
 or `--set id=18446744073709551617`.
 
+### Depth of field values
+
+A frontmatter value sent with `new`, `set`, `--condition` or `apply` can nest
+at most 50 lists and maps. `[[1]]` nests two. The limit applies to plans in
+JSON and YAML, and to resolved plans. Norn refuses a deeper value before
+previewing or writing.
+
 ## Create documents
 
 Give `new` a vault-relative path and the full document text. The host fills
@@ -1420,8 +1427,8 @@ are read if it holds one of these:
   `\u2029` inside double quotes.
 
 Norn also refuses a `<<` key, a key that is not text or is written twice,
-`.nan`, `.inf`, a second document, and lists or mappings nested more than 100
-deep. Nothing is written when an input is refused.
+`.nan`, `.inf` and a second document. Nothing is written when an input is
+refused.
 
 A resolved plan is read from JSON only, and one written as YAML is refused.
 Apply the original JSON preview.

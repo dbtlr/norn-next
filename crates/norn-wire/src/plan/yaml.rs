@@ -16,7 +16,7 @@
 //! U+0085, U+2028 or U+2029, and every anchor, alias and tag. So is what JSON
 //! cannot spell: a key that is not text, a key written twice, `.nan`, an
 //! infinity and a second document. A `<<` key is refused too, since other
-//! readers merge it. Lists and mappings nest at most [`DEEPEST`] deep.
+//! readers merge it.
 //!
 //! **A resolved plan is not read here.** It is sent back as the JSON a preview
 //! answered with, so no field of it is spelled a second way.
@@ -29,11 +29,12 @@ use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqA
 
 use crate::plan::document::{AuthoredPlan, PlanDocument};
 use crate::plan::operation::Operation;
+use crate::plan::value::too_deep;
 
-/// The most lists and mappings a YAML plan holds one inside another, its own
-/// four down to an operation's fields included. No frontmatter comes near it,
-/// and it keeps a YAML plan well inside what the host's answer, which wraps
-/// the plan in more, can be read back at.
+/// Where reading a YAML plan stops going deeper, short of where `serde_yaml`
+/// gives up with a reason of its own. Only a value can nest near it, and no
+/// plan holds one that does: the plan reader refuses a value far shallower, in
+/// the same words ([`too_deep`]).
 const DEEPEST: usize = 100;
 
 /// Why YAML input was not read as authored operations.
@@ -273,9 +274,7 @@ impl<'de> Read<'de> {
     fn enter<E: de::Error>(&mut self) -> Result<(), E> {
         self.depth += 1;
         if self.depth > DEEPEST {
-            return Err(E::custom(format_args!(
-                "lists and mappings nest more than {DEEPEST} deep"
-            )));
+            return Err(too_deep());
         }
         Ok(())
     }
