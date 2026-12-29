@@ -282,6 +282,11 @@ write: one line for each change.
   which are the plan's operations and the folders they make or remove. A
   preview with nothing to change says so in a status line and has no count
   line. The outcome of a write has no count line.
+- **A plan partly in place.** Where some files already hold what the plan
+  gives them and others do not, the section header `Original operations`
+  stands directly above the change lines. The operations under it, and the
+  count, are the plan's original ones. The lines without a marker say which
+  files are left to change.
 
 ### Message lines
 

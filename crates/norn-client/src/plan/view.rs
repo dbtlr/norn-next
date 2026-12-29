@@ -2,7 +2,7 @@
 use std::collections::HashMap;
 
 use loomcli_core::{Error, ViewContext};
-use norn_console::{Change, Marker, change_count, change_lines, literal};
+use norn_console::{Change, Marker, change_count, change_lines, literal, section};
 use norn_wire::{
     AmbiguousEnd, ApplyReport, AttemptedFile, Backlinks, ChangeRecord, ChangesetOutcome,
     ControlFile, DocumentPath, DocumentPathHead, EarlierAttempt, ErrorDetail, ErrorEnvelope,
@@ -665,7 +665,11 @@ impl Parts {
     }
 }
 
-fn preview(plan: &ResolvedPlan, forecast: &Forecast, context: &ViewContext) -> Parts {
+fn preview(
+    plan: &ResolvedPlan,
+    forecast: &Forecast,
+    context: &ViewContext,
+) -> Result<Parts, Error> {
     let mut parts = Parts::led_by(format!(
         "Preview for {}. Nothing written.\n",
         plan.vault.registered_name()
@@ -675,7 +679,18 @@ fn preview(plan: &ResolvedPlan, forecast: &Forecast, context: &ViewContext) -> P
         parts.data.push_str("Nothing to change.\n");
     }
     let previewed = preview_lines(plan, forecast, context);
-    parts.data.push_str(&separated(&previewed.lines, context));
+    if unchanged || forecast.landed.is_empty() {
+        parts.data.push_str(&separated(&previewed.lines, context));
+    } else {
+        // The lines are the plan's intent, some of it already in place.
+        parts.data.push('\n');
+        parts
+            .data
+            .push_str(&section("Original operations", context)?);
+        parts
+            .data
+            .push_str(&change_lines(&previewed.lines, context));
+    }
     // The sentence above already says that no line is a change.
     if !unchanged {
         let marked = previewed
@@ -715,7 +730,7 @@ fn preview(plan: &ResolvedPlan, forecast: &Forecast, context: &ViewContext) -> P
             .as_deref()
             .unwrap_or_default(),
     );
-    parts
+    Ok(parts)
 }
 
 pub(super) fn human(answer: &Answer, context: &ViewContext) -> Result<String, Error> {
@@ -739,7 +754,7 @@ pub(crate) fn apply_text(
 ) -> Result<String, Error> {
     let (mut parts, forced, plan) = match report {
         ApplyReport::Previewed { plan, forecast, .. } => {
-            (preview(plan, forecast, context), &forecast.forced, plan)
+            (preview(plan, forecast, context)?, &forecast.forced, plan)
         }
         ApplyReport::Applied {
             plan,
@@ -923,6 +938,7 @@ Link warning in "h.md": wikilink "src/a" (skipped_unplaced)
             previewed(&plan, json!({"landed":["a.md","c.md"]})),
             r#"Preview for notes. Nothing written.
 
+Original operations
   ~ set field        a.md      status: "done"
   + create document  b.md      "B"
     already landed   a.md

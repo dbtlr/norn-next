@@ -625,7 +625,8 @@ fn caller_recovers_an_interrupted_apply_and_finishes_only_what_remains() {
     std::fs::write(&file, detail["plan"].to_string()).unwrap();
     let preview = cli(&fixture, port, &["apply", "write.json", "--dry-run"], 0).stdout_text();
     assert!(
-        preview.contains("\n    already landed   first.md\n")
+        preview.contains("\n\nOriginal operations\n  + create document  first.md ")
+            && preview.contains("\n    already landed   first.md\n")
             && preview.contains("\n    pending          locked/second.md\n"),
         "{preview}"
     );
