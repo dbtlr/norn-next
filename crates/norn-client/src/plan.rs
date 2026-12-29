@@ -8,6 +8,8 @@ use norn_wire::{
 use serde::Serialize;
 
 mod fault;
+mod lines;
+mod provenance;
 mod view;
 use view::human;
 pub(super) use view::{apply_text, recovery, recovery_advice, refusal, refused_record_text};

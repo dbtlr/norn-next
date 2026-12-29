@@ -17,6 +17,18 @@ impl Drop for Running {
     }
 }
 
+/// Terminal text without its colours, for a case about the words and where
+/// they stand.
+pub(super) fn plain(text: &str) -> String {
+    let mut parts = text.split("\u{1b}[");
+    let mut plain = parts.next().unwrap_or_default().replace('\r', "");
+    for part in parts {
+        let end = part.find(|c: char| c.is_ascii_alphabetic());
+        plain.push_str(&end.map_or("", |end| &part[end + 1..]).replace('\r', ""));
+    }
+    plain
+}
+
 pub(in super::super) fn terminal(
     fixture: &Fixture,
     port: u16,
@@ -426,13 +438,17 @@ fn reapplying_a_deletion_only_prompts_for_folders_that_still_exist() {
     let args = ["apply", "delete.json"];
     let (out, _) = terminal(&fixture, port, &args, false, 0, None, |_| {});
     assert!(
-        out.contains("Nothing to change") && !out.contains("Would remove folder"),
+        out.contains("Nothing to change") && !out.contains("remove folder"),
         "{out}"
     );
 
     std::fs::create_dir(&folder).unwrap();
     terminal(&fixture, port, &args, false, 0, Some("y\r"), |shown| {
-        assert!(shown.contains("Would remove folder \"archive\""), "{shown}");
+        let shown = plain(shown);
+        assert!(
+            shown.contains("- remove folder") && shown.contains("\"archive\""),
+            "{shown}"
+        );
         assert!(folder.is_dir());
     });
     assert!(!folder.exists());
@@ -459,18 +475,19 @@ fn approving_an_operations_file_uses_the_displayed_plan_even_if_the_file_changes
         0,
         Some("y\r"),
         |text| {
+            let text = plain(text);
             assert!(!root.join("new").exists());
             assert!(text.contains("Verify the archive first."), "{text}");
             assert!(text.contains(r"Keep the draft.\nWait for sync."), "{text}");
             assert!(
-                text.contains("Would create folder") && text.contains("new/created.md"),
+                text.contains("+ create folder") && text.contains("new/created.md"),
                 "{text}"
             );
             std::fs::write(file, b"invalid plan").unwrap();
         },
     );
     assert!(
-        out.contains("Created folder") && out.contains("new/created.md"),
+        out.contains("+ created folder") && out.contains("new/created.md"),
         "{out}"
     );
     assert_eq!(

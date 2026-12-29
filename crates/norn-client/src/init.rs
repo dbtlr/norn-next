@@ -25,7 +25,7 @@ use loomcli_core::{
     Command, Context, Error, Failure, FatalError, Inputs, Issue, ValidationContext, Validator,
     ValueResult, ViewContext,
 };
-use norn_console::{CommandExample, HELP_COMMAND, HelpCommandFacts, exact_json, literal};
+use norn_console::{CommandExample, HELP_COMMAND, HelpCommandFacts, exact_json, literal, record};
 use norn_wire::{
     ApplyMode, Directory, ErrorDetail, ErrorEnvelope, FaultClass, InitParams, InitReport,
     RegisterParams, RegisterReport, Registration, ResolveParams, ResolveReport, ResolvedPlan,
@@ -39,8 +39,8 @@ use crate::select::{self, VaultOption};
 use crate::{Globals, usage};
 
 const NEXT: &str = "Next: have your agent turn the schema's commented hints into declarations.";
-const SETUP_EFFECTS: &str =
-    "Accepting registers the directory and creates a starter schema if none exists.";
+/// What accepting a setup does, after the word "Accepting" or beside it.
+const ACCEPTING: &str = "registers the directory and creates a starter schema if none exists";
 
 #[derive(Inputs)]
 pub(super) struct Init {
@@ -350,7 +350,10 @@ impl Setting<'_> {
             // The JSON preview carries the proposed name, but the person
             // answering the prompt also needs to know what acceptance does.
             if norn_console::machine_view(self.ctx)? {
-                self.ctx.out.print(SETUP_EFFECTS).await?;
+                self.ctx
+                    .out
+                    .print(format!("Accepting {ACCEPTING}."))
+                    .await?;
             }
             match self.choose(link, &suggested).await? {
                 Some(name) => (name, Consent::Prompted),
@@ -603,7 +606,7 @@ fn human(answer: &Answer, context: &ViewContext) -> Result<String, Error> {
             )?
         }
         Body::Setup(setup) => match setup.as_ref() {
-            Stage::SetupPreview(preview) => preview_text(preview),
+            Stage::SetupPreview(preview) => preview_text(preview, context)?,
             Stage::Declined(preview) => {
                 return Ok(format!(
                     "Setup declined for {}. Nothing was registered or written.\n",
@@ -670,30 +673,33 @@ fn human(answer: &Answer, context: &ViewContext) -> Result<String, Error> {
     Ok(text)
 }
 
-fn preview_text(preview: &Preview) -> String {
+/// The directory a setup would register, what accepting does, and the command
+/// that accepts.
+fn preview_text(preview: &Preview, context: &ViewContext) -> Result<String, Error> {
     let ResolveReport::None { suggested_name, .. } = &preview.resolution else {
-        return String::new();
+        return Ok(String::new());
     };
-    let mut text = format!(
-        "Setup preview for {}. Nothing was registered or written.\n\
-         Suggested name: \"{}\"\n",
-        literal(preview.directory.as_str()),
-        literal(suggested_name.as_str())
-    );
+    let mut entries = vec![("name", literal(preview.name.as_str()))];
     if preview.name != *suggested_name {
-        text.push_str(&format!("Name: \"{}\"\n", literal(preview.name.as_str())));
+        entries.push(("suggested_name", literal(suggested_name.as_str())));
     }
-    text.push_str("Schema: not evaluated until the directory is registered.\n");
-    text.push_str(SETUP_EFFECTS);
-    text.push('\n');
-    match &preview.command {
-        Some(command) => text.push_str(&format!("Run {command}\n")),
-        None => text.push_str(&format!(
-            "Run init --yes --name {} from that directory with the same endpoint options.\n",
+    entries.push((
+        "schema",
+        "not evaluated until the directory is registered".to_owned(),
+    ));
+    entries.push(("accepting", ACCEPTING.to_owned()));
+    let next = match &preview.command {
+        Some(command) => format!("Run {command}"),
+        None => format!(
+            "Run init --yes --name {} from that directory with the same endpoint options.",
             preview.name
-        )),
-    }
-    text
+        ),
+    };
+    Ok(format!(
+        "Setup preview for {}. Nothing was registered or written.\n\n{}\n{next}\n",
+        literal(preview.directory.as_str()),
+        record("name", &entries, context)?
+    ))
 }
 
 fn vault_text(
@@ -723,23 +729,23 @@ fn vault_text(
             reload_refused,
             ..
         } => {
-            let mut text = plan::apply_text(report, context)?;
+            let mut warning = String::new();
             if let Some(refusal) = reload_refused {
-                text.push_str(&format!(
+                warning.push_str(&format!(
                     "Warning: the starter schema was written, but reload refused. {} ({})\n",
                     literal(refusal.message()),
                     serde_json::json!(refusal.code())
                 ));
                 match invocation {
-                    Some(command) => text.push_str(&format!(
+                    Some(command) => warning.push_str(&format!(
                         "Check the files and run {command} vault reload --vault {name}.\n"
                     )),
-                    None => text.push_str(
+                    None => warning.push_str(
                         "Check the files and run vault reload with the same endpoint and vault.\n",
                     ),
                 }
             }
-            text
+            plan::apply_text(report, &warning, context)?
         }
         _ => return Err(dispatch::unavailable("Unrecognized init report.")),
     })
@@ -748,6 +754,41 @@ fn vault_text(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use loomcli_testing::{ViewValues, view_context};
+
+    /// A setup preview is a status line, a record that the suggested name
+    /// leads, and the command that accepts it.
+    #[test]
+    fn a_setup_preview_is_a_record_of_what_accepting_would_do() {
+        let context = view_context(ViewValues::new());
+        let shown = |name: &str, command: Option<&str>| {
+            let preview = Preview {
+                directory: Directory::new("/home/sam/notes").unwrap(),
+                resolution: ResolveReport::none(VaultName::new("notes").unwrap()),
+                name: VaultName::new(name).unwrap(),
+                schema: "not_evaluated",
+                command: command.map(str::to_owned),
+            };
+            context.plain(&preview_text(&preview, &context).unwrap())
+        };
+        assert_eq!(
+            shown("notes", Some("norn init --yes")),
+            "Setup preview for /home/sam/notes. Nothing was registered or written.\n\n\
+             name       notes\n\
+             schema     not evaluated until the directory is registered\n\
+             accepting  registers the directory and creates a starter schema if none exists\n\n\
+             Run norn init --yes\n"
+        );
+        assert_eq!(
+            shown("journal", None),
+            "Setup preview for /home/sam/notes. Nothing was registered or written.\n\n\
+             name            journal\n\
+             suggested_name  notes\n\
+             schema          not evaluated until the directory is registered\n\
+             accepting       registers the directory and creates a starter schema if none exists\n\n\
+             Run init --yes --name journal from that directory with the same endpoint options.\n"
+        );
+    }
 
     /// **The prompt checks a typed name with the registration grammar before
     /// anything is sent**, and an empty answer declines.

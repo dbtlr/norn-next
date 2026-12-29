@@ -38,8 +38,7 @@ fn an_unregistered_directory_previews_setup_without_registering_or_writing() {
         for part in [
             "Setup preview",
             dir,
-            "Suggested name: \"fresh\"",
-            "not evaluated",
+            "\n\nname       fresh\nschema     not evaluated",
             &format!("norn --port {port} -C '{dir}' init --yes"),
             "commented hints",
         ] {
@@ -89,9 +88,7 @@ fn an_unregistered_directory_previews_setup_without_registering_or_writing() {
     assert_eq!(register(port, &bearer, "fresh", &other).status, 200);
     let numbered = cli(&fixture, port, &["-C", "fresh", "init", "--dry-run"], 0);
     assert!(
-        numbered
-            .stdout_text()
-            .contains("Suggested name: \"fresh-2\""),
+        numbered.stdout_text().contains("\nname       fresh-2\n"),
         "{}",
         numbered.stdout_text()
     );
@@ -306,7 +303,7 @@ fn the_interactive_name_prompt_authorizes_both_steps_or_changes_nothing() {
         5,
         &[(NAME_PROMPT, "\r")],
         |text| {
-            for part in ["registers", "starter schema", "\"fresh\"", "not evaluated"] {
+            for part in ["registers", "starter schema", "fresh", "not evaluated"] {
                 assert!(text.contains(part), "{part}: {text}");
             }
         },
@@ -378,7 +375,10 @@ fn the_interactive_name_prompt_authorizes_both_steps_or_changes_nothing() {
         5,
         &[(CONFIRM, "\r")],
         |text| {
-            assert!(text.contains("\"journal\""), "{text}");
+            assert!(
+                text.contains("journal") && text.contains("suggested_name"),
+                "{text}"
+            );
         },
     );
     assert!(!named.join(".norn").exists());
@@ -454,7 +454,7 @@ fn setup_does_not_offer_a_retry_on_the_replacement_registration() {
     use norn_testkit::process::{Run, RunStatus};
     use std::time::Duration;
 
-    for (format, removed) in [("json", false), ("table", false), ("jsonl", true)] {
+    for (format, removed) in [("json", false), ("records", false), ("jsonl", true)] {
         let (fixture, served, port, _) = host("cli-init-reassigned", "");
         let original = a_vault(&fixture, "original");
         let other = a_vault(&fixture, "replacement");
@@ -509,7 +509,7 @@ fn setup_does_not_offer_a_retry_on_the_replacement_registration() {
             (22, "host/registration-changed")
         };
         assert_eq!(out.status, RunStatus::Exited(exit), "{}", out.stderr_text());
-        if format != "table" {
+        if format != "records" {
             let report = json_stdout(&out);
             assert_eq!(report["init_refused"]["error"]["code"], code);
             assert_eq!(report["register"]["registration"]["name"], "picked");
@@ -553,7 +553,7 @@ fn a_registered_vault_applies_only_the_starter_it_previewed() {
     assert_eq!(preview["report"]["outcome"], "previewed");
     let human = cli(&fixture, port, &["-C", "notes", "init"], 0).stdout_text();
     assert!(
-        human.contains("Preview") && human.contains("control file \"schema\""),
+        human.contains("Preview") && human.contains(&format!("~ write control file  \"{SCHEMA}\"")),
         "{human}"
     );
     terminal(&fixture, port, &args, false, 5, Some("\r"), |_| {});
@@ -778,7 +778,7 @@ fn setup_timeout_keeps_the_registration_and_reports_uncertainty_once() {
     // That run shows nothing of the loss under test, so it is made again with
     // more time.
     let mut limits = ["2s", "10s", "40s"].into_iter().peekable();
-    let mut formats = ["json", "jsonl", "table"].into_iter().peekable();
+    let mut formats = ["json", "jsonl", "records"].into_iter().peekable();
     while let Some(&format) = formats.peek() {
         let fixture = Fixture::new("cli-init-setup-loss");
         let port = free_port();
@@ -815,7 +815,7 @@ fn setup_timeout_keeps_the_registration_and_reports_uncertainty_once() {
         let err = out.stderr_text();
         assert!(err.contains("Do not repeat"), "{err}");
         assert!(!err.contains("Retry with"), "{err}");
-        if format == "table" {
+        if format == "records" {
             let shown = out.stdout_text();
             assert!(
                 shown.contains("registration stands") && shown.contains(SCHEMA),

@@ -153,21 +153,21 @@ fn human(answer: &Selected, context: &ViewContext) -> Result<String, Error> {
             reload_refused,
             ..
         } => {
-            let mut text = plan::apply_text(report, context)?;
+            let mut warning = String::new();
             if let Some(refusal) = reload_refused {
-                text.push_str(&format!(
+                warning.push_str(&format!(
                     "Warning: files written, but reload refused. {} ({})\n",
                     literal(refusal.message()),
                     serde_json::json!(refusal.code())
                 ));
-                text.push_str(&reload_advice(
+                warning.push_str(&reload_advice(
                     &answer.name,
                     refusal.detail(),
                     answer.invocation.as_deref(),
                 ));
-                text.push('\n');
+                warning.push('\n');
             }
-            Ok(text)
+            plan::apply_text(report, &warning, context)
         }
         _ => Err(dispatch::unavailable("Unrecognized migration report.")),
     }

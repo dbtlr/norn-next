@@ -26,10 +26,11 @@ fn approval_and_landing_show_the_value_cited_for_a_repair() {
     std::fs::write(&path, "---\ntype: task\nstatus: complete\n---\n").unwrap();
     assert_eq!(register(port, &bearer, "notes", &root).status, 200);
     let cited = |text: &str| {
+        let text = terminal::plain(text);
         assert!(
-            text.lines().any(|line| line.contains("Finding")
-                && line.contains("\"complete\"")
-                && line.contains("declared")),
+            text.contains("Citations:")
+                && text.contains("confidence  declared")
+                && text.contains("value       \"complete\""),
             "{text}"
         );
     };
@@ -131,6 +132,7 @@ fn the_prompt_shows_skips_and_continuation_and_approval_never_reselects() {
     let (fixture, served, port, _, root) = tasks("cli-repair-confirm");
     let args = ["-C", "notes", "repair", "--limit", "1", "--path", "**/*.md"];
     let (declined, _) = terminal::terminal(&fixture, port, &args, false, 5, Some("\r"), |text| {
+        let text = terminal::plain(text);
         for part in [
             "Preview",
             "a.md",
@@ -139,7 +141,7 @@ fn the_prompt_shows_skips_and_continuation_and_approval_never_reselects() {
             "declared",
             "Skipped",
             "no_declared_fix",
-            "4 remaining",
+            "remaining           4",
             "--cursor",
             "advisories omitted",
         ] {
@@ -418,9 +420,10 @@ fn a_repair_of_commented_fields_previews_and_applies_alike_on_every_surface() {
     );
     let shown = run(&["repair", "--dry-run"]).stdout_text();
     for said in [
-        "Rename \"old\" to \"new\"",
-        "Set \"labels\" to",
-        "Skipped findings (1)",
+        "  ~ rename field  \"a.md\"      \"old\" → \"new\"\n",
+        "  ~ set field     \"a.md\"      \"labels\": ",
+        "\n\nSkipped findings:\n",
+        "\n\n1 record\n",
     ] {
         assert!(shown.contains(said), "{said}: {shown}");
     }
