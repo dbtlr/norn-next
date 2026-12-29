@@ -42,13 +42,18 @@ fn issue(port: u16) -> bool {
 
 fn bind_unissued_at(address: Ipv4Addr) -> TcpListener {
     // Start at a per-process offset so concurrent test binaries mostly walk
-    // different ports; a port something else holds fails its bind and is
-    // skipped.
+    // different ports. A port whose bind fails is skipped. macOS lets a
+    // loopback bind pass beside another process's wildcard listener, so a
+    // loopback request checks the wildcard first. A wildcard request on macOS
+    // can still land beside another process's loopback listener.
     let span = u32::from(ISSUE_BELOW - ISSUE_FROM);
     let start = std::process::id().wrapping_mul(2_654_435_761) % span;
     for step in 0..span {
         let port = ISSUE_FROM + ((start + step) % span) as u16;
         if !issue(port) {
+            continue;
+        }
+        if address.is_loopback() && TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).is_err() {
             continue;
         }
         if let Ok(listener) = TcpListener::bind((address, port)) {

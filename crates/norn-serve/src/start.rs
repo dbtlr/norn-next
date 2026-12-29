@@ -443,8 +443,10 @@ async fn drain(verified: &mut Verified, pace: Pace) -> DrainReply {
 /// **On macOS another user's connection holds its port too.** A process of
 /// another user with an outgoing connection from the port refuses this bind,
 /// although nothing listens there, and keeps refusing it while the connection
-/// is open. Only a port inside the ephemeral range can meet this: the default
-/// ports are below it, and the settings warn about a configured port in it.
+/// is open. The kernel gives outgoing connections only ports in the ephemeral
+/// range, so below it only a program that names its source port can cause this.
+/// The default ports are below it, and the settings warn about a configured
+/// port in it.
 pub(crate) fn probe(endpoint: SocketAddr) -> std::io::Result<()> {
     let (socket, wildcard) = match endpoint {
         SocketAddr::V4(_) => (TcpSocket::new_v4()?, Ipv4Addr::UNSPECIFIED.into()),
