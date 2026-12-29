@@ -463,6 +463,7 @@ fn serve_check_exits_by_its_verdict_and_creates_nothing() {
              compatibility  lossless work\n\
              root           {root}\n\
              schema_path    {root}/.norn/schema.yaml\n\
+             semantic       absent\n\
              work           build the index from the vault\n\
              \n\
              1 record\n\

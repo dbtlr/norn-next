@@ -138,7 +138,7 @@ fn doctor_renders_a_registry_problem_and_still_exits_zero() {
     let out = cli(&fixture, port, &["doctor"], 0);
     let human = out.stdout_text();
     assert!(
-        human.ends_with("\n1 record\nWarning: root missing: notes\n"),
+        human.ends_with("\n1 record\nProblem: root missing: notes\n"),
         "{human}"
     );
     assert_eq!(served.terminate().0.code(), Some(0));
@@ -186,11 +186,11 @@ fn doctor_explains_what_wants_attention_in_sentences() {
     let human = cli(&fixture, port, &["doctor"], 0).stdout_text();
     let attention: Vec<&str> = human
         .lines()
-        .filter(|line| line.starts_with("Warning: "))
+        .filter(|line| line.starts_with("Attention: "))
         .collect();
     assert_eq!(attention.len(), 2, "{human}");
     assert!(
-        attention[0].starts_with("Warning: bare: The vault has no schema at .norn/schema.yaml")
+        attention[0].starts_with("Attention: bare: The vault has no schema at .norn/schema.yaml")
             && attention[0].ends_with(&format!(
                 "Run {command}init --vault bare to write a starter schema."
             )),
@@ -200,7 +200,8 @@ fn doctor_explains_what_wants_attention_in_sentences() {
     // not: its first attach failed, so a reload is refused and a read is
     // what picks the fix up. Both steps are named.
     assert!(
-        attention[1].starts_with("Warning: broken: reload failed: the vault schema cannot be read")
+        attention[1]
+            .starts_with("Attention: broken: reload failed: the vault schema cannot be read")
             && attention[1].contains("not a directory")
             && attention[1].ends_with(&format!(
                 "Fix the schema. If the vault is serving, run {command}vault reload --vault \
@@ -208,7 +209,7 @@ fn doctor_explains_what_wants_attention_in_sentences() {
             )),
         "{human}"
     );
-    for line in attention {
+    for line in &attention {
         assert!(!line.contains('{') && !line.contains("\"kind\""), "{line}");
     }
 
@@ -222,9 +223,14 @@ fn doctor_explains_what_wants_attention_in_sentences() {
     // Status knows the broken vault is not serving, so it names the read
     // alone: a reload would be refused.
     let status = cli(&fixture, port, &["vault", "status", "--vault", "broken"], 0).stdout_text();
+    let field = |label: &str| {
+        let lines = status.lines().filter_map(|line| line.split_once("  "));
+        let mut values = lines.filter(|(found, _)| *found == label);
+        values.next().expect(label).1.trim_start().to_owned()
+    };
     assert!(
-        status.contains("Last reload failed: the vault schema cannot be read")
-            && status.contains(
+        field("last_reload_failure").starts_with("the vault schema cannot be read")
+            && field("last_reload_failure").ends_with(
                 "Fix the schema. The vault is not serving, so the next command that reads it \
                  picks the fix up."
             )
@@ -234,15 +240,21 @@ fn doctor_explains_what_wants_attention_in_sentences() {
     // The untrusted state names the control file that refused, and the step
     // is that file's, never the disk's.
     assert!(
-        status
-            .contains("State: untrusted. The schema was refused: the vault schema cannot be read")
-            && status
-                .contains("Make the schema readable, then run any command that reads the vault.")
+        field("state")
+            .starts_with("untrusted. The schema was refused: the vault schema cannot be read")
+            && field("state")
+                .ends_with("Make the schema readable, then run any command that reads the vault.")
             && !status.contains("free disk space"),
         "{status}"
     );
     assert!(!status.contains('{'), "{status}");
     let roll_up = cli(&fixture, port, &["vault", "status"], 0).stdout_text();
+    // The roll-up of every vault prints the lines `doctor` prints.
+    let told: Vec<&str> = roll_up
+        .lines()
+        .filter(|line| line.starts_with("Attention: "))
+        .collect();
+    assert_eq!(told, attention, "{roll_up}");
     for text in [&human, &roll_up] {
         for line in text.lines().filter(|line| line.contains("--vault")) {
             assert!(line.contains(&command), "{line}");

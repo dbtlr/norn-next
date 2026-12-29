@@ -34,21 +34,20 @@ use norn_config::machine::{ConfigDirectory, config_directory};
 use norn_config::{ConfigDirs, StateDir};
 use norn_console::{
     CommandExample, Entries, HELP_COMMAND, HelpCommandFacts, literal, record_set, report_views,
-    section, tally,
+    section,
 };
 use norn_wire::{
     DoctorRegistryParams, DoctorRegistryReport, EngineHealth, EngineSection, EngineStatus,
-    ErrorEnvelope, FaultClass, Freshness, HelloLaunch, RegistryProblem, RegistrySanity, RollUp,
-    Verb,
+    ErrorEnvelope, FaultClass, Freshness, HelloLaunch, RegistryProblem, RegistrySanity, Verb,
 };
 use serde::Serialize;
 use serde_json::json;
 
 use super::Globals;
-use super::check::{block, finding_warning};
+use super::check::{block, finding_lines};
 use super::connect::Reach;
 use super::dispatch::{self, Client, Effect, Unreachable};
-use super::vault::{data, engine_stopped_text, follow_up, roll_up_lines};
+use super::vault::{attention_lines, data, engine_stopped_text, follow_up, roll_up_tally};
 
 mod recovery;
 
@@ -504,7 +503,7 @@ fn endpoint_words(check: &EndpointCheck) -> String {
 }
 
 /// The registry half: the vaults by state, the engines, whether the registry
-/// is in order, then a warning line for each thing that wants attention.
+/// is in order, then a line for each thing that wants attention.
 fn registry_text(
     registry: &RegistryHalf,
     command: Option<&str>,
@@ -519,7 +518,7 @@ fn registry_text(
             return Ok(format!("Report unavailable{class}: {}\n", literal(reason)));
         }
     };
-    let mut text = vaults_by_state(&report.roll_up, ctx);
+    let mut text = roll_up_tally(&report.roll_up, ctx);
     let engines: Vec<Entries> = report
         .engines
         .iter()
@@ -538,49 +537,17 @@ fn registry_text(
             &[]
         }
     };
-    for attention in attention(&report.roll_up, command) {
-        text.push_str(&format!("Warning: {attention}\n"));
-    }
+    text.push_str(&attention_lines(&report.roll_up, command));
     for problem in problems {
-        text.push_str(&format!("Warning: {}\n", problem_text(problem)));
+        text.push_str(&problem_line(problem));
     }
     for finding in &report.machine {
-        text.push_str(&finding_warning(finding));
+        text.push_str(&format!("Machine: {}", finding_lines(finding)));
     }
     Ok(text)
 }
 
-fn vaults_by_state(roll_up: &RollUp, ctx: &ViewContext) -> String {
-    let noun = if roll_up.vaults() == 1 {
-        "vault"
-    } else {
-        "vaults"
-    };
-    let rows = [
-        ("ready", roll_up.ready()),
-        ("warming", roll_up.warming()),
-        ("untrusted", roll_up.untrusted()),
-        ("parked", roll_up.parked()),
-        ("unattached", roll_up.unattached()),
-    ]
-    .map(|(state, count)| (state.to_owned(), count));
-    tally(&format!("{} {noun} by state", roll_up.vaults()), &rows, ctx)
-}
-
-/// The label `vault status` starts each attention reason with.
-const ATTENTION: &str = "Attention: ";
-
-/// Each vault that wants attention, and why, in the words `vault status`
-/// uses: one line each, without its label.
-fn attention(roll_up: &RollUp, command: Option<&str>) -> Vec<String> {
-    roll_up_lines(roll_up, command)
-        .lines()
-        .filter_map(|line| line.strip_prefix(ATTENTION))
-        .map(str::to_owned)
-        .collect()
-}
-
-fn problem_text(problem: &RegistryProblem) -> String {
+fn problem_line(problem: &RegistryProblem) -> String {
     let names = |aliases: &norn_wire::NameSet| {
         aliases
             .names()
@@ -591,20 +558,20 @@ fn problem_text(problem: &RegistryProblem) -> String {
     };
     match problem {
         RegistryProblem::DuplicateRoot { aliases, .. } => {
-            format!("duplicate root: {}", names(aliases))
+            format!("Problem: duplicate root: {}\n", names(aliases))
         }
         RegistryProblem::SharedSchema { aliases, .. } => {
-            format!("shared schema: {}", names(aliases))
+            format!("Problem: shared schema: {}\n", names(aliases))
         }
         RegistryProblem::RootUnreadable { name, detail, .. } => format!(
-            "root unreadable: {}: {}",
+            "Problem: root unreadable: {}: {}\n",
             literal(name.as_str()),
             literal(detail)
         ),
         RegistryProblem::RootMissing { name, .. } => {
-            format!("root missing: {}", literal(name.as_str()))
+            format!("Problem: root missing: {}\n", literal(name.as_str()))
         }
-        other => data(&json!(other)),
+        other => format!("Problem: {}\n", data(&json!(other))),
     }
 }
 
@@ -743,10 +710,10 @@ mod tests {
         );
     }
 
-    /// Everything that wants attention is a warning line under the count, and
+    /// Everything that wants attention is a line under the count, and
     /// a registry with a problem has no line that calls it sound.
     #[test]
-    fn attention_problems_and_machine_findings_are_warning_lines() {
+    fn attention_problems_and_machine_findings_follow_the_count() {
         let registry = reported(json!({
             "roll_up": {"vaults": 2, "ready": 2, "warming": 0, "untrusted": 0, "parked": 0,
                 "unattached": 0, "attention": [
@@ -764,12 +731,13 @@ mod tests {
         let (_, closing) = text.split_once("\n\n0 records\n").expect(&text);
         assert_eq!(
             closing,
-            "Warning: notes: search engine stopped. The search engine took itself out of \
+            "Attention: notes: search engine stopped. The search engine took itself out of \
              service: gone. Searches use the full-text index alone. See the host log for the \
              cause.\n\
-             Warning: root missing: work\n\
-             Warning: refused (transitions): the ledger is unreadable (at /c/t.toml); next: \
-             remove the file\n"
+             Problem: root missing: work\n\
+             Machine: refused (transitions): the ledger is unreadable\n\
+             \x20 at /c/t.toml\n\
+             \x20 next: remove the file\n"
         );
     }
 
@@ -865,9 +833,9 @@ mod tests {
     #[test]
     fn problems_and_engines_render_as_data() {
         let name = |text: &str| norn_wire::VaultName::new(text).unwrap();
-        let missing = problem_text(&RegistryProblem::root_missing(name("notes")));
-        assert_eq!(missing, "root missing: notes");
-        let unreadable = problem_text(&RegistryProblem::root_unreadable(
+        let missing = problem_line(&RegistryProblem::root_missing(name("notes")));
+        assert_eq!(missing, "Problem: root missing: notes\n");
+        let unreadable = problem_line(&RegistryProblem::root_unreadable(
             name("notes"),
             "denied\u{1b}[2J",
         ));

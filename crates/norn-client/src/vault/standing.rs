@@ -46,21 +46,6 @@ pub(crate) fn attention_lines(roll_up: &RollUp, command: Option<&str>) -> String
         .collect()
 }
 
-/// The registry roll-up on one line, then its attention reasons, as `doctor`
-/// shows it.
-pub(crate) fn roll_up_lines(roll_up: &RollUp, command: Option<&str>) -> String {
-    let counts = format!(
-        "Vaults: {} (ready {}, warming {}, untrusted {}, parked {}, unattached {})\n",
-        roll_up.vaults(),
-        roll_up.ready(),
-        roll_up.warming(),
-        roll_up.untrusted(),
-        roll_up.parked(),
-        roll_up.unattached(),
-    );
-    counts + &attention_lines(roll_up, command)
-}
-
 /// One roll-up attention reason: the vault, a short label, and what to do.
 fn attention_line(attention: &Attention, command: Option<&str>) -> String {
     let (name, text) = match attention {

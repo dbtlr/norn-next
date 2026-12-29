@@ -1726,7 +1726,7 @@ fn installed_text(installed: &Installed, ctx: &ViewContext) -> Result<String, Er
     if let Some(line) = &installed.path.guidance {
         lines.push(format!(
             "The directory is not on PATH. Add this line to your shell's startup file, or run \
-             it for this shell: {}",
+             it for this shell:\n  {}",
             literal(line)
         ));
     }
@@ -1838,7 +1838,7 @@ mod tests {
              Appended /home/sam/bin to GITHUB_PATH for the steps after this one.\n\
              PATH runs /usr/bin/norn first, not the installed copy.\n\
              The directory is not on PATH. Add this line to your shell's startup file, or run \
-             it for this shell: export PATH=/home/sam/bin:\"$PATH\"\n\
+             it for this shell:\n  export PATH=/home/sam/bin:\"$PATH\"\n\
              A host still serves.\n";
         let text = installed_text(&report, &context).unwrap();
         assert_eq!(context.plain(&text), format!("{BLOCK}\n{lines}"));

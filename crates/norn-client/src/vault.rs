@@ -47,7 +47,9 @@ mod migrate;
 mod standing;
 
 pub(super) use block::{Fields, kept, row};
-pub(super) use standing::{engine_stopped_text, follow_up, refusal_next_step, roll_up_lines};
+pub(super) use standing::{
+    attention_lines, engine_stopped_text, follow_up, refusal_next_step, roll_up_tally,
+};
 
 const GLOBALS: &str = "See norn --help for global options.";
 
