@@ -694,6 +694,9 @@ Audit record f32d01342a3550002720178642b995cc
 - `init` in a directory that no registration contains prints a status line,
   a record block with the suggested `name` and what accepting would do, and
   the next step.
+- An `init` that finds a schema written while it ran writes nothing. It
+  prints a status line, then what the audit history holds of its attempt, in
+  the sentence that a refusal prints.
 
 ### audit
 

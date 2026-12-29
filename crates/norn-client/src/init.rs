@@ -718,7 +718,10 @@ fn vault_text(
         InitReport::AlreadySetUp { schema, record, .. } => format!(
             "{label} \"{name}\". A schema already stands at {}. Nothing written.\n{}",
             literal(schema.as_str()),
-            plan::record_line(record.as_ref())
+            record
+                .as_ref()
+                .and_then(plan::refused_record)
+                .map_or_else(String::new, |line| format!("{}\n", literal(&line)))
         ),
         InitReport::SchemaElsewhere { source, .. } => format!(
             "{label} \"{name}\". Its schema is read from {}, which init never writes. \
@@ -791,8 +794,8 @@ mod tests {
         );
     }
 
-    /// An init that lost to another writer's schema names the record of its
-    /// refused attempt.
+    /// An init that lost to another writer's schema says what the audit
+    /// history holds of its refused attempt, as a refusal says it.
     #[test]
     fn a_schema_written_meanwhile_names_the_refused_attempt_s_record() {
         let context = view_context(ViewValues::new());
@@ -804,10 +807,25 @@ mod tests {
                       written.\n";
         assert_eq!(shown(&InitReport::already_set_up(schema.clone())), status);
         let id = norn_wire::RecordId::new("00112233445566778899aabbccddeeff").unwrap();
-        let record = norn_wire::ChangeRecord::saved(id);
+        let why =
+            norn_wire::UnsavedOutcome::new(norn_wire::AuditFault::NoSpace, "disk\u{1b} full.");
+        let lines = [
+            norn_wire::ChangeRecord::saved(id.clone()),
+            norn_wire::ChangeRecord::unsaved(Some(id), why.clone()),
+            norn_wire::ChangeRecord::unsaved(None, why),
+        ]
+        .map(|record| {
+            let text = shown(&InitReport::set_up_meanwhile(schema.clone(), Some(record)));
+            text.strip_prefix(status).unwrap().to_owned()
+        });
         assert_eq!(
-            shown(&InitReport::set_up_meanwhile(schema, Some(record))),
-            format!("{status}Audit record 00112233445566778899aabbccddeeff\n")
+            lines,
+            [
+                "Audit record 00112233445566778899aabbccddeeff.\n",
+                "Audit record 00112233445566778899aabbccddeeff, whose outcome is not saved yet \
+                 (no_space).\n",
+                "The audit history has no record of this (no_space: disk\\u001b full).\n",
+            ]
         );
     }
 

@@ -111,7 +111,11 @@ fn interruption_text(plan: &ResolvedPlan, cause: &InterruptionCause) -> String {
 /// What the audit history holds of the change `error` answers, where it says
 /// so.
 pub(crate) fn refused_record_text(error: &ErrorEnvelope) -> Option<String> {
-    let record = error.record()?;
+    refused_record(error.record()?)
+}
+
+/// What the audit history holds of a refused change, as `record` says.
+pub(crate) fn refused_record(record: &ChangeRecord) -> Option<String> {
     Some(match (&record.id, &record.unsaved) {
         (Some(id), None) => format!("Audit record {id}."),
         (Some(id), Some(unsaved)) => format!(
@@ -128,7 +132,7 @@ pub(crate) fn refused_record_text(error: &ErrorEnvelope) -> Option<String> {
 }
 
 /// The audit record of a change, as a result line.
-pub(crate) fn record_line(record: Option<&ChangeRecord>) -> String {
+fn record_line(record: Option<&ChangeRecord>) -> String {
     record
         .and_then(|record| record.id.as_ref())
         .map_or_else(String::new, |id| format!("Audit record {id}\n"))
