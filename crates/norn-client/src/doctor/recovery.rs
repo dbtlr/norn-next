@@ -8,7 +8,7 @@
 //! cannot take it for a new history. Nothing prompts, and no other flag
 //! approves.
 
-use loomcli_core::{Context, Error, Inputs};
+use loomcli_core::{Context, Error, Inputs, ViewContext};
 use norn_console::literal;
 use norn_wire::{
     ErrorDetail, ErrorEnvelope, RegistrationTarget, ReplacedHistory, VaultName,
@@ -109,8 +109,10 @@ fn same_host(error: &ErrorEnvelope, endpoint: Option<&str>) -> Option<String> {
     ))
 }
 
-pub(super) fn told(report: &VaultRecoverAuditReport) -> String {
-    match report {
+/// What a recovery came to: a status line, its facts as one record block,
+/// and a warning line for each thing that may be missing.
+pub(super) fn told(report: &VaultRecoverAuditReport, ctx: &ViewContext) -> Result<String, Error> {
+    let (status, entries, warnings) = match report {
         VaultRecoverAuditReport::Recovered {
             name,
             history,
@@ -122,11 +124,8 @@ pub(super) fn told(report: &VaultRecoverAuditReport) -> String {
             missing_records,
             ..
         } => {
-            let mut text = format!(
-                "The audit history of \"{}\" is usable.\nWrites: {}\nHistory: {history}\nFound: \
-                 {} whole{}\n",
-                literal(name.as_str()),
-                writes(*writable),
+            let found = format!(
+                "{} whole{}",
                 match log_missing {
                     true => "what is left of the history is",
                     false => "the history is",
@@ -135,26 +134,39 @@ pub(super) fn told(report: &VaultRecoverAuditReport) -> String {
                     " now; writes were refused before ({cause})"
                 ))
             );
-            text.push_str(&format!(
-                "Saved: {}\nSettled as unknown: {}\n",
-                counted(*saved, "outcome the host still knew"),
-                counted(*settled, "record a stopped host left")
-            ));
+            let mut warnings = Vec::new();
             if *log_missing {
-                text.push_str(
-                    "Warning: the history's write-ahead log was gone, cut short or damaged, so \
-                     entries saved before this may be missing. The recovery's mark says so.\n",
+                warnings.push(
+                    "the history's write-ahead log was gone, cut short or damaged, so \
+                     entries saved before this may be missing. The recovery's mark says so."
+                        .to_owned(),
                 );
             }
             if !missing_records.is_empty() {
-                text.push_str(&format!(
-                    "Warning: the history has no record of {} the host made: {}. The recovery's \
-                     mark names each with its outcome.\n",
+                warnings.push(format!(
+                    "the history has no record of {} the host made: {}. The recovery's \
+                     mark names each with its outcome.",
                     counted(missing_records.len() as u64, "change"),
                     list(missing_records)
                 ));
             }
-            text
+            (
+                format!(
+                    "The audit history of \"{}\" is usable.",
+                    literal(name.as_str())
+                ),
+                vec![
+                    ("Writes", writes(*writable).to_owned()),
+                    ("History", history.to_string()),
+                    ("Found", found),
+                    ("Saved", counted(*saved, "outcome the host still knew")),
+                    (
+                        "Settled as unknown",
+                        counted(*settled, "record a stopped host left"),
+                    ),
+                ],
+                warnings,
+            )
         }
         VaultRecoverAuditReport::StartedNew {
             name,
@@ -162,14 +174,28 @@ pub(super) fn told(report: &VaultRecoverAuditReport) -> String {
             writable,
             replaced,
             ..
-        } => format!(
-            "\"{}\" has a new audit history.\nWrites: {}\nHistory: {history}\n{}",
-            literal(name.as_str()),
-            writes(*writable),
-            replaced_lines(name, replaced)
-        ),
-        other => format!("{}\n", super::data(&serde_json::json!(other))),
+        } => {
+            let mut entries = vec![
+                ("Writes", writes(*writable).to_owned()),
+                ("History", history.to_string()),
+            ];
+            entries.extend(replaced_entries(replaced));
+            (
+                format!("\"{}\" has a new audit history.", literal(name.as_str())),
+                entries,
+                unsaved_warning(name, replaced).into_iter().collect(),
+            )
+        }
+        other => return Ok(format!("{}\n", super::data(&serde_json::json!(other)))),
+    };
+    let mut text = format!("{status}\n\n{}", super::block(&entries, ctx)?);
+    if !warnings.is_empty() {
+        text.push('\n');
     }
+    for warning in warnings {
+        text.push_str(&format!("Warning: {warning}\n"));
+    }
+    Ok(text)
 }
 
 fn writes(writable: bool) -> &'static str {
@@ -182,7 +208,7 @@ fn writes(writable: bool) -> &'static str {
     }
 }
 
-fn replaced_lines(name: &VaultName, replaced: &ReplacedHistory) -> String {
+fn replaced_entries(replaced: &ReplacedHistory) -> [(&'static str, String); 3] {
     let files = match replaced.files.is_empty() {
         true => "none left".to_owned(),
         false => replaced
@@ -192,23 +218,32 @@ fn replaced_lines(name: &VaultName, replaced: &ReplacedHistory) -> String {
             .collect::<Vec<_>>()
             .join(", "),
     };
-    let mut text = format!(
-        "Replaced: {} ({}: {})\nIts directory: {}\nIts files, left as they were: {files}\n",
-        replaced.history,
-        replaced.cause,
-        literal(&replaced.detail),
-        literal(&replaced.directory),
-    );
-    if !replaced.unsaved_outcomes.is_empty() {
-        text.push_str(&format!(
-            "Warning: the earlier history could not take the outcome of {} to \"{}\": {}. The \
-             new history's first entry names each with its outcome.\n",
+    [
+        (
+            "Replaced",
+            format!(
+                "{} ({}: {})",
+                replaced.history,
+                replaced.cause,
+                literal(&replaced.detail)
+            ),
+        ),
+        ("Its directory", literal(&replaced.directory)),
+        ("Its files, left as they were", files),
+    ]
+}
+
+/// The outcomes the replaced history of `name` could not take, if any.
+fn unsaved_warning(name: &VaultName, replaced: &ReplacedHistory) -> Option<String> {
+    (!replaced.unsaved_outcomes.is_empty()).then(|| {
+        format!(
+            "the earlier history could not take the outcome of {} to \"{}\": {}. The \
+             new history's first entry names each with its outcome.",
             counted(replaced.unsaved_outcomes.len() as u64, "change"),
             literal(name.as_str()),
             list(&replaced.unsaved_outcomes)
-        ));
-    }
-    text
+        )
+    })
 }
 
 fn list(records: &[norn_wire::RecordId]) -> String {
@@ -227,6 +262,7 @@ fn counted(count: u64, what: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use loomcli_testing::{ViewValues, view_context};
     use norn_wire::{AuditFault, HistoryId, PreservedFile, RecordId, RecoveryWork};
 
     use super::*;
@@ -235,10 +271,15 @@ mod tests {
         VaultName::new("notes").unwrap()
     }
 
+    fn text(report: &VaultRecoverAuditReport) -> String {
+        let context = view_context(ViewValues::new());
+        context.plain(&told(report, &context).unwrap())
+    }
+
     /// A person reads whether writes work, what was found and what may be
-    /// missing, and nothing a file's name could do to a terminal.
+    /// missing.
     #[test]
-    fn each_outcome_is_told_in_words() {
+    fn a_recovery_is_a_status_line_a_block_and_its_warnings() {
         let id = HistoryId::from_bytes([1; 16]);
         let record = RecordId::from_bytes([2; 16]);
         let work = RecoveryWork {
@@ -248,31 +289,52 @@ mod tests {
             log_missing: true,
             missing_records: vec![record.clone()],
         };
-        let text = told(&VaultRecoverAuditReport::recovered(
+        assert_eq!(
+            text(&VaultRecoverAuditReport::recovered(
+                name(),
+                id.clone(),
+                work
+            )),
+            format!(
+                "The audit history of \"notes\" is usable.\n\
+                 \n\
+                 Writes              accepted, and recorded\n\
+                 History             {id}\n\
+                 Found               what is left of the history is whole now; writes were \
+                 refused before (lost)\n\
+                 Saved               1 outcome the host still knew\n\
+                 Settled as unknown  2 records a stopped host left\n\
+                 \n\
+                 Warning: the history's write-ahead log was gone, cut short or damaged, so \
+                 entries saved before this may be missing. The recovery's mark says so.\n\
+                 Warning: the history has no record of 1 change the host made: {}. The \
+                 recovery's mark names each with its outcome.\n",
+                record.as_str()
+            )
+        );
+        let whole = text(&VaultRecoverAuditReport::recovered(
             name(),
-            id.clone(),
-            work,
-        ));
-        for part in [
-            "Writes: accepted",
-            "refused before (lost)",
-            "Saved: 1 outcome the host still knew",
-            "Settled as unknown: 2 records a stopped host left",
-            "what is left of the history is whole now",
-            "may be missing",
-            record.as_str(),
-        ] {
-            assert!(text.contains(part), "{part}: {text}");
-        }
-        let text = told(&VaultRecoverAuditReport::recovered(
-            name(),
-            id.clone(),
+            id,
             RecoveryWork::default(),
         ));
-        assert!(!text.contains("Warning") && !text.contains("before"));
+        assert!(
+            whole.ends_with("Settled as unknown  0 records a stopped host left\n"),
+            "{whole}"
+        );
+        assert!(
+            whole.contains("Found               the history is whole\n"),
+            "{whole}"
+        );
+    }
 
+    /// Nothing a file's name holds acts on the terminal.
+    #[test]
+    fn a_new_history_names_the_one_it_replaced() {
+        let old = HistoryId::from_bytes([1; 16]);
+        let new = HistoryId::from_bytes([3; 16]);
+        let record = RecordId::from_bytes([2; 16]);
         let replaced = ReplacedHistory::new(
-            id.clone(),
+            old.clone(),
             (AuditFault::Damaged, "torn".to_owned()),
             (
                 "/data/audit/x".to_owned(),
@@ -280,20 +342,23 @@ mod tests {
             ),
             vec![record.clone()],
         );
-        let text = told(&VaultRecoverAuditReport::started_new(
-            name(),
-            HistoryId::from_bytes([3; 16]),
-            false,
-            replaced,
-        ));
-        for part in [
-            "refused until",
-            "(damaged: torn)",
-            "/data/audit/x",
-            "7 bytes",
-        ] {
-            assert!(text.contains(part), "{part}: {text}");
-        }
-        assert!(!text.contains('\u{1b}'), "{text:?}");
+        let report = VaultRecoverAuditReport::started_new(name(), new.clone(), false, replaced);
+        assert_eq!(
+            text(&report),
+            format!(
+                "\"notes\" has a new audit history.\n\
+                 \n\
+                 Writes                        refused until the registry file's change is \
+                 confirmed on the disk, which each write tries again\n\
+                 History                       {new}\n\
+                 Replaced                      {old} (damaged: torn)\n\
+                 Its directory                 /data/audit/x\n\
+                 Its files, left as they were  odd\\u001b[2J (7 bytes)\n\
+                 \n\
+                 Warning: the earlier history could not take the outcome of 1 change to \
+                 \"notes\": {}. The new history's first entry names each with its outcome.\n",
+                record.as_str()
+            )
+        );
     }
 }

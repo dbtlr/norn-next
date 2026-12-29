@@ -15,7 +15,7 @@
 use loomcli_core::{Activation, Inputs, MiddlewareContext, Next, Plugin, View};
 use norn_config::Channel;
 use norn_config::machine::default_endpoint;
-use norn_console::{literal, record};
+use norn_console::literal;
 use serde::Serialize;
 
 /// What the bin's build script recorded about this binary (`crates/norn/build.rs`).
@@ -146,7 +146,7 @@ fn machine(pretty: bool) -> View<Report> {
     .media_type(media_type)
 }
 
-/// `norn <version>` on its own line, then one labelled row per fact.
+/// `norn <version>` as the status line, then one labelled row per fact.
 fn human() -> View<Report> {
     View::new(|report: &Report, context| {
         let commit = if report.dirty {
@@ -162,12 +162,8 @@ fn human() -> View<Report> {
             ("default port", report.default_port.to_string()),
             ("identity", literal(report.identity)),
         ];
-        let line = format!(
-            "{} {}\n",
-            context.style.highlight().bold().apply(report.name),
-            context.style.primary().apply(&literal(report.version)),
-        );
-        Ok::<_, loomcli_core::Error>(line + &record("commit", &rows, context)?)
+        let line = format!("{} {}\n\n", report.name, literal(report.version));
+        Ok::<_, loomcli_core::Error>(line + &super::check::block(&rows, context)?)
     })
 }
 

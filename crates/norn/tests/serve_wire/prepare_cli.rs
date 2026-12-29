@@ -118,12 +118,16 @@ fn a_stopped_channel_is_prepared_under_the_lock_and_nothing_listens() {
         &["serve", "--prepare", "--report", report.to_str().unwrap()],
         0,
     );
-    assert!(
-        human
-            .stdout_text()
-            .contains("notes: change from an unknown build"),
-        "{}",
-        human.stdout_text()
+    assert_eq!(
+        human.stdout_text(),
+        format!(
+            "Prepared the change to build {target}\n\
+             \n\
+             name        notes\n\
+             transition  change from an unknown build\n\
+             \n\
+             1 record\n"
+        )
     );
 
     let (served, _bearer) = fixture.serve_on(port);

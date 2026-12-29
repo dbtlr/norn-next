@@ -127,11 +127,8 @@ fn the_human_report_names_the_version_commit_target_and_channel() {
         .expect("running norn");
     assert_eq!(outcome.status, RunStatus::Exited(0));
     let text = outcome.stdout_text();
-    let first = text.lines().next().unwrap_or_default();
-    assert_eq!(
-        first,
-        format!("norn {}", report["version"].as_str().unwrap())
-    );
+    let status = format!("norn {}\n\ncommit ", report["version"].as_str().unwrap());
+    assert!(text.starts_with(&status), "{text}");
     for field in ["commit", "target", "channel", "identity"] {
         let value = report[field].as_str().unwrap();
         assert!(

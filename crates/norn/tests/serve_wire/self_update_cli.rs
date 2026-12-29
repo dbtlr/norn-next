@@ -997,7 +997,10 @@ fn the_text_report_of_an_update_shows_the_new_release_as_installed() {
             .unwrap_or_else(|| panic!("no {label} row: {text}"))
             .to_owned()
     };
-    assert_eq!(text.lines().next(), Some("Updated norn 0.52.0"), "{text}");
+    assert!(
+        text.starts_with("Updated norn 0.52.0\n\nDestination  "),
+        "{text}"
+    );
     assert_eq!(row("Installed"), "0.52.0 (stable)", "{text}");
     assert_eq!(case.installed(), newer.executable);
 }
