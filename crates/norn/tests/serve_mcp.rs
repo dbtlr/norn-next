@@ -1111,6 +1111,12 @@ fn a_value_nests_to_a_fixed_depth_through_preview_and_apply() {
     let mut approved = plan(50);
     approved["approve"] = previewed["structuredContent"]["report"]["review"]["approval"].clone();
     approved["answer"] = json!("full");
+    let mut deeper = plan(51);
+    deeper["approve"] = approved["approve"].clone();
+    let refused = client.call("apply", deeper);
+    let error = &refused["structuredContent"]["error"];
+    assert_eq!(error["detail"]["code"], "serve/bad-request", "{refused}");
+    assert_eq!(std::fs::read(&path).unwrap(), original);
     let applied = client.call("apply", approved);
     assert_eq!(
         applied["structuredContent"]["report"]["outcome"], "applied",

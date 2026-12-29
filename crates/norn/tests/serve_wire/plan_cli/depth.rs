@@ -30,8 +30,15 @@ fn expecting(depth: usize) -> String {
 fn the_deepest_value_is_written_and_read_back() {
     let (fixture, served, port, bearer) = host("cli-value-depth", "");
     let root = a_vault(&fixture, "notes");
+    fs::create_dir_all(root.join(".norn")).unwrap();
+    fs::write(
+        root.join(".norn/schema.yaml"),
+        "version: 1\ninbox:\n  target: 'made-{{seq}}.md'\n",
+    )
+    .unwrap();
     assert_eq!(register(port, &bearer, "notes", &root).status, 200);
-    let original = contents(&root);
+    let notes = || ["alpha.md", "beta.md"].map(|note| fs::read(root.join(note)).unwrap());
+    let original = notes();
     fs::write(fixture.sandbox.work_dir().join("plan.json"), setting(50)).unwrap();
     let run = |args: &[&str], exit| {
         report(&cli(
@@ -43,7 +50,7 @@ fn the_deepest_value_is_written_and_read_back() {
     };
 
     run(&["apply", "plan.json", "--dry-run"], 0);
-    assert_eq!(contents(&root), original);
+    assert_eq!(notes(), original);
     // An unmet condition answers with the plan it was given.
     let unmet = cli(
         &fixture,
@@ -64,10 +71,11 @@ fn the_deepest_value_is_written_and_read_back() {
         22,
     );
     plan_error(&unmet, "vault/plan-refused");
-    assert_eq!(contents(&root), original);
+    assert_eq!(notes(), original);
 
     let applied = run(&["apply", "plan.json", "--yes"], 0);
     assert_eq!(applied["outcome"], "applied", "{applied}");
+    let other = format!("other={}", nested(50));
     let set = run(
         &[
             "--vault",
@@ -75,7 +83,7 @@ fn the_deepest_value_is_written_and_read_back() {
             "set",
             "alpha.md",
             "--set-json",
-            "x=1",
+            &other,
             "--condition",
             &expecting(50),
             "--yes",
@@ -83,6 +91,16 @@ fn the_deepest_value_is_written_and_read_back() {
         0,
     );
     assert_eq!(set["outcome"], "applied", "{set}");
+    let new = run(
+        &["--vault", "notes", "new", "--set-json", &other, "--yes"],
+        0,
+    );
+    assert_eq!(new["outcome"], "applied", "{new}");
+    let made = new["plan"]["transitions"][0]["path"].as_str().unwrap();
+    for written in ["alpha.md", made] {
+        let note = fs::read_to_string(root.join(written)).unwrap();
+        assert!(note.contains("other:"), "{written}: {note}");
+    }
     // Pushed onto a list, the value stands one level deeper in the note.
     let pushed = format!("deep={}", nested(50));
     let push = run(
