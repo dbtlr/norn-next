@@ -17,10 +17,18 @@ use super::lines::{applied_lines, attempt_lines, preview_lines};
 use super::{Answer, changes, provenance};
 use crate::reads::{continuation, notes, target_hint};
 
+/// A value a finding judged. A cut one gives its hash too, which alone tells
+/// it from another value with the same start. It stays on one line, because a
+/// caller quotes the control characters of the whole text.
 pub(super) fn value_text(head: &ValueHead) -> String {
     let mut text = raw(&head.text());
     if head.is_truncated() {
-        text.push_str(" (truncated)");
+        text.push_str(&format!(
+            " ({} of {} bytes shown, {})",
+            head.text().len(),
+            head.byte_length(),
+            head.hash()
+        ));
     }
     text
 }
@@ -1114,6 +1122,23 @@ Repair advisories omitted ("narrowed").
                  Audit record 00112233445566778899aabbccddeeff\n{records}"
             )
         );
+    }
+
+    /// A cut value says how much of it is shown and its hash, which alone
+    /// tells it from another value with the same start.
+    #[test]
+    fn a_cut_value_in_a_repair_states_its_size_and_hash() {
+        let mut plan = plan(json!([]), vec![]);
+        let cut = json!({"text":"x".repeat(256),"byte_length":400,"hash":hash("0")});
+        plan["provenance"] = json!({"finding_generation":3,"citations":[],"skipped":[
+            {"finding":1,"reason":"no_declared_fix","path":"b.md","field":"x","value":cut}]});
+        let text = previewed(&plan, json!({}));
+        let line = format!(
+            "value   \"{}\" (256 of 400 bytes shown, {})\n",
+            "x".repeat(256),
+            hash("0")
+        );
+        assert!(text.contains(&line), "{text}");
     }
 
     /// A record block has no count line, so a blank line ends it before the
