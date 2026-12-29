@@ -443,7 +443,7 @@ path      b.md
 kind      field/shape-mismatch
 field     tags
 reason    below_threshold
-proposed  set field "b.md" "tags": ["x"]
+proposed  set field b.md tags: ["x"]
 
 5 records
 "#,

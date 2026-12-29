@@ -611,18 +611,31 @@ fn link_warnings(
     }
 }
 
-// The wire's schema path names a role. Only a resolved registration
-// tells us which file the role actually addresses.
-pub(super) fn target_name(plan: &ResolvedPlan, path: &DocumentPath) -> String {
+/// The file `path` addresses, or none for a registered schema whose source the
+/// plan does not name. The wire's schema path names a role, and only a resolved
+/// registration tells which file the role addresses.
+fn target_path<'a>(plan: &'a ResolvedPlan, path: &'a DocumentPath) -> Option<&'a str> {
     if path.as_str() == norn_config::IN_VAULT_SCHEMA_PATH {
         let VaultAddress::Resolved { registration, .. } = &plan.vault else {
-            return "the registered schema".into();
+            return None;
         };
         if let Some(source) = &registration.schema_source {
-            return raw(source);
+            return Some(source.as_str());
         }
     }
-    raw(path)
+    Some(path.as_str())
+}
+
+const REGISTERED_SCHEMA: &str = "the registered schema";
+
+/// The file `path` addresses as a sentence quotes it.
+fn target_name(plan: &ResolvedPlan, path: &DocumentPath) -> String {
+    target_path(plan, path).map_or_else(|| REGISTERED_SCHEMA.into(), |path| raw(&path))
+}
+
+/// The file `path` addresses as the target of a change line.
+pub(super) fn change_target(plan: &ResolvedPlan, path: &DocumentPath) -> String {
+    literal(target_path(plan, path).unwrap_or(REGISTERED_SCHEMA))
 }
 
 /// What a report says in each part of its rendering, in the order they print.
@@ -649,16 +662,20 @@ fn preview(plan: &ResolvedPlan, forecast: &Forecast, context: &ViewContext) -> P
         "Preview for {}. Nothing written.\n",
         plan.vault.registered_name()
     ));
-    if !changes(plan, forecast) {
+    let unchanged = !changes(plan, forecast);
+    if unchanged {
         parts.data.push_str("Nothing to change.\n");
     }
     let previewed = preview_lines(plan, forecast, context);
     parts.data.push_str(&separated(&previewed.lines, context));
-    let marked = previewed
-        .lines
-        .iter()
-        .filter(|line| line.marker != Marker::None);
-    parts.data.push_str(&change_count(marked.count(), context));
+    // The sentence above already says that no line is a change.
+    if !unchanged {
+        let marked = previewed
+            .lines
+            .iter()
+            .filter(|line| line.marker != Marker::None);
+        parts.data.push_str(&change_count(marked.count(), context));
+    }
     if let VaultAddress::Resolved { registration, .. } = &plan.vault
         && let Some(source) = &registration.schema_source
         && plan.operations.iter().any(|op| {
@@ -866,15 +883,15 @@ mod tests {
             format!(
                 r#"Preview for notes. Nothing written.
 
-  + create folder     "dst"
-  - remove folder     "src"
-  ~ move document     "src/a.md"   {ARROW}  "dst/a.md"
-  ~ rewrite wikilink  "h.md"          "src/a" {ARROW} "dst/a"
-    leave behind      "src/image.png"
+  + create folder     dst
+  - remove folder     src
+  ~ move document     src/a.md   {ARROW}  dst/a.md
+  ~ rewrite wikilink  h.md          "src/a" {ARROW} "dst/a"
+    leave behind      src/image.png
 
 4 changes
 Plan note "Archive first."
-move document "src/a.md"  Operation note "Tell Kim."
+move document src/a.md  Operation note "Tell Kim."
 "h.md"  Only writable occurrences of wikilink "src/a" change to "dst/a". Skipped links stay as written.
 Link warning in "h.md": wikilink "src/a" (skipped_unplaced)
 "#
@@ -898,11 +915,11 @@ Link warning in "h.md": wikilink "src/a" (skipped_unplaced)
             previewed(&plan, json!({"landed":["a.md","c.md"]})),
             r#"Preview for notes. Nothing written.
 
-  ~ set field        "a.md"      "status": "done"
-  + create document  "b.md"      "B"
-    already landed   "a.md"
-    pending          "b.md"
-    unchanged        "c.md"
+  ~ set field        a.md      status: "done"
+  + create document  b.md      "B"
+    already landed   a.md
+    pending          b.md
+    unchanged        c.md
 
 2 changes
 "#
@@ -910,17 +927,17 @@ Link warning in "h.md": wikilink "src/a" (skipped_unplaced)
     }
 
     #[test]
-    fn a_preview_with_nothing_to_change_counts_no_change() {
+    fn a_preview_with_nothing_to_change_has_no_count_line() {
         let empty = plan(json!([]), vec![]);
         assert_eq!(
             previewed(&empty, json!({})),
-            "Preview for notes. Nothing written.\nNothing to change.\n\n0 changes\n"
+            "Preview for notes. Nothing written.\nNothing to change.\n"
         );
         let landed = plan(json!([set_status()]), vec![transition("a.md", "edit")]);
         assert_eq!(
             previewed(&landed, json!({"landed":["a.md"]})),
             "Preview for notes. Nothing written.\nNothing to change.\n\n    \
-             already landed  \"a.md\"\n\n0 changes\n"
+             already landed  a.md\n"
         );
     }
 
@@ -971,13 +988,13 @@ Link warning in "h.md": wikilink "src/a" (skipped_unplaced)
             text,
             r#"Applied to notes.
 
-  + created folder  "new"
-  - removed folder  "old"
-  ~ changed         "a.md"
-  + created         "new/b.md"
-    unchanged       "c.md"
-  - deleted         "old/d.md"
-    already landed  "e.md"
+  + created folder  new
+  - removed folder  old
+  ~ changed         a.md
+  + created         new/b.md
+    unchanged       c.md
+  - deleted         old/d.md
+    already landed  e.md
 Audit record 00112233445566778899aabbccddeeff
 The index is healing.
 Link warnings incomplete for "a.md". The original text was unavailable.
@@ -1035,7 +1052,7 @@ remaining           4
 
 Citations:
 operation   repair-1
-change      set field "a.md" "status": "done"
+change      set field a.md status: "done"
 finding     7
 confidence  declared
 value       "complete"
@@ -1074,7 +1091,7 @@ path      b.md
 kind      document/undeclared-tag
 tag       t
 reason    below_threshold
-proposed  rewrite tag "b.md" "t" {ARROW} "u"
+proposed  rewrite tag b.md "t" {ARROW} "u"
 
 finding  6
 reason   unreadable
@@ -1086,14 +1103,14 @@ Repair advisories omitted ("narrowed").
         assert_eq!(
             previewed(&plan, json!({})),
             format!(
-                "Preview for notes. Nothing written.\n\n  ~ set field  \"a.md\"      \
-                 \"status\": \"done\"\n\n1 change\n{records}"
+                "Preview for notes. Nothing written.\n\n  ~ set field  a.md      \
+                 status: \"done\"\n\n1 change\n{records}"
             )
         );
         assert_eq!(
             applied(&plan, json!({"targets":[{"path":"a.md","result":"wrote"}]})),
             format!(
-                "Applied to notes.\n\n  ~ changed  \"a.md\"\n\
+                "Applied to notes.\n\n  ~ changed  a.md\n\
                  Audit record 00112233445566778899aabbccddeeff\n{records}"
             )
         );
@@ -1111,7 +1128,7 @@ Repair advisories omitted ("narrowed").
         let text = previewed(&plan, json!({}));
         assert!(
             text.ends_with(
-                "\n\n0 changes\n\nfinding_generation  3\nremaining           0\n\n\
+                "Nothing to change.\n\nfinding_generation  3\nremaining           0\n\n\
                  Repair advisories (1 of 1).\nAdvisory {\"kind\":\"schema_hygiene\",\
                  \"hygiene\":{\"case\":\"rule_matches_nothing\",\"rule\":\"stale\"}}\n"
             ),
@@ -1138,7 +1155,7 @@ Repair advisories omitted ("narrowed").
         assert_eq!(
             previewed(&plan, json!({})),
             "Preview for notes. Nothing written.\n\n\
-             \x20 ~ write control file  \"/s/other.yaml\"      \"version: 1\\n\"\n\n\
+             \x20 ~ write control file  /s/other.yaml      \"version: 1\\n\"\n\n\
              1 change\nRegistered schema source \"/s/other.yaml\"\n"
         );
     }

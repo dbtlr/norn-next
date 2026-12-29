@@ -48,7 +48,7 @@ fn new_keeps_literal_text_and_the_selected_registration() {
     let args = ["-C", "notes", "new", "--content=-", "--", "-new.md"];
     let output = cli(&fixture, port, &args, 0).stdout_text();
     assert!(
-        output.contains("  + create document  \"-new.md\"      \"-\"\n"),
+        output.contains("  + create document  -new.md      \"-\"\n"),
         "{output}"
     );
     assert!(!path.exists());
@@ -174,7 +174,7 @@ inbox:
     assert!(!root.join("tasks").exists());
     let applied = cli(&fixture, port, &[&args[..], &["--yes"]].concat(), 0).stdout_text();
     assert!(
-        applied.contains("  + created         \"tasks/p-1.md\"\n"),
+        applied.contains("  + created         tasks/p-1.md\n"),
         "{applied}"
     );
     assert_eq!(
@@ -251,13 +251,13 @@ fn edit_composes_in_order_and_shows_each_operation_before_approval() {
         preview,
         r##"Preview for notes. Nothing written.
 
-  ~ replace body           "alpha.md"      "# First\nold\n# Last\ngone\n"
-  ~ replace text           "alpha.md"      "First" → "Next"
-  ~ replace section        "alpha.md"      "Next" "step\n"
-  + append to section      "alpha.md"      "Next" "end\n"
-  + insert before heading  "alpha.md"      "Next" "intro\n"
-  + insert after heading   "alpha.md"      "Next" "start\n"
-  - delete section         "alpha.md"      "Last"
+  ~ replace body           alpha.md      "# First\nold\n# Last\ngone\n"
+  ~ replace text           alpha.md      "First" → "Next"
+  ~ replace section        alpha.md      "Next" "step\n"
+  + append to section      alpha.md      "Next" "end\n"
+  + insert before heading  alpha.md      "Next" "intro\n"
+  + insert after heading   alpha.md      "Next" "start\n"
+  - delete section         alpha.md      "Last"
 
 7 changes
 "##

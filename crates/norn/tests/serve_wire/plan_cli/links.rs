@@ -45,10 +45,10 @@ fn move_previews_each_link_family_and_writes_only_the_named_targets() {
     )
     .stdout_text();
     for phrase in [
-        "  + create folder          \"-archive\"\n",
-        "  ~ move document          \"-draft.md\"   →  \"-archive/final.md\"\n",
-        "  ~ rewrite wikilink       \"links.md\"       \"-draft\" → \"final\"\n",
-        "  ~ rewrite Markdown link  \"links.md\"       \"-draft.md\" → \"final.md\"\n",
+        "  + create folder          -archive\n",
+        "  ~ move document          -draft.md   →  -archive/final.md\n",
+        "  ~ rewrite wikilink       links.md       \"-draft\" → \"final\"\n",
+        "  ~ rewrite Markdown link  links.md       \"-draft.md\" → \"final.md\"\n",
         "\n\n4 changes\n",
     ] {
         assert!(human.contains(phrase), "{phrase}: {human}");
@@ -162,7 +162,7 @@ fn delete_shows_the_new_destination_before_and_after_approval() {
         },
     );
     assert!(
-        applied.contains("  - deleted  \"agenda.md\"\n")
+        applied.contains("  - deleted  agenda.md\n")
             && applied.contains("Link warning in \"other/refs.md\": wikilink \"agenda\" (retargeted) from \"agenda.md\" to \"archive/agenda.md\""),
         "{applied}"
     );
@@ -187,12 +187,12 @@ fn direct_writes_warn_about_changed_resolution_in_untouched_holders() {
     for (args, target, warning) in [
         (
             &["new", "q/n.md", "--content", "Other\n"][..],
-            "  + created         \"q/n.md\"\n",
+            "  + created         q/n.md\n",
             "wikilink \"n\" (made_ambiguous)",
         ),
         (
             &["delete", "old.md", "--allow-broken-links"][..],
-            "  - deleted  \"old.md\"\n",
+            "  - deleted  old.md\n",
             "Markdown link \"old.md\" (left_broken)",
         ),
     ] {
@@ -208,7 +208,7 @@ fn direct_writes_warn_about_changed_resolution_in_untouched_holders() {
             applied.contains(&format!("Link warning in \"refs.md\": {warning}")),
             "{applied}"
         );
-        assert!(!applied.contains("  \"refs.md\""), "{applied}");
+        assert!(!applied.contains("  refs.md"), "{applied}");
         assert_eq!(fs::read_to_string(root.join("refs.md")).unwrap(), holder);
     }
     assert_eq!(served.terminate().0.code(), Some(0));
@@ -290,7 +290,7 @@ fn delete_refuses_backlinks_until_the_caller_chooses_their_fate() {
     );
     let redirect = request(&["--rewrite-to=-new", "--dry-run"], 0).stdout_text();
     assert!(
-        redirect.contains("- delete document        \"-old.md\"")
+        redirect.contains("- delete document        -old.md")
             && redirect.contains("redirect backlinks to \"-new\"\n")
             && redirect.contains("\"-old\" → \"-new\"\n")
             && redirect.contains("\"-old.md\" → \"-new.md\"\n"),
@@ -300,8 +300,7 @@ fn delete_refuses_backlinks_until_the_caller_chooses_their_fate() {
     assert_eq!(fs::read(root.join("-old.md")).unwrap(), b"# Part\n");
     let applied = request(&["--rewrite-to=-new", "--yes"], 0).stdout_text();
     assert!(
-        applied.contains("  - deleted  \"-old.md\"\n")
-            && applied.contains("  ~ changed  \"holder.md\"\n"),
+        applied.contains("  - deleted  -old.md\n") && applied.contains("  ~ changed  holder.md\n"),
         "{applied}"
     );
     assert!(!root.join("-old.md").exists());
@@ -362,7 +361,7 @@ fn approval_distinguishes_skipped_occurrences_inside_a_changed_document() {
     );
     for file in ["same.md", "different.md"] {
         assert!(
-            applied.contains(&format!("  ~ changed  \"{file}\"")),
+            applied.contains(&format!("  ~ changed  {file}")),
             "{applied}"
         );
         assert!(
@@ -405,10 +404,7 @@ fn a_skipped_frontmatter_rewrite_is_reported_for_changed_and_unchanged_holders()
     let applied = run("--yes");
     // A new request now matches only the two unplaced links.
     let skipped = run("--yes");
-    assert!(
-        skipped.contains("    unchanged  \"note.md\"\n"),
-        "{skipped}"
-    );
+    assert!(skipped.contains("    unchanged  note.md\n"), "{skipped}");
     assert_eq!(
         fs::read_to_string(root.join("project.md")).unwrap(),
         project
@@ -417,10 +413,7 @@ fn a_skipped_frontmatter_rewrite_is_reported_for_changed_and_unchanged_holders()
         fs::read_to_string(root.join("note.md")).unwrap(),
         format!("{header}See [[new]].\n")
     );
-    assert!(
-        applied.contains("  ~ changed    \"note.md\"\n"),
-        "{applied}"
-    );
+    assert!(applied.contains("  ~ changed    note.md\n"), "{applied}");
     for text in [&preview, &applied, &skipped] {
         for holder in ["note.md", "project.md"] {
             assert!(
@@ -432,14 +425,16 @@ fn a_skipped_frontmatter_rewrite_is_reported_for_changed_and_unchanged_holders()
         }
         assert!(
             text.lines()
-                .any(|line| line.split_whitespace().eq(["unchanged", "\"project.md\""]))
+                .any(|line| line.split_whitespace().eq(["unchanged", "project.md"]))
                 && !text.contains("already landed"),
             "{text}"
         );
     }
     assert!(
         preview.contains("skipped_unplaced")
-            && !preview.contains("rewrite wikilink     \"project.md\"")
+            && !preview
+                .lines()
+                .any(|line| line.contains("rewrite wikilink ") && line.contains(" project.md "))
             && preview.contains("\"note.md\"  Only writable occurrences"),
         "{preview}"
     );
@@ -509,8 +504,8 @@ fn retry_reports_only_verified_warnings_after_a_holder_lands() {
     let preview = cli(&fixture, port, &["apply", "retry.json", "--dry-run"], 0).stdout_text();
     let applied = cli(&fixture, port, &["apply", "retry.json", "--yes"], 0).stdout_text();
     assert!(
-        applied.contains("    already landed  \"a.md\"\n")
-            && applied.contains("  ~ changed         \"later/b.md\"\n"),
+        applied.contains("    already landed  a.md\n")
+            && applied.contains("  ~ changed         later/b.md\n"),
         "{applied}"
     );
     assert_eq!(fs::read_to_string(root.join("a.md")).unwrap(), after);
@@ -576,9 +571,8 @@ fn rewrite_repairs_a_broken_wikilink_without_changing_markdown_or_anchors() {
     )
     .stdout_text();
     assert!(
-        preview.contains("  ~ retarget wikilinks  \"-lost\"     →  \"-found\"\n")
-            && preview
-                .contains("  ~ rewrite wikilink    \"refs.md\"      \"-lost\" → \"-found\"\n"),
+        preview.contains("  ~ retarget wikilinks  \"-lost\"   →  \"-found\"\n")
+            && preview.contains("  ~ rewrite wikilink    refs.md      \"-lost\" → \"-found\"\n"),
         "{preview}"
     );
     assert_eq!(fs::read_to_string(&holder).unwrap(), before);

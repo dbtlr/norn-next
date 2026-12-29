@@ -420,8 +420,8 @@ fn a_repair_of_commented_fields_previews_and_applies_alike_on_every_surface() {
     );
     let shown = run(&["repair", "--dry-run"]).stdout_text();
     for said in [
-        "  ~ rename field  \"a.md\"      \"old\" → \"new\"\n",
-        "  ~ set field     \"a.md\"      \"labels\": ",
+        "  ~ rename field  a.md      old → new\n",
+        "  ~ set field     a.md      labels: ",
         "\n\nSkipped findings:\n",
         "\n\n1 record\n",
     ] {

@@ -6,12 +6,12 @@ use loomcli_core::{Glyph, ViewContext};
 use norn_console::{Change, Detail, Marker, literal};
 use norn_wire::{
     AppliedTarget, AttemptedFile, Backlinks, ControlFile, DocumentPath, FolderPath, Forecast,
-    LinkAdvisory, LinkFamily, OperationKind, RecordedAttempt, ResolvedPlan, TargetResult,
-    WriteTarget,
+    LinkAdvisory, LinkFamily, Operation, OperationKind, RecordedAttempt, ResolvedPlan,
+    TargetResult, WriteTarget,
 };
 
 use super::changes;
-use super::view::{data, family, target_name};
+use super::view::{change_target, data, family};
 
 /// `from` and what it becomes, inside one detail.
 fn becomes(from: &str, to: &str, context: &ViewContext) -> String {
@@ -19,10 +19,14 @@ fn becomes(from: &str, to: &str, context: &ViewContext) -> String {
     format!("{from} {arrow} {to}")
 }
 
+fn folder(path: &FolderPath) -> String {
+    literal(path.as_str())
+}
+
 /// The document a frontmatter write names, or the filter that selects it.
 fn written(target: &WriteTarget) -> String {
     match target {
-        WriteTarget::Path(path) => data(path),
+        WriteTarget::Path(path) => literal(path.as_str()),
         WriteTarget::Where(predicates) => data(predicates),
     }
 }
@@ -35,7 +39,7 @@ fn rewrite(
     context: &ViewContext,
 ) -> Change {
     let action = format!("rewrite {}", family(syntax));
-    Change::new(Marker::Changed, action, data(path)).text(becomes(
+    Change::new(Marker::Changed, action, literal(path.as_str())).text(becomes(
         &data(&from),
         &data(&to),
         context,
@@ -57,15 +61,15 @@ pub(super) fn operation_line(
             value,
         } => Change::new(Changed, "set field", written(target)).text(format!(
             "{}: {}",
-            data(field),
+            literal(field),
             data(value)
         )),
         OperationKind::RemoveFrontmatter { target, field } => {
-            Change::new(Removed, "remove field", written(target)).text(data(field))
+            Change::new(Removed, "remove field", written(target)).text(literal(field))
         }
         OperationKind::RenameFrontmatter { target, field, to } => {
             Change::new(Changed, "rename field", written(target))
-                .text(becomes(data(field), data(to)))
+                .text(becomes(literal(field), literal(to)))
         }
         OperationKind::PushFrontmatter {
             target,
@@ -73,7 +77,7 @@ pub(super) fn operation_line(
             value,
         } => Change::new(Added, "append value", written(target)).text(format!(
             "{}: {}",
-            data(field),
+            literal(field),
             data(value)
         )),
         OperationKind::PopFrontmatter {
@@ -82,11 +86,11 @@ pub(super) fn operation_line(
             value,
         } => Change::new(Removed, "remove value", written(target)).text(format!(
             "{}: {}",
-            data(field),
+            literal(field),
             data(value)
         )),
         OperationKind::CreateDocument { path, content } => {
-            Change::new(Added, "create document", data(path)).text(data(content))
+            Change::new(Added, "create document", literal(path.as_str())).text(data(content))
         }
         OperationKind::CreateByRule {
             rule,
@@ -112,13 +116,13 @@ pub(super) fn operation_line(
             }
         }
         OperationKind::MoveDocument { from, to } => {
-            Change::new(Changed, "move document", data(from)).to(data(to))
+            Change::new(Changed, "move document", literal(from.as_str())).to(literal(to.as_str()))
         }
         OperationKind::MoveFolder { from, to } => {
-            Change::new(Changed, "move folder", data(from)).to(data(to))
+            Change::new(Changed, "move folder", literal(from.as_str())).to(literal(to.as_str()))
         }
         OperationKind::DeleteDocument { path, backlinks } => {
-            let line = Change::new(Removed, "delete document", data(path));
+            let line = Change::new(Removed, "delete document", literal(path.as_str()));
             match backlinks {
                 Backlinks::Forbidden => line,
                 Backlinks::LeftBroken => line.text("leave backlinks as written"),
@@ -141,14 +145,15 @@ pub(super) fn operation_line(
             to,
         } => {
             let action = format!("rewrite {} anchor", family(*syntax));
-            Change::new(Changed, action, data(path)).text(format!(
+            Change::new(Changed, action, literal(path.as_str())).text(format!(
                 "{} {}",
                 data(address),
                 becomes(data(from), data(to))
             ))
         }
         OperationKind::RewriteTag { path, from, to } => {
-            Change::new(Changed, "rewrite tag", data(path)).text(becomes(data(from), data(to)))
+            Change::new(Changed, "rewrite tag", literal(path.as_str()))
+                .text(becomes(data(from), data(to)))
         }
         OperationKind::RewriteWikilink { old, new } => {
             Change::new(Changed, "retarget wikilinks", data(old)).to(data(new))
@@ -157,16 +162,16 @@ pub(super) fn operation_line(
             path,
             old_str,
             new_str,
-        } => Change::new(Changed, "replace text", data(path))
+        } => Change::new(Changed, "replace text", literal(path.as_str()))
             .text(becomes(data(old_str), data(new_str))),
         OperationKind::ReplaceBody { path, content } => {
-            Change::new(Changed, "replace body", data(path)).text(data(content))
+            Change::new(Changed, "replace body", literal(path.as_str())).text(data(content))
         }
         OperationKind::ReplaceSection {
             path,
             heading,
             content,
-        } => Change::new(Changed, "replace section", data(path)).text(format!(
+        } => Change::new(Changed, "replace section", literal(path.as_str())).text(format!(
             "{} {}",
             data(heading),
             data(content)
@@ -175,7 +180,7 @@ pub(super) fn operation_line(
             path,
             heading,
             content,
-        } => Change::new(Added, "append to section", data(path)).text(format!(
+        } => Change::new(Added, "append to section", literal(path.as_str())).text(format!(
             "{} {}",
             data(heading),
             data(content)
@@ -184,7 +189,7 @@ pub(super) fn operation_line(
             path,
             heading,
             content,
-        } => Change::new(Added, "insert before heading", data(path)).text(format!(
+        } => Change::new(Added, "insert before heading", literal(path.as_str())).text(format!(
             "{} {}",
             data(heading),
             data(content)
@@ -193,13 +198,13 @@ pub(super) fn operation_line(
             path,
             heading,
             content,
-        } => Change::new(Added, "insert after heading", data(path)).text(format!(
+        } => Change::new(Added, "insert after heading", literal(path.as_str())).text(format!(
             "{} {}",
             data(heading),
             data(content)
         )),
         OperationKind::DeleteSection { path, heading } => {
-            Change::new(Removed, "delete section", data(path)).text(data(heading))
+            Change::new(Removed, "delete section", literal(path.as_str())).text(data(heading))
         }
         OperationKind::WriteControlFile { file, content } => {
             let path = match file {
@@ -207,14 +212,36 @@ pub(super) fn operation_line(
                 ControlFile::Config => norn_config::IN_VAULT_CONFIG_PATH,
             };
             let path = DocumentPath::new(path).expect("a control file has a vault path");
-            Change::new(
-                Changed,
-                "write control file",
-                literal(&target_name(plan, &path)),
-            )
-            .text(data(content))
+            Change::new(Changed, "write control file", change_target(plan, &path))
+                .text(data(content))
         }
     }
+}
+
+/// `change` with the `id` and `requires` of the operation it shows after its
+/// detail. A repair names its operations in its citations instead.
+fn identified(change: Change, plan: &ResolvedPlan, operation: &Operation) -> Change {
+    if plan.provenance.is_some() {
+        return change;
+    }
+    let requires: Vec<String> = operation.requires.iter().map(data).collect();
+    let said: Vec<String> = [
+        operation.id.as_ref().map(|id| format!("id {}", data(id))),
+        (!requires.is_empty()).then(|| format!("requires {}", requires.join(", "))),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if said.is_empty() {
+        return change;
+    }
+    let said = format!("({})", said.join("; "));
+    let detail = match change.detail {
+        Detail::None => Detail::Text(said),
+        Detail::To(destination) => Detail::To(format!("{destination} {said}")),
+        Detail::Text(detail) => Detail::Text(format!("{detail} {said}")),
+    };
+    Change { detail, ..change }
 }
 
 /// A change as text inside a value, where no column aligns it.
@@ -255,8 +282,8 @@ pub(super) fn preview_lines(
 ) -> Previewed {
     let mut lines = folder_lines(
         ["create folder", "remove folder"],
-        forecast.folders_made.iter().map(data),
-        forecast.folders_removed.iter().map(data),
+        forecast.folders_made.iter().map(folder),
+        forecast.folders_removed.iter().map(folder),
     );
     let mut notes = String::new();
     // An address can occur in both writable text and an unplaceable
@@ -296,7 +323,7 @@ pub(super) fn preview_lines(
             } else {
                 "pending"
             };
-            let path = literal(&target_name(plan, &transition.path));
+            let path = change_target(plan, &transition.path);
             progress.push(Change::new(Marker::None, state, path));
         }
     }
@@ -306,7 +333,7 @@ pub(super) fn preview_lines(
         false => &[],
     };
     for op in operations {
-        let line = operation_line(plan, &op.kind, context);
+        let line = identified(operation_line(plan, &op.kind, context), plan, op);
         if let Some(note) = &op.footnote {
             notes.push_str(&format!(
                 "{} {}  Operation note {}\n",
@@ -341,7 +368,8 @@ pub(super) fn preview_lines(
         }
     }
     let left = forecast.left_behind.iter();
-    lines.extend(left.map(|file| Change::new(Marker::None, "leave behind", data(file))));
+    lines
+        .extend(left.map(|file| Change::new(Marker::None, "leave behind", literal(file.as_str()))));
     lines.extend(progress);
     Previewed { lines, notes }
 }
@@ -355,8 +383,8 @@ pub(super) fn applied_lines(
 ) -> Vec<Change> {
     let mut lines = folder_lines(
         ["created folder", "removed folder"],
-        made.iter().map(data),
-        removed.iter().map(data),
+        made.iter().map(folder),
+        removed.iter().map(folder),
     );
     for (index, target) in targets.iter().enumerate() {
         // The host reports results in transition order. Only specialize
@@ -377,7 +405,7 @@ pub(super) fn applied_lines(
             TargetResult::Found => (Marker::None, "already landed"),
             _ => (Marker::Changed, "applied"),
         };
-        let path = literal(&target_name(plan, &target.path));
+        let path = change_target(plan, &target.path);
         lines.push(Change::new(marker, action, path));
     }
     lines
@@ -435,7 +463,7 @@ mod tests {
     use super::*;
     use loomcli_testing::{ViewValues, view_context};
     use norn_console::change_lines;
-    use norn_wire::{Operation, RootIdentity, VaultAddress, VaultName};
+    use norn_wire::{RootIdentity, VaultAddress, VaultName};
     use serde_json::{Value, json};
 
     fn plan() -> ResolvedPlan {
@@ -465,32 +493,32 @@ mod tests {
             (
                 "set_frontmatter",
                 json!({"path":"a.md","field":"status","value":"done"}),
-                r#"  ~ set field  "a.md"      "status": "done""#,
+                r#"  ~ set field  a.md      status: "done""#,
             ),
             (
                 "remove_frontmatter",
                 json!({"path":"a.md","field":"status"}),
-                r#"  - remove field  "a.md"      "status""#,
+                r#"  - remove field  a.md      status"#,
             ),
             (
                 "rename_frontmatter",
                 json!({"path":"a.md","field":"old","to":"new"}),
-                r#"  ~ rename field  "a.md"      "old" > "new""#,
+                r#"  ~ rename field  a.md      old > new"#,
             ),
             (
                 "push_frontmatter",
                 json!({"path":"a.md","field":"tags","value":"x"}),
-                r#"  + append value  "a.md"      "tags": "x""#,
+                r#"  + append value  a.md      tags: "x""#,
             ),
             (
                 "pop_frontmatter",
                 json!({"path":"a.md","field":"tags","value":"x"}),
-                r#"  - remove value  "a.md"      "tags": "x""#,
+                r#"  - remove value  a.md      tags: "x""#,
             ),
             (
                 "create_document",
                 json!({"path":"a.md","content":"# A\n"}),
-                r##"  + create document  "a.md"      "# A\n""##,
+                r##"  + create document  a.md      "# A\n""##,
             ),
             (
                 "create_by_rule",
@@ -505,47 +533,47 @@ mod tests {
             (
                 "move_document",
                 json!({"from":"a.md","to":"b.md"}),
-                r#"  ~ move document  "a.md"   >  "b.md""#,
+                r#"  ~ move document  a.md   >  b.md"#,
             ),
             (
                 "move_folder",
                 json!({"from":"a","to":"b"}),
-                r#"  ~ move folder  "a"   >  "b""#,
+                r#"  ~ move folder  a   >  b"#,
             ),
             (
                 "delete_document",
                 json!({"path":"a.md"}),
-                r#"  - delete document  "a.md""#,
+                r#"  - delete document  a.md"#,
             ),
             (
                 "delete_document",
                 json!({"path":"a.md","allow_broken_links":true}),
-                r#"  - delete document  "a.md"      leave backlinks as written"#,
+                r#"  - delete document  a.md      leave backlinks as written"#,
             ),
             (
                 "delete_document",
                 json!({"path":"a.md","rewrite_to":"b"}),
-                r#"  - delete document  "a.md"      redirect backlinks to "b""#,
+                r#"  - delete document  a.md      redirect backlinks to "b""#,
             ),
             (
                 "rewrite_link",
                 json!({"path":"a.md","syntax":"wikilink","from":"b","to":"c"}),
-                r#"  ~ rewrite wikilink  "a.md"      "b" > "c""#,
+                r#"  ~ rewrite wikilink  a.md      "b" > "c""#,
             ),
             (
                 "rewrite_link",
                 json!({"path":"a.md","syntax":"markdown","from":"b.md","to":"c.md"}),
-                r#"  ~ rewrite Markdown link  "a.md"      "b.md" > "c.md""#,
+                r#"  ~ rewrite Markdown link  a.md      "b.md" > "c.md""#,
             ),
             (
                 "rewrite_anchor",
                 json!({"path":"a.md","syntax":"wikilink","address":"b","from":"Old","to":"New"}),
-                r#"  ~ rewrite wikilink anchor  "a.md"      "b" "Old" > "New""#,
+                r#"  ~ rewrite wikilink anchor  a.md      "b" "Old" > "New""#,
             ),
             (
                 "rewrite_tag",
                 json!({"path":"a.md","from":"x","to":"y"}),
-                r#"  ~ rewrite tag  "a.md"      "x" > "y""#,
+                r#"  ~ rewrite tag  a.md      "x" > "y""#,
             ),
             (
                 "rewrite_wikilink",
@@ -555,47 +583,88 @@ mod tests {
             (
                 "str_replace",
                 json!({"path":"a.md","old_str":"x\n","new_str":"y"}),
-                r#"  ~ replace text  "a.md"      "x\n" > "y""#,
+                r#"  ~ replace text  a.md      "x\n" > "y""#,
             ),
             (
                 "replace_body",
                 json!({"path":"a.md","content":"B\n"}),
-                r#"  ~ replace body  "a.md"      "B\n""#,
+                r#"  ~ replace body  a.md      "B\n""#,
             ),
             (
                 "replace_section",
                 json!({"path":"a.md","heading":"H","content":"B"}),
-                r#"  ~ replace section  "a.md"      "H" "B""#,
+                r#"  ~ replace section  a.md      "H" "B""#,
             ),
             (
                 "append_to_section",
                 json!({"path":"a.md","heading":"H","content":"B"}),
-                r#"  + append to section  "a.md"      "H" "B""#,
+                r#"  + append to section  a.md      "H" "B""#,
             ),
             (
                 "insert_before_heading",
                 json!({"path":"a.md","heading":"H","content":"B"}),
-                r#"  + insert before heading  "a.md"      "H" "B""#,
+                r#"  + insert before heading  a.md      "H" "B""#,
             ),
             (
                 "insert_after_heading",
                 json!({"path":"a.md","heading":"H","content":"B"}),
-                r#"  + insert after heading  "a.md"      "H" "B""#,
+                r#"  + insert after heading  a.md      "H" "B""#,
             ),
             (
                 "delete_section",
                 json!({"path":"a.md","heading":"H"}),
-                r#"  - delete section  "a.md"      "H""#,
+                r#"  - delete section  a.md      "H""#,
             ),
             (
                 "write_control_file",
                 json!({"file":"config","content":"x = 1\n"}),
-                r#"  ~ write control file  ".norn/config.toml"      "x = 1\n""#,
+                r#"  ~ write control file  .norn/config.toml      "x = 1\n""#,
             ),
         ] {
             let expected = expected.replace(" > ", &format!(" {arrow} "));
             assert_eq!(line(kind, fields), format!("{expected}\n"), "{kind}");
         }
+    }
+
+    /// What an author names an operation by, and what it runs after, end its
+    /// detail. A repair says them in its citations.
+    #[test]
+    fn an_authored_operation_shows_its_id_and_what_it_requires() {
+        let context = view_context(ViewValues::new());
+        let arrow = context.plain(&Glyph::ArrowRight.marked());
+        let shown = |plan: &ResolvedPlan, operation: Value| {
+            let op: Operation = serde_json::from_value(operation).unwrap();
+            let change = identified(operation_line(plan, &op.kind, &context), plan, &op);
+            context.plain(&change_lines(&[change], &context))
+        };
+        let set = json!({"kind":"set_frontmatter","id":"op-2","requires":["op-1"],
+            "fields":{"path":"a.md","field":"status","value":"done"}});
+        assert_eq!(
+            shown(&plan(), set.clone()),
+            "  ~ set field  a.md      status: \"done\" (id \"op-2\"; requires \"op-1\")\n"
+        );
+        assert_eq!(
+            shown(
+                &plan(),
+                json!({"kind":"move_document","id":"op-1","fields":{"from":"a.md","to":"b.md"}})
+            ),
+            format!("  ~ move document  a.md   {arrow}  b.md (id \"op-1\")\n")
+        );
+        assert_eq!(
+            shown(
+                &plan(),
+                json!({"kind":"delete_document","requires":["op-1","op-2"],
+                    "fields":{"path":"a.md"}})
+            ),
+            "  - delete document  a.md      (requires \"op-1\", \"op-2\")\n"
+        );
+        let mut repair = serde_json::to_value(plan()).unwrap();
+        repair["provenance"] = json!({"finding_generation":1,"citations":[],"skipped":[]});
+        let repair: ResolvedPlan = serde_json::from_value(repair).unwrap();
+        assert_eq!(
+            shown(&repair, set),
+            "  ~ set field  a.md      status: \"done\"\n"
+        );
     }
 
     /// Text a document holds stays on its line and draws nothing.
@@ -607,7 +676,7 @@ mod tests {
         );
         assert_eq!(
             text,
-            "  ~ set field  \"[bold]a.md\"      \"x\\ny\": \"\\u001b[31m\"\n"
+            "  ~ set field  [bold]a.md      x\\u000ay: \"\\u001b[31m\"\n"
         );
     }
 
@@ -616,15 +685,12 @@ mod tests {
         let context = view_context(ViewValues::new());
         let arrow = context.plain(&Glyph::ArrowRight.marked());
         let said = |change: Change| context.plain(&in_words(&change, &context));
-        let line = |action| Change::new(Marker::Changed, action, "\"a.md\"");
-        assert_eq!(said(line("delete document")), "delete document \"a.md\"");
+        let line = |action| Change::new(Marker::Changed, action, "a.md");
+        assert_eq!(said(line("delete document")), "delete document a.md");
         assert_eq!(
-            said(line("move document").to("\"b.md\"")),
-            format!("move document \"a.md\" {arrow} \"b.md\"")
+            said(line("move document").to("b.md")),
+            format!("move document a.md {arrow} b.md")
         );
-        assert_eq!(
-            said(line("set field").text("\"x\": 1")),
-            "set field \"a.md\" \"x\": 1"
-        );
+        assert_eq!(said(line("set field").text("x: 1")), "set field a.md x: 1");
     }
 }

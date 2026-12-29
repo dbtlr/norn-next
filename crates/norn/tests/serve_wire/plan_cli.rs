@@ -77,12 +77,12 @@ fn direct_set_sends_one_write_and_keeps_text_and_json_distinct() {
         text,
         r#"Preview for notes. Nothing written.
 
-  ~ set field     "alpha.md"      "code": "001"
-  ~ set field     "alpha.md"      "done": true
-  + append value  "alpha.md"      "tags": "three"
-  + append value  "alpha.md"      "tags": "four"
-  - remove value  "alpha.md"      "items": "obsolete"
-  - remove field  "alpha.md"      "status"
+  ~ set field     alpha.md      code: "001"
+  ~ set field     alpha.md      done: true
+  + append value  alpha.md      tags: "three"
+  + append value  alpha.md      tags: "four"
+  - remove value  alpha.md      items: "obsolete"
+  - remove field  alpha.md      status
 
 6 changes
 "#
@@ -417,10 +417,9 @@ fn a_recovery_forecast_names_the_targets_already_at_their_after_state() {
     assert_eq!(answer["report"]["forecast"]["landed"], json!(["alpha.md"]));
     assert_eq!(answer["report"]["plan"], applied["report"]["plan"]);
     let out = cli(&fixture, port, &["apply", "done.json"], 0);
-    assert!(
-        out.stdout_text().contains("Nothing to change"),
-        "{}",
-        out.stdout_text()
+    assert_eq!(
+        out.stdout_text(),
+        "Preview for notes. Nothing written.\nNothing to change.\n\n    already landed  alpha.md\n"
     );
     assert_eq!(served.terminate().0.code(), Some(0));
 }
@@ -626,8 +625,8 @@ fn caller_recovers_an_interrupted_apply_and_finishes_only_what_remains() {
     std::fs::write(&file, detail["plan"].to_string()).unwrap();
     let preview = cli(&fixture, port, &["apply", "write.json", "--dry-run"], 0).stdout_text();
     assert!(
-        preview.contains("\n    already landed   \"first.md\"\n")
-            && preview.contains("\n    pending          \"locked/second.md\"\n"),
+        preview.contains("\n    already landed   first.md\n")
+            && preview.contains("\n    pending          locked/second.md\n"),
         "{preview}"
     );
     let applied = cli(&fixture, port, &args, 0);

@@ -553,7 +553,7 @@ fn a_registered_vault_applies_only_the_starter_it_previewed() {
     assert_eq!(preview["report"]["outcome"], "previewed");
     let human = cli(&fixture, port, &["-C", "notes", "init"], 0).stdout_text();
     assert!(
-        human.contains("Preview") && human.contains(&format!("~ write control file  \"{SCHEMA}\"")),
+        human.contains("Preview") && human.contains(&format!("~ write control file  {SCHEMA} ")),
         "{human}"
     );
     terminal(&fixture, port, &args, false, 5, Some("\r"), |_| {});

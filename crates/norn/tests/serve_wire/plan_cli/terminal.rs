@@ -446,7 +446,7 @@ fn reapplying_a_deletion_only_prompts_for_folders_that_still_exist() {
     terminal(&fixture, port, &args, false, 0, Some("y\r"), |shown| {
         let shown = plain(shown);
         assert!(
-            shown.contains("- remove folder") && shown.contains("\"archive\""),
+            shown.contains("- remove folder") && shown.contains("  archive\n"),
             "{shown}"
         );
         assert!(folder.is_dir());
