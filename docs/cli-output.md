@@ -50,10 +50,14 @@ Two layers have different promises:
 - The read's `epoch` and `generation`, and the numbers that tie a finding to
   them: a finding's `id`, `generation` and `rule_set`, and the `rule_sets`
   list.
+- The read's trust state. `vault status` shows the vault's state.
 - A span's `byte_offset`. Its line and column are shown.
 - In a plan: the file hashes of its transitions, the conditions it must
   meet, the root identity, and a preview's approval, which the command line
   carries itself. A repair shows its planning conditions.
+- In the outcome of a write: the plan's operations, the rewrites they cause
+  and its notes. The preview shows them, and `audit --record` shows what
+  changed in each file.
 - The hash and byte length of a finding's value that is shown whole. A cut
   value shows both.
 - The finding kind and the rules of a forced schema violation. `validate`
