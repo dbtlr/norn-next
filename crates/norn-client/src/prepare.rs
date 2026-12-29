@@ -18,7 +18,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
 use loomcli_core::{Error, FatalError, ViewContext};
-use norn_console::literal;
+use norn_console::{Entries, literal, record_set, section};
 use norn_wire::{
     CompatibilityReport, ErrorEnvelope, FaultClass, PreparedRecord, TransitionDirection,
     TransitionReceipt, VaultName,
@@ -86,38 +86,73 @@ pub(crate) fn finished(
     }
 }
 
-/// The receipt as text: the target build, then one line per record.
-pub(crate) fn prepared(receipt: &TransitionReceipt, _: &ViewContext) -> Result<String, Error> {
-    let mut text = format!(
-        "Prepared the change to build {}\n",
-        literal(&receipt.target)
-    );
-    if receipt.records.is_empty() {
+/// The receipt as text: the target build, then each record it wrote.
+pub(crate) fn prepared(receipt: &TransitionReceipt, ctx: &ViewContext) -> Result<String, Error> {
+    Ok(format!("{}\n\n{}", title(receipt), records(receipt, ctx)?))
+}
+
+fn title(receipt: &TransitionReceipt) -> String {
+    format!("Prepared the change to build {}", literal(&receipt.target))
+}
+
+fn records(receipt: &TransitionReceipt, ctx: &ViewContext) -> Result<String, Error> {
+    let rows: Vec<Entries> = receipt.records.iter().map(entries).collect();
+    let mut text = record_set("name", &rows, ctx)?;
+    if rows.is_empty() {
         text.push_str("No registrations to prepare.\n");
-    }
-    for record in &receipt.records {
-        text.push_str(&record_lines(record));
     }
     Ok(text)
 }
 
-fn record_lines(record: &PreparedRecord) -> String {
+/// What follows the block of a command that replaced the executable: the
+/// `transition` it prepared, under a header, then its message `lines`.
+pub(crate) fn after_block(
+    transition: Option<&TransitionReceipt>,
+    lines: &[String],
+    ctx: &ViewContext,
+) -> Result<String, Error> {
+    let mut text = String::new();
+    if let Some(receipt) = transition {
+        text.push('\n');
+        text.push_str(&section(&title(receipt), ctx)?);
+        text.push_str(&records(receipt, ctx)?);
+    } else if !lines.is_empty() {
+        text.push('\n');
+    }
+    for line in lines {
+        text.push_str(line);
+        text.push('\n');
+    }
+    Ok(text)
+}
+
+/// One registration's record: the change it is prepared for, and a field for
+/// each approval or absence the preparation recorded.
+fn entries(record: &PreparedRecord) -> Entries {
     let from = match &record.previous {
         Some(previous) => format!("from {}", literal(previous)),
         None => "from an unknown build".to_owned(),
     };
-    let mut text = format!(
-        "{}: {} {from}\n",
-        literal(record.name.as_str()),
-        direction_words(record.direction)
-    );
+    let mut entries = vec![
+        ("name", literal(record.name.as_str())),
+        (
+            "transition",
+            format!("{} {from}", direction_words(record.direction)),
+        ),
+    ];
     if record.offline {
-        text.push_str("  root unavailable: the first use after it returns is judged again\n");
+        entries.push((
+            "offline",
+            "root unavailable: the first use after it returns is judged again".to_owned(),
+        ));
     }
     if record.consent {
-        text.push_str("  regeneration approved for this build\n");
+        entries.push(("consent", "regeneration approved for this build".to_owned()));
     }
-    text
+    entries
+        .into_iter()
+        .map(|(label, value)| (label.to_owned(), value))
+        .collect()
 }
 
 fn direction_words(direction: TransitionDirection) -> &'static str {
@@ -131,10 +166,12 @@ fn direction_words(direction: TransitionDirection) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    use loomcli_testing::{ViewValues, view_context};
+
     use super::*;
 
     #[test]
-    fn a_receipt_reads_as_one_line_a_record_with_its_markers() {
+    fn a_receipt_is_a_status_line_and_a_record_for_each_registration() {
         let records = [
             PreparedRecord::new(
                 VaultName::new("notes").unwrap(),
@@ -153,13 +190,32 @@ mod tests {
                 false,
             ),
         ];
-        let text = records.iter().map(record_lines).collect::<String>();
-        assert!(text.contains("notes: upgrade from 0.1.0+a\n"), "{text}");
-        assert!(text.contains("regeneration approved"), "{text}");
-        assert!(
-            text.contains("away: change from an unknown build\n"),
-            "{text}"
+        let context = view_context(ViewValues::new());
+        let receipt = TransitionReceipt::new("0.2.0+b", records.to_vec());
+        let text = prepared(&receipt, &context).unwrap();
+        assert_eq!(
+            context.plain(&text),
+            "Prepared the change to build 0.2.0+b\n\
+             \n\
+             name        notes\n\
+             transition  upgrade from 0.1.0+a\n\
+             consent     regeneration approved for this build\n\
+             \n\
+             name        away\n\
+             transition  change from an unknown build\n\
+             offline     root unavailable: the first use after it returns is judged again\n\
+             \n\
+             2 records\n"
         );
-        assert!(text.contains("root unavailable"), "{text}");
+    }
+
+    #[test]
+    fn a_receipt_with_no_record_says_so() {
+        let context = view_context(ViewValues::new());
+        let text = prepared(&TransitionReceipt::new("0.2.0+b", vec![]), &context).unwrap();
+        assert_eq!(
+            context.plain(&text),
+            "Prepared the change to build 0.2.0+b\n\n0 records\nNo registrations to prepare.\n"
+        );
     }
 }
