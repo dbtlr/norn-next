@@ -1578,6 +1578,36 @@ mod tests {
         }
     }
 
+    /// **A link a value holds twice lengthens it twice**, so the two others are
+    /// kept in its place; where another field holds it twice, nothing changes.
+    #[test]
+    fn a_link_written_twice_in_a_value_counts_twice() {
+        for (hub, made) in [
+            ("up: \"[[a]] [[a]] [[b]] [[c]]\"", &["b.md", "c.md"][..]),
+            (
+                "up: \"[[a]]  and  [[b]] [[c]]\"\nrel: \"[[a]] [[a]]\"",
+                &["a.md", "b.md"],
+            ),
+        ] {
+            let hub = format!("---\ntype: hub\n{hub}\n---\n");
+            let planned = planned(
+                &routing(&limited(35)),
+                &[
+                    ROOT_TASK,
+                    ("b.md", ROOT_TASK.1),
+                    ("c.md", ROOT_TASK.1),
+                    NAMESAKE,
+                    ("other/b.md", "o\n"),
+                    ("other/c.md", "o\n"),
+                    ("h.md", &hub),
+                ],
+                &["a.md", "b.md", "c.md"],
+            );
+            assert_eq!(moved(&planned), made, "{hub}");
+            assert_eq!(planned.skipped.len(), 1, "{hub}");
+        }
+    }
+
     /// **A move a link fix makes room for is made with it**, in one repair:
     /// the holder is read with every fix composed before a route waits.
     #[test]

@@ -16,8 +16,9 @@
 //! **Only links at fault wait** ([`Settling::over`]). A link whose text a
 //! selector names decides which rules read the holder, so those are settled
 //! first, each beside the ones kept. Every other link changes the value
-//! holding it alone, and a value broken by several keeps as many as it can,
-//! those lengthening it least first and then in batch order.
+//! holding it alone, and a value broken by several keeps as many as it can:
+//! those lengthening it least first, every time it holds one counted, and then
+//! in batch order.
 //!
 //! **A skipped route is followed to what it changes, and no further**: its own
 //! document, which stays, and the holders of links its stem's documents could
@@ -32,6 +33,7 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 use norn_store::{LinkFact, PathOverlay};
 use norn_wire::{DocumentPath, LinkFamily, LinkKey, LinkRewrite, Resolves, SkippedFinding};
@@ -80,6 +82,14 @@ pub(super) struct Settling<'a, 'd, R> {
 struct Written {
     off_the_root: Option<usize>,
     rewrite: LinkRewrite,
+}
+
+impl Written {
+    /// How many characters longer the rewrite leaves one link.
+    fn grown(&self) -> i64 {
+        let length = |text: &str| text.chars().count() as i64;
+        length(&self.rewrite.to) - length(&self.rewrite.from)
+    }
 }
 
 /// A holder as the routes standing leave it: where it stands, the state its
@@ -231,8 +241,10 @@ impl<'a, 'd, R: Reading> Settling<'a, 'd, R> {
         fates: &mut Fates<'_>,
     ) -> Result<(), R::Error> {
         // The holder each route was last skipped for, and what the routes
-        // standing then wrote in it; and how often each was tried again.
-        let mut cause: BTreeMap<usize, (&Holder, DocumentPath, Vec<Written>)> = BTreeMap::new();
+        // standing then wrote in it, held once for every route skipped there
+        // together; and how often each was tried again.
+        type Cause<'h> = (&'h Holder, DocumentPath, Vec<Written>);
+        let mut cause: BTreeMap<usize, Rc<Cause<'_>>> = BTreeMap::new();
         let mut tried: BTreeMap<usize, usize> = BTreeMap::new();
         loop {
             while !pending.is_empty() {
@@ -250,14 +262,10 @@ impl<'a, 'd, R: Reading> Settling<'a, 'd, R> {
                     writes
                         .written
                         .retain(|to| to.off_the_root.is_none_or(|at| !over.contains_key(&at)));
+                    let left = Rc::new((writes.holder, writes.state.at, writes.written));
                     for (route, field) in over {
-                        self.skip(route, &field, &writes.state.at, fates);
-                        let left = (
-                            writes.holder,
-                            writes.state.at.clone(),
-                            writes.written.clone(),
-                        );
-                        cause.insert(route, left);
+                        self.skip(route, &field, &left.1, fates);
+                        cause.insert(route, Rc::clone(&left));
                         skipped.insert(route);
                     }
                 }
@@ -265,20 +273,24 @@ impl<'a, 'd, R: Reading> Settling<'a, 'd, R> {
             }
             // A route skipped for a holder a later skip changed is tried again.
             let mut again = BTreeSet::new();
-            let holders: BTreeSet<&Holder> = cause.values().map(|(holder, ..)| *holder).collect();
+            let holders: BTreeSet<&Holder> = cause.values().map(|left| left.0).collect();
             let now: BTreeMap<&Holder, Writes<'_>> = self
                 .writes(holders, fates)?
                 .into_iter()
                 .map(|writes| (writes.holder, writes))
                 .collect();
-            for (route, (holder, at, written)) in &cause {
-                let stands = match now.get(holder) {
-                    Some(writes) => writes.state.at == *at && writes.written == *written,
-                    None => {
-                        self.ends(holder, fates) == *at
-                            && written.iter().all(|to| to.off_the_root.is_none())
+            let mut standing: BTreeMap<*const Cause<'_>, bool> = BTreeMap::new();
+            for (route, left) in &cause {
+                let stands = *standing.entry(Rc::as_ptr(left)).or_insert_with(|| {
+                    let (holder, at, written) = &**left;
+                    match now.get(holder) {
+                        Some(writes) => writes.state.at == *at && writes.written == *written,
+                        None => {
+                            self.ends(holder, fates) == *at
+                                && written.iter().all(|to| to.off_the_root.is_none())
+                        }
                     }
-                };
+                });
                 let tries = tried.entry(*route).or_default();
                 if !stands && *tries < RETRIES {
                     *tries += 1;
@@ -637,10 +649,8 @@ impl<'a, 'd, R: Reading> Settling<'a, 'd, R> {
         let mut lengthened: BTreeMap<usize, i64> = BTreeMap::new();
         for to in &writes.written {
             if let Some(route) = to.off_the_root {
-                let grown =
-                    to.rewrite.to.chars().count() as i64 - to.rewrite.from.chars().count() as i64;
-                let most = lengthened.entry(route).or_insert(grown);
-                *most = grown.max(*most);
+                let most = lengthened.entry(route).or_insert(to.grown());
+                *most = to.grown().max(*most);
             }
         }
         let mut order: Vec<usize> = fields.keys().copied().collect();
@@ -682,11 +692,13 @@ impl<'a, 'd, R: Reading> Settling<'a, 'd, R> {
             let mut spans: Vec<Span> = values
                 .into_iter()
                 .filter_map(|((field, value), routes)| {
-                    let routes: Vec<usize> = rest
-                        .iter()
-                        .copied()
-                        .filter(|route| routes.contains(route) && !waits.contains(route))
+                    let mut routes: Vec<(i64, usize)> = routes
+                        .into_iter()
+                        .filter(|(route, _)| !selects.contains(route) && !waits.contains(route))
+                        .map(|(route, grown)| (grown, route))
                         .collect();
+                    routes.sort_unstable();
+                    let routes: Vec<usize> = routes.into_iter().map(|(_, route)| route).collect();
                     (!routes.is_empty()).then_some(Span {
                         breaks: routes.len(),
                         passes: 0,
@@ -740,18 +752,19 @@ impl<'a, 'd, R: Reading> Settling<'a, 'd, R> {
 
     /// Each value of `writes`' holder that `left`, the state its links leave,
     /// holds a new finding on, by its field and the text it held before, with
-    /// the routes off the root whose links it holds.
+    /// the routes off the root whose links it holds and how much longer all of
+    /// each one's links leave it.
     fn values(
         &self,
         writes: &Writes<'_>,
         left: &State,
-    ) -> BTreeMap<(String, String), BTreeSet<usize>> {
+    ) -> BTreeMap<(String, String), BTreeMap<usize, i64>> {
         let respelled: BTreeMap<&str, &Written> = writes
             .written
             .iter()
             .flat_map(|to| [(to.rewrite.to.as_str(), to), (to.rewrite.from.as_str(), to)])
             .collect();
-        let mut values: BTreeMap<(String, String), BTreeSet<usize>> = BTreeMap::new();
+        let mut values: BTreeMap<(String, String), BTreeMap<usize, i64>> = BTreeMap::new();
         let new = left
             .holds
             .iter()
@@ -760,7 +773,7 @@ impl<'a, 'd, R: Reading> Settling<'a, 'd, R> {
             let (Some(field), Some(value)) = (&held.field, &held.value) else {
                 continue;
             };
-            let mut routes = BTreeSet::new();
+            let mut routes: BTreeMap<usize, i64> = BTreeMap::new();
             let mut text = String::new();
             let mut parts = value.split("[[");
             text.push_str(parts.next().unwrap_or_default());
@@ -771,7 +784,9 @@ impl<'a, 'd, R: Reading> Settling<'a, 'd, R> {
                 match respelled.get(target) {
                     Some(to) => {
                         text.push_str(&to.rewrite.from);
-                        routes.extend(to.off_the_root);
+                        if let Some(route) = to.off_the_root {
+                            *routes.entry(route).or_default() += to.grown();
+                        }
                     }
                     None => text.push_str(target),
                 }
