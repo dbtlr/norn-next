@@ -74,9 +74,10 @@ pub(super) fn command(client: Client) -> Command<Describe, ValueResult<Answer>> 
         .description("Describe what a vault declares and what its documents carry.")
         .extend([HELP_COMMAND.value(help)])
         .inputs::<Describe>()
-        .result(norn_console::page_views(human, |meta| {
-            meta["report"].as_object_mut()?.remove("rows")
-        }))
+        .result(
+            norn_console::page_views(human, |meta| meta["report"].as_object_mut()?.remove("rows"))
+                .view(norn_console::TABLE, loomcli_core::View::new(human)),
+        )
         .action(move |ctx: Context<Describe, ValueResult<Answer>>| {
             let client = client.clone();
             async move {

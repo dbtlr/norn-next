@@ -100,9 +100,10 @@ pub(super) fn command(client: Client) -> Command<Count, ValueResult<Shown<CountR
         .description("Count documents, grouped by fields or tags.")
         .extend([HELP_COMMAND.value(help)])
         .inputs::<Count>()
-        .result(norn_console::page_views(human, |meta| {
-            meta["report"].as_object_mut()?.remove("rows")
-        }))
+        .result(
+            norn_console::page_views(human, |meta| meta["report"].as_object_mut()?.remove("rows"))
+                .view(norn_console::TABLE, loomcli_core::View::new(human)),
+        )
         .action(
             move |ctx: Context<Count, ValueResult<Shown<CountReport>>>| {
                 let client = client.clone();

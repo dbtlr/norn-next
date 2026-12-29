@@ -487,6 +487,7 @@ pub fn run(
     let app = Application::new("norn")
         .plugins((
             norn_console::format(),
+            norn_console::theme(),
             // Before routing, so `--version` answers without a command.
             version::plugin(release),
             expansion.plugin(),

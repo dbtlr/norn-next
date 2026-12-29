@@ -148,7 +148,10 @@ pub(super) fn command(client: Client) -> Command<Get, ValueResult<Answer>> {
         .description("Read documents, sections, blocks or a collection page.")
         .extend([HELP_COMMAND.value(help)])
         .inputs::<Get>()
-        .result(norn_console::page_views(human, collection_rows))
+        .result(
+            norn_console::page_views(human, collection_rows)
+                .view(norn_console::TABLE, loomcli_core::View::new(human)),
+        )
         .action(move |ctx: Context<Get, ValueResult<Answer>>| {
             let client = client.clone();
             async move {

@@ -151,7 +151,10 @@ fn list(client: Client) -> Command<loomcli_core::NoInputs, ValueResult<TokenList
              listed.",
             &["token list"],
         ))])
-        .result(report_views(listed, TokenListReport::clone))
+        .result(
+            report_views(listed, TokenListReport::clone)
+                .view(norn_console::TABLE, loomcli_core::View::new(listed)),
+        )
         .action(
             move |ctx: Context<loomcli_core::NoInputs, ValueResult<TokenListReport>>| {
                 let client = client.clone();

@@ -1,20 +1,23 @@
 //! `find`: one page of the documents a conjunction matches, in a stated
 //! order, each projected onto the requested columns.
 //!
-//! The human view stays compact: a path column and one column per requested
-//! projection, a nested collection or body shown by its size. There is no
-//! bare paths format; a script reads `--format jsonl`.
+//! The human views show the path and one field per requested projection, a
+//! nested collection or body by its size: a record for each document, or a
+//! grid with `--format table`. There is no bare paths format; a script reads
+//! `--format jsonl`.
 use super::dispatch::Client;
 use super::grammar::{FIELD_FLAG_HELP, Filters, Order, PageRequest, Paging, Projection};
 use super::reads::{self, Shown, continuation, field_text, notes};
 use super::reads::{FILTER_HELP, SELECT_HELP};
 use super::select::VaultOption;
-use loomcli_core::{Command, Context, Error, Inputs, ValueResult, ViewContext};
+use loomcli_core::{Command, Context, Error, Inputs, ValueResult, View, ViewContext};
 use norn_console::{
-    Column as View, CommandExample, HELP_COMMAND, HelpCommandFacts, TableConfig, literal, table,
+    Column, CommandExample, Entries, HELP_COMMAND, HelpCommandFacts, TABLE, TableConfig, literal,
+    record_set, table,
 };
 use norn_wire::{
-    Column, Content, ContentHash, DocumentRow, FindParams, FindReport, VaultAddress, Verb,
+    Column as Projected, Content, ContentHash, DocumentRow, FindParams, FindReport, VaultAddress,
+    VaultAnswer, Verb,
 };
 use serde::Serialize;
 
@@ -35,7 +38,13 @@ pub(super) struct Find {
 impl Find {
     fn query(
         &self,
-    ) -> Result<(impl FnOnce(VaultAddress) -> FindParams + use<>, Vec<Column>), Error> {
+    ) -> Result<
+        (
+            impl FnOnce(VaultAddress) -> FindParams + use<>,
+            Vec<Projected>,
+        ),
+        Error,
+    > {
         let predicates = self.filters.predicates()?;
         let columns = self.projection.columns()?;
         let sort = self.order.sort()?;
@@ -81,9 +90,12 @@ pub(super) fn command(client: Client) -> Command<Find, ValueResult<Shown<FindRep
         .description("Find documents matching filters.")
         .extend([HELP_COMMAND.value(help)])
         .inputs::<Find>()
-        .result(norn_console::page_views(human, |meta| {
-            meta["report"]["page"].as_object_mut()?.remove("rows")
-        }))
+        .result(
+            norn_console::page_views(human, |meta| {
+                meta["report"]["page"].as_object_mut()?.remove("rows")
+            })
+            .view(TABLE, View::new(grid)),
+        )
         .action(move |ctx: Context<Find, ValueResult<Shown<FindReport>>>| {
             let client = client.clone();
             async move {
@@ -104,10 +116,10 @@ pub(super) fn command(client: Client) -> Command<Find, ValueResult<Shown<FindRep
 
 /// The column key a requested projection is read from on a serialized row,
 /// tagged so a field named like a column stays a field. Path is always shown.
-pub(crate) fn label(column: &Column) -> Option<String> {
+pub(crate) fn label(column: &Projected) -> Option<String> {
     match column {
-        Column::Path {} => None,
-        Column::Field { key, .. } => Some(format!("field:{key}")),
+        Projected::Path {} => None,
+        Projected::Field { key, .. } => Some(format!("field:{key}")),
         other => serde_json::to_value(other)
             .ok()
             .and_then(|value| value["col"].as_str().map(str::to_owned)),
@@ -196,14 +208,32 @@ pub(crate) fn header(label: &str) -> String {
     literal(name)
 }
 
-fn human(shown: &Shown<FindReport>, ctx: &ViewContext) -> Result<String, Error> {
-    let answer = &shown.answer;
+/// A document as a record: its path, then a field for each projection.
+pub(crate) fn entries(row: &DocumentRow, labels: &[String]) -> Entries {
+    let path = ("path".to_owned(), literal(row.path.as_str()));
+    let projected = labels.iter().map(|label| (header(label), cell(row, label)));
+    std::iter::once(path).chain(projected).collect()
+}
+
+/// What follows the rows of either human view.
+fn closing(answer: &VaultAnswer<FindReport>) -> String {
     let page = &answer.report.page;
-    let mut text = if page.rows.is_empty() {
+    notes(answer) + &continuation(page.next.as_ref(), &page.moved)
+}
+
+fn human(shown: &Shown<FindReport>, ctx: &ViewContext) -> Result<String, Error> {
+    let rows = shown.answer.report.page.rows.iter();
+    let rows: Vec<Entries> = rows.map(|row| entries(row, &shown.labels)).collect();
+    Ok(record_set("path", &rows, ctx)? + &closing(&shown.answer))
+}
+
+fn grid(shown: &Shown<FindReport>, ctx: &ViewContext) -> Result<String, Error> {
+    let page = &shown.answer.report.page;
+    let text = if page.rows.is_empty() {
         "No documents on this page.\n".to_owned()
     } else {
         let mut columns = vec![
-            View::new("path")
+            Column::new("path")
                 .header("Path")
                 .format(|_, row: &DocumentRow, _| literal(row.path.as_str())),
         ];
@@ -211,16 +241,14 @@ fn human(shown: &Shown<FindReport>, ctx: &ViewContext) -> Result<String, Error> 
             let header = header(label);
             let label = label.clone();
             columns.push(
-                View::new("path")
+                Column::new("path")
                     .header(header)
                     .format(move |_, row: &DocumentRow, _| cell(row, &label)),
             );
         }
         table(TableConfig::new().columns(columns)).render(&page.rows, ctx)?
     };
-    text.push_str(&notes(answer));
-    text.push_str(&continuation(page.next.as_ref(), &page.moved));
-    Ok(text)
+    Ok(text + &closing(&shown.answer))
 }
 
 #[cfg(test)]
@@ -262,7 +290,7 @@ mod tests {
                     Predicate::equal_to("status", "review"),
                     Predicate::tag("work"),
                 ])
-                .with_columns([Column::field("due"), Column::links()])
+                .with_columns([Projected::field("due"), Projected::links()])
                 .with_sort(Sort::new(SortKey::field("due"), Direction::Descending))
                 .with_limit(10)
         );

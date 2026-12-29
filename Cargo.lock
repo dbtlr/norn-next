@@ -1113,6 +1113,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ad5924838b13c707507a9a2f3674ac41850bfb798d7e259fe5196f4dff125b60"
 
 [[package]]
+name = "loomcli-testing"
+version = "0.23.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "65bdf063775bbc5efb1a7f9a9ac264f3615e6a4c31f187b74cc3b919e8afd671"
+dependencies = [
+ "loomcli-core",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
 name = "loomcli-validators"
 version = "0.23.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1230,6 +1241,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "loomcli-core",
+ "loomcli-testing",
  "loomcli-validators",
  "norn-client",
  "norn-config",
@@ -1270,6 +1282,7 @@ dependencies = [
  "loomcli-core",
  "loomcli-plugins",
  "loomcli-prompts",
+ "loomcli-testing",
  "norn-workspace-hack",
  "serde",
  "serde_json",

@@ -100,12 +100,15 @@ pub(super) fn command(client: Client) -> Command<Validate, ValueResult<Answer>> 
         .description("Report the findings in a vault and check for matching errors.")
         .extend([HELP_COMMAND.value(help)])
         .inputs::<Validate>()
-        .result(norn_console::page_views(human, |meta| {
-            meta.get_mut("report")?
-                .get_mut("page")?
-                .as_object_mut()?
-                .remove("rows")
-        }))
+        .result(
+            norn_console::page_views(human, |meta| {
+                meta.get_mut("report")?
+                    .get_mut("page")?
+                    .as_object_mut()?
+                    .remove("rows")
+            })
+            .view(norn_console::TABLE, loomcli_core::View::new(human)),
+        )
         .action(move |ctx: Context<Validate, ValueResult<Answer>>| {
             let client = client.clone();
             async move {

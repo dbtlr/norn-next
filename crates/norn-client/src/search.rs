@@ -166,9 +166,12 @@ pub(super) fn command(client: Client) -> Command<Search, ValueResult<Shown<Searc
         .description("Search documents by relevance to a query.")
         .extend([HELP_COMMAND.value(help)])
         .inputs::<Search>()
-        .result(norn_console::page_views(human, |meta| {
-            meta["report"]["page"].as_object_mut()?.remove("rows")
-        }))
+        .result(
+            norn_console::page_views(human, |meta| {
+                meta["report"]["page"].as_object_mut()?.remove("rows")
+            })
+            .view(norn_console::TABLE, loomcli_core::View::new(human)),
+        )
         .action(
             move |ctx: Context<Search, ValueResult<Shown<SearchReport>>>| {
                 let client = client.clone();

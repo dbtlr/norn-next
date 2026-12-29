@@ -37,6 +37,7 @@ publish = false
 loomcli-core = "=0.23.0"
 loomcli-plugins = "=0.23.0"
 loomcli-prompts = "=0.23.0"
+loomcli-testing = "=0.23.0"
 loomcli-validators = "=0.23.0"
 clap = { version = "4.6.6", features = ["derive"] }
 # The local clock reading a plan fills `{{now}}`, `{{date}}` and `{{time}}`

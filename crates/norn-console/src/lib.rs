@@ -2,7 +2,12 @@
 //! Presentation policy shared by commands. All output goes through Loom, but
 //! for a document's source ([`source`]), which no view may touch.
 
+mod layout;
 mod process;
+pub use layout::{
+    Change, Detail, Entries, Marker, Severity, change_count, change_lines, record, record_set,
+    section, severity_mark, severity_tally, tally,
+};
 pub use process::{options, options_with_argv};
 
 pub use loomcli_plugins::help::extension::{CommandExample, HELP_COMMAND, HelpCommandFacts};
@@ -13,15 +18,40 @@ use std::io::{self, Write};
 
 use loomcli_core::{
     Activation, Context, Error, Failure, FatalError, MiddlewareContext, Next, NoOptions, Out,
-    Outcome, Plugin, ResultViews, View, ViewContext, escape, escape_control_characters,
+    Outcome, Plugin, ResultViews, ThemeMapping, View, ViewContext, escape,
+    escape_control_characters, style,
 };
 use loomcli_plugins::format::{json, json_mapped, jsonl, jsonl_mapped};
 use serde::Serialize;
 use serde_json::{Value, json, value::RawValue};
 
 pub use loomcli_plugins::format::format;
-use loomcli_plugins::records::{Field as RecordField, RecordsConfig, records};
 pub use loomcli_plugins::table::{Column, TableConfig, table};
+
+/// The format every data-returning command prints by default, at a terminal
+/// and in a pipe: `docs/cli-output.md`.
+pub const RECORDS: &str = "records";
+
+/// The format that prints an answer's rows as a grid. Only a command whose
+/// answer can be a set of comparable rows offers it, and nothing defaults to
+/// it.
+pub const TABLE: &str = "table";
+
+/// The colours of the six tokens every rendering names. Values keep the
+/// terminal's own foreground, so the mapping gives `primary` none. Each is a
+/// 256-colour index, which Loom approximates on a terminal with sixteen.
+pub fn theme() -> Plugin {
+    loomcli_plugins::theme::theme(
+        ThemeMapping::new()
+            .entry("dim", style().ansi256(244))
+            .entry("highlight", style().ansi256(67))
+            .entry("info", style().ansi256(67))
+            .entry("success", style().ansi256(108))
+            .entry("warning", style().ansi256(178))
+            .entry("error", style().ansi256(167))
+            .declare("primary"),
+    )
+}
 
 /// Quote terminal and markup control characters in a value supplied as data.
 pub fn literal(value: &str) -> String {
@@ -54,7 +84,8 @@ pub fn copyable(value: &str) -> bool {
     escape_control_characters(value) == value
 }
 
-/// Views for one page of a host answer: JSON writes it whole. JSON Lines
+/// Views for one page of a host answer: `records` is `human` and the
+/// default. JSON writes the answer whole. JSON Lines
 /// writes one `{"type":"row","row":…}` line per row that `take_rows` removes,
 /// then one `{"type":"meta","meta":…}` line holding every other field in its
 /// place, even for an empty page. When `take_rows` finds no page (a nonpaged
@@ -64,7 +95,8 @@ pub fn page_views<T: Serialize + 'static>(
     take_rows: impl Fn(&mut Value) -> Option<Value> + Send + Sync + 'static,
 ) -> ResultViews<T> {
     ResultViews::new()
-        .view("table", View::new(human))
+        .view(RECORDS, View::new(human))
+        .default_view(RECORDS)
         .view("json", json())
         .view(
             "jsonl",
@@ -94,64 +126,16 @@ pub fn literal_text(value: &str) -> String {
         .join("\n")
 }
 
-/// One object as a Loom record: each `(label, value)` pair a line, labels
-/// dim and aligned, `identifier` highlighted. Values are text the caller has
-/// already made literal; a value may hold line breaks ([`literal_text`]), and
-/// each line after its first starts under the value.
-pub fn record(
-    identifier: &str,
-    entries: &[(&str, String)],
-    context: &ViewContext,
-) -> Result<String, Error> {
-    // On a terminal Loom starts every continuation line under the value. Off
-    // one it writes the value as one unit, so an authored line would start
-    // at column 0 and read as a line of its own: indent it as a terminal
-    // does, to the label column and Loom's two-space gap.
-    let indent = match context.columns {
-        Some(_) => None,
-        None => entries
-            .iter()
-            .map(|(label, _)| context.width(label))
-            .max()
-            .map(|width| format!("\n{}", " ".repeat(width + 2))),
-    };
-    let row: serde_json::Map<String, Value> = entries
-        .iter()
-        .map(|(label, value)| {
-            let value = match &indent {
-                Some(indent) => value.replace('\n', indent),
-                None => value.clone(),
-            };
-            ((*label).to_owned(), Value::String(value))
-        })
-        .collect();
-    let fields = entries
-        .iter()
-        .map(|(label, _)| {
-            RecordField::new(label).format(
-                |value: &Value, _: &serde_json::Map<String, Value>, _: &ViewContext| {
-                    value.as_str().unwrap_or_default().to_owned()
-                },
-            )
-        })
-        .collect();
-    let view = records(RecordsConfig::new(identifier).field_list(fields));
-    let mut text = view.render_row(&row, 0, context)?;
-    if !text.ends_with('\n') {
-        text.push('\n');
-    }
-    Ok(text)
-}
-
-/// Views for one unpaged host report: the human text, and the report itself
-/// as one JSON object or one JSON Lines line. `machine` picks the report out
+/// Views for one unpaged host report: `records` is `human` and the default,
+/// and the report itself is one JSON object or one JSON Lines line. `machine` picks the report out
 /// of a result that carries local context for the human view.
 pub fn report_views<T: Serialize + 'static, M: Serialize + 'static>(
     human: impl Fn(&T, &ViewContext) -> Result<String, Error> + Send + Sync + 'static,
     machine: impl Fn(&T) -> M + Clone + Send + Sync + 'static,
 ) -> ResultViews<T> {
     ResultViews::new()
-        .view("table", View::new(human))
+        .view(RECORDS, View::new(human))
+        .default_view(RECORDS)
         .view("json", json_mapped(machine.clone()))
         .view("jsonl", jsonl_mapped(machine))
 }

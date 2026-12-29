@@ -334,7 +334,10 @@ fn list(client: Client) -> Command<loomcli_core::NoInputs, ValueResult<ListRepor
     Command::new("list")
         .description("List every registration.")
         .extend([HELP_COMMAND.value(help("Registrations are listed by name.", &["vault list"]))])
-        .result(report_views(listed, ListReport::clone))
+        .result(
+            report_views(listed, ListReport::clone)
+                .view(norn_console::TABLE, loomcli_core::View::new(listed)),
+        )
         .action(
             move |ctx: Context<loomcli_core::NoInputs, ValueResult<ListReport>>| {
                 let client = client.clone();

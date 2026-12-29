@@ -448,6 +448,12 @@ fn cases(graph: &Graph) -> Vec<(Query, Vec<String>)> {
         options.extend(long(&graph.globals));
         cases.push((format!("{path} --"), options));
     }
+    // Every command that prints data offers its formats after `--format`.
+    for (path, facts) in &graph.commands {
+        if facts.options.iter().any(|name| name == "format") {
+            cases.push((format!("{path} --format "), formats_of(path)));
+        }
+    }
     for (typed, words) in [
         ("va", &["validate", "vault"][..]),
         ("vault set --watch ", &["native", "poll"]),
@@ -458,7 +464,7 @@ fn cases(graph: &Graph) -> Vec<(Query, Vec<String>)> {
         ),
         (
             "search --mode lexical --format ",
-            &["json", "jsonl", "table"],
+            &["json", "jsonl", "records", "table"],
         ),
         (
             "-C notes find --vault notes --sort path --format j",
@@ -490,6 +496,75 @@ fn cases(graph: &Graph) -> Vec<(Query, Vec<String>)> {
             (typed.split(' ').map(str::to_owned).collect(), words)
         })
         .collect()
+}
+
+/// The commands that print no result, so take no `--format`: a document's
+/// own bytes, a protocol stream, a generated file and an export written as
+/// JSON Lines whatever the terminal is. A new command belongs here only when
+/// it returns no data.
+const NO_RESULT: [&str; 5] = ["audit export", "cat", "completions", "manpage", "mcp"];
+
+/// The commands whose answer can be a set of comparable rows: the only ones
+/// that offer a grid.
+const ROW_SETS: [&str; 8] = [
+    "count",
+    "describe",
+    "find",
+    "get",
+    "search",
+    "token list",
+    "validate",
+    "vault list",
+];
+
+/// The formats `path` takes, in the order help lists them.
+fn formats_of(path: &str) -> Vec<String> {
+    let grid = ROW_SETS.contains(&path).then_some("table");
+    ["records", "json", "jsonl"]
+        .into_iter()
+        .chain(grid)
+        .map(str::to_owned)
+        .collect()
+}
+
+/// **Every command that returns data prints records by default.** Each one
+/// takes `--format`, names `records` first and as the default, and offers a
+/// grid only where its answer can be a set of rows. Help and the manual say
+/// so in the same words, and the shells suggest the same formats
+/// ([`every_shell_suggests_the_commands_options_and_values_help_lists`]). A
+/// command that takes no `--format` is one of the few that return no data,
+/// so a new command cannot ship without the default.
+#[test]
+fn every_data_returning_command_takes_records_as_its_default_format() {
+    let fixture = Fixture::new("generated-formats");
+    let graph = Graph::read(&fixture);
+    let page = unroff(&text(&fixture, &["manpage"]));
+    let manual: BTreeMap<&str, &str> = page
+        .split(".SS \"norn ")
+        .skip(1)
+        .filter_map(|section| section.split_once("\"\n"))
+        .collect();
+
+    let mut without: Vec<&str> = Vec::new();
+    for (path, facts) in &graph.commands {
+        let Some(described) = facts.described.get("format") else {
+            without.push(path);
+            continue;
+        };
+        let expected = format!(
+            "Select the output format, records by default. One of: {}.",
+            formats_of(path).join(", ")
+        );
+        assert_eq!(*described, expected, "`{path} --help`");
+        let section = manual
+            .get(path.as_str())
+            .unwrap_or_else(|| panic!("the manual has no section for `{path}`"));
+        assert!(
+            section.contains(&format!("\\fB--format\\fR \\fIformat\\fR\n{expected}\n")),
+            "the manual's `{path}` section does not say: {expected}"
+        );
+    }
+    assert_eq!(without, NO_RESULT, "the commands that take no --format");
 }
 
 /// The answers a shell printed, one `index<TAB>words` line per query, as

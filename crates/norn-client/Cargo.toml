@@ -71,6 +71,7 @@ test-roots = ["norn-trust/test-roots"]
 # hello from a fake host of their own: hyper's server half, which the
 # workspace already builds for `norn-serve`.
 [dev-dependencies]
+loomcli-testing.workspace = true
 norn-config = { path = "../norn-config", features = ["test-support"] }
 norn-client = { path = ".", features = ["test-roots"] }
 norn-trust = { path = "../norn-trust", features = ["test-roots"] }

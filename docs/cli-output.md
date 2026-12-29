@@ -20,42 +20,69 @@ Two layers have different promises:
    truncates, wraps or scrolls them. A record gives each value its own line, so
    the default human format is `records`.
 2. **Colour is decoration, never information.** A glyph, a word or a position
-   carries every distinction that a colour carries. Output with `NO_COLOR`, or
-   off a terminal, loses nothing but polish.
+   carries every distinction that a colour carries. Output without colour
+   loses nothing but polish.
 3. **The machine formats carry no style.** `json` and `jsonl` never hold an
    escape sequence, on a terminal or off one.
-4. **Every format carries the same information.** A format changes the
-   presentation and never the content. A fact that `json` holds and `records`
-   omits is a defect, and so is the reverse. This covers continuation cursors,
-   warnings and unsatisfied parts.
-5. **One blank line separates two parts, never two.**
+4. **`records` carries every fact that `json` holds.** A format changes the
+   presentation and never the content. Where `json` lists items, `records`
+   lists them too and never prints only their number. The continuation
+   cursor, each warning and each unsatisfied part are facts.
+   [What records leaves out](#what-records-leaves-out) is a closed list, and
+   anything else that `json` holds and `records` omits is a defect.
+5. **One blank line separates two parts, never two.** Text under `Body:` is a
+   document's own and keeps its blank lines.
 6. **A record set states its size.** It ends with a count line.
 7. **Quiet by default.** No banner and no celebration. The result is the
    output.
 8. **A label is the JSON key of the value it shows**, as Loom's record view
    prints it, so a reader can go from a line to the field a script reads.
    Sentences, such as a status line or a warning, are in sentence case.
+9. **Text from a vault, a path or a caller cannot act on the terminal.** It
+   is printed with its control characters quoted wherever it stands: in a
+   value, a label, a header, a target or a message line. Text under `Body:`,
+   and any other value of several lines, keeps its line breaks and tabs and
+   has every other control character quoted.
+
+### What records leaves out
+
+- The read's `epoch` and `generation`, and the numbers that tie a finding to
+  them: a finding's `id`, `generation` and `rule_set`, and the `rule_sets`
+  list.
+- A span's `byte_offset`. Its line and column are shown.
+- In a plan: the file hashes and conditions of its transitions, the root
+  identity, and a preview's approval, which the command line carries itself.
+- Inside a document's record, the keys of a collection item beyond the ones
+  that identify it. `get --collection` shows every key of each item.
+- In the `audit` list: a file's hashes, the build, the root identity and the
+  audit detail. `audit --record` shows them.
 
 ## Formats
 
-Every command that returns data takes `--format`. A command that returns none,
-such as `cat` or `mcp`, has no `--format`.
+A command that declares a result takes `--format`. A command that declares
+none has no `--format`: `cat`, `audit export`, `completions` and `manpage`
+write text for another program or a file, and `mcp` serves a protocol.
+`serve` takes `--format` for its `--check` and `--prepare` reports.
 
 | Format | For | Taken by |
 |---|---|---|
-| `records` | People. The default at a terminal and in a pipe. | Every data-returning command. |
-| `table` | People who ask for a grid of comparable rows. | Row-set commands only: `find`, `search`, `get`, `count`, `validate`, `describe`, `vault list` and `token list`. |
-| `json` | Programs: one JSON value. | Every data-returning command. |
-| `jsonl` | Programs: one JSON value per line. | Every data-returning command. |
+| `records` | People. The default at a terminal and in a pipe. | Every command that takes `--format`. |
+| `table` | People who ask for a grid of comparable rows. | `find`, `search`, `get`, `count`, `validate`, `describe`, `vault list` and `token list`. |
+| `json` | Programs: one JSON value. | Every command that takes `--format`. |
+| `jsonl` | Programs: one JSON value per line. | Every command that takes `--format`. |
 
 - **`records` is the default wherever stdout goes.** A pipe gets the same
-  human text as a terminal, without colour. A script asks for `json` or
-  `jsonl`.
+  human text as a terminal. A script asks for `json` or `jsonl`.
 - **There is no `paths` format.** A script that wants paths reads them from
   `--format jsonl`.
-- **`table` is never a default.** It prints the rows of an answer as a grid,
-  one column per field, and is offered only by a command whose answer can be
-  a set of comparable rows.
+- **`table` is never a default.** It is offered only by a command whose
+  answer can be a set of comparable rows. Each row set in the answer is a
+  grid with one column per field, and the rest of the answer is the text
+  around it: `get` prints a document's metadata as a record block, its
+  frontmatter or a collection as a grid and its body as text; `count --by`
+  and each key of `count --summary` is a grid; `validate --summary` is a grid
+  of kind, severity and count. A grid has no count line, and message lines
+  follow it. A grid shows selected columns, so principle 4 does not bind it.
 - **A format that a command does not take is refused** with exit 2 and the
   list of formats it takes. Nothing falls back silently.
 - The shapes of `json` and `jsonl` are in the [CLI guide](cli.md). `jsonl`
@@ -69,16 +96,20 @@ every rendering names a token, never a colour.
 
 | Token | Used for | 256-colour | 16-colour |
 |---|---|---|---|
-| `primary` | Values. The terminal's own foreground. | none | none |
+| `primary` | Values and sentences. The terminal's own foreground. | none | none |
 | `dim` | Labels, leaders, section headers, the count line. | 244 | bright black |
-| `highlight` | The one value on a line worth the eye: a record's identifier, a tally's count. | 67 | bright blue |
-| `success` | A passing mark. | 108 | green |
-| `warning` | A warning mark, a changed line. | 178 | yellow |
-| `error` | An error mark, a removed line. | 167 | red |
+| `highlight` | The one value worth the eye: a record's identifier, a tally's count. | 67 | bright blue |
+| `success` | The pass glyph and the `+` marker. | 108 | green |
+| `warning` | The warning glyph and the `~` marker. | 178 | yellow |
+| `error` | The error glyph and the `-` marker. | 167 | red |
 
-- Colour is on when stdout is a terminal and `NO_COLOR` is unset. `json` and
-  `jsonl` are never coloured.
-- Foreground only. No background, underline or inverse.
+- A severity token colours its glyph or marker only. The rest of the line
+  keeps its own token.
+- Colour follows Loom's policy: on at a terminal that supports it unless
+  `NO_COLOR` has a value, and on in a pipe too when `FORCE_COLOR` has a
+  value. `json` and `jsonl` are never coloured.
+- Foreground only. No background, underline or inverse. Bold appears only on
+  the header of tally rows.
 - A severity colour is never decoration. Green means that something passed.
 
 ## Glyphs
@@ -92,7 +123,7 @@ every rendering names a token, never a colour.
 | `~` | changed | `warning` |
 | `-` | removed | `error` |
 | `→` | becomes | `dim` |
-| `·` | tally leader | `dim` |
+| `·` | tally leader, and the separator between the values of a group with several keys | `dim` |
 
 No other glyph, no emoji and no box drawing appears in `records`. Each of
 `✔`, `⚠` and `✘` stands beside a word or a count, so a terminal that cannot
@@ -117,16 +148,24 @@ status  "backlog"
 due     "2027-01-10"
 ```
 
-- The identifier's value is `highlight`. Every other value is `primary`. A
-  record has one identifier: the field that names it, such as `path`.
-- A value with several lines continues under the value column. At a terminal a
-  long value wraps there too.
-- A field with nothing to show keeps its line, with an empty value.
-- A value supplied as data is printed with its control characters quoted, so
-  no value can move the cursor or forge a line.
-- A label is the JSON key of its value. The record blocks of the
-  [installation commands](#installation-commands) are older than this rule
-  and keep their sentence-case labels.
+- **Identifier.** A record of a thing has one identifier, the field that
+  names it, such as `path`. Its value is `highlight`. Every other value is
+  `primary`. A record that lists properties, such as the block under
+  `Fields:` or an installation block, has no identifier and highlights
+  nothing.
+- **Labels.** A label is the JSON key when the line shows that key's value.
+  A value that Norn translates or composes from several keys takes a plain
+  lowercase word, such as `watch` or `kept`. The record blocks of the
+  [installation commands](#installation-commands) label each line with a
+  plain phrase.
+- **Several lines.** A value with several lines continues under the value
+  column, and at a terminal a long value wraps there too. Loom indents the
+  later lines at a terminal only, so off a terminal Norn indents them before
+  it hands the value to Loom: a line at column 0 would read as a field of its
+  own. This is the one thing Norn adds to the record block.
+- **Nothing to show.** A key whose value is null has no line. A value that is
+  empty text keeps its line: off a terminal the padded label and the gap
+  remain, and at a terminal the line ends at the label.
 
 ### Record set
 
@@ -172,10 +211,12 @@ A grouped count: a header, then one row for each group.
     "active"   ··········  1
 ```
 
-- The header is `dim`, at two spaces.
+- The header is `dim` and bold, at two spaces.
 - A row is at four spaces: the label, `dim` and padded to the widest label,
   two spaces, a leader of ten `·`, two spaces, then the count, `highlight`
   and right-aligned to the widest count.
+- Padding is computed for each tally alone. A label wider than 48 columns
+  prints whole and pushes out its own row only.
 - A group with several keys joins their values with ` · `.
 
 ### Severity tally
@@ -196,7 +237,8 @@ A classification: one line for each class that has members.
 
 ### Change lines
 
-A plan, a preview or the outcome of a write: one line for each change.
+A plan of changes to files, folders or control files, or the outcome of a
+write: one line for each change.
 
 ```text
   ~ move document     projects/plan.md      →  projects/release-plan.md
@@ -207,35 +249,49 @@ A plan, a preview or the outcome of a write: one line for each change.
 4 changes
 ```
 
-- Two spaces, the marker in its token, one space, the action padded to the
-  widest action, two spaces, the target padded to the widest target, then the
-  detail.
-- When the detail is where the target goes, `→` stands in the three columns
-  before it. Every other detail starts in the same column, after three spaces.
-  A before and after inside one detail is written `before → after`.
-- A line that describes no change, such as an unchanged file, has a space in
-  place of the marker.
-- At a terminal, a line wider than the terminal moves its detail to the next
-  line at four spaces.
-- A preview ends with a count line: a blank line, then `4 changes` or
-  `1 change`, `dim`. The outcome of a write has none.
+- **The line.** Two spaces, the marker in its token, one space, the action
+  padded to the widest action, two spaces, the target padded to the widest
+  target, three spaces, then `→` and two spaces when the detail is where the
+  target goes, or three spaces when it is not, then the detail. A line with
+  no detail ends at its target. The action, the target and the detail are
+  `primary`. A before and after inside one detail is written
+  `before → after`.
+- **No marker.** A line that describes no change, such as an unchanged file,
+  has a space in place of the marker.
+- **A long target.** A target wider than 48 columns prints whole and pushes
+  out its own line only.
+- **A long line.** At a terminal, a line wider than the terminal moves its
+  detail to the next line at four spaces, and a `→` moves with it:
+  `    →  projects/release-plan.md`.
+- **Order.** Folders made, folders removed, then the plan's operations in
+  plan order, each followed by the rewrites it causes.
+- **Count.** A preview ends with a count line: a blank line, then
+  `4 changes` or `1 change`, `dim`. It counts the lines that have a marker. A
+  preview with no change prints `0 changes`. The outcome of a write has no
+  count line.
 
 ### Message lines
 
-A sentence at column 0, in sentence case. These are the only prose in a
-rendering.
+A sentence at column 0, in sentence case and `primary`. These are the only
+prose in a rendering.
 
 | Line | Example |
 |---|---|
 | Status | `Preview for notes. Nothing written.` |
-| Continuation | `More rows. Continue with --cursor 'eyJ…'` |
+| Result | `Ranked by lexical.`, `Audit record f32d01342a3550002720178642b995cc` |
+| Verdict | `Verdict: no matching errors.` |
 | Unsatisfied part | `Unsatisfied: Unknown field "nosuch". Check its spelling.` |
 | Warning | `Warning: forced schema violation. …` |
-| Verdict | `Verdict: no matching errors.` |
+| Continuation | `More rows. Continue with --cursor 'eyJ…'` |
 | Next step | `Next: have your agent turn the schema's commented hints into declarations.` |
 
-A status line leads. Continuation, unsatisfied, warning and next-step lines
-follow the data, in that order.
+- A status line leads, and one blank line follows it when data follows.
+- A result line completes the data: the ranking of a search, the audit
+  record of a write, the state of the registry. The other lines follow the
+  data in the order of the table.
+- A line after the data stands directly under it, or under its count line,
+  with no blank line. After a record block or a body, which have no count
+  line, one blank line comes first.
 
 ## Commands
 
@@ -244,8 +300,10 @@ same lines are coloured as [Primitives](#primitives) says.
 
 ### find
 
-A record set. The identifier is `path`. Each requested column adds a field
-under the name it was asked by.
+A record set. The identifier is `path`, which is always the first field and
+is never repeated. Each requested column adds a field. A frontmatter field's
+label is its key, or `field:KEY` when the key is also the name of a built-in
+column or starts with `field:`.
 
 ```text
 path    projects/plan.md
@@ -260,18 +318,26 @@ due     "2027-01-10"
 More rows. Continue with --cursor 'eyJ…'
 ```
 
-- A field the document lacks prints `(absent)`, and one that cannot be read
-  prints `(unknown: REASON)`.
-- A nested collection prints its size: `3`, or `2 of 5` when the row was cut.
-  A body prints its size in bytes.
+- A field the document lacks prints `(absent)`, and a part that cannot be
+  read prints `(unknown: REASON)`.
+- `fields` lists every frontmatter field as `KEY=VALUE`.
+- A collection lists its items, one per line under the value column, each by
+  what identifies it: a link by its target as written and, after `→`, the
+  document it resolves to, or its health in parentheses when it resolves to
+  none or to several; a heading by its marks and text, as in `## Risks`; a
+  block by `^ID`; a finding by its severity glyph, kind, target and message.
+  Tags are listed on one line. A collection that was cut ends with
+  `(2 of 5 shown)`.
+- `body` prints the text, and `(240 of 9000 bytes shown)` after it when it
+  was cut.
 - No matching document prints `0 records`.
-- `--format table` prints one row per document and one column per field.
 
 ### search
 
 A record set. The identifier is `path`. `score` follows it, then
-`explanation` with `--explain`, then the requested columns. A line that names
-the ranking follows the count.
+`explanation` with `--explain`, then the requested columns as in `find`. A
+frontmatter field named `score` or `explanation` is labelled `field:KEY`. A
+result line that names the ranking follows the count.
 
 ```text
 path   tasks/write-docs.md
@@ -287,15 +353,20 @@ Ranked by lexical.
 ### get
 
 One document is one record block. Its frontmatter follows under `Fields:`, as
-a record block with one field per key, and its text under `Body:`.
+a record block with one field per key, and its text under `Body:`. The
+collections list their items as in `find`.
 
 ```text
 path      projects/plan.md
-links     3
-headings  3
-blocks    1
+links     roadmap → projects/roadmap.md
+          welcome#Start here → notes/welcome.md
+          missing-note (broken)
+headings  # Release plan
+          ## Milestones
+          ## Risks
+blocks    ^pinned
 tags      release, planning
-findings  1
+findings  ⚠ link/broken "missing-note": the link names no document
 
 Fields:
 due     "2027-01-15"
@@ -307,24 +378,37 @@ Body:
 # Release plan
 ```
 
-- Several targets print one such block each, with `target` as the first field
-  and the identifier, and one blank line between two documents.
-- A section or a block prints `section` or `block` as a field and its text
-  under `Body:`.
-- `--collection` prints a record set under a section header that names the
-  collection and the document. The fields are the item's keys.
+- **Several targets** print one such block each, with `target` as the first
+  field and the identifier, and one blank line between two documents. They
+  are not a record set and have no count line. A target that matches no
+  document, or several, prints `target` and a `path` that says so in
+  parentheses.
+- **A heading or block target, and each `--section`,** prints its own block,
+  with `section` or `block` as a field and its text under `Body:`. A missing
+  or ambiguous section says so in the `section` value.
+- **A cut body** is followed by a line that gives the size shown and the
+  full size.
+- **`--collection`** prints a record set under a section header that names
+  the collection and the document. The fields are the keys of the item, a
+  span as `LINE:COLUMN`. The identifier is `target` for links, `text` for
+  headings, `id` for blocks, `name` for tags and `kind` for findings.
 
 ```text
 Links of projects/plan.md:
-target  roadmap
-family  wikilink
-anchor
-span    9
+target   roadmap
+family   wikilink
+embed    false
+span     9:57
+targets  projects/roadmap.md
+health   healthy
 
-target  welcome
-family  wikilink
-anchor  {"kind":"heading","text":"Start here"}
-span    10
+target   welcome
+family   wikilink
+embed    false
+anchor   {"kind":"heading","text":"Start here"}
+span     10:1
+targets  notes/welcome.md
+health   healthy
 
 2 records
 ```
@@ -337,13 +421,14 @@ span    10
 
 ```text
   by type, status
-    "task" · "backlog"     ··········  1
-    "task" · "done"        ··········  1
-    "project" · "active"   ··········  1
+    "task" · "backlog"    ··········  1
+    "task" · "done"       ··········  1
+    "project" · "active"  ··········  1
 ```
 
 - With `--summary`, the status line, then tally rows for each key. A line
-  under a key's rows says how many more groups it has, and a date key's range.
+  directly under a key's rows says how many more groups it has, and gives a
+  date key's range.
 
 ```text
 8 documents matched.
@@ -352,24 +437,31 @@ span    10
     (missing)          ··········  3
     (no usable value)  ··········  0
     "draft"            ··········  2
+    "active"           ··········  1
+    "backlog"          ··········  1
+    "done"             ··········  1
 
   by due
     (missing)          ··········  6
     (no usable value)  ··········  0
     "2027-01-10"       ··········  1
+    "2027-01-15"       ··········  1
 Earliest "2027-01-10". Latest "2027-01-15".
 ```
 
 ### validate
 
 Findings are a record set. `severity` holds the glyph and the word, and the
-identifier is `kind`. The verdict covers every page, not only the one shown.
+identifier is `kind`. A finding also shows its `span`, `hint`, `value`,
+candidates, allowed types and rules when it holds them. The verdict covers
+every page, not only the one shown.
 
 ```text
 severity  ⚠ warning
 kind      link/broken
 path      projects/plan.md
 target    "missing-note"
+span      19:45
 message   the link names no document
 
 1 record
@@ -396,8 +488,10 @@ Verdict: at least one matching error was found.
 ### describe
 
 A record set. The identifier is `facet`. The second field is the facet's name,
-under the key that holds it (`key`, `name`, `pattern`, `target` or `path`).
-Every other key of the facet is a field, its value as compact JSON.
+under the key that holds it (`key`, `name`, `pattern`, `target` or `path`); a
+facet with no such key, such as `undeclared_tags`, has none. Every other key
+of the facet is a field: a string is printed bare, and any other value as
+compact JSON.
 
 ```text
 facet       declared_field
@@ -428,17 +522,22 @@ watch   native
 
 `vault register`, `vault set`, `vault resolve` and `vault status --vault NAME`
 print a status line where they have one, then the registration as one record
-block with the same labels. `vault status` adds the vault's state and one
-field for each thing the host holds for it.
+block with the same labels. `vault register`, `vault set` and `vault status`
+add the vault's `state`, and `vault status` one field for each thing the host
+holds for the vault. `vault resolve` shows no state.
 
 ```text
 Registered "notes".
+
 name    notes
 root    /home/sam/notes
 schema  (in-vault default)
 watch   native
 state   unattached
 ```
+
+In a directory that no registration contains, `vault resolve` prints a status
+line, a record block with the suggested `name`, and the next step.
 
 `vault status` without a vault is tally rows. Its header holds the total.
 
@@ -451,9 +550,10 @@ state   unattached
     unattached  ··········  1
 ```
 
-`vault reload`, `vault rebuild`, `vault unregister` and `vault migrate` answer
-with status lines. `vault migrate` shows its plan as [change
-lines](#change-lines).
+`vault unregister` answers with status lines. `vault reload` and
+`vault rebuild`, and their dry runs, hold no list of changes, so a status
+line says what happened or would happen. `vault migrate` shows its plan as
+[change lines](#change-lines).
 
 ### Previews and writes
 
@@ -464,10 +564,10 @@ their count.
 ```text
 Preview for notes. Nothing written.
 
-  + create folder      work
-  - remove folder      tasks
-  ~ move document      tasks/fix-bug.md     →  work/fix-bug.md
-  ~ rewrite wikilink   notes/welcome.md        "fix-bug" → "work/fix-bug"
+  + create folder     work
+  - remove folder     tasks
+  ~ move document     tasks/fix-bug.md   →  work/fix-bug.md
+  ~ rewrite wikilink  notes/welcome.md      "fix-bug" → "work/fix-bug"
 
 4 changes
 ```
@@ -480,21 +580,29 @@ Preview for notes. Nothing written.
 | Add a list item | `+` | `append value` | the document | `FIELD: VALUE` |
 | Remove a list item | `-` | `remove value` | the document | `FIELD: VALUE` |
 | Create a document | `+` | `create document` | its path | its text |
-| Create by rule or inbox | `+` | `create by rule`, `create in inbox` | the rule | |
+| Create by rule | `+` | `create by rule` | the rule | the supplied fields, variables and text |
+| Create in the inbox | `+` | `create in inbox` | the inbox | the supplied fields, variables and text |
 | Move | `~` | `move document`, `move folder` | the source | `→` the destination |
 | Delete | `-` | `delete document` | its path | what happens to backlinks |
-| Rewrite a link, anchor or tag | `~` | `rewrite wikilink`, `rewrite Markdown link`, `rewrite link`, the same with `anchor`, `rewrite tag` | the document that holds it | `FROM → TO` |
+| Rewrite a link or tag | `~` | `rewrite wikilink`, `rewrite Markdown link`, `rewrite link`, `rewrite tag` | the document that holds it | `FROM → TO` |
+| Rewrite an anchor | `~` | the link's action and `anchor` | the document that holds it | the link's address, then `FROM → TO` |
 | Retarget wikilinks | `~` | `retarget wikilinks` | the old target | `→` the new target |
-| Replace text | `~` | `replace text`, `replace body`, `replace section` | the document | the text |
+| Replace text | `~` | `replace text` | the document | `OLD → NEW` |
+| Replace a body | `~` | `replace body` | the document | the text |
+| Replace a section | `~` | `replace section` | the document | the heading and the text |
 | Add text | `+` | `append to section`, `insert before heading`, `insert after heading` | the document | the heading and the text |
 | Delete a section | `-` | `delete section` | the document | the heading |
 | Write a control file | `~` | `write control file` | the file | its text |
 | A folder the change makes or removes | `+`, `-` | `create folder`, `remove folder` | the folder | |
+| A file the change leaves behind | | `leave behind` | the file | |
+| A file of an interrupted plan | | `unchanged`, `already landed`, `pending` | the file | |
 
-A text in a detail is one JSON string, so a line break is `\n`.
+A text in a detail is one JSON string, so a line break is `\n`. A link
+warning, and a document whose link warnings are incomplete, is a warning
+line.
 
 The outcome of a write is a status line, a change line for each file with what
-became of it, and the audit record.
+became of it, and the audit record as a result line.
 
 ```text
 Applied to notes.
@@ -503,20 +611,32 @@ Applied to notes.
   + created    projects/long-view.md
     unchanged  projects/plan.md
   - deleted    projects/roadmap.md
-
 Audit record f32d01342a3550002720178642b995cc
 ```
 
-A repair adds the findings it left alone, as a record set under a section
-header, and its advisories as message lines.
+- A folder that the write made or removed is a change line, `created folder`
+  or `removed folder`.
+- An outcome with no file prints its status line and then the lines that
+  follow the data.
+- A change that was already made prints a status line, its files as change
+  lines and the audit record.
+- A repair adds, after the change lines: a record block with the generation
+  of the findings it read and the number of selected findings that remain; a
+  record set, under a section header, of the findings it left alone, with
+  `path` as the identifier and the reason and evidence of each; its
+  advisories as message lines; and the continuation line.
+- `init` in a directory that no registration contains prints a status line,
+  a record block with the suggested `name` and what accepting would do, and
+  the next step.
 
 ### audit
 
-`audit` is a record set of entries, newest first. The identifier is `record`.
-`targets` holds one line for each file.
+`audit` is a record set of entries, newest first. The identifier is `id`.
+`targets` holds one line for each file: the change, the path, the names of
+the changed fields, and its result when that is not the plain outcome.
 
 ```text
-record   f32d01342a3550002720178642b995cc
+id       f32d01342a3550002720178642b995cc
 started  2026-12-29T05:30:59.781Z
 outcome  complete
 command  move
@@ -527,24 +647,33 @@ targets  edit notes/welcome.md
 1 record
 ```
 
+- A record also shows, when it holds them: `forced`, `approval`, `cause`,
+  `settled`, the findings a repair skipped, the folders made and removed, the
+  number of targets not shown, and that it holds the text of its files.
 - A mark, such as a gap in the history, is a record whose first field is
   `mark`.
-- `--record` adds every field the record holds.
+- `--record` adds every field the record holds, and for each target what
+  Norn saw of it later and its path outside the vault.
 - A vault with no history prints one status line and no count.
 
-`audit archives` is a record set. The identifier is `history`.
+`audit archives` is a record set. The identifier is `history`. An archive
+with no record has no dates, and one that cannot be read shows `history`, the
+cause and the detail.
 
 ```text
-history     fb1ca1cdb68ff4c99f2a294a3e05245c
-last vault  "empty"
-root        /home/sam/empty
-records     1
-from        2026-12-29 05:31:01 UTC
-to          2026-12-29 05:31:01 UTC
-kept        forever
+history  fb1ca1cdb68ff4c99f2a294a3e05245c
+vault    "empty"
+root     /home/sam/empty
+records  1
+from     2026-12-29 05:31:01 UTC
+to       2026-12-29 05:31:01 UTC
+kept     forever
 
 1 record
 ```
+
+`audit purge` prints a status line, then the deleted archive as a record
+block with the same fields, its directory and one line for each file.
 
 ### token
 
@@ -560,18 +689,23 @@ created  2026-12-29 05:30:29 UTC
 
 ### Installation commands
 
-`doctor`, `serve --check`, `install`, `self-update`, `service` and `--version`
-each print one record block under a section header or after a status line.
-`doctor` and `serve --check` add the registry: `doctor` as tally rows of the
-vaults by state, and `serve --check` as a record set of registrations whose
-identifier is `name`.
+`doctor`, `serve --check`, `serve --prepare`, `install`, `self-update`,
+`service` and `--version` each print one record block under a section header
+or after a status line. Their labels are plain phrases.
+
+`doctor` adds the registry: the vaults by state as tally rows, the engines as
+a record set whose identifier is `name`, and the state of the registry as a
+result line. A vault that needs attention, a registry problem and a machine
+finding are warning lines, and a registry that cannot be reached is a status
+line in place of the tally. `doctor --recover-audit` prints a status line,
+one record block and its warnings.
 
 ```text
 Installation
 Config directory  /home/sam/.config/norn (present)
 Token file        present, holding a token to connect with
-Host log          /home/sam/.local/state/norn/serve.log
-Endpoint          127.0.0.1:28472 answers: a verified host
+Host log          /home/sam/.local/state/norn/serve.log (present)
+Endpoint          127.0.0.1:28472 answers: a verified host, started explicitly, build 1.0.0+0a1b2c3d
 
 Registry
   1 vault by state
@@ -580,31 +714,40 @@ Registry
     untrusted   ··········  0
     parked      ··········  0
     unattached  ··········  0
+
+name   notes
+state  section not delivered, engine off.
+
+1 record
 Registry: sound
 ```
 
+`serve --check` and `serve --prepare` add the registrations as a record set
+whose identifier is `name`.
+
 ## Add a command
 
-1. **Name the unit.** A document, a finding, a registration, a change. It
-   names the JSON array and the identifier of its record.
+1. **Name the unit.** A document, a finding, a registration, a change. Choose
+   the key that identifies one unit as the identifier of its record.
 2. **Compose from the primitives.** A set of things is a record set. A
    grouped count is tally rows. A classification is a severity tally. A
    mutation is change lines. One object is a record block. If none fits, change
    this document before inventing a line.
 3. **Register `records`, `json` and `jsonl`.** Add `table` only when the
    answer is a set of comparable rows that a grid serves.
-4. **Carry everything.** Show the cursor, each warning and each unsatisfied
-   part that the JSON form holds.
+4. **Carry everything.** Show the continuation cursor, each warning and each
+   unsatisfied part that the JSON form holds.
 5. **Read it with `NO_COLOR=1` and in a pipe.** If a distinction is lost, the
    layout is wrong.
 
 ## Not allowed
 
 - A grid, a rule line or box drawing in `records`.
-- A second blank line in a row.
+- Two blank lines in a row, outside text under `Body:`.
 - A progress bar or a spinner in a result. Progress goes to stderr, at a
   terminal only.
 - Colour in `json` or `jsonl`.
 - A glyph outside [Glyphs](#glyphs).
-- An indent deeper than four spaces.
+- A part indented deeper than four spaces. The later lines of a value stand
+  under the value.
 - A distinction that only colour carries.
