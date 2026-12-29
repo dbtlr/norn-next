@@ -1379,7 +1379,10 @@ order and number types. Keep plan files private as they can include document
 content. Apply a saved plan with the norn version that made it or a newer one. An
 older version refuses a plan with a key or an operation it does not know. A newer
 version can refuse a plan too, when the vault holds links it reads differently,
-such as `[[note\|text]]`. Nothing is written. Run the preview again.
+such as `[[note\|text]]`, or when the plan holds a value that nests [deeper than
+50 lists and maps](#depth-of-field-values), which older versions allowed. Nothing
+is written. Run the preview again, with a shallower value where the plan nests
+too deep.
 `apply` accepts one native plan from a file or piped stdin. With `-C DIR`,
 relative plan paths start at `DIR`. The plan names its vault even when the file
 lives elsewhere. An optional `--vault` must match.
