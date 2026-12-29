@@ -135,10 +135,21 @@ fn token_commands_add_list_and_revoke_and_a_revocation_holds_from_the_next_reque
         out.stdout_text()
     );
     assert_no_secret(&out, &secrets(&fixture));
+    // The human view is a record for each token, and `table` a grid of them.
     let out = cli(&fixture, port, &["token", "list"], 0);
     let shown = out.stdout_text();
     assert!(
-        shown.contains("laptop") && shown.contains("ci.runner") && shown.contains(" UTC"),
+        shown.starts_with("label    ci.runner\ncreated  ")
+            && shown.contains(" UTC\n\nlabel    default\n")
+            && shown.contains(" UTC\n\nlabel    laptop\n")
+            && shown.ends_with(" UTC\n\n3 records\n"),
+        "{shown}"
+    );
+    assert_no_secret(&out, &secrets(&fixture));
+    let out = cli(&fixture, port, &["token", "list", "--format", "table"], 0);
+    let shown = out.stdout_text();
+    assert!(
+        shown.contains("Label") && shown.contains("laptop") && !shown.contains("records"),
         "{shown}"
     );
     assert_no_secret(&out, &secrets(&fixture));

@@ -13,8 +13,8 @@
 
 use loomcli_core::{Command, Context, Error, GroupCommand, Inputs, ValueResult, ViewContext};
 use norn_console::{
-    Column, CommandExample, HELP_COMMAND, HelpCommandFacts, TableConfig, literal, report_views,
-    table,
+    Column, CommandExample, Entries, HELP_COMMAND, HelpCommandFacts, TableConfig, literal,
+    record_set, report_views, table,
 };
 use norn_wire::{
     ErrorDetail, ErrorEnvelope, TokenAddParams, TokenAddReport, TokenEntry, TokenLabel,
@@ -153,7 +153,7 @@ fn list(client: Client) -> Command<loomcli_core::NoInputs, ValueResult<TokenList
         ))])
         .result(
             report_views(listed, TokenListReport::clone)
-                .view(norn_console::TABLE, loomcli_core::View::new(listed)),
+                .view(norn_console::TABLE, loomcli_core::View::new(grid)),
         )
         .action(
             move |ctx: Context<loomcli_core::NoInputs, ValueResult<TokenListReport>>| {
@@ -178,6 +178,17 @@ fn list(client: Client) -> Command<loomcli_core::NoInputs, ValueResult<TokenList
 }
 
 fn listed(report: &TokenListReport, ctx: &ViewContext) -> Result<String, Error> {
+    let entries = |token: &TokenEntry| -> Entries {
+        vec![
+            ("label".to_owned(), literal(token.label.as_str())),
+            ("created".to_owned(), utc(token.created)),
+        ]
+    };
+    let rows: Vec<Entries> = report.tokens.iter().map(entries).collect();
+    record_set("label", &rows, ctx)
+}
+
+fn grid(report: &TokenListReport, ctx: &ViewContext) -> Result<String, Error> {
     if report.tokens.is_empty() {
         return Ok("No tokens are stored.\n".to_owned());
     }
@@ -292,7 +303,32 @@ fn civil_from_days(days: u64) -> (u64, u64, u64) {
 
 #[cfg(test)]
 mod tests {
+    use loomcli_testing::{ViewValues, view_context};
+
     use super::*;
+
+    /// The list is a record set, and says it is empty by its count alone.
+    #[test]
+    fn a_token_list_is_a_record_set() {
+        let context = view_context(ViewValues::new());
+        let shown = |tokens: &[(&str, u64)]| {
+            let tokens = tokens
+                .iter()
+                .map(|(label, created)| TokenEntry::new(TokenLabel::new(label).unwrap(), *created));
+            context.plain(&listed(&TokenListReport::new(tokens), &context).unwrap())
+        };
+        assert_eq!(
+            shown(&[("default", 0), ("ci.runner", 1_753_900_000)]),
+            "label    ci.runner\n\
+             created  2025-07-30 18:26:40 UTC\n\
+             \n\
+             label    default\n\
+             created  1970-01-01 00:00:00 UTC\n\
+             \n\
+             2 records\n"
+        );
+        assert_eq!(shown(&[]), "0 records\n");
+    }
 
     #[test]
     fn a_stamp_reads_as_a_utc_date_and_time() {
