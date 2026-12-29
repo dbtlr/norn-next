@@ -695,12 +695,13 @@ Audit record f32d01342a3550002720178642b995cc
 - A repair adds, after the change lines: a record block with the generation
   of the findings it read and the number of selected findings that remain;
   under `Citations:`, a record set of the findings each operation answers,
-  with `operation` as the identifier; under `Skipped findings:`, a record
-  set of the findings it left alone, with `path` as the identifier and the
-  reason and evidence of each; its planning conditions and advisories as
-  message lines; and the continuation line. In a repair that was applied, the
-  audit record line comes before these parts, directly under the change
-  lines, or under the status line when no file changed.
+  with `operation` as the identifier and the operation's `change` in its
+  first record only; under `Skipped findings:`, a record set of the findings
+  it left alone, with `path` as the identifier and the reason and evidence of
+  each; its planning conditions and advisories as message lines; and the
+  continuation line. In a repair that was applied, the audit record line comes
+  before these parts, directly under the change lines, or under the status
+  line when no file changed.
 - `init` in a directory that no registration contains prints a status line,
   a record block with the suggested `name` and what accepting would do, and
   the next step.

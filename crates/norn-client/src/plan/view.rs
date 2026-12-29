@@ -1147,6 +1147,44 @@ Repair advisories omitted ("narrowed").
         );
     }
 
+    /// One list repair can answer a finding for each element it replaces, so
+    /// its change is said once and each record names the operation.
+    #[test]
+    fn a_repair_says_its_change_once_for_all_the_findings_it_answers() {
+        let mut plan = plan(
+            json!([{"id":"repair-1","kind":"set_frontmatter",
+                "fields":{"path":"a.md","field":"tags","value":["x","y","z"]}}]),
+            vec![transition("a.md", "edit")],
+        );
+        let finding = |id| json!({"finding":id,"confidence":"declared"});
+        plan["provenance"] = json!({"finding_generation":3,"skipped":[],
+            "citations":[{"operation":"repair-1",
+                "findings":[finding(7), finding(8), finding(9)]}]});
+        let text = previewed(&plan, json!({}));
+        assert!(
+            text.ends_with(
+                r#"
+Citations:
+operation   repair-1
+change      set field a.md tags: ["x","y","z"]
+finding     7
+confidence  declared
+
+operation   repair-1
+finding     8
+confidence  declared
+
+operation   repair-1
+finding     9
+confidence  declared
+
+3 records
+"#
+            ),
+            "{text}"
+        );
+    }
+
     /// A cut value says how much of it is shown and its hash, which alone
     /// tells it from another value with the same start.
     #[test]

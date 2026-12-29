@@ -56,7 +56,9 @@ pub(super) fn records(
 }
 
 /// One record for each finding an operation fixes. A change line carries no
-/// identifier, so the record says the change beside the operation it cites.
+/// identifier, so an operation's first record says the change beside it. The
+/// later ones name the operation alone: one list repair can answer a finding
+/// for each element, and repeating the list would grow with their square.
 fn citations(plan: &ResolvedPlan, source: &Provenance, context: &ViewContext) -> Vec<Entries> {
     let operations: HashMap<_, _> = plan
         .operations
@@ -66,12 +68,12 @@ fn citations(plan: &ResolvedPlan, source: &Provenance, context: &ViewContext) ->
     let mut rows = Vec::new();
     for citation in &source.citations {
         let id = citation.operation.as_str();
-        let change = operations
+        let mut change = operations
             .get(id)
             .map(|kind| in_words(&operation_line(plan, kind, context), context));
         for fix in &citation.findings {
             let mut row = vec![entry("operation", literal(id))];
-            row.extend(change.clone().map(|change| entry("change", change)));
+            row.extend(change.take().map(|change| entry("change", change)));
             row.push(entry("finding", fix.finding.to_string()));
             row.push(entry("confidence", literal(&word(&fix.confidence))));
             let value = fix.value.as_ref();
