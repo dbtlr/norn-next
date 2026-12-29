@@ -278,7 +278,8 @@ write: one line for each change.
   plan order, each followed by the rewrites it causes, then the lines that
   have no marker.
 - **Count.** A preview ends with a count line: a blank line, then
-  `4 changes` or `1 change`, `dim`. It counts the lines that have a marker. A
+  `4 changes` or `1 change`, `dim`. It counts the lines that have a marker,
+  which are the plan's operations and the folders they make or remove. A
   preview with nothing to change says so in a status line and has no count
   line. The outcome of a write has no count line.
 
@@ -417,7 +418,7 @@ target   roadmap
 family   wikilink
 embed    false
 span     9:57
-targets  projects/roadmap.md
+targets  projects/roadmap.md (suffix roadmap)
 health   healthy
 
 target   welcome
@@ -425,7 +426,7 @@ family   wikilink
 embed    false
 anchor   {"kind":"heading","text":"Start here"}
 span     10:1
-targets  notes/welcome.md
+targets  notes/welcome.md (suffix welcome)
 health   healthy
 
 2 records
@@ -616,7 +617,7 @@ Preview for notes. Nothing written.
 | Write a control file | `~` | `write control file` | the file | its text |
 | A folder the change makes or removes | `+`, `-` | `create folder`, `remove folder` | the folder | |
 | A file the change leaves behind | | `leave behind` | the file | |
-| A file of an interrupted plan | | `unchanged`, `already landed`, `pending` | the file | |
+| A file of a plan that is partly in place | | `unchanged`, `already landed`, `pending` | the file | |
 
 An operation of an authored plan that carries an `id` or a `requires` list
 shows them at the end of its detail, in parentheses. A plan note and an

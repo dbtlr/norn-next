@@ -32,10 +32,9 @@ use norn_console::{
     literal_text, record, record_set, section, table,
 };
 use norn_wire::{
-    Anchor, BlockRow, BodyText, CandidateHead, CollectionPage, CollectionSelector, Content, Cursor,
-    DocumentPath, DocumentRow, GetParams, GetReport, GetResult, GetTarget, HeadingRow, LinkRow,
-    MAX_SECTIONS, MAX_TARGETS, Moved, ResolutionTarget, SectionResult, TagRow, VaultAddress,
-    VaultAnswer, Verb,
+    Anchor, BlockRow, BodyText, CollectionPage, CollectionSelector, Content, Cursor, DocumentPath,
+    DocumentRow, GetParams, GetReport, GetResult, GetTarget, HeadingRow, LinkRow, MAX_SECTIONS,
+    MAX_TARGETS, Moved, ResolutionTarget, SectionResult, TagRow, VaultAddress, VaultAnswer, Verb,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -597,18 +596,9 @@ fn link_fields(link: &LinkRow) -> Fields {
             anchor.map(|anchor| literal(&json!(anchor).to_string())),
         ),
         ("span", link.span.as_ref().map(span_text)),
-        ("targets", link.targets.as_ref().map(resolved)),
+        ("targets", link.targets.as_ref().map(candidates_text)),
         ("health", Some(cell(&json!(link.health())))),
     ]
-}
-
-/// The documents a link resolves to. The one document of a healthy link is
-/// its path alone; several give the suffixes that tell them apart.
-fn resolved(head: &CandidateHead) -> String {
-    match head.candidates() {
-        [document] if head.total() == 1 => literal(document.path.as_str()),
-        _ => candidates_text(head),
-    }
 }
 
 fn grid(answer: &Answer, ctx: &ViewContext) -> Result<String, Error> {
@@ -1227,10 +1217,10 @@ mod tests {
             page("links"),
             "Links of projects/plan.md:\n\
              target   roadmap\nfamily   wikilink\nembed    false\nspan     4:3\n\
-             targets  projects/roadmap.md\nhealth   healthy\n\n\
+             targets  projects/roadmap.md (suffix projects/roadmap)\nhealth   healthy\n\n\
              target   welcome\nfamily   wikilink\nembed    false\n\
              anchor   {\"kind\":\"heading\",\"text\":\"Start here\"}\nspan     4:3\n\
-             targets  notes/welcome.md\nhealth   healthy\n\n\
+             targets  notes/welcome.md (suffix notes/welcome)\nhealth   healthy\n\n\
              target   missing-note\nfamily   wikilink\nembed    false\nspan     4:3\n\
              targets  (none)\nhealth   broken\n\n\
              target   log\nfamily   wikilink\nembed    false\nspan     4:3\n\

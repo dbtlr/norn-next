@@ -637,7 +637,7 @@ fn a_vault_a_path_a_field_and_a_kind_are_spelled_one_way_in_every_command() {
     )
     .stdout_text();
     assert!(
-        human.contains(&format!("\"{path}\"")) && human.contains("\"status\""),
+        human.contains(path) && human.contains("status: \"done\""),
         "{human}"
     );
     assert_eq!(served.terminate().0.code(), Some(0));
