@@ -213,7 +213,7 @@ never require a second parser in the database.
 |---|---|---|
 | `norn` (bin) | Assembles the client and server in one executable. | Keeps the two sides independent. |
 | `norn-client` | Command grammar, selection, confirmation, dispatch, the local installer and updater and the control of the user service through the platform's service manager. | A local command can act as a genuine host client. |
-| `norn-console` | Terminal rendering, prompts and diagnostics. | Reusable presentation without vault knowledge. |
+| `norn-console` | Terminal rendering, the primitives that human output is composed from, prompts and diagnostics. | Reusable presentation without vault knowledge. |
 | `norn-serve` | Process lifetime, connections, authentication and HTTP routing. | Isolates network and process effects. |
 | `norn-mcp` | Translates between MCP and typed Norn operations. | Protocol changes stay outside vault logic. |
 | `norn-wire` | Shared requests, plans, reports, failure types and their grammar. | Both sides can agree without doing I/O. |

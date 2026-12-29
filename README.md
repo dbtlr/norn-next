@@ -21,14 +21,15 @@ only articles?
 
 ```console
 $ norn count --eq type:article --by status
-status       Documents
-(missing)    1
-"draft"      6
-"published"  12
+  by status
+    (missing)    ··········   1
+    "draft"      ··········   6
+    "published"  ··········  12
 
 $ norn find --eq type:article --missing status
-Path
-articles/night-trains.md
+path  articles/night-trains.md
+
+1 record
 ```
 
 Six articles are marked as drafts. Should *Night trains* be the seventh?
@@ -59,7 +60,10 @@ The preview starts with the change it would make.
 
 ```text
 Preview for notes. Nothing written.
-"repair-1"  "articles/night-trains.md"  Set "status" to "draft"
+
+  ~ set field  articles/night-trains.md      status: "draft"
+
+1 change
 ```
 
 In a terminal, run the repair without `--dry-run` to review a fresh plan
