@@ -19,8 +19,9 @@
 //! [`invalidation`] checks watcher invalidation-root reachability.
 //! [`memory_plan`] is the planning workload both memory lanes run.
 //!
-//! Measurement helpers live in [`counters`], [`heap`], [`image`], [`explain`],
-//! [`work`], [`scale`], [`process`], [`readings`], and [`build_subject`].
+//! Measurement helpers live in [`counters`], [`cpu`], [`heap`], [`image`],
+//! [`explain`], [`work`], [`scale`], [`process`], [`readings`], and
+//! [`build_subject`].
 //! [`scratch`] owns collision-free temporary directories; [`ports`] issues TCP
 //! ports below the default ephemeral ranges; [`isolation`] holds cross-process
 //! leases; [`wait`] bounds in-process polling; [`workflows`]
@@ -33,6 +34,8 @@ pub mod attestation;
 pub mod build_subject;
 pub mod churn;
 pub mod counters;
+#[cfg(unix)]
+pub mod cpu;
 pub mod equivalence;
 pub mod explain;
 pub mod feature_unification;

@@ -23,6 +23,7 @@ use norn_store::{
     Provenance, Store, StoreError, StoredPathOrder, Verification, VerificationPoint,
     induced_failure,
 };
+use norn_testkit::cpu::thread_time;
 use norn_wire::{FindingKind, Severity};
 
 /// Where a source minted from the store at `scratch` writes its copy: beside
@@ -531,9 +532,14 @@ fn a_stopped_verification_reaches_no_verdict_wherever_it_stops() {
 }
 
 /// A store large enough that each step of its verification takes a while,
-/// and how long each of the three statements a stop is aimed at took in a
-/// verification nothing stopped: the page check, the copy and the copy's
-/// full-text check, each from the point before it to the point after it.
+/// and how much of its thread's time each of the three statements a stop is
+/// aimed at used in a verification nothing stopped: the page check, the copy
+/// and the copy's full-text check, each from the point before it to the point
+/// after it.
+///
+/// **The thread's time, not the time that passed.** A busy machine makes a
+/// verification wait to run, and a wall clock would count the wait as the
+/// statement's length.
 fn a_store_with_long_steps(
     scratch: &Scratch,
 ) -> (Store, [(VerificationPoint, usize, Duration); 3]) {
@@ -541,7 +547,7 @@ fn a_store_with_long_steps(
     let body = "a body long enough to fill pages of the database\n".repeat(128);
     let mut written = 0usize;
     let mut steps = [(VerificationPoint::Check, 1, Duration::ZERO); 3];
-    // Grow in batched chunks until every timed verification step runs long
+    // Grow in batched chunks until every timed verification step works long
     // enough (>= 30ms) to be interrupted mid-flight, whether SQLite is built
     // at opt-level 0 or opt-level 3.
     for _ in 0..4 {
@@ -558,10 +564,10 @@ fn a_store_with_long_steps(
         assert!(matches!(
             store
                 .verification_source()
-                .verify(|at| marks.push((at, Instant::now()))),
+                .verify(|at| marks.push((at, thread_time()))),
             Verification::Sound
         ));
-        let ended = Instant::now();
+        let ended = thread_time();
         let at =
             |kind: VerificationPoint| marks.iter().position(|(seen, _)| *seen == kind).unwrap();
         let page_check = marks[1].1 - marks[0].1;
@@ -582,56 +588,118 @@ fn a_store_with_long_steps(
     for (kind, _, took) in steps {
         assert!(
             took >= Duration::from_millis(30),
-            "the statement after {kind:?} took {took:?}, too short to be stopped inside"
+            "the statement after {kind:?} used {took:?}, too little to be stopped inside"
         );
     }
     (store, steps)
 }
 
+/// One stop of a verification from another thread.
+struct Stopped {
+    /// How long after the verification entered the statement the stop was
+    /// sent. The statement cannot have worked for longer than this before
+    /// the stop, and a busy machine wakes the stopper late.
+    asked: Duration,
+    /// How much of its thread's time the verification used from entering the
+    /// statement until it returned.
+    worked: Duration,
+    /// How long that took to pass, for the reader of a failure.
+    passed: Duration,
+    verdict: Verification,
+}
+
+/// Stop a verification of `store` from this thread, `after` it enters the
+/// statement that follows the `nth` point of `kind`.
+fn stopped_inside(store: &Store, kind: VerificationPoint, nth: usize, after: Duration) -> Stopped {
+    let source = store.verification_source();
+    let stop = source.stop_handle();
+    let (entered, entry) = mpsc::channel();
+    let verifying = thread::spawn(move || {
+        let mut seen = 0;
+        let verdict = source.verify(move |at| {
+            if at == kind {
+                seen += 1;
+                if seen == nth {
+                    entered.send((Instant::now(), thread_time())).unwrap();
+                }
+            }
+        });
+        (verdict, thread_time(), Instant::now())
+    });
+    let (began, working) = entry.recv_timeout(Duration::from_secs(15)).unwrap();
+    thread::sleep(after.saturating_sub(began.elapsed()));
+    let asked = began.elapsed();
+    stop.stop();
+    let (verdict, worked, returned) = verifying.join().unwrap();
+    Stopped {
+        asked,
+        worked: worked - working,
+        passed: returned.duration_since(began),
+        verdict,
+    }
+}
+
+/// How many times a stop that was sent too late to judge is arranged again.
+const STOP_ARRANGEMENTS: usize = 5;
+
 /// **A stop meets the statement in flight**: the page check, the copy and the
 /// copy's full-text check alike. Stopped from another thread a tenth of the
-/// way into each, the verification returns without a verdict long before the
-/// statement would have ended, and the copy is gone.
+/// way into each, the verification returns without a verdict having done far
+/// less than the statement's work, and the copy is gone.
+///
+/// **The work is the verification thread's own time.** After a stop that
+/// thread runs for under a millisecond, but on a busy machine it can wait
+/// hundreds of milliseconds to run at all, and the thread that joins it can
+/// wake later still. Time that passed would charge the stop for both.
+///
+/// **A stop sent too late to judge is arranged again.** The stopper sleeps
+/// for a tenth of the statement and can wake much later, even after the
+/// statement has ended. A statement that ran on is then no evidence against
+/// the stop, so that run is not judged. A machine that wakes the stopper late
+/// every time fails the case by naming that. A stop sent in the statement's
+/// first quarter is always judged, and its bound is the one a stop on time
+/// has.
 #[test]
 fn a_stop_from_another_thread_interrupts_the_statement_in_flight() {
     let scratch = Scratch::new("source-interrupted");
     let (store, steps) = a_store_with_long_steps(&scratch);
     for (kind, nth, took) in steps {
-        let source = store.verification_source();
-        let stop = source.stop_handle();
-        let (entered, entry) = mpsc::channel();
-        let verifying = thread::spawn(move || {
-            let mut seen = 0;
-            source.verify(move |at| {
-                if at == kind {
-                    seen += 1;
-                    if seen == nth {
-                        entered.send(Instant::now()).unwrap();
-                    }
-                }
-            })
-        });
-        let began = entry.recv_timeout(Duration::from_secs(15)).unwrap();
-        thread::sleep(took / 10);
-        stop.stop();
-        let verdict = verifying.join().unwrap();
-        let returned = began.elapsed();
-        assert!(
-            matches!(verdict, Verification::Interrupted),
-            "{kind:?}: {verdict:?}"
-        );
-        // A stop that did not interrupt the statement returns only once the
-        // statement ends, at about `took`; an interrupted one returns at the
-        // tenth it was stopped at plus the stop's own cleanup.
-        assert!(
-            returned < took * 3 / 4,
-            "a stop {:?} into the {took:?} statement after {kind:?} returned after {returned:?}",
-            took / 10
-        );
-        assert!(
-            !copy_left(&copy_of(&scratch)),
-            "{kind:?}: the stop left the copy"
-        );
+        let mut late = Vec::new();
+        loop {
+            let stopped = stopped_inside(&store, kind, nth, took / 10);
+            assert!(
+                !copy_left(&copy_of(&scratch)),
+                "{kind:?}: the stop left the copy"
+            );
+            // A stop that did not interrupt the statement returns only once
+            // the statement has done its work, about `took`; an interrupted
+            // one has done the work before the stop and the stop's cleanup.
+            let cut_short = matches!(stopped.verdict, Verification::Interrupted)
+                && stopped.worked < took * 3 / 4;
+            if cut_short {
+                break;
+            }
+            let in_time = stopped.asked <= took / 4;
+            assert!(
+                !in_time || matches!(stopped.verdict, Verification::Interrupted),
+                "{kind:?}: {:?}",
+                stopped.verdict
+            );
+            assert!(
+                !in_time,
+                "a stop {:?} into the statement after {kind:?}, which works for {took:?}, \
+                 returned after {:?} of work, {:?} after the statement began",
+                stopped.asked, stopped.worked, stopped.passed
+            );
+            late.push(stopped.asked);
+            assert!(
+                late.len() < STOP_ARRANGEMENTS,
+                "the stop meant for {:?} into the statement after {kind:?}, which works for \
+                 {took:?}, was sent {late:?} into it: this machine woke the stopper too late \
+                 every time, which says nothing of the stop",
+                took / 10
+            );
+        }
     }
 }
 
