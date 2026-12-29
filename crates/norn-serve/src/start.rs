@@ -445,8 +445,8 @@ async fn drain(verified: &mut Verified, pace: Pace) -> DrainReply {
 /// although nothing listens there, and keeps refusing it while the connection
 /// is open. The kernel gives outgoing connections only ports in the ephemeral
 /// range, so below it only a program that names its source port can cause this.
-/// The default ports are below it, and the settings warn about a configured
-/// port in it.
+/// Norn's default ports are below that range's platform default, and the
+/// settings warn about a configured port in it.
 pub(crate) fn probe(endpoint: SocketAddr) -> std::io::Result<()> {
     let (socket, wildcard) = match endpoint {
         SocketAddr::V4(_) => (TcpSocket::new_v4()?, Ipv4Addr::UNSPECIFIED.into()),

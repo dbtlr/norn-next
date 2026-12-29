@@ -1,5 +1,5 @@
-//! TCP ports a case can hold or hand to a host, taken below the range the
-//! kernel gives to outgoing connections.
+//! TCP ports a case can hold or hand to a host, taken below the default range
+//! the kernel gives to outgoing connections.
 //!
 //! **Kernel port 0 is not a free port.** It draws from the same pool outgoing
 //! connections do, and that costs a case twice:
@@ -13,8 +13,10 @@
 //!   probe is such a bind, so the port reads as held although nothing listens
 //!   on it.
 //!
-//! The ports issued here are below the lowest platform ephemeral range, so
-//! only a program that names one can be on it.
+//! The ports issued here are below the default ephemeral range of Linux and
+//! macOS, so on a machine that keeps the default only a program that names one
+//! can be on it. A machine configured with a range that reaches below 30000 can
+//! meet both problems again.
 
 use std::collections::HashSet;
 use std::net::{Ipv4Addr, TcpListener};
@@ -76,9 +78,10 @@ pub fn bind_unissued_wildcard() -> TcpListener {
     bind_unissued_at(Ipv4Addr::UNSPECIFIED)
 }
 
-/// A port nothing listens on now, never issued before in this process, so
-/// neither two cases in one binary nor a case's outgoing connection can take
-/// it. Another process may still take it before the caller binds it; that race
+/// A port nothing listens on now, never issued before in this process, so two
+/// cases in one binary cannot be handed the same one. On a machine that keeps
+/// the default ephemeral range, no outgoing connection takes it either. Another
+/// process may still take it before the caller binds it; that race
 /// is accepted, because the caller hands the port to a host that binds it.
 pub fn free_port() -> u16 {
     bind_unissued()

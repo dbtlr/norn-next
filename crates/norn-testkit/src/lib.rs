@@ -22,7 +22,8 @@
 //! Measurement helpers live in [`counters`], [`heap`], [`image`], [`explain`],
 //! [`work`], [`scale`], [`process`], [`readings`], and [`build_subject`].
 //! [`scratch`] owns collision-free temporary directories; [`ports`] issues TCP
-//! ports no outgoing connection holds; [`isolation`] holds cross-process leases; [`wait`] bounds in-process polling; [`workflows`]
+//! ports below the default ephemeral ranges; [`isolation`] holds cross-process
+//! leases; [`wait`] bounds in-process polling; [`workflows`]
 //! extracts Linux gate steps for `scripts/gate.sh`; [`feature_unification`]
 //! checks that `-p <crate>` test runs and CI shards stay aligned with
 //! `cargo test --workspace` while shipped builds keep dev/fault features off.
