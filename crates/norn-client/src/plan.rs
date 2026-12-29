@@ -12,7 +12,9 @@ mod lines;
 mod provenance;
 mod view;
 use view::human;
-pub(super) use view::{apply_text, recovery, recovery_advice, refusal, refused_record_text};
+pub(super) use view::{
+    apply_text, record_line, recovery, recovery_advice, refusal, refused_record_text,
+};
 
 use super::dispatch::{Client, Effect, Link};
 use super::select::{Selection, VaultOption};

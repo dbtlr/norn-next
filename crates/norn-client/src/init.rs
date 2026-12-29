@@ -715,9 +715,10 @@ fn vault_text(
         "Checked"
     };
     Ok(match report {
-        InitReport::AlreadySetUp { schema, .. } => format!(
-            "{label} \"{name}\". A schema already stands at {}. Nothing written.\n",
-            literal(schema.as_str())
+        InitReport::AlreadySetUp { schema, record, .. } => format!(
+            "{label} \"{name}\". A schema already stands at {}. Nothing written.\n{}",
+            literal(schema.as_str()),
+            plan::record_line(record.as_ref())
         ),
         InitReport::SchemaElsewhere { source, .. } => format!(
             "{label} \"{name}\". Its schema is read from {}, which init never writes. \
@@ -787,6 +788,26 @@ mod tests {
              schema          not evaluated until the directory is registered\n\
              accepting       registers the directory and creates a starter schema if none exists\n\n\
              Run init --yes --name journal from that directory with the same endpoint options.\n"
+        );
+    }
+
+    /// An init that lost to another writer's schema names the record of its
+    /// refused attempt.
+    #[test]
+    fn a_schema_written_meanwhile_names_the_refused_attempt_s_record() {
+        let context = view_context(ViewValues::new());
+        let shown = |report: &InitReport| {
+            context.plain(&vault_text("notes", ApplyMode::Apply, report, None, &context).unwrap())
+        };
+        let schema = norn_wire::DocumentPath::new(".norn/schema.yaml").unwrap();
+        let status = "Checked \"notes\". A schema already stands at .norn/schema.yaml. Nothing \
+                      written.\n";
+        assert_eq!(shown(&InitReport::already_set_up(schema.clone())), status);
+        let id = norn_wire::RecordId::new("00112233445566778899aabbccddeeff").unwrap();
+        let record = norn_wire::ChangeRecord::saved(id);
+        assert_eq!(
+            shown(&InitReport::set_up_meanwhile(schema, Some(record))),
+            format!("{status}Audit record 00112233445566778899aabbccddeeff\n")
         );
     }
 

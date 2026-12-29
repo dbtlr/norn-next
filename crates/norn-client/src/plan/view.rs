@@ -127,8 +127,8 @@ pub(crate) fn refused_record_text(error: &ErrorEnvelope) -> Option<String> {
     })
 }
 
-/// The audit record of a change that was applied, as a result line.
-fn record_line(record: Option<&ChangeRecord>) -> String {
+/// The audit record of a change, as a result line.
+pub(crate) fn record_line(record: Option<&ChangeRecord>) -> String {
     record
         .and_then(|record| record.id.as_ref())
         .map_or_else(String::new, |id| format!("Audit record {id}\n"))
