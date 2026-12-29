@@ -18,6 +18,7 @@ use std::time::Duration;
 
 use norn_config::ChannelLock;
 use norn_config::machine::default_endpoint;
+use norn_testkit::ports::bind_unissued_wildcard;
 use norn_testkit::process::{Run, RunStatus};
 use support::{Fixture, bind_unissued, free_port, get, hello};
 
@@ -396,8 +397,8 @@ fn a_launched_start_meeting_a_verified_host_exits_10() {
 #[test]
 fn a_port_held_on_the_wildcard_address_refuses_the_start() {
     let fixture = Fixture::new("serve-port-wildcard");
-    let port = free_port();
-    let squatter = std::net::TcpListener::bind(("0.0.0.0", port)).expect("the wildcard");
+    let squatter = bind_unissued_wildcard();
+    let port = squatter.local_addr().unwrap().port();
     let (status, stderr) = fixture.run(&["serve", "--port", &port.to_string()]);
     assert_eq!(status, RunStatus::Exited(1), "{stderr}");
     assert!(stderr.contains("is held by another process"), "{stderr}");
