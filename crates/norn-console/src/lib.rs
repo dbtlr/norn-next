@@ -19,7 +19,8 @@ use std::io::{self, Write};
 use loomcli_core::{
     Activation, Context, Error, Failure, FatalError, MiddlewareContext, Next, NoOptions, Out,
     Outcome, Plugin, ResultViews, ThemeMapping, View, ViewContext, escape,
-    escape_control_characters, style,
+    escape_control_characters,
+    style::{Ansi16Color, Ansi256Fallbacks, style},
 };
 use loomcli_plugins::format::{json, json_mapped, jsonl, jsonl_mapped};
 use serde::Serialize;
@@ -37,18 +38,25 @@ pub const RECORDS: &str = "records";
 /// it.
 pub const TABLE: &str = "table";
 
-/// The colours of the six tokens every rendering names. Values keep the
-/// terminal's own foreground, so the mapping gives `primary` none. Each is a
-/// 256-colour index, which Loom approximates on a terminal with sixteen.
+/// One token's colour: a 256-colour index and the named colour a terminal
+/// with sixteen shows in its place. Loom's own approximation of an index can
+/// land two tokens on one name, so each names its own.
+fn colour(index: u8, sixteen: Ansi16Color) -> loomcli_core::Style {
+    style().ansi256_with(index, Ansi256Fallbacks::new().ansi16(sixteen))
+}
+
+/// The colours of the six tokens every rendering names, as
+/// `docs/cli-output.md` lists them. Values keep the terminal's own
+/// foreground, so the mapping gives `primary` none.
 pub fn theme() -> Plugin {
     loomcli_plugins::theme::theme(
         ThemeMapping::new()
-            .entry("dim", style().ansi256(244))
-            .entry("highlight", style().ansi256(67))
-            .entry("info", style().ansi256(67))
-            .entry("success", style().ansi256(108))
-            .entry("warning", style().ansi256(178))
-            .entry("error", style().ansi256(167))
+            .entry("dim", colour(244, Ansi16Color::BrightBlack))
+            .entry("highlight", colour(67, Ansi16Color::BrightBlue))
+            .entry("info", colour(67, Ansi16Color::BrightBlue))
+            .entry("success", colour(108, Ansi16Color::Green))
+            .entry("warning", colour(178, Ansi16Color::Yellow))
+            .entry("error", colour(167, Ansi16Color::Red))
             .declare("primary"),
     )
 }
