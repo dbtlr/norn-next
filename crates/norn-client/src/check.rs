@@ -16,7 +16,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use loomcli_core::{Error, ViewContext};
-use norn_console::{literal, record};
+use norn_console::{Entries, literal, record, record_set, section};
 use norn_wire::{
     CheckFinding, CheckLevel, CheckVerdict, Compatibility, CompatibilityReport, EngineSetting,
     InstallationsFileState, LedgerFileState, PlannedWork, RegistrationCheck, RegistryFileState,
@@ -34,8 +34,15 @@ pub struct CheckArgs {
 /// The serving side's installation check, handed in by the composition root.
 pub type CheckEntry = Arc<dyn Fn(&CheckArgs) -> CompatibilityReport + Send + Sync>;
 
-/// The report as text: the verdict and the machine files, then one block per
-/// registration, then what the check read.
+/// A block of an installation report. It lists properties under plain phrases,
+/// so it has no identifier and highlights nothing (`docs/cli-output.md`).
+pub(crate) fn block(entries: &[(&str, String)], ctx: &ViewContext) -> Result<String, Error> {
+    record("", entries, ctx)
+}
+
+/// The report as text: the verdict and the machine files, then the
+/// registrations, then what the check read and what it found wrong with the
+/// machine files.
 pub(crate) fn checked(report: &CompatibilityReport, ctx: &ViewContext) -> Result<String, Error> {
     let machine = &report.machine;
     let entries = [
@@ -60,22 +67,20 @@ pub(crate) fn checked(report: &CompatibilityReport, ctx: &ViewContext) -> Result
         ("Transition ledger", ledger_words(machine.ledger)),
         ("Installer receipts", receipts_words(machine.installations)),
     ];
-    let mut text = String::from("Installation check\n");
-    text.push_str(&record("Target build", &entries, ctx)?);
-    for finding in &machine.findings {
-        text.push_str(&finding_lines(finding, "  "));
-    }
-    if !report.registrations.is_empty() {
-        text.push_str("\nRegistrations\n");
-    }
-    for registration in &report.registrations {
-        text.push_str(&registration_lines(registration));
-    }
+    let mut text = section("Installation check", ctx)?;
+    text.push_str(&block(&entries, ctx)?);
+    text.push('\n');
+    text.push_str(&section("Registrations", ctx)?);
+    let rows: Vec<Entries> = report.registrations.iter().map(registration).collect();
+    text.push_str(&record_set("name", &rows, ctx)?);
     let cost = &report.cost;
     text.push_str(&format!(
-        "\nRead {} registrations, {} roots, {} control files and {} databases.\n",
+        "Read {} registrations, {} roots, {} control files and {} databases.\n",
         cost.registrations, cost.roots_listed, cost.control_files_read, cost.databases_inspected,
     ));
+    for finding in &machine.findings {
+        text.push_str(&finding_warning(finding));
+    }
     Ok(text)
 }
 
@@ -134,34 +139,45 @@ fn class_words(class: Compatibility) -> &'static str {
     }
 }
 
-fn registration_lines(registration: &RegistrationCheck) -> String {
-    let mut text = format!(
-        "{}: {}\n  root {}\n  schema {}\n",
-        literal(registration.name.as_str()),
-        class_words(registration.compatibility),
-        literal(&registration.root.as_path().to_string_lossy()),
-        literal(&registration.schema_path),
-    );
+/// One registration's record: its name, how the target finds it, and each
+/// field the registration has something to say under.
+fn registration(registration: &RegistrationCheck) -> Entries {
+    let mut entries = vec![
+        ("name", literal(registration.name.as_str())),
+        (
+            "compatibility",
+            class_words(registration.compatibility).to_owned(),
+        ),
+        (
+            "root",
+            literal(&registration.root.as_path().to_string_lossy()),
+        ),
+        ("schema_path", literal(&registration.schema_path)),
+    ];
     if registration.poll_backend.is_some() {
-        text.push_str("  watch poll\n");
+        entries.push(("watch", "poll".to_owned()));
     }
     let semantic = match &registration.semantic {
-        EngineSetting::Absent => None,
-        EngineSetting::Enabled => Some("on".to_owned()),
-        EngineSetting::Disabled => Some("off".to_owned()),
-        EngineSetting::Refused { .. } => Some("refused".to_owned()),
-        EngineSetting::Unread => None,
+        EngineSetting::Absent | EngineSetting::Unread => None,
+        EngineSetting::Enabled => Some("on"),
+        EngineSetting::Disabled => Some("off"),
+        EngineSetting::Refused { .. } => Some("refused"),
     };
     if let Some(semantic) = semantic {
-        text.push_str(&format!("  semantic search {semantic}\n"));
+        entries.push(("semantic", semantic.to_owned()));
     }
-    for work in &registration.work {
-        text.push_str(&format!("  work: {}\n", work_words(work)));
+    let work: Vec<String> = registration.work.iter().map(work_words).collect();
+    if !work.is_empty() {
+        entries.push(("work", work.join("\n")));
     }
-    for finding in &registration.findings {
-        text.push_str(&finding_lines(finding, "  "));
+    let findings: Vec<String> = registration.findings.iter().map(finding_text).collect();
+    if !findings.is_empty() {
+        entries.push(("findings", findings.join("\n")));
     }
-    text
+    entries
+        .into_iter()
+        .map(|(label, value)| (label.to_owned(), value))
+        .collect()
 }
 
 pub(crate) fn work_words(work: &PlannedWork) -> String {
@@ -177,22 +193,177 @@ pub(crate) fn work_words(work: &PlannedWork) -> String {
     }
 }
 
-pub(crate) fn finding_lines(finding: &CheckFinding, indent: &str) -> String {
+/// A finding on one line, as a registration's record lists it.
+fn finding_text(finding: &CheckFinding) -> String {
     let level = match finding.level {
         CheckLevel::Warning => "warning",
         CheckLevel::Ignored => "ignored",
         CheckLevel::Refusal => "refused",
     };
-    let mut text = format!(
-        "{indent}{level} ({}): {}\n",
-        finding.subject,
-        literal(&finding.message)
-    );
+    format!(
+        "{level} ({}): {}",
+        literal(&finding.subject),
+        finding_facts(finding)
+    )
+}
+
+/// A finding about a machine file as a warning line, which names the level
+/// only where that says more than `Warning` does.
+pub(crate) fn finding_warning(finding: &CheckFinding) -> String {
+    match finding.level {
+        CheckLevel::Warning => format!(
+            "Warning: {}: {}\n",
+            literal(&finding.subject),
+            finding_facts(finding)
+        ),
+        CheckLevel::Ignored | CheckLevel::Refusal => {
+            format!("Warning: {}\n", finding_text(finding))
+        }
+    }
+}
+
+/// What was found, where, and what to do about it.
+fn finding_facts(finding: &CheckFinding) -> String {
+    let mut text = literal(&finding.message);
+    if finding.path.is_some() || finding.remedy.is_some() {
+        text.truncate(text.trim_end_matches('.').len());
+    }
     if let Some(path) = &finding.path {
-        text.push_str(&format!("{indent}  at {}\n", literal(path)));
+        text.push_str(&format!(" (at {})", literal(path)));
     }
     if let Some(remedy) = &finding.remedy {
-        text.push_str(&format!("{indent}  next: {}\n", literal(remedy)));
+        text.push_str(&format!("; next: {}", literal(remedy)));
     }
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use loomcli_testing::{ViewValues, view_context};
+    use norn_wire::{CheckCost, MachineCheck, PollBackend, VaultName, VaultRoot};
+
+    use super::*;
+
+    fn found(level: CheckLevel, subject: &str) -> CheckFinding {
+        CheckFinding::new(level, subject, "it does not read.")
+            .at("/v/file\u{1b}[2J")
+            .remedy("correct it")
+    }
+
+    fn registered(name: &str, compatibility: Compatibility) -> RegistrationCheck {
+        RegistrationCheck {
+            name: VaultName::new(name).unwrap(),
+            root: VaultRoot::new(format!("/v/{name}")).unwrap(),
+            schema_source: None,
+            schema_path: format!("/v/{name}/.norn/schema.yaml"),
+            poll_backend: None,
+            semantic: EngineSetting::Absent,
+            compatibility,
+            findings: Vec::new(),
+            work: Vec::new(),
+            activated: None,
+        }
+    }
+
+    fn report(
+        findings: Vec<CheckFinding>,
+        registrations: Vec<RegistrationCheck>,
+    ) -> CompatibilityReport {
+        CompatibilityReport::new(
+            "0.2.0+b",
+            MachineCheck {
+                config_directory: Some("/c/norn".to_owned()),
+                data_directory: None,
+                tokens: TokenFileState::Empty,
+                registry: RegistryFileState::Read { registrations: 2 },
+                ledger: LedgerFileState::Refused,
+                installations: InstallationsFileState::Read { copies: 0 },
+                findings,
+            },
+            registrations,
+            CheckCost {
+                registrations: 2,
+                roots_listed: 2,
+                control_files_read: 1,
+                databases_inspected: 0,
+            },
+        )
+    }
+
+    #[test]
+    fn a_check_is_a_block_then_its_registrations_then_message_lines() {
+        let context = view_context(ViewValues::new());
+        let notes = RegistrationCheck {
+            poll_backend: Some(PollBackend::Poll),
+            semantic: EngineSetting::Enabled,
+            work: vec![PlannedWork::BuildIndex, PlannedWork::ComputeEmbeddings],
+            findings: vec![
+                found(CheckLevel::Refusal, "schema"),
+                CheckFinding::new(CheckLevel::Ignored, "config", "a later key"),
+            ],
+            ..registered("notes", Compatibility::Blocked)
+        };
+        let report = report(
+            vec![
+                found(CheckLevel::Refusal, "transitions"),
+                CheckFinding::new(CheckLevel::Warning, "registry", "an unread key"),
+            ],
+            vec![notes, registered("work", Compatibility::Compatible)],
+        );
+        let text = context.plain(&checked(&report, &context).unwrap());
+        assert_eq!(
+            text,
+            "Installation check\n\
+             Target build        0.2.0+b\n\
+             Verdict             blocked (exit 9)\n\
+             Config directory    /c/norn\n\
+             Token file          present, holding no token\n\
+             Registry            2 registrations\n\
+             Transition ledger   refused\n\
+             Installer receipts  0 managed copies\n\
+             \n\
+             Registrations\n\
+             name           notes\n\
+             compatibility  blocked\n\
+             root           /v/notes\n\
+             schema_path    /v/notes/.norn/schema.yaml\n\
+             watch          poll\n\
+             semantic       on\n\
+             work           build the index from the vault\n\
+             \x20              compute embeddings\n\
+             findings       refused (schema): it does not read (at /v/file\\u001b[2J); next: correct it\n\
+             \x20              ignored (config): a later key\n\
+             \n\
+             name           work\n\
+             compatibility  compatible\n\
+             root           /v/work\n\
+             schema_path    /v/work/.norn/schema.yaml\n\
+             \n\
+             2 records\n\
+             Read 2 registrations, 2 roots, 1 control files and 0 databases.\n\
+             Warning: refused (transitions): it does not read (at /v/file\\u001b[2J); next: correct it\n\
+             Warning: registry: an unread key\n"
+        );
+    }
+
+    #[test]
+    fn a_check_with_no_registration_still_counts_them() {
+        let context = view_context(ViewValues::new());
+        let text = context.plain(&checked(&report(vec![], vec![]), &context).unwrap());
+        assert!(
+            text.contains("\n\nRegistrations\n0 records\nRead "),
+            "{text}"
+        );
+    }
+
+    /// The block lists properties, so only a registration's name is
+    /// highlighted.
+    #[test]
+    fn only_a_registration_s_name_is_highlighted() {
+        let context = view_context(ViewValues::new().columns(120).color());
+        let registrations = vec![registered("notes", Compatibility::Compatible)];
+        let text = checked(&report(vec![], registrations), &context).unwrap();
+        let highlighted = |value: &str| text.contains(&context.style.highlight().apply(value));
+        assert!(highlighted("notes") && !highlighted("0.2.0+b"), "{text}");
+    }
 }

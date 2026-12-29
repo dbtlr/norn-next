@@ -32,16 +32,20 @@ use norn_config::machine::host_log::{HostLog, LogPresence};
 use norn_config::machine::tokens::{self, Presence};
 use norn_config::machine::{ConfigDirectory, config_directory};
 use norn_config::{ConfigDirs, StateDir};
-use norn_console::{CommandExample, HELP_COMMAND, HelpCommandFacts, literal, record, report_views};
+use norn_console::{
+    CommandExample, Entries, HELP_COMMAND, HelpCommandFacts, literal, record_set, report_views,
+    section, tally,
+};
 use norn_wire::{
     DoctorRegistryParams, DoctorRegistryReport, EngineHealth, EngineSection, EngineStatus,
-    ErrorEnvelope, FaultClass, Freshness, HelloLaunch, RegistryProblem, RegistrySanity, Verb,
+    ErrorEnvelope, FaultClass, Freshness, HelloLaunch, RegistryProblem, RegistrySanity, RollUp,
+    Verb,
 };
 use serde::Serialize;
 use serde_json::json;
 
 use super::Globals;
-use super::check::finding_lines;
+use super::check::{block, finding_warning};
 use super::connect::Reach;
 use super::dispatch::{self, Client, Effect, Unreachable};
 use super::vault::{data, engine_stopped_text, follow_up, roll_up_lines};
@@ -394,7 +398,7 @@ impl Installation {
 fn answered(answer: &Answer, ctx: &ViewContext) -> Result<String, Error> {
     match answer {
         Answer::Diagnosis(doctor) => diagnosed(doctor, ctx),
-        Answer::Recovery(report) => Ok(recovery::told(report)),
+        Answer::Recovery(report) => recovery::told(report, ctx),
     }
 }
 
@@ -417,13 +421,15 @@ fn diagnosed(doctor: &Doctor, ctx: &ViewContext) -> Result<String, Error> {
         ("Host log", log_words(&installation.host_log)),
         ("Endpoint", endpoint_words(&installation.endpoint)),
     ];
-    let mut text = String::from("Installation\n");
-    text.push_str(&record("Config directory", &entries, ctx)?);
-    text.push_str("\nRegistry\n");
-    text.push_str(&registry_lines(
+    let mut text = section("Installation", ctx)?;
+    text.push_str(&block(&entries, ctx)?);
+    text.push('\n');
+    text.push_str(&section("Registry", ctx)?);
+    text.push_str(&registry_text(
         &doctor.registry,
         installation.invocation.as_deref(),
-    ));
+        ctx,
+    )?);
     Ok(text)
 }
 
@@ -497,38 +503,84 @@ fn endpoint_words(check: &EndpointCheck) -> String {
     }
 }
 
-fn registry_lines(registry: &RegistryHalf, command: Option<&str>) -> String {
+/// The registry half: the vaults by state, the engines, whether the registry
+/// is in order, then a warning line for each thing that wants attention.
+fn registry_text(
+    registry: &RegistryHalf,
+    command: Option<&str>,
+    ctx: &ViewContext,
+) -> Result<String, Error> {
     let report = match registry {
         RegistryHalf::Reported { report } => report,
         RegistryHalf::Unavailable { reason, class, .. } => {
             let class = class
                 .map(|class| format!(" ({})", json!(class).as_str().unwrap_or_default()))
                 .unwrap_or_default();
-            return format!("Report unavailable{class}: {}\n", literal(reason));
+            return Ok(format!("Report unavailable{class}: {}\n", literal(reason)));
         }
     };
-    let value = json!(report);
-    let mut text = roll_up_lines(&report.roll_up, command);
-    match &report.registry {
-        RegistrySanity::Sound { .. } => text.push_str("Registry: sound\n"),
-        RegistrySanity::Problems { problems, .. } => {
-            for problem in problems {
-                text.push_str(&problem_line(problem));
-            }
+    let mut text = vaults_by_state(&report.roll_up, ctx);
+    let engines: Vec<Entries> = report
+        .engines
+        .iter()
+        .map(|engine| engine_entries(engine, command))
+        .collect();
+    text.push('\n');
+    text.push_str(&record_set("name", &engines, ctx)?);
+    let problems: &[RegistryProblem] = match &report.registry {
+        RegistrySanity::Sound { .. } => {
+            text.push_str("Registry: sound\n");
+            &[]
         }
-        _ => text.push_str(&format!("Registry: {}\n", data(&value["registry"]))),
+        RegistrySanity::Problems { problems, .. } => problems,
+        other => {
+            text.push_str(&format!("Registry: {}\n", data(&json!(other))));
+            &[]
+        }
+    };
+    for attention in attention(&report.roll_up, command) {
+        text.push_str(&format!("Warning: {attention}\n"));
+    }
+    for problem in problems {
+        text.push_str(&format!("Warning: {}\n", problem_text(problem)));
     }
     for finding in &report.machine {
-        text.push_str("Machine: ");
-        text.push_str(finding_lines(finding, "").trim_start());
+        text.push_str(&finding_warning(finding));
     }
-    for engine in &report.engines {
-        text.push_str(&engine_line(engine, command));
-    }
-    text
+    Ok(text)
 }
 
-fn problem_line(problem: &RegistryProblem) -> String {
+fn vaults_by_state(roll_up: &RollUp, ctx: &ViewContext) -> String {
+    let noun = if roll_up.vaults() == 1 {
+        "vault"
+    } else {
+        "vaults"
+    };
+    let rows = [
+        ("ready", roll_up.ready()),
+        ("warming", roll_up.warming()),
+        ("untrusted", roll_up.untrusted()),
+        ("parked", roll_up.parked()),
+        ("unattached", roll_up.unattached()),
+    ]
+    .map(|(state, count)| (state.to_owned(), count));
+    tally(&format!("{} {noun} by state", roll_up.vaults()), &rows, ctx)
+}
+
+/// The label `vault status` starts each attention reason with.
+const ATTENTION: &str = "Attention: ";
+
+/// Each vault that wants attention, and why, in the words `vault status`
+/// uses: one line each, without its label.
+fn attention(roll_up: &RollUp, command: Option<&str>) -> Vec<String> {
+    roll_up_lines(roll_up, command)
+        .lines()
+        .filter_map(|line| line.strip_prefix(ATTENTION))
+        .map(str::to_owned)
+        .collect()
+}
+
+fn problem_text(problem: &RegistryProblem) -> String {
     let names = |aliases: &norn_wire::NameSet| {
         aliases
             .names()
@@ -539,28 +591,27 @@ fn problem_line(problem: &RegistryProblem) -> String {
     };
     match problem {
         RegistryProblem::DuplicateRoot { aliases, .. } => {
-            format!("Problem: duplicate root: {}\n", names(aliases))
+            format!("duplicate root: {}", names(aliases))
         }
         RegistryProblem::SharedSchema { aliases, .. } => {
-            format!("Problem: shared schema: {}\n", names(aliases))
+            format!("shared schema: {}", names(aliases))
         }
         RegistryProblem::RootUnreadable { name, detail, .. } => format!(
-            "Problem: root unreadable: {}: {}\n",
+            "root unreadable: {}: {}",
             literal(name.as_str()),
             literal(detail)
         ),
         RegistryProblem::RootMissing { name, .. } => {
-            format!("Problem: root missing: {}\n", literal(name.as_str()))
+            format!("root missing: {}", literal(name.as_str()))
         }
-        other => format!("Problem: {}\n", data(&json!(other))),
+        other => data(&json!(other)),
     }
 }
 
 /// One vault's engine: the delivered section and the slot's state in words,
 /// then, for a section that could not be read or an engine that stopped
 /// itself, the host's words for why and what to do.
-fn engine_line(engine: &EngineHealth, command: Option<&str>) -> String {
-    let name = literal(engine.name.as_str());
+fn engine_entries(engine: &EngineHealth, command: Option<&str>) -> Entries {
     let mut notes = Vec::new();
     let section = match &engine.section {
         EngineSection::Undelivered {} => "not delivered".to_owned(),
@@ -616,40 +667,110 @@ fn engine_line(engine: &EngineHealth, command: Option<&str>) -> String {
         }
         other => data(&json!(other)),
     };
-    let mut line = format!("Engine: {name}: section {section}, engine {state}.");
+    let mut line = format!("section {section}, engine {state}.");
     for note in notes {
         line.push(' ');
         line.push_str(&note);
     }
-    line.push('\n');
-    line
+    vec![
+        ("name".to_owned(), literal(engine.name.as_str())),
+        ("state".to_owned(), line),
+    ]
 }
 
 #[cfg(test)]
 mod tests {
+    use loomcli_testing::{ViewValues, view_context};
+    use serde_json::Value;
+
     use super::*;
 
-    #[test]
-    fn machine_findings_name_the_file_and_the_remedy() {
-        use norn_wire::{CheckFinding, CheckLevel, RollUp};
-        let report = DoctorRegistryReport::new(RollUp::of(&[]), RegistrySanity::sound(), [])
-            .with_machine_findings(vec![
-                CheckFinding::new(
-                    CheckLevel::Refusal,
-                    "transitions",
-                    "the ledger is unreadable",
-                )
-                .at("/config/transitions.toml")
-                .remedy("remove the file"),
-            ]);
-        let text = registry_lines(&RegistryHalf::Reported { report }, None);
-        for part in [
-            "Machine: refused (transitions): the ledger is unreadable",
-            "at /config/transitions.toml",
-            "next: remove the file",
-        ] {
-            assert!(text.contains(part), "{part}: {text}");
+    fn told(doctor: &Doctor) -> String {
+        let context = view_context(ViewValues::new());
+        context.plain(&diagnosed(doctor, &context).unwrap())
+    }
+
+    fn reported(report: Value) -> RegistryHalf {
+        RegistryHalf::Reported {
+            report: serde_json::from_value(report).unwrap(),
         }
+    }
+
+    const INSTALLATION: &str = "Installation\n\
+         Config directory  /test/config/norn\\u001b[31m (absent)\n\
+         Token file        absent: the host writes the first token when it first starts\n\
+         Host log          /test/state/norn/serve.log (not created yet: the first launch makes it)\n\
+         Endpoint          127.0.0.1:47001 unavailable: no host is listening\n\
+         \n\
+         Registry\n";
+
+    #[test]
+    fn an_unreached_registry_is_a_status_line_in_place_of_its_tally() {
+        assert_eq!(
+            told(&unreached()),
+            format!("{INSTALLATION}Report unavailable: {UNREACHED}\n")
+        );
+    }
+
+    #[test]
+    fn a_sound_registry_is_a_tally_the_engines_and_a_result_line() {
+        let registry = reported(json!({
+            "roll_up": {"vaults": 1, "ready": 1, "warming": 0, "untrusted": 0, "parked": 0,
+                "unattached": 0, "attention": []},
+            "registry": {"state": "sound"},
+            "engines": [{"name": "notes", "section": {"state": "undelivered"},
+                "engine": {"state": "off"}}],
+        }));
+        assert_eq!(
+            told(&Doctor {
+                registry,
+                ..unreached()
+            }),
+            format!(
+                "{INSTALLATION}  1 vault by state\n\
+                 \x20   ready       ··········  1\n\
+                 \x20   warming     ··········  0\n\
+                 \x20   untrusted   ··········  0\n\
+                 \x20   parked      ··········  0\n\
+                 \x20   unattached  ··········  0\n\
+                 \n\
+                 name   notes\n\
+                 state  section not delivered, engine off.\n\
+                 \n\
+                 1 record\n\
+                 Registry: sound\n"
+            )
+        );
+    }
+
+    /// Everything that wants attention is a warning line under the count, and
+    /// a registry with a problem has no line that calls it sound.
+    #[test]
+    fn attention_problems_and_machine_findings_are_warning_lines() {
+        let registry = reported(json!({
+            "roll_up": {"vaults": 2, "ready": 2, "warming": 0, "untrusted": 0, "parked": 0,
+                "unattached": 0, "attention": [
+                    {"attention": "engine_self_disabled", "name": "notes", "detail": "gone"}]},
+            "registry": {"state": "problems", "problems": [
+                {"problem": "root_missing", "name": "work"}]},
+            "engines": [],
+            "machine": [{"level": "refusal", "subject": "transitions", "path": "/c/t.toml",
+                "message": "the ledger is unreadable", "remedy": "remove the file"}],
+        }));
+        let text = told(&Doctor {
+            registry,
+            ..unreached()
+        });
+        let (_, closing) = text.split_once("\n\n0 records\n").expect(&text);
+        assert_eq!(
+            closing,
+            "Warning: notes: search engine stopped. The search engine took itself out of \
+             service: gone. Searches use the full-text index alone. See the host log for the \
+             cause.\n\
+             Warning: root missing: work\n\
+             Warning: refused (transitions): the ledger is unreadable (at /c/t.toml); next: \
+             remove the file\n"
+        );
     }
 
     fn unreached() -> Doctor {
@@ -744,18 +865,18 @@ mod tests {
     #[test]
     fn problems_and_engines_render_as_data() {
         let name = |text: &str| norn_wire::VaultName::new(text).unwrap();
-        let missing = problem_line(&RegistryProblem::root_missing(name("notes")));
-        assert_eq!(missing, "Problem: root missing: notes\n");
-        let unreadable = problem_line(&RegistryProblem::root_unreadable(
+        let missing = problem_text(&RegistryProblem::root_missing(name("notes")));
+        assert_eq!(missing, "root missing: notes");
+        let unreadable = problem_text(&RegistryProblem::root_unreadable(
             name("notes"),
             "denied\u{1b}[2J",
         ));
         assert!(!unreadable.contains('\u{1b}'), "{unreadable:?}");
         let engine = |value: serde_json::Value| {
-            engine_line(
-                &serde_json::from_value(value).unwrap(),
-                Some("norn --port 47001"),
-            )
+            let engine = serde_json::from_value(value).unwrap();
+            let entries = engine_entries(&engine, Some("norn --port 47001"));
+            assert_eq!(entries[0], ("name".to_owned(), "notes".to_owned()));
+            entries[1].1.clone()
         };
         let line = engine(json!({
             "name": "notes",
@@ -763,7 +884,7 @@ mod tests {
             "engine": {"state": "self_disabled", "detail": "gone"},
         }));
         assert!(
-            line.starts_with("Engine: notes: section malformed, engine stopped. "),
+            line.starts_with("section malformed, engine stopped. "),
             "{line}"
         );
         for words in [
@@ -785,7 +906,7 @@ mod tests {
         }));
         assert!(
             line.starts_with(
-                "Engine: notes: section enabled, engine on (3 generations behind; 2 of 5 \
+                "section enabled, engine on (3 generations behind; 2 of 5 \
                  documents embedded; last embedding update failed: sidecar"
             ),
             "{line}"
