@@ -5,7 +5,8 @@
 //! does, with real time.
 
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::os::fd::AsFd;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use hmac::{Hmac, KeyInit, Mac};
@@ -13,6 +14,7 @@ use http_body_util::BodyExt;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use norn_config::machine::tokens::TokenLabel;
+use norn_testkit::ports;
 use norn_testkit::scratch::Scratch;
 use norn_wire::{
     BuildStep, Drift, EngineSection, EngineStatus, HelloAnswer, HelloFacts, HelloRequest,
@@ -20,6 +22,7 @@ use norn_wire::{
 };
 use serde_json::{Value, json};
 use sha2::Sha256;
+use tokio::net::TcpSocket;
 
 use super::*;
 
@@ -72,10 +75,56 @@ fn dirs(scratch: &Scratch, secret: &[u8]) -> ConfigDirs {
     dirs
 }
 
-/// A loopback address nothing listens on yet.
-fn free_address() -> SocketAddr {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap()
+/// A loopback port a case keeps for itself, on which a connect is refused until
+/// the case listens. It is below the ephemeral ranges (`norn_testkit::ports`),
+/// so only a program that names it can take it while nothing is bound there.
+///
+/// On Linux a socket also stays bound to it without listening, so no other bind
+/// of the address succeeds, and that socket becomes the first listener. macOS
+/// answers nothing to a connect to such a socket, and the dialer would wait
+/// where a case needs a refusal, so the port is left unbound there.
+#[derive(Clone)]
+struct Port {
+    address: SocketAddr,
+    held: Arc<Mutex<Option<TcpSocket>>>,
+}
+
+impl Port {
+    fn hold() -> Port {
+        loop {
+            let address = SocketAddr::from((Ipv4Addr::LOCALHOST, ports::free_port()));
+            // No `SO_REUSEADDR`: with it, Linux lets a second socket that also
+            // sets it bind a port nothing listens on.
+            let socket = TcpSocket::new_v4().unwrap();
+            if socket.bind(address).is_ok() {
+                let held = cfg!(target_os = "linux").then_some(socket);
+                return Port {
+                    address,
+                    held: Arc::new(Mutex::new(held)),
+                };
+            }
+        }
+    }
+
+    /// Listen on the port. Call it inside a tokio runtime.
+    fn listen(&self) -> tokio::net::TcpListener {
+        // `SO_REUSEADDR` lets a later listener bind past this one's closed
+        // connections.
+        let Some(socket) = self.held.lock().unwrap().take() else {
+            let socket = TcpSocket::new_v4().unwrap();
+            socket.set_reuseaddr(true).unwrap();
+            socket.bind(self.address).unwrap();
+            return socket.listen(128).unwrap();
+        };
+        // The held socket takes the option only once it listens. Before that,
+        // it would let another socket listen on the port first.
+        let same_socket = socket.as_fd().try_clone_to_owned().unwrap();
+        let listener = socket.listen(128).unwrap();
+        TcpSocket::from_std_stream(same_socket.into())
+            .set_reuseaddr(true)
+            .unwrap();
+        listener
+    }
 }
 
 /// What the fake answers one wire request with.
@@ -124,7 +173,7 @@ impl Fake {
     }
 }
 
-/// A fake serving at `address` until the handle is aborted or dropped.
+/// A fake serving on a port until the handle is aborted or dropped.
 struct Serving(tokio::task::JoinHandle<()>);
 
 impl Drop for Serving {
@@ -133,10 +182,8 @@ impl Drop for Serving {
     }
 }
 
-fn serve(fake: Arc<Fake>, address: SocketAddr) -> Serving {
-    let std = std::net::TcpListener::bind(address).unwrap();
-    std.set_nonblocking(true).unwrap();
-    let listener = tokio::net::TcpListener::from_std(std).unwrap();
+fn serve(fake: Arc<Fake>, port: &Port) -> Serving {
+    let listener = port.listen();
     Serving(tokio::spawn(async move {
         let mut connections = tokio::task::JoinSet::new();
         let stop = Arc::new(tokio::sync::Notify::new());
@@ -286,7 +333,7 @@ fn never() -> Arc<FakeLauncher> {
 struct Case {
     scratch: Scratch,
     dirs: ConfigDirs,
-    address: SocketAddr,
+    port: Port,
     counters: Arc<Mutex<Counters>>,
 }
 
@@ -297,7 +344,7 @@ impl Case {
         Case {
             scratch,
             dirs,
-            address: free_address(),
+            port: Port::hold(),
             counters: Arc::default(),
         }
     }
@@ -309,7 +356,7 @@ impl Case {
         Case {
             scratch,
             dirs,
-            address: free_address(),
+            port: Port::hold(),
             counters: Arc::default(),
         }
     }
@@ -321,7 +368,7 @@ impl Case {
         timeout: Option<Duration>,
     ) -> Service {
         let mut service = Service::new(
-            self.address,
+            self.port.address,
             self.dirs.clone(),
             HelloChannel::Dev,
             BUILD,
@@ -406,12 +453,32 @@ async fn exchange(connection: &mut Connection) -> Result<Answer, Unanswered> {
         .await
 }
 
+/// The precondition of every case that needs nothing to listen.
+#[test]
+fn a_cases_port_refuses_connections_until_it_listens() {
+    let case = Case::new("norn-connect-held-port");
+    let address = case.port.address;
+    let connected = std::net::TcpStream::connect(address);
+    assert_eq!(
+        connected.map(drop).map_err(|error| error.kind()),
+        Err(io::ErrorKind::ConnectionRefused)
+    );
+    // The standard library's bind sets `SO_REUSEADDR` on Unix.
+    #[cfg(target_os = "linux")]
+    assert_eq!(
+        std::net::TcpListener::bind(address)
+            .map(drop)
+            .map_err(|error| error.kind()),
+        Err(io::ErrorKind::AddrInUse)
+    );
+}
+
 #[test]
 fn a_ready_host_costs_one_dial_one_hello_one_dispatch_and_no_check() {
     let case = Case::new("norn-connect-ready");
     runtime().block_on(async {
         let fake = Arc::new(Fake::new(|_, _| Reply::Answer(200, json!({"ok":true}))));
-        let _serving = serve(Arc::clone(&fake), case.address);
+        let _serving = serve(Arc::clone(&fake), &case.port);
         let mut connection = Connection::open(case.service(Reach::Launch, never(), None))
             .await
             .map_err(|(_, unreached)| unreached)
@@ -459,11 +526,9 @@ fn connect_only_reports_absence_and_launches_nothing() {
 
 /// A listener that is no norn host: it accepts every connection, never
 /// answers, and reports each one's byte count once its dialer closes it.
-fn squat(address: SocketAddr) -> (Serving, tokio::sync::mpsc::UnboundedReceiver<usize>) {
+fn squat(port: &Port) -> (Serving, tokio::sync::mpsc::UnboundedReceiver<usize>) {
     use tokio::io::AsyncReadExt;
-    let std = std::net::TcpListener::bind(address).unwrap();
-    std.set_nonblocking(true).unwrap();
-    let listener = tokio::net::TcpListener::from_std(std).unwrap();
+    let listener = port.listen();
     let (closed, report) = tokio::sync::mpsc::unbounded_channel();
     let serving = Serving(tokio::spawn(async move {
         loop {
@@ -486,7 +551,7 @@ fn squat(address: SocketAddr) -> (Serving, tokio::sync::mpsc::UnboundedReceiver<
 fn no_token_with_a_held_listener_knocks_once_and_sends_nothing() {
     let case = Case::without_token("norn-connect-no-token-held");
     runtime().block_on(async {
-        let (_squatting, mut closed) = squat(case.address);
+        let (_squatting, mut closed) = squat(&case.port);
         let outcome = Connection::open(case.service(Reach::ConnectOnly, never(), None)).await;
         let Err((_, Unreached::Unverifiable)) = outcome else {
             panic!("not unverifiable: {:?}", outcome.err().map(|(_, u)| u));
@@ -513,10 +578,11 @@ fn no_token_with_a_held_listener_knocks_once_and_sends_nothing() {
 #[test]
 fn no_token_with_a_silent_listener_ends_inside_the_verify_bound() {
     let case = Case::without_token("norn-connect-no-token-silent");
-    // Bound and never accepted: the kernel completes the connect alone.
-    let _silent = std::net::TcpListener::bind(case.address).unwrap();
+    let rt = runtime();
+    // Listening and never accepted: the kernel completes the connect alone.
+    let _silent = rt.block_on(async { case.port.listen() });
     let began = Instant::now();
-    let outcome = runtime().block_on(Connection::open(case.service(
+    let outcome = rt.block_on(Connection::open(case.service(
         Reach::ConnectOnly,
         never(),
         None,
@@ -556,7 +622,7 @@ fn no_token_with_nothing_listening_stays_absence() {
 fn a_launching_reach_with_no_token_launches_without_knocking() {
     let case = Case::without_token("norn-connect-no-token-launch");
     runtime().block_on(async {
-        let (_squatting, _closed) = squat(case.address);
+        let (_squatting, _closed) = squat(&case.port);
         let outcome =
             Connection::open(case.service(Reach::Launch, launcher(|_| exits(CHANNEL_HELD)), None))
                 .await;
@@ -577,7 +643,7 @@ fn a_verification_failure_is_reported_and_launches_nothing() {
     runtime().block_on(async {
         let mut fake = Fake::new(|_, _| Reply::Answer(200, json!({})));
         fake.secret = b"another secret".to_vec();
-        let _serving = serve(Arc::new(fake), case.address);
+        let _serving = serve(Arc::new(fake), &case.port);
         for reach in [Reach::Launch, Reach::BridgeReconnect { launch: true }] {
             let outcome = Connection::open(case.service(reach, never(), None)).await;
             assert!(matches!(
@@ -593,15 +659,16 @@ fn a_verification_failure_is_reported_and_launches_nothing() {
 #[test]
 fn absence_launches_once_and_dials_until_the_host_listens() {
     let case = Case::new("norn-connect-launch");
-    let address = case.address;
+    let port = case.port.clone();
     runtime().block_on(async move {
         let launcher = launcher(move |_| {
             let slot = Arc::new(Mutex::new(None));
             let held = Arc::clone(&slot);
+            let port = port.clone();
             tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_millis(30)).await;
                 let fake = Fake::new(|_, _| Reply::Answer(200, json!({})));
-                *held.lock().unwrap() = Some(serve(Arc::new(fake), address));
+                *held.lock().unwrap() = Some(serve(Arc::new(fake), &port));
             });
             FakeLaunched {
                 _serving: Some(slot),
@@ -623,7 +690,7 @@ fn absence_launches_once_and_dials_until_the_host_listens() {
 #[test]
 fn a_lost_launch_race_dials_the_winner_without_launching_again() {
     let case = Case::new("norn-connect-race");
-    let address = case.address;
+    let port = case.port.clone();
     runtime().block_on(async move {
         let winner: Arc<Mutex<Option<Serving>>> = Arc::default();
         let held = Arc::clone(&winner);
@@ -632,7 +699,7 @@ fn a_lost_launch_race_dials_the_winner_without_launching_again() {
             // sees it and exits 10.
             *held.lock().unwrap() = Some(serve(
                 Arc::new(Fake::new(|_, _| Reply::Answer(200, json!({})))),
-                address,
+                &port,
             ));
             exits(HOST_SERVES)
         });
@@ -669,15 +736,21 @@ fn a_launch_that_fails_reports_how_within_its_bound() {
     let case = Case::new("norn-connect-launch-bound");
     let launcher = launcher(|_| exits(0));
     let launched: Arc<dyn Launcher> = Arc::clone(&launcher) as _;
+    let began = Instant::now();
     let outcome = rt.block_on(Connection::open(case.service(
         Reach::Launch,
         launched,
         None,
     )));
-    assert!(matches!(
-        outcome,
-        Err((_, Unreached::Launch(LaunchFailure::NotListening)))
-    ));
+    let waited = began.elapsed();
+    assert!(
+        matches!(
+            outcome,
+            Err((_, Unreached::Launch(LaunchFailure::NotListening)))
+        ),
+        "{:?} after {waited:?}",
+        outcome.err().map(|(_, u)| u)
+    );
     assert_eq!(launcher.launches.load(Ordering::SeqCst), LAUNCHES as usize);
     // A start that runs and never listens ends at the launch bound.
     let case = Case::new("norn-connect-launch-silent");
@@ -687,11 +760,15 @@ fn a_launch_that_fails_reports_how_within_its_bound() {
         launcher_running(),
         None,
     )));
-    assert!(matches!(
-        outcome,
-        Err((_, Unreached::Launch(LaunchFailure::NotListening)))
-    ));
     let waited = began.elapsed();
+    assert!(
+        matches!(
+            outcome,
+            Err((_, Unreached::Launch(LaunchFailure::NotListening)))
+        ),
+        "{:?} after {waited:?}",
+        outcome.err().map(|(_, u)| u)
+    );
     assert!(
         waited >= PACE.launch && waited < PACE.launch * 2,
         "{waited:?}"
@@ -700,6 +777,49 @@ fn a_launch_that_fails_reports_how_within_its_bound() {
 
 fn launcher_running() -> Arc<FakeLauncher> {
     launcher(|_| running())
+}
+
+/// The launch bound can end a dial the started host accepted and never
+/// answered. That is the launch failing, whatever the dial was waiting for. A
+/// dial that ends at its own bound is still a verification that timed out, also
+/// where the client was held past the launch bound before it could say so.
+#[test]
+fn a_launch_bound_that_ends_a_dial_is_the_launch_failing() {
+    // The two bounds of a case are far apart, so a slow machine cannot change
+    // which of them ends the dial.
+    for (verify, launch, held, launch_failed) in [
+        (PATIENT.verify, PACE.launch, false, true),
+        (PACE.verify, PATIENT.verify, false, false),
+        (PACE.verify, Duration::from_secs(4), true, false),
+    ] {
+        let case = Case::new("norn-connect-launch-mute");
+        let port = case.port.clone();
+        let outcome = runtime().block_on(async move {
+            let mute = Arc::new(Mutex::new(None));
+            let listening = Arc::clone(&mute);
+            let launcher = launcher(move |_| {
+                *listening.lock().unwrap() = Some(squat(&port));
+                if held {
+                    // The runtime's one thread stands still from the middle of
+                    // the dial until the launch bound has passed.
+                    tokio::spawn(async move {
+                        tokio::time::sleep(PACE.verify / 2).await;
+                        std::thread::sleep(launch);
+                    });
+                }
+                running()
+            });
+            let mut service = case.service(Reach::Launch, launcher, None);
+            service.pace.verify = verify;
+            service.pace.launch = launch;
+            Connection::open(service).await.err().map(|(_, u)| u)
+        });
+        match (outcome, launch_failed) {
+            (Some(Unreached::Launch(LaunchFailure::NotListening)), true) => {}
+            (Some(Unreached::VerifyTimeout), false) => {}
+            (other, _) => panic!("verify bound {verify:?}, held {held}: {other:?}"),
+        }
+    }
 }
 
 /// The `--timeout` cuts a launch short, reported as the deadline.
@@ -724,21 +844,22 @@ fn the_timeout_bounds_a_launch() {
 #[test]
 fn a_draining_host_is_waited_out_then_replaced() {
     let case = Case::new("norn-connect-draining");
-    let address = case.address;
+    let port = case.port.clone();
     runtime().block_on(async move {
         let old = Fake::new(|_, _| Reply::Answer(200, json!({})));
         *old.state.lock().unwrap() = HelloState::Draining;
-        let draining = serve(Arc::new(old), address);
+        let draining = serve(Arc::new(old), &port);
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(60)).await;
             drop(draining);
         });
         let next: Arc<Mutex<Option<Serving>>> = Arc::default();
         let held = Arc::clone(&next);
+        let replacement = port.clone();
         let launcher = launcher(move |_| {
             *held.lock().unwrap() = Some(serve(
                 Arc::new(Fake::new(|_, _| Reply::Answer(200, json!({})))),
-                address,
+                &replacement,
             ));
             running()
         });
@@ -754,7 +875,7 @@ fn a_draining_host_is_waited_out_then_replaced() {
         *still.state.lock().unwrap() = HelloState::Draining;
         drop(next.lock().unwrap().take());
         tokio::time::sleep(Duration::from_millis(10)).await;
-        let _serving = serve(Arc::new(still), address);
+        let _serving = serve(Arc::new(still), &port);
         assert!(matches!(
             Connection::open(case.service(Reach::ConnectOnly, never(), None)).await,
             Err((_, Unreached::Draining))
@@ -767,19 +888,19 @@ fn a_draining_host_is_waited_out_then_replaced() {
 #[test]
 fn a_stale_auto_host_is_replaced_and_an_explicit_one_never() {
     let case = Case::new("norn-connect-stale");
-    let address = case.address;
+    let port = case.port.clone();
     runtime().block_on(async move {
         let mut stale = Fake::new(|_, _| Reply::Answer(200, json!({})));
         stale.build = "0.0.0+older";
         stale.stop_after_drain = Some(Duration::from_millis(30));
         let stale = Arc::new(stale);
-        let _old = serve(Arc::clone(&stale), address);
+        let _old = serve(Arc::clone(&stale), &port);
         let next: Arc<Mutex<Option<Serving>>> = Arc::default();
         let held = Arc::clone(&next);
         let launcher = launcher(move |_| {
             *held.lock().unwrap() = Some(serve(
                 Arc::new(Fake::new(|_, _| Reply::Answer(200, json!({})))),
-                address,
+                &port,
             ));
             running()
         });
@@ -799,7 +920,7 @@ fn a_stale_auto_host_is_replaced_and_an_explicit_one_never() {
         explicit.build = "0.0.0+older";
         explicit.launch = HelloLaunch::Explicit;
         let explicit = Arc::new(explicit);
-        let _serving = serve(Arc::clone(&explicit), case.address);
+        let _serving = serve(Arc::clone(&explicit), &case.port);
         let outcome = Connection::open(case.service(Reach::Launch, never(), None)).await;
         assert!(matches!(
             outcome,
@@ -818,7 +939,7 @@ fn a_bridge_reconnect_stops_at_the_verified_mismatch() {
         let mut host = Fake::new(|_, _| Reply::Answer(200, json!({})));
         host.build = "0.0.0+replacement";
         let host = Arc::new(host);
-        let _serving = serve(Arc::clone(&host), case.address);
+        let _serving = serve(Arc::clone(&host), &case.port);
         for state in [HelloState::Serving, HelloState::Draining] {
             *host.state.lock().unwrap() = state;
             for launch in [true, false] {
@@ -853,7 +974,7 @@ fn a_draining_refusal_sends_the_request_to_the_next_host() {
             1 => Reply::Answer(503, draining()),
             _ => Reply::Answer(200, json!({"next":true})),
         }));
-        let _serving = serve(Arc::clone(&fake), case.address);
+        let _serving = serve(Arc::clone(&fake), &case.port);
         let mut connection = Connection::open(case.service(Reach::Launch, never(), None))
             .await
             .map_err(|(_, u)| u)
@@ -881,7 +1002,7 @@ fn a_warming_refusal_is_sent_again_only_after_progress() {
             "count" => Reply::Answer(200, json!({})),
             _ => Reply::Answer(200, status(1, 10 + call as u64)),
         }));
-        let _serving = serve(Arc::clone(&fake), case.address);
+        let _serving = serve(Arc::clone(&fake), &case.port);
         let mut connection = Connection::open(case.service(Reach::Launch, never(), None))
             .await
             .map_err(|(_, u)| u)
@@ -909,7 +1030,7 @@ fn a_warming_refusal_is_sent_again_only_after_progress() {
             "count" => Reply::After(Duration::from_millis(120), 503, not_ready(reading(1, 10))),
             _ => Reply::Answer(200, status(1, 10)),
         }));
-        let _serving = serve(Arc::clone(&fake), case.address);
+        let _serving = serve(Arc::clone(&fake), &case.port);
         let mut connection = Connection::open(case.service(Reach::Launch, never(), None))
             .await
             .map_err(|(_, u)| u)
@@ -934,7 +1055,7 @@ fn the_stall_interval_ends_a_flat_wait_and_progress_extends_it() {
             "count" => Reply::Hang,
             _ => Reply::Answer(200, status(1, 10)),
         }));
-        let _serving = serve(Arc::clone(&fake), case.address);
+        let _serving = serve(Arc::clone(&fake), &case.port);
         let mut connection = Connection::open(case.service(Reach::Launch, never(), None))
             .await
             .map_err(|(_, u)| u)
@@ -960,7 +1081,7 @@ fn the_stall_interval_ends_a_flat_wait_and_progress_extends_it() {
             "count" => Reply::After(PACE.stall * 2, 200, json!({})),
             _ => Reply::Answer(200, status(1, call as u64)),
         }));
-        let _serving = serve(Arc::clone(&fake), case.address);
+        let _serving = serve(Arc::clone(&fake), &case.port);
         let mut connection = Connection::open(case.service(Reach::Launch, never(), None))
             .await
             .map_err(|(_, u)| u)
@@ -983,7 +1104,7 @@ fn the_timeout_ends_a_pending_request_even_while_it_progresses() {
             "count" => Reply::Hang,
             _ => Reply::Answer(200, status(1, call as u64)),
         }));
-        let _serving = serve(fake, case.address);
+        let _serving = serve(fake, &case.port);
         let mut connection = Connection::open(case.service(
             Reach::Launch,
             never(),
@@ -1012,7 +1133,7 @@ fn a_lost_connection_is_never_sent_again() {
     let case = Case::new("norn-connect-lost");
     runtime().block_on(async {
         let fake = Arc::new(Fake::new(|_, _| Reply::Close));
-        let _serving = serve(Arc::clone(&fake), case.address);
+        let _serving = serve(Arc::clone(&fake), &case.port);
         let mut connection = Connection::open(case.service(Reach::Launch, never(), None))
             .await
             .map_err(|(_, u)| u)
@@ -1040,7 +1161,7 @@ fn an_unattached_refusal_is_not_retried_even_after_a_progress_probe() {
             "count" => Reply::Answer(200, json!({})),
             _ => Reply::Answer(200, status(1, call as u64)),
         }));
-        let _serving = serve(Arc::clone(&fake), case.address);
+        let _serving = serve(Arc::clone(&fake), &case.port);
         let mut connection = Connection::open(case.service(Reach::Launch, never(), None))
             .await
             .map_err(|(_, u)| u)
@@ -1057,7 +1178,7 @@ fn an_expired_budget_sends_no_new_request_on_an_open_connection() {
     let case = Case::new("norn-connect-expired");
     runtime().block_on(async {
         let fake = Arc::new(Fake::new(|_, _| Reply::Answer(200, json!({}))));
-        let _serving = serve(Arc::clone(&fake), case.address);
+        let _serving = serve(Arc::clone(&fake), &case.port);
         let mut connection = Connection::open(case.service(Reach::Launch, never(), None))
             .await
             .map_err(|(_, u)| u)
@@ -1097,7 +1218,7 @@ fn an_early_warming_refusal_waits_for_evidence_before_resending() {
                 "count" => Reply::Answer(200, json!({})),
                 _ => Reply::Answer(200, next.clone()),
             }));
-            let _serving = serve(Arc::clone(&fake), case.address);
+            let _serving = serve(Arc::clone(&fake), &case.port);
             let mut connection = Connection::open(case.service(Reach::Launch, never(), None))
                 .await
                 .map_err(|(_, u)| u)
@@ -1126,7 +1247,7 @@ fn an_early_warming_refusal_cannot_renew_the_hard_deadline() {
             "count" => Reply::Answer(503, not_ready(reading(7, 10))),
             _ => Reply::Answer(200, status(7, 11)),
         }));
-        let _serving = serve(Arc::clone(&fake), case.address);
+        let _serving = serve(Arc::clone(&fake), &case.port);
         let mut connection = Connection::open(case.service(Reach::Launch, never(), None))
             .await
             .map_err(|(_, u)| u)
@@ -1147,7 +1268,7 @@ fn a_redial_that_outlasts_the_stall_interval_never_resends() {
             1 => Reply::Answer(503, draining()),
             _ => Reply::Answer(200, json!({})),
         }));
-        let _serving = serve(Arc::clone(&fake), case.address);
+        let _serving = serve(Arc::clone(&fake), &case.port);
         let mut service = case.service(Reach::Launch, never(), None);
         service.pace.stall = Duration::from_millis(80);
         let mut connection = Connection::open(service).await.map_err(|(_, u)| u).unwrap();
@@ -1193,7 +1314,7 @@ fn a_redial_takes_a_fresh_warming_baseline() {
                     _ => Reply::After(delay, 200, json!({})),
                 }
             }));
-            let _serving = serve(Arc::clone(&fake), case.address);
+            let _serving = serve(Arc::clone(&fake), &case.port);
             let mut service = case.service(Reach::Launch, never(), None);
             service.pace = PATIENT;
             let mut connection = Connection::open(service).await.map_err(|(_, u)| u).unwrap();
@@ -1222,7 +1343,7 @@ fn a_stall_while_redialing_reports_the_last_reading() {
             "vault_status" => Reply::Answer(200, status(7, 51)),
             _ => panic!("unexpected request: {verb}"),
         }));
-        let _serving = serve(fake, case.address);
+        let _serving = serve(fake, &case.port);
         let mut connection = Connection::open(case.service(Reach::Launch, never(), None))
             .await
             .map_err(|(_, u)| u)
@@ -1265,7 +1386,7 @@ fn a_redial_and_its_progress_checks_keep_the_resolved_registration() {
                 ("count", 3) => Reply::After(delay, 200, json!({})),
                 _ => panic!("unexpected request: {verb}"),
             }));
-            let _serving = serve(Arc::clone(&fake), case.address);
+            let _serving = serve(Arc::clone(&fake), &case.port);
             let mut service = case.service(Reach::Launch, never(), None);
             service.pace = PATIENT;
             let mut connection = Connection::open(service).await.map_err(|(_, u)| u).unwrap();
@@ -1327,7 +1448,7 @@ fn worker_loss_never_repeats_an_authored_or_resolved_plan() {
             };
             Reply::Answer(503, json!(ErrorEnvelope::new("Worker stopped.", detail)))
         }));
-        let _serving = serve(Arc::clone(&fake), case.address);
+        let _serving = serve(Arc::clone(&fake), &case.port);
         let mut connection = Connection::open(case.service(Reach::Launch, never(), None))
             .await
             .map_err(|(_, error)| error)
