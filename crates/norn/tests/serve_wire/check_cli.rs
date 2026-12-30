@@ -75,6 +75,48 @@ fn check(fixture: &Fixture, args: &[&str], exit: i32) -> norn_testkit::process::
     output
 }
 
+/// What the vault `notes` answers a count of all its documents.
+fn count_of(port: u16, bearer: &str) -> Value {
+    let count = json!({"vault":address("notes"),"by":[],"predicates":[],"limit":null,"after":null});
+    json_of(&call::<CountParams>(port, bearer, Verb::Count, &count))
+}
+
+/// Wait until the vault `notes` stands Ready and counts `documents`.
+fn serves(port: u16, bearer: &str, documents: u64) {
+    support::observed(&format!("{documents} documents counted"), || {
+        let answer = count_of(port, bearer);
+        if answer["report"]["rows"][0]["count"] == documents {
+            Observed::Met(())
+        } else {
+            Observed::pending(answer.to_string())
+        }
+    });
+    await_standing(port, bearer, "notes");
+}
+
+/// Put a note named `name` in the vault `notes` at `root`, and wait until the
+/// host has taken it in and stands Ready. The note is written outside the vault
+/// and outside its parent, which the host also watches, and is renamed in. So
+/// the watcher has one event to tell of it, and it tells of changes in order:
+/// the host has then taken in every change made before the note too. The wait
+/// asks for the note itself, since another new note would answer for a count.
+fn take_in(fixture: &Fixture, root: &Path, port: u16, bearer: &str, name: &str) {
+    let outside = fixture.sandbox.root().join(name);
+    std::fs::write(&outside, "# Sentinel\n\nbody\n").unwrap();
+    std::fs::rename(outside, root.join(name)).unwrap();
+    let vault = norn_wire::VaultAddress::name(norn_wire::VaultName::new("notes").unwrap());
+    let get = serde_json::to_value(GetParams::new(vault, target(name))).unwrap();
+    support::observed(&format!("{name} read back"), || {
+        let reply = call::<GetParams>(port, bearer, Verb::Get, &get);
+        if reply.status == 200 {
+            Observed::Met(())
+        } else {
+            Observed::pending(reply.body_text())
+        }
+    });
+    await_standing(port, bearer, "notes");
+}
+
 /// **The target judges with its own readers.** A host serves a vault under
 /// the declaration it activated; the schema on disk then changes to one this
 /// build cannot read. `serve --check` reports the vault blocked over the
@@ -87,12 +129,12 @@ fn serve_check_judges_with_its_own_readers_and_leaves_a_running_host_untouched()
     let (fixture, mut served, port, bearer) = host("cli-check-running", "");
     let root = a_vault(&fixture, "notes");
     assert_eq!(register(port, &bearer, "notes", &root).status, 200);
-    let count = json!({"vault":address("notes"),"by":[],"predicates":[],"limit":null,"after":null});
-    support::eventually("the vault to attach", || {
-        call::<CountParams>(port, &bearer, Verb::Count, &count).status == 200
-    });
+    serves(port, &bearer, 3);
     std::fs::create_dir_all(root.join(".norn")).unwrap();
     std::fs::write(root.join(".norn/schema.yaml"), "version: 99\n").unwrap();
+    // The host heals once its watcher tells it of these files, and is Ready on
+    // both sides of that heal. A note it meets after them says it is over.
+    take_in(&fixture, &root, port, &bearer, "after-the-schema.md");
     let status = || {
         json_of(&call::<StatusParams>(
             port,
@@ -101,10 +143,16 @@ fn serve_check_judges_with_its_own_readers_and_leaves_a_running_host_untouched()
             &json!({"vault": address("notes")}),
         ))
     };
-    support::eventually("the host to see the schema change as pending", || {
-        status().to_string().contains("reload_pending")
-    });
     let status_before = status();
+    let standing = &status_before["status"];
+    assert_eq!(
+        (&standing["published"]["state"], &standing["drift"]),
+        (
+            &json!({"state": "ready"}),
+            &json!({"state": "reload_pending"})
+        ),
+        "{status_before}"
+    );
     let pid = served.child.id();
     let before = tree(fixture.sandbox.root());
 
@@ -162,9 +210,15 @@ fn serve_check_blocks_shared_memory_without_a_log_for_each_database() {
         &["find", "--vault", "notes", "--format", "json"],
         0,
     );
+    // The find may be answered while the index is still being built, and an
+    // unfinished index is one an open would build again.
+    await_standing(port, &bearer, "notes");
     let ready = check(&live, &["--format", "json"], 0);
     let report: Value = serde_json::from_slice(&ready.stdout).unwrap();
-    assert_eq!(report["registrations"][0]["compatibility"], "compatible");
+    assert_eq!(
+        report["registrations"][0]["compatibility"], "compatible",
+        "{report}"
+    );
     let name = norn_wire::VaultName::new("notes").unwrap();
     let store = live.dirs().derived_dir(&name).join("store.sqlite3");
     let sidecar = live.sandbox.work_dir().join("semantic.sqlite3");
@@ -714,8 +768,8 @@ fn serve_check_refuses_what_serve_refuses() {
 /// entries it walked, the documents it derived, the changesets it applied,
 /// the rows it wrote and the recoveries, rebuilds and builds it ran
 /// (`host.jobs.*`). The probe is a sentinel note the suite writes and waits
-/// to see counted: the watcher delivers changes in order, so once the
-/// sentinel is counted, anything the vault met before it has been
+/// to read back: the watcher delivers changes in order, so once the
+/// sentinel is read, anything the vault met before it has been
 /// reconciled. The probe is measured once on the settled host; the same
 /// probe after `serve --check` must move every job counter by exactly that
 /// much, so a check that touched the vault or its derived state shows as job
@@ -730,20 +784,7 @@ fn serve_check_moves_no_counter_of_the_running_host() {
     let (fixture, mut served, port, bearer) = host("cli-check-counters", "");
     let root = a_vault(&fixture, "notes");
     assert_eq!(register(port, &bearer, "notes", &root).status, 200);
-    let count = json!({"vault":address("notes"),"by":[],"predicates":[],"limit":null,"after":null});
-    let counted = || {
-        let reply = call::<CountParams>(port, &bearer, Verb::Count, &count);
-        (reply.status == 200)
-            .then(|| {
-                let answer = json_of(&reply);
-                answer
-                    .pointer("/report/rows/0/count")
-                    .or_else(|| answer.pointer("/rows/0/count"))
-                    .and_then(Value::as_u64)
-            })
-            .flatten()
-    };
-    support::eventually("the vault to attach", || counted() == Some(3));
+    serves(port, &bearer, 3);
     let jobs = || -> Counters {
         let reply = support::get(port, "/v1/debug/counters", Some(&bearer));
         assert_eq!(reply.status, 200, "{}", reply.body_text());
@@ -753,11 +794,8 @@ fn serve_check_moves_no_counter_of_the_running_host() {
             .filter(|(name, _)| name.starts_with("host.jobs."))
             .collect()
     };
-    let probe = |sentinel: &str, documents: u64| {
-        std::fs::write(root.join(sentinel), "# Sentinel\n\nbody\n").unwrap();
-        support::eventually("the sentinel to be counted", || {
-            counted().is_some_and(|count| count >= documents)
-        });
+    let probe = |sentinel: &str| {
+        take_in(&fixture, &root, port, &bearer, sentinel);
         jobs()
     };
     let delta = |before: &Counters, after: &Counters| -> Counters {
@@ -779,7 +817,7 @@ fn serve_check_moves_no_counter_of_the_running_host() {
             "{name} did not count the attach: {settled:?}"
         );
     }
-    let before = probe("sentinel-1.md", 4);
+    let before = probe("sentinel-1.md");
     let ordinary = delta(&settled, &before);
     assert!(ordinary["host.jobs.documents_derived"] > 0, "{ordinary:?}");
     let pid = served.child.id();
@@ -791,13 +829,17 @@ fn serve_check_moves_no_counter_of_the_running_host() {
         "{report}"
     );
 
-    let after = probe("sentinel-2.md", 5);
+    let after = probe("sentinel-2.md");
     assert_eq!(
         delta(&before, &after),
         ordinary,
         "the check moved the running host's job counters"
     );
-    assert_eq!(counted(), Some(5), "the check changed what the vault holds");
+    let held = count_of(port, &bearer);
+    assert_eq!(
+        held["report"]["rows"][0]["count"], 5,
+        "the check changed what the vault holds: {held}"
+    );
     assert_eq!(served.child.id(), pid);
     assert!(served.running());
     assert_eq!(served.terminate().0.code(), Some(0));

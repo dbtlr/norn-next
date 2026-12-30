@@ -19,7 +19,7 @@ use norn_wire::{
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use support::{Fixture, Reply, Served, exchange, free_port};
+use support::{Fixture, Observed, Reply, Served, exchange, free_port};
 
 /// A vault of three documents, two linked, under the fixture's work
 /// directory.
@@ -85,6 +85,37 @@ fn call<P: DeserializeOwned>(port: u16, bearer: &str, verb: Verb, body: &Value) 
         Some(bearer),
         &bytes,
     )
+}
+
+/// The reading `read` answers once it is of a Ready vault. A read may be
+/// answered from a vault still being indexed, and says so in its trust.
+fn once_ready(read: impl Fn() -> Value) -> Value {
+    support::observed("a read of a Ready vault", || {
+        let answer = read();
+        if answer["reading"]["trust"]["state"] == "ready" {
+            Observed::Met(answer)
+        } else {
+            Observed::pending(answer.to_string())
+        }
+    })
+}
+
+/// Wait until the vault `name` stands Ready by its status: the host has
+/// finished building its index, where a read answered early has not.
+fn await_standing(port: u16, bearer: &str, name: &str) {
+    support::observed(&format!("`{name}` to stand Ready"), || {
+        let status = json_of(&call::<StatusParams>(
+            port,
+            bearer,
+            Verb::VaultStatus,
+            &json!({ "vault": address(name) }),
+        ));
+        if status["status"]["published"]["state"]["state"] == "ready" {
+            Observed::Met(())
+        } else {
+            Observed::pending(status.to_string())
+        }
+    });
 }
 
 fn json_of(reply: &Reply) -> Value {

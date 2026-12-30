@@ -650,6 +650,34 @@ fn a_missing_reply_says_whether_the_read_timed_out_or_the_connection_closed() {
     );
 }
 
+/// **A host's last lines are read to the end of its log, however late they
+/// come**: here a process the exited one left behind writes them, and one that
+/// never closes the log is a failure rather than a short list.
+#[test]
+fn the_lines_of_an_exited_host_are_read_to_the_end_of_its_log() {
+    let mut fixture = Fixture::new("serve-late-lines");
+    fixture.binary = "/bin/sh".into();
+    let served = fixture.start(&["-c", "echo early >&2; (sleep 2; echo late >&2) &"]);
+    let (status, lines) = served.wait_within(Duration::from_secs(10));
+    assert_eq!(status.code(), Some(0), "{lines:?}");
+    assert_eq!(lines, ["early", "late"]);
+
+    // The process left behind holds the log open until the case drops the pipe
+    // it reads from. A shell gives such a process no stdin of its own.
+    let (gate, _held_open) = std::io::pipe().expect("a pipe");
+    let script = "exec 3<&0; cat <&3 >&2 & echo early >&2";
+    let mut held = fixture.start_with(&["-c", script], |command| {
+        command.stdin(gate);
+    });
+    held.line_starting("early");
+    let log_ends_within = Duration::from_millis(500);
+    let failure = failure_of(|| held.wait_and_read(Duration::from_secs(10), log_ends_within));
+    assert_eq!(
+        failure,
+        "norn serve ended with exit status: 0, and its log was still open 500ms later: [\"early\"]"
+    );
+}
+
 /// The message `body` panics with.
 fn failure_of<R>(body: impl FnOnce() -> R) -> String {
     let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(body))
@@ -885,22 +913,26 @@ fn an_unknown_setting_warns_and_is_ignored() {
 }
 
 /// Bar 6j: B observes A's held channel lock while A is blocked on its mint.
-/// Hellos defer a launched host's one-second idle exit. They come on one
+/// Hellos defer a launched host's idle exit. They come on one
 /// kept-alive connection, accepted once at the start, so the host stays past
 /// its idle bound only if an answered hello counts as activity and not only an
-/// accepted connection. Stop activity after 2.5 seconds, then observe the idle
-/// drain and exit.
+/// accepted connection. Stop activity after two and a half idle bounds, then
+/// observe the idle drain and exit. The bound is far longer than the gap
+/// between two hellos, since a suite starved for all of it leaves the host
+/// idle in truth.
 #[test]
 fn activity_defers_the_auto_launched_hosts_idle_exit() {
+    const IDLE: Duration = Duration::from_secs(3);
     let fixture = Fixture::new("serve-idle-activity");
     let port = free_port();
-    let mut served = auto_launched(&fixture, port, "[serve]\nauto_exit_after = \"1s\"\n");
+    let settings = format!("[serve]\nauto_exit_after = \"{}s\"\n", IDLE.as_secs());
+    let mut served = auto_launched(&fixture, port, &settings);
     let mut connection = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
     connection
         .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
     let started = std::time::Instant::now();
-    while started.elapsed() < Duration::from_millis(2500) {
+    while started.elapsed() < IDLE * 5 / 2 {
         let answered = support::hello_on(&mut connection).expect("a hello on the kept connection");
         assert_eq!(answered.status, 200, "{}", answered.head);
         assert!(served.running());
@@ -909,16 +941,21 @@ fn activity_defers_the_auto_launched_hosts_idle_exit() {
     }
     assert!(served.running());
     drop(connection);
-    let (status, lines) = served.wait_within(Duration::from_secs(8));
+    let (status, lines) = served.wait_within(IDLE + Duration::from_secs(7));
     assert_eq!(status.code(), Some(0), "{lines:?}");
-    let draining = lines
-        .iter()
-        .position(|line| line == "draining: the idle exit")
-        .unwrap();
-    let stopped = lines
-        .iter()
-        .position(|line| line == "stopped: the idle exit")
-        .unwrap();
+    let logged = |wanted: &str| {
+        lines
+            .iter()
+            .position(|line| line == wanted)
+            .unwrap_or_else(|| {
+                panic!(
+                    "the host's whole log holds no `{wanted}`, so it exited before its log \
+                     thread wrote the line: {lines:?}"
+                )
+            })
+    };
+    let draining = logged("draining: the idle exit");
+    let stopped = logged("stopped: the idle exit");
     assert!(draining < stopped, "{lines:?}");
     assert!(
         std::net::TcpStream::connect(("127.0.0.1", port))

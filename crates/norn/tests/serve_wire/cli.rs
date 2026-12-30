@@ -27,10 +27,7 @@ fn named_count_reads_one_page_through_the_verified_host() {
     let body = json!({"vault":address("notes"),"by":[{"by":"field","key":"status"}],
         "predicates":[],"limit":null,"after":null});
     let native = || json_of(&call::<CountParams>(port, &bearer, Verb::Count, &body));
-    support::eventually("the count to reach Ready", || {
-        native()["reading"]["trust"]["state"] == "ready"
-    });
-    let expected = native();
+    let expected = once_ready(native);
     #[cfg(feature = "counters")]
     support::settle_token_file(&fixture.tokens_file());
     #[cfg(feature = "counters")]
@@ -132,10 +129,7 @@ fn where_count_matches_a_native_conjunction_in_one_dispatch() {
         ]
     });
     let native = || json_of(&call::<CountParams>(port, &bearer, Verb::Count, &body));
-    support::eventually("the count to reach Ready", || {
-        native()["reading"]["trust"]["state"] == "ready"
-    });
-    let expected = native();
+    let expected = once_ready(native);
     assert_eq!(
         expected["report"]["rows"],
         json!([{"group":[{"kind":"value", "value":"draft"}], "count":1},
@@ -190,10 +184,7 @@ fn quoted_where_and_eq_match_literal_brackets_in_native_and_mcp() {
         "predicates": [{"op":"eq", "key":"status", "value":"[draft]"}]
     });
     let native = || json_of(&call::<CountParams>(port, &bearer, Verb::Count, &body));
-    support::eventually("the count to reach Ready", || {
-        native()["reading"]["trust"]["state"] == "ready"
-    });
-    let expected = native();
+    let expected = once_ready(native);
     assert_eq!(
         expected["report"]["rows"],
         json!([{"group":[{"kind":"value", "value":"[draft]"}], "count":1}])

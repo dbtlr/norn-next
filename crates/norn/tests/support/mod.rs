@@ -29,10 +29,16 @@ use norn_config::{ConfigDirs, StateDir};
 #[allow(unused_imports)] // Each suite uses its own share of this module.
 pub use norn_testkit::ports::{bind_unissued, free_port};
 use norn_testkit::process::{Run, RunStatus, Sandbox};
+pub use norn_testkit::wait::Observed;
+use norn_testkit::wait::{Budget, wait_until_with_interval};
 
 /// Long enough for a debug build to construct an empty host and bind.
 pub const START_WITHIN: Duration = Duration::from_secs(30);
 pub const STOP_WITHIN: Duration = Duration::from_secs(30);
+/// How long the log of a host that has exited may take to end. Its reader
+/// ends with the stream, so this bounds only a starved reader, or a process
+/// the host left behind holding the stream open.
+const LOG_ENDS_WITHIN: Duration = Duration::from_secs(30);
 
 pub struct Fixture {
     pub sandbox: Sandbox,
@@ -348,7 +354,19 @@ impl Served {
 
     /// Wait at most `within` for the process to exit, then answer its status
     /// and every remaining log line.
-    pub fn wait_within(mut self, within: Duration) -> (ExitStatus, Vec<String>) {
+    pub fn wait_within(self, within: Duration) -> (ExitStatus, Vec<String>) {
+        self.wait_and_read(within, LOG_ENDS_WITHIN)
+    }
+
+    /// [`wait_within`](Self::wait_within), with the log given `log_ends_within`
+    /// to end once the process has. Only the end of the log ends the reading:
+    /// a quiet moment may be a reader that has not run yet, so a log that
+    /// stays open fails here and never answers the lines read so far.
+    pub fn wait_and_read(
+        mut self,
+        within: Duration,
+        log_ends_within: Duration,
+    ) -> (ExitStatus, Vec<String>) {
         let deadline = Instant::now() + within;
         let status = loop {
             if let Some(status) = self.child.try_wait().unwrap() {
@@ -357,13 +375,22 @@ impl Served {
             assert!(
                 Instant::now() < deadline,
                 "norn serve did not stop within {within:?}: {:?}",
-                self.seen
+                self.drain_lines()
             );
             std::thread::sleep(Duration::from_millis(20));
         };
-        self.seen.extend(self.lines.try_iter());
-        while let Ok(line) = self.lines.recv_timeout(Duration::from_secs(1)) {
-            self.seen.push(line);
+        let deadline = Instant::now() + log_ends_within;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.lines.recv_timeout(left) {
+                Ok(line) => self.seen.push(line),
+                Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) => panic!(
+                    "norn serve ended with {status}, and its log was still open \
+                     {log_ends_within:?} later: {:?}",
+                    self.seen
+                ),
+            }
         }
         (status, std::mem::take(&mut self.seen))
     }
@@ -597,14 +624,19 @@ pub fn unapproved(mut answer: serde_json::Value) -> serde_json::Value {
 
 /// Wait, by a bounded poll, until `condition` holds.
 pub fn eventually(what: &str, mut condition: impl FnMut() -> bool) {
-    let deadline = Instant::now() + START_WITHIN;
-    while !condition() {
-        assert!(
-            Instant::now() < deadline,
-            "{what} did not happen within {START_WITHIN:?}"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    observed(what, || match condition() {
+        true => Observed::Met(()),
+        false => Observed::pending("the condition was false"),
+    });
+}
+
+/// Wait as [`eventually`] does, and answer the very reading that met the
+/// condition: a second reading may already find a live host somewhere else. A
+/// failure names the last reading that did not meet it.
+pub fn observed<T>(what: &str, reading: impl FnMut() -> Observed<T>) -> T {
+    let budget = Budget::new(START_WITHIN, START_WITHIN);
+    wait_until_with_interval(what, budget, Duration::from_millis(20), reading)
+        .unwrap_or_else(|failure| panic!("{failure}"))
 }
 
 pub fn assert_refused_start(status: RunStatus, stderr: &str, file: &Path) {

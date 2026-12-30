@@ -44,10 +44,7 @@ fn native_count(port: u16, bearer: &str, name: &str) -> Value {
 }
 
 fn await_ready(port: u16, bearer: &str, name: &str) -> Value {
-    support::eventually("the count to reach Ready", || {
-        native_count(port, bearer, name)["reading"]["trust"]["state"] == "ready"
-    });
-    native_count(port, bearer, name)
+    once_ready(|| native_count(port, bearer, name))
 }
 
 #[test]

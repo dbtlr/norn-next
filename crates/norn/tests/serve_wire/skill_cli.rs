@@ -678,10 +678,7 @@ fn the_entry_projects_one_field_and_the_read_guide_pages_and_detects_missing_fie
     );
 
     let mut find = recipe(&root, "references/read.md", "find");
-    support::eventually("a ready selection", || {
-        report(&fixture, port, &find, 0)["reading"]["trust"]["state"] == "ready"
-    });
-    let first = report(&fixture, port, &find, 0);
+    let first = once_ready(|| report(&fixture, port, &find, 0));
     let page = &first["report"]["page"];
     assert_eq!(page["rows"][0]["path"], "projects/plan.md");
     let mut missing = find.clone();

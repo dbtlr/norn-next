@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use norn_config::machine::host_log::{HostLog, ROTATE_AT};
 use serde_json::Value;
-use support::{Fixture, eventually, exchange, free_port, hello};
+use support::{Fixture, Observed, eventually, exchange, free_port, hello, observed};
 
 /// Long enough for a debug build to launch a host and answer.
 const CLIENT_WITHIN: Duration = Duration::from_secs(60);
@@ -530,8 +530,16 @@ fn the_host_log_rotates_under_sustained_requests_within_its_bound() {
     assert!(current.len() < 64 * 1024, "{}", current.len());
     assert_eq!(rotated.permissions().mode() & 0o777, 0o600);
     assert_eq!(current.permissions().mode() & 0o777, 0o600);
-    let logged = std::fs::read_to_string(fixture.host_log()).unwrap();
-    assert!(logged.contains("request: vault_list"), "{logged}");
+    // The lines of the start alone may rotate the log, so the requests' lines
+    // can still be on their way to the current file.
+    let logged = observed("a request's line in the current log", || {
+        let logged = std::fs::read_to_string(fixture.host_log()).unwrap();
+        if logged.contains("request: vault_list") {
+            Observed::Met(logged)
+        } else {
+            Observed::pending(logged)
+        }
+    });
     assert!(!logged.contains(&bearer));
     assert_eq!(served.terminate().0.code(), Some(0));
 }
