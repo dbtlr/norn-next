@@ -35,11 +35,7 @@
 //! both; or it carries a document of the stem across the schema's
 //! ambiguity-ignore set — as the store's own rule reads the set, so a document
 //! a bare link names on one side of its route and not the other. Such a stem's
-//! bare links may be respelled too. **A third is not considered**: a document
-//! at the vault root is named by its bare stem ahead of any other of that
-//! name, so moving it out from beside one leaves the bare link naming several,
-//! and its cascade respells the link. The plan's own judgment refuses the
-//! repair where that breaks a rule (`crate::apply`). A
+//! bare links may be respelled too. A
 //! `vault://` or path-qualified wikilink may be respelled. A link the text
 //! layer cannot place — a flow list's item, an escaped scalar — has no bytes
 //! a rewrite can write over, so every cascade leaves it as written, advised
@@ -47,6 +43,14 @@
 //! link no spelling of the destination reads back for is still counted as
 //! one that may be respelled: which spelling reads back is the resolution's
 //! to find, and counting it keeps the check local.
+//!
+//! **A route off the root is judged by the text its bare links take.** A
+//! document at the vault root is named by its bare stem ahead of any other of
+//! that name, so moving it out from beside one leaves the bare link naming
+//! several, and its cascade respells the link though no stem is recounted.
+//! Such a route is made, and waits only where the plan making it leaves a
+//! holder judged differently ([`settling`]): a note whose links break nothing
+//! still moves.
 //!
 //! **A route respells its own document's links too.** A relative link the
 //! document holds is respelled toward the file it named, whether that file
@@ -92,7 +96,16 @@
 //! it — and judged once only where a frontmatter field of it holds such a
 //! link. The holder is read because its cascade composes the rewrite from
 //! those bytes, which also tell whether a frontmatter field holds such a
-//! link; one whose links stand in its body alone is never judged.
+//! link; one whose links stand in its body alone is never judged. The routes
+//! off the root add one resolution of their links' candidate spellings and one
+//! judgment of each document whose frontmatter holds one, however many it
+//! holds, and nothing where those links still name their documents. Where one
+//! is broken the batch is planned again, and [`settling`] states what that
+//! costs.
+
+mod settling;
+
+pub(in crate::planner::repair) use settling::Left;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -100,14 +113,16 @@ use std::sync::Arc;
 use norn_config::schema::{FieldType, RuleWork, VaultSchema};
 use norn_fs::NormalizedPath;
 use norn_store::{AmbiguityIgnore, LinkFamily, PathOverlay, ProbedLink};
-use norn_wire::{DocumentPath, FindingKind, LinkRewrite, Resolves, SkipReason, SkippedFinding};
+use norn_wire::{
+    DocumentPath, FindingKind, LinkRewrite, Resolves, SchemaViolation, SkipReason, SkippedFinding,
+};
 
 use super::{Document, Draft, Reckoned, State};
-use crate::applier::standing;
+use crate::applier::{Held, standing};
 use crate::derivation::{frontmatter_field_links, written_fields};
 use crate::evidence::count_rule_work;
 use crate::planner::links::address;
-use crate::planner::repair::{Before, Reading, Repairing};
+use crate::planner::repair::{Before, Hold, Reading, Repairing};
 
 /// A wikilink's address as its frontmatter writes it: its target and its
 /// protocol. Two links of one holder written alike resolve alike, so the
@@ -132,6 +147,12 @@ pub(in crate::planner::repair) struct Respelled {
     pub(in crate::planner::repair) refused: BTreeMap<usize, SkippedFinding>,
     named: BTreeMap<usize, BTreeMap<Address, BTreeSet<usize>>>,
     own: BTreeMap<usize, Vec<LinkRewrite>>,
+    /// The rewrites the standing routes make of the frontmatter links of each
+    /// batch document a plan of them broke, by the draft's position.
+    leaving: BTreeMap<usize, Vec<LinkRewrite>>,
+    /// Every document whose frontmatter holds a link a route off the root that
+    /// stands respells, as the plan leaves it.
+    pub(in crate::planner::repair) left: Vec<Left>,
 }
 
 /// The links of one batch document the settled routes may respell.
@@ -142,6 +163,9 @@ pub(in crate::planner::repair) struct Respellable {
     moved: BTreeMap<Address, (DocumentPath, DocumentPath)>,
     /// The rewrites its own route makes of its relative links ([`own_links`]).
     own: Vec<LinkRewrite>,
+    /// The rewrites settled routes make of its links, where a plan of them
+    /// broke it.
+    leaving: Vec<LinkRewrite>,
 }
 
 impl Respelled {
@@ -174,6 +198,9 @@ impl Respelled {
                 settled.entry(*at).or_default().own = own.clone();
             }
         }
+        for (at, leaving) in &self.leaving {
+            settled.entry(*at).or_default().leaving = leaving.clone();
+        }
         settled
     }
 }
@@ -192,16 +219,28 @@ pub(super) fn vetoed(
     respellable: Option<&Respellable>,
 ) -> Option<String> {
     let links = respellable?;
-    let left = match respelled_own(reckoned, document, state, &links.own) {
+    let rewrites = if links.leaving.is_empty() {
+        &links.own
+    } else {
+        &links.leaving
+    };
+    let left = match respelled_own(reckoned, document, state, rewrites) {
         Ok(left) => left,
-        Err(field) => {
+        Err(field) if links.leaving.is_empty() => {
             return Some(format!(
                 "with the fix, moving `{}` to `{}` would respell its link in `{field}` so that \
                  a rule judges it differently",
                 reckoned.start.at, state.at
             ));
         }
+        Err(field) => {
+            return Some(format!(
+                "with the fix, the repair's moves would respell its link in `{field}` so that a \
+                 rule judges it differently"
+            ));
+        }
     };
+    let states: Vec<State> = std::iter::once(state.clone()).chain(left).collect();
     let fields: Vec<(String, &(DocumentPath, DocumentPath))> =
         frontmatter_field_links(&state.bytes)
             .into_iter()
@@ -214,7 +253,6 @@ pub(super) fn vetoed(
         return None;
     }
     let schema = document.schema();
-    let states: Vec<State> = std::iter::once(state.clone()).chain(left).collect();
     let selector_keys = selector_keys(schema);
     let judged = ValueRead::of(&states, schema, &selector_keys, document.repairing);
     let (field, (from, to)) = fields.into_iter().find(|(field, _)| judged.reads(field))?;
@@ -236,21 +274,50 @@ fn respelled_own(
     state: &State,
     own: &[LinkRewrite],
 ) -> Result<Option<State>, String> {
-    if own.is_empty() {
-        return Ok(None);
+    let respelling = respelled_as(state, own, document.schema(), &reckoned.found, |bytes| {
+        document.assessed(state, &state.at, bytes)
+    });
+    match respelling {
+        None => Ok(None),
+        Some(Respelling { broken: None, left }) => Ok(Some(left)),
+        Some(Respelling {
+            broken: Some(field),
+            ..
+        }) => Err(field),
+    }
+}
+
+/// A state as rewrites of its frontmatter links leave it.
+struct Respelling {
+    left: State,
+    /// The field whose link is the cause, where the document is then judged
+    /// differently.
+    broken: Option<String>,
+}
+
+/// `state` as `rewrites` of its frontmatter links leave it, judged by `judge`,
+/// its document's judgment of the bytes they compose, and `None` where there
+/// are none. It is judged differently where that introduces a violation or
+/// changes whether a finding of `found` holds.
+fn respelled_as(
+    state: &State,
+    rewrites: &[LinkRewrite],
+    schema: &VaultSchema,
+    found: &[Option<Held>],
+    judge: impl FnOnce(Arc<[u8]>) -> (State, Vec<SchemaViolation>),
+) -> Option<Respelling> {
+    if rewrites.is_empty() {
+        return None;
     }
     // A batch the text layer cannot prove is the resolution's to refuse, as
     // any move's is.
-    let Ok(rewritten) = crate::planner::edit::rewritten(&state.bytes, own) else {
-        return Ok(None);
-    };
-    let (left, introduced) = document.assessed(state, &state.at, rewritten.bytes);
+    let rewritten = crate::planner::edit::rewritten(&state.bytes, rewrites).ok()?;
+    let (left, introduced) = judge(rewritten.bytes);
     let changed: Vec<Option<&str>> = introduced
         .iter()
         .map(|violation| violation.target.as_deref())
         .chain(
-            reckoned
-                .found
+            found
                 .iter()
                 .flatten()
                 .filter(|finding| {
@@ -260,22 +327,27 @@ fn respelled_own(
         )
         .collect();
     if changed.is_empty() {
-        return Ok(Some(left));
+        return Some(Respelling { left, broken: None });
     }
     // The field changed, or else one a rule selects by: a finding on another
     // field came or went with that rule.
-    let selecting = selector_keys(document.schema());
+    let selecting = selector_keys(schema);
+    let written: BTreeSet<&str> = rewrites.iter().map(|to| to.from.as_str()).collect();
+    let changed: BTreeSet<Option<&str>> = changed.into_iter().collect();
     let cause = frontmatter_field_links(&state.bytes)
         .into_iter()
-        .filter(|(_, link)| link.span.is_some() && own.iter().any(|own| own.from == address(link)))
+        .filter(|(_, link)| link.span.is_some() && written.contains(address(link).as_str()))
         .map(|(field, _)| field)
         .min_by_key(|field| {
             (
-                !changed.contains(&Some(field)),
+                !changed.contains(&Some(field.as_str())),
                 !selecting.contains(field.as_str()),
             )
         });
-    Err(cause.unwrap_or_default())
+    Some(Respelling {
+        left,
+        broken: Some(cause.unwrap_or_default()),
+    })
 }
 
 /// Every `match.frontmatter` key of a rule of `schema`.
@@ -289,12 +361,14 @@ fn selector_keys(schema: &VaultSchema) -> BTreeSet<&str> {
 /// The routes of `drafts` whose link cascade may respell a frontmatter
 /// wikilink in a field a rule reads by value, each with its skip, by the
 /// draft's position, and the links of each batch document a route may
-/// respell; read through `vault` under `repairing`. The index is not read
-/// where no route passes its own judgment.
+/// respell; read through `vault` under `repairing`, the routes off the root
+/// waiting as `hold` asks. The index is not read where no route passes its own
+/// judgment.
 pub(in crate::planner::repair) fn respelling<R: Reading>(
     drafts: &[Draft<'_>],
     repairing: &Repairing<'_>,
     vault: &R,
+    hold: &Hold,
 ) -> Result<Respelled, R::Error> {
     #[cfg(test)]
     if BLIND.with(std::cell::Cell::get) {
@@ -328,6 +402,11 @@ pub(in crate::planner::repair) fn respelling<R: Reading>(
         }
     }
     let recounted = recounted_stems(&routes, schema);
+    // How many routes land at each place.
+    let mut landings: BTreeMap<NormalizedPath, usize> = BTreeMap::new();
+    for (_, passed) in &routes {
+        *landings.entry(place(&passed.to)).or_default() += 1;
+    }
 
     let mut overlay = PathOverlay::new();
     for (_, passed) in &routes {
@@ -346,6 +425,9 @@ pub(in crate::planner::repair) fn respelling<R: Reading>(
     let mut ambiguous: BTreeSet<(String, Address)> = BTreeSet::new();
     // The routes each holder's links name, by the address the link writes.
     let mut named: BTreeMap<Holder, BTreeMap<Address, BTreeSet<usize>>> = BTreeMap::new();
+    // The bare links a route off the root leaves naming several documents, by
+    // their holder and the address each writes, with the route.
+    let mut leaving: BTreeMap<Holder, BTreeMap<Address, usize>> = BTreeMap::new();
     vault.links(&overlay, &probed, &mut |change| {
         if change.link.family != LinkFamily::Wikilink {
             return;
@@ -366,7 +448,19 @@ pub(in crate::planner::repair) fn respelling<R: Reading>(
         let Some(route) = origins.get(&place(path)) else {
             return;
         };
-        if !may_respell(&change.link, &recounted) {
+        let respells = may_respell(&change.link, &recounted);
+        // No route changes how many documents a stem not recounted names, so
+        // whether such a link still names its document is the same whichever
+        // of the batch's other routes are made: but where another lands at the
+        // same place, one of the two documents stays where it stands.
+        let still = |path: &DocumentPath| {
+            let lands = place(path);
+            landings.get(&lands) == Some(&1)
+                && drafts[*route]
+                    .passed()
+                    .is_some_and(|(passed, _)| place(&passed.to) == lands)
+        };
+        if !respells && matches!(&change.after, Resolves::One { path } if still(path)) {
             return;
         }
         // A batch document is named by its draft, wherever the probe held
@@ -378,6 +472,13 @@ pub(in crate::planner::repair) fn respelling<R: Reading>(
             None => vec![Holder::Outside(holder)],
         };
         let written = (change.link.target.clone(), change.link.protocol.clone());
+        if !respells {
+            for holder in holders {
+                let links = leaving.entry(holder).or_default();
+                links.insert(written.clone(), *route);
+            }
+            return;
+        }
         for holder in holders {
             named
                 .entry(holder)
@@ -465,6 +566,13 @@ pub(in crate::planner::repair) fn respelling<R: Reading>(
             }
         }
     }
+    let left = settling::Settling::new(drafts, repairing, vault, &leaving, &named, &own)
+        .settle(hold, &mut refused)?;
+    let leaving = left
+        .iter()
+        .filter(|left| hold.settles(&left.before))
+        .filter_map(|left| Some((left.at?, left.rewrites.clone())))
+        .collect();
     let named = named
         .into_iter()
         .filter_map(|(holder, addresses)| match holder {
@@ -476,6 +584,8 @@ pub(in crate::planner::repair) fn respelling<R: Reading>(
         refused,
         named,
         own,
+        leaving,
+        left,
     })
 }
 
@@ -509,6 +619,24 @@ fn respelling_skip(
         format!(
             "moving the document to `{}` would respell its link in `{field}` of `{holder}`, a \
              field the rules read by value",
+            passed.to
+        ),
+    )
+}
+
+/// The skip of the route `passed`, off the root, which would respell the bare
+/// link naming its document in the field `field` of the document at `holder`
+/// so that a rule judges that document differently.
+fn breaking_skip(
+    passed: &super::routes::Passed,
+    field: &str,
+    holder: &DocumentPath,
+) -> SkippedFinding {
+    passed.skipped(
+        SkipReason::RespellsAJudgedLink,
+        format!(
+            "moving the document to `{}` would respell its link in `{field}` of `{holder}` so \
+             that a rule judges `{holder}` differently",
             passed.to
         ),
     )
@@ -579,14 +707,6 @@ fn recounted_stems(
 ) -> BTreeSet<String> {
     let ignore = AmbiguityIgnore::new(schema.ambiguity_ignore().iter().cloned());
     let named_bare = |path: &DocumentPath| ignore.admits(path.as_str(), 1);
-    let stem = |path: &DocumentPath| {
-        stored(path)
-            .suffix_key()
-            .split('/')
-            .next()
-            .expect("a document has a stem key")
-            .to_string()
-    };
     routes
         .iter()
         .flat_map(|(_, passed)| {
@@ -595,6 +715,16 @@ fn recounted_stems(
             [from, to].into_iter().filter(move |_| recounted)
         })
         .collect()
+}
+
+/// The stem of `path`, folded as the store's normalized suffix key spells one.
+fn stem(path: &DocumentPath) -> String {
+    stored(path)
+        .suffix_key()
+        .split('/')
+        .next()
+        .expect("a document has a stem key")
+        .to_string()
 }
 
 /// Whether a cascade may respell `link`, a wikilink resolving before the
@@ -1269,6 +1399,407 @@ mod tests {
         }
     }
 
+    /// **A link fix composed after a route off the root is refused only where
+    /// the bare link that route respells is then judged differently**: the
+    /// route stands, and only the fix bringing the note under the limit it
+    /// would pass is skipped.
+    #[test]
+    fn a_link_fix_is_judged_with_the_bare_link_a_route_off_the_root_respells() {
+        for (limit, made) in [(11, true), (10, false)] {
+            let schema = format!(
+                "{}fields:\n  see: {{type: link}}\n",
+                routing(&format!(
+                    "  linked:\n    match: {{frontmatter: {{see: '[[k]]'}}}}\n    max_length:\n      up: {limit}\n"
+                ))
+            );
+            let rows = [
+                misplaced(&["a.md"]).remove(0),
+                FindingRow::new(
+                    2,
+                    FindingKind::TypeMismatch,
+                    Severity::Warning,
+                    DocumentPath::new("h.md").expect("a document path"),
+                    Some("see".to_string()),
+                    None,
+                    CandidateHead::new([], 0).expect("an empty head"),
+                    None,
+                    "a finding",
+                    1,
+                )
+                .with_value(norn_store::value_head("k")),
+            ];
+            let (planned, _) = tallied_rows(
+                &schema,
+                &[
+                    ROOT_TASK,
+                    NAMESAKE,
+                    ("h.md", "---\nup: \"[[a]]\"\nsee: k\n---\n"),
+                    ("k.md", "k\n"),
+                ],
+                &rows,
+            );
+            assert_eq!(moved(&planned), ["a.md"], "{limit}");
+            assert_eq!(planned.operations.len(), 1 + usize::from(made), "{limit}");
+            let refused: Vec<_> = skips(&planned)
+                .into_iter()
+                .map(|(finding, reason, _)| (finding, reason))
+                .collect();
+            let expected = (!made).then_some((2, SkipReason::JudgeWouldRefuse));
+            assert_eq!(refused, Vec::from_iter(expected), "{limit}");
+        }
+    }
+
+    /// `count` tasks at the root, `n00.md` on, each beside a namesake.
+    fn numbered(count: usize) -> Vec<(String, String)> {
+        (0..count)
+            .flat_map(|at| {
+                [
+                    (format!("n{at:02}.md"), ROOT_TASK.1.to_string()),
+                    (format!("other/n{at:02}.md"), "o\n".to_string()),
+                ]
+            })
+            .collect()
+    }
+
+    /// The paths a repair of `documents`' tasks under `rules` moves, and how
+    /// many it leaves.
+    fn made(rules: &str, documents: &[(String, String)]) -> (Vec<String>, usize) {
+        let borrowed: Vec<(&str, &str)> = documents
+            .iter()
+            .map(|(path, text)| (path.as_str(), text.as_str()))
+            .collect();
+        let routed: Vec<&str> = borrowed
+            .iter()
+            .filter(|(path, text)| !path.contains('/') && text.contains("type: task"))
+            .map(|(path, _)| *path)
+            .collect();
+        let planned = planned(&routing(rules), &borrowed, &routed);
+        (moved(&planned), planned.skipped.len())
+    }
+
+    /// **A route waits only for what the routes made leave true**: not for a
+    /// rule another skipped link would bring in, nor at a place its holder
+    /// does not reach, nor for one a third holder skips.
+    #[test]
+    fn a_route_never_waits_for_what_another_skipped_route_would_change() {
+        const UP: &str =
+            "  hubs:\n    match: {frontmatter: {type: hub}}\n    max_length: {up: 6}\n";
+        let vault = |extra: &[(&str, &str)]| -> Vec<(String, String)> {
+            let namesakes = extra
+                .iter()
+                .filter(|(_, text)| text.contains("type: task"))
+                .map(|(path, _)| (format!("other/{path}"), "o\n".to_string()));
+            let documents = extra
+                .iter()
+                .map(|(path, text)| (path.to_string(), text.to_string()));
+            documents.chain(namesakes).collect()
+        };
+        const TASK: &str = ROOT_TASK.1;
+        let selecting = |limit: usize| {
+            format!(
+                "{UP}  pair:\n    match: {{frontmatter: {{up: '[[tasks/c]]'}}}}\n    max_length: {{rel: {limit}}}\n"
+            )
+        };
+        let brought_in = vault(&[
+            ("a.md", TASK),
+            ("c.md", TASK),
+            (
+                "h.md",
+                "---\ntype: hub\nup: \"[[c]]\"\nrel: \"[[a]]\"\n---\n",
+            ),
+        ]);
+        assert_eq!(
+            made(&selecting(6), &brought_in),
+            (vec!["a.md".to_string()], 1)
+        );
+        let already_past = vault(&[
+            ("a.md", TASK),
+            ("b.md", TASK),
+            ("c.md", TASK),
+            (
+                "h.md",
+                "---\ntype: hub\nup: \"[[c]]\"\nrel: \"[[a]] [[b]]\"\n---\n",
+            ),
+        ]);
+        assert_eq!(
+            made(&selecting(10), &already_past),
+            (vec!["a.md".to_string(), "b.md".to_string()], 1)
+        );
+        let landing = vault(&[
+            ("a.md", TASK),
+            ("h.md", "---\ntype: task\nup: \"[[a]]\"\n---\n"),
+            ("g.md", "---\ntype: hub\nup: \"[[h]]\"\n---\n"),
+        ]);
+        let inside =
+            format!("{UP}  inside:\n    match: {{path: 'tasks/**'}}\n    max_length: {{up: 6}}\n");
+        assert_eq!(made(&inside, &landing), (vec!["a.md".to_string()], 1));
+    }
+
+    /// **A value keeps as many links as it can, however many it holds**, and a
+    /// link in a field no rule reads never waits.
+    #[test]
+    fn a_value_past_its_limit_keeps_every_link_that_fits() {
+        let rule = |limit: usize| limited(limit);
+        for (count, limit) in [(12_usize, 119_usize), (12, 95), (40, 463), (12, 400)] {
+            let mut documents = numbered(count);
+            let links: Vec<String> = (0..count).map(|at| format!("[[n{at:02}]]")).collect();
+            documents.push((
+                "h.md".to_string(),
+                format!(
+                    "---\ntype: hub\nup: \"{}\"\nrel: \"[[x]]\"\n---\n",
+                    links.join(" ")
+                ),
+            ));
+            documents.push(("x.md".to_string(), ROOT_TASK.1.to_string()));
+            documents.push(("other/x.md".to_string(), "o\n".to_string()));
+            // Each link takes seven characters and a space, and six more moved.
+            let held = 8 * count - 1;
+            let fit_by_length = (limit.saturating_sub(held) / 6).min(count);
+            let (moves, left) = made(&rule(limit), &documents);
+            assert!(moves.contains(&"x.md".to_string()), "{count} {limit}");
+            assert_eq!(moves.len(), fit_by_length + 1, "{count} {limit}");
+            assert_eq!(left, count - fit_by_length, "{count} {limit}");
+        }
+        // A link bringing a limit in on a list leaves the list's links to wait.
+        for count in [8, 9, 12] {
+            let mut documents = numbered(count);
+            let items: String = (0..count)
+                .map(|at| format!("  - \"[[n{at:02}]]\"\n"))
+                .collect();
+            documents.push((
+                "h.md".to_string(),
+                format!("---\ntype: hub\nup: \"[[a]]\"\nitems:\n{items}---\n"),
+            ));
+            documents.push(("a.md".to_string(), ROOT_TASK.1.to_string()));
+            documents.push(("other/a.md".to_string(), "o\n".to_string()));
+            let rule = "  linked:\n    match: {frontmatter: {up: '[[tasks/a]]'}}\n    max_length: {items: 7}\n";
+            let (moves, left) = made(rule, &documents);
+            assert_eq!((moves, left), (vec!["a.md".to_string()], count), "{count}");
+        }
+    }
+
+    /// **A link a value holds twice lengthens it twice**, so the two others are
+    /// kept in its place; where another field holds it twice, nothing changes.
+    #[test]
+    fn a_link_written_twice_in_a_value_counts_twice() {
+        for (hub, made) in [
+            ("up: \"[[a]] [[a]] [[b]] [[c]]\"", &["b.md", "c.md"][..]),
+            (
+                "up: \"[[a]]  and  [[b]] [[c]]\"\nrel: \"[[a]] [[a]]\"",
+                &["a.md", "b.md"],
+            ),
+        ] {
+            let hub = format!("---\ntype: hub\n{hub}\n---\n");
+            let planned = planned(
+                &routing(&limited(35)),
+                &[
+                    ROOT_TASK,
+                    ("b.md", ROOT_TASK.1),
+                    ("c.md", ROOT_TASK.1),
+                    NAMESAKE,
+                    ("other/b.md", "o\n"),
+                    ("other/c.md", "o\n"),
+                    ("h.md", &hub),
+                ],
+                &["a.md", "b.md", "c.md"],
+            );
+            assert_eq!(moved(&planned), made, "{hub}");
+            assert_eq!(planned.skipped.len(), 1, "{hub}");
+        }
+    }
+
+    /// **No link waits that would fit beside those kept**: where one field drops
+    /// a link, the room it leaves in another goes to one still waiting there,
+    /// and where two fields rank the same links apart, one of them is kept.
+    #[test]
+    fn a_link_waits_only_where_no_value_has_room_for_it() {
+        let fields = |up: usize, rel: usize| {
+            format!(
+                "  hubs:\n    match: {{frontmatter: {{type: hub}}}}\n    max_length: {{up: {up}, rel: {rel}}}\n"
+            )
+        };
+        // Moved, a link is six characters longer.
+        for (case, up, rel, hub, made) in [
+            (
+                "ranked apart",
+                29,
+                29,
+                "up: \"[[a]] [[a]] [[b]]\"\nrel: \"[[b]] [[b]] [[a]]\"",
+                &["a.md"][..],
+            ),
+            (
+                "room one field leaves in another",
+                5,
+                17,
+                "up: \"[[a]]\"\nrel: \"[[a]] [[b]]\"",
+                &["b.md"],
+            ),
+            (
+                "a field with no room for its first link, and some for the next",
+                32,
+                41,
+                "up: \"[[a]] [[a]] [[b]] [[a]]\"\nrel: \"[[b]] [[a]] [[b]] [[b]]\"",
+                &["b.md"],
+            ),
+            (
+                "each field sharing a link with the next",
+                17,
+                17,
+                "up:\n  - \"[[a]] [[b]]\"\n  - \"[[b]] [[c]]\"\nrel:\n  - \"[[c]] [[d]]\"\n  - \"[[d]] [[e]]\"",
+                &["a.md", "c.md", "e.md"],
+            ),
+        ] {
+            let roots = ["a.md", "b.md", "c.md", "d.md", "e.md"].map(String::from);
+            let twins = roots.clone().map(|path| format!("other/{path}"));
+            let hub = format!("---\ntype: hub\n{hub}\n---\n");
+            let mut documents = vec![("h.md", hub.as_str())];
+            documents.extend(roots.iter().map(|path| (path.as_str(), ROOT_TASK.1)));
+            documents.extend(twins.iter().map(|path| (path.as_str(), "o\n")));
+            let linked: Vec<&str> = roots
+                .iter()
+                .map(String::as_str)
+                .filter(|path| hub.contains(&format!("[[{}]]", path.trim_end_matches(".md"))))
+                .collect();
+            let planned = planned(&routing(&fields(up, rel)), &documents, &linked);
+            assert_eq!(moved(&planned), made, "{case}");
+            assert_eq!(planned.skipped.len(), linked.len() - made.len(), "{case}");
+        }
+    }
+
+    /// **A link whose new text is shorter leaves room only while it moves**:
+    /// accents typed as letter and mark are respelled as the file name spells
+    /// them, so a value within its limit with both links moved is past it with
+    /// the other alone. A note no broken value links still moves.
+    #[test]
+    fn a_link_respelled_shorter_leaves_no_room_once_it_waits() {
+        let (composed, typed) = ("\u{e9}".repeat(12), "e\u{301}".repeat(12));
+        let accented = format!("{composed}.md");
+        let twin = format!("other/{composed}.md");
+        let hub = format!(
+            "---\ntype: hub\nup: \"[[{typed}]]\"\nsee: \"[[c]]\"\nrel: \"[[{typed}]] [[b]]\"\n---\n"
+        );
+        let planned = planned(
+            &routing(
+                "  hubs:\n    match: {frontmatter: {type: hub}}\n    one_of: {up: {values: [todo]}}\n    max_length: {rel: 37}\n",
+            ),
+            &[
+                ("b.md", ROOT_TASK.1),
+                ("c.md", ROOT_TASK.1),
+                (&accented, ROOT_TASK.1),
+                ("other/b.md", "o\n"),
+                ("other/c.md", "o\n"),
+                (&twin, "o\n"),
+                ("h.md", &hub),
+            ],
+            &["b.md", "c.md", &accented],
+        );
+        assert_eq!(moved(&planned), ["c.md"]);
+        assert_eq!(planned.skipped.len(), 2);
+    }
+
+    /// **Offering a value's room again does not multiply the cost**: twice the
+    /// values, each sharing a link with the next, take twice the work.
+    #[test]
+    fn settling_values_that_share_links_grows_with_them_and_no_faster() {
+        let paid = |count: usize| {
+            let mut documents = numbered(count);
+            let items: String = (1..count)
+                .map(|at| format!("  - \"[[n{:02}]] [[n{at:02}]]\"\n", at - 1))
+                .collect();
+            documents.push((
+                "h.md".to_string(),
+                format!("---\ntype: hub\nup:\n{items}---\n"),
+            ));
+            let borrowed: Vec<(&str, &str)> = documents
+                .iter()
+                .map(|(path, text)| (path.as_str(), text.as_str()))
+                .collect();
+            let roots: Vec<String> = (0..count).map(|at| format!("n{at:02}.md")).collect();
+            let routed: Vec<&str> = roots.iter().map(String::as_str).collect();
+            let (planned, work) = tallied(&routing(&limited(21)), &borrowed, &routed);
+            assert_eq!(moved(&planned).len(), count / 2, "{count}");
+            work.counts().iter().map(|(_, value)| *value).sum::<u64>()
+        };
+        let [small, middle, large] = [20, 40, 80].map(paid);
+        assert_eq!(large - middle, 2 * (middle - small));
+    }
+
+    /// **A move a link fix makes room for is made with it**, in one repair:
+    /// the holder is read with every fix composed before a route waits.
+    #[test]
+    fn a_link_fix_beside_a_path_link_under_a_far_limit_is_made() {
+        let schema = format!(
+            "{}fields:\n  see: {{type: link}}\n",
+            routing(
+                "  linked:\n    match: {frontmatter: {up: '[[tasks/a]]', see: '[[k]]'}}\n    max_length: {rel: 40}\n"
+            )
+        );
+        let rows = [
+            misplaced(&["a.md"]).remove(0),
+            FindingRow::new(
+                2,
+                FindingKind::TypeMismatch,
+                Severity::Warning,
+                DocumentPath::new("h.md").expect("a document path"),
+                Some("see".to_string()),
+                None,
+                CandidateHead::new([], 0).expect("an empty head"),
+                None,
+                "a finding",
+                1,
+            )
+            .with_value(norn_store::value_head("k")),
+            misplaced(&["a.md", "k.md", "loose/b.md"]).remove(2),
+        ];
+        let (planned, _) = tallied_rows(
+            &schema,
+            &[
+                ROOT_TASK,
+                NAMESAKE,
+                (
+                    "h.md",
+                    "---\nup: \"[[a]]\"\nrel: \"[[loose/b]]\"\nsee: k\n---\n",
+                ),
+                ("k.md", "k\n"),
+                ("loose/b.md", ROOT_TASK.1),
+            ],
+            &rows,
+        );
+        assert_eq!(moved(&planned), ["a.md", "loose/b.md"]);
+        assert_eq!(planned.operations.len(), 3, "{planned:?}");
+        assert!(planned.skipped.is_empty(), "{planned:?}");
+    }
+
+    /// **A chain of skips costs what its links do**: each note staying makes
+    /// its own link break, and twice the notes take twice the work.
+    #[test]
+    fn a_chain_of_skipped_routes_grows_with_its_length_and_no_faster() {
+        const RULES: &str = "  top:\n    match: {path: '*.md'}\n    max_length: {next: 7}\n  hubs:\n    match: {frontmatter: {type: hub}}\n    max_length: {up: 7}\n";
+        let paid = |count: usize| {
+            let mut documents = numbered(count);
+            for at in 0..count - 1 {
+                documents[at * 2].1 =
+                    format!("---\ntype: task\nnext: \"[[n{:02}]]\"\n---\n", at + 1);
+            }
+            documents.push((
+                "g.md".to_string(),
+                "---\ntype: hub\nup: \"[[n00]]\"\n---\n".to_string(),
+            ));
+            let borrowed: Vec<(&str, &str)> = documents
+                .iter()
+                .map(|(path, text)| (path.as_str(), text.as_str()))
+                .collect();
+            let roots: Vec<String> = (0..count).map(|at| format!("n{at:02}.md")).collect();
+            let routed: Vec<&str> = roots.iter().map(String::as_str).collect();
+            let (planned, work) = tallied(&routing(RULES), &borrowed, &routed);
+            assert!(moved(&planned).is_empty(), "{count}");
+            assert_eq!(planned.skipped.len(), count);
+            work.counts().iter().map(|(_, value)| *value).sum::<u64>()
+        };
+        let [small, middle, large] = [20, 40, 80].map(paid);
+        assert_eq!(large - middle, 2 * (middle - small));
+    }
+
     /// **Unplaceable frontmatter links, unjudged fields, and body-only holders
     /// (outside or inside the batch) never skip a route or pay rule work.**
     #[test]
@@ -1401,6 +1932,405 @@ mod tests {
                 .collect::<Vec<_>>(),
             [(1, SkipReason::RespellsAJudgedLink)]
         );
+    }
+
+    /// A task at the root, which its route takes to `tasks/`, and the vault's
+    /// other document of its name.
+    const ROOT_TASK: (&str, &str) = ("a.md", "---\ntype: task\n---\n# A\n");
+    const NAMESAKE: (&str, &str) = ("other/a.md", "o\n");
+
+    /// A hub linking `up` to the root task by its bare name.
+    const BARE_HUB: &str = "---\ntype: hub\nup: \"[[a]]\"\n---\n";
+
+    /// The rule limiting a hub's `up` to `limit` characters.
+    fn limited(limit: usize) -> String {
+        format!(
+            "  hubs:\n    match: {{frontmatter: {{type: hub}}}}\n    max_length:\n      up: {limit}\n"
+        )
+    }
+
+    /// **A route taking a root document from beside its namesake skips only
+    /// where the bare link it respells is then judged differently**: `[[a]]`
+    /// becomes `[[tasks/a]]`, eleven characters. Every other route is made,
+    /// and with no namesake the link is never respelled.
+    #[test]
+    fn a_route_off_the_root_is_judged_by_the_bare_link_it_respells() {
+        const SELECTS: &str = "  linked:\n    match: {frontmatter: {up: '[[tasks/a]]'}}\n    required:\n      owner:\n";
+        const CLOSED: &str = "  hubs:\n    match: {frontmatter: {type: hub}}\n    one_of:\n      up: {values: [todo]}\n";
+        let within = limited(11);
+        let past = limited(10);
+        let twin = [NAMESAKE];
+        let extension = "---\ntype: hub\nup: \"[[a.md]]\"\n---\n";
+        let unplaced = "---\ntype: hub\nup: [\"[[a]]\"]\n---\n";
+        let body = "---\ntype: hub\n---\n[[a]]\n";
+        for (case, extra, hub, beside, moves) in [
+            (
+                "within its limit",
+                within.as_str(),
+                BARE_HUB,
+                &twin[..],
+                true,
+            ),
+            ("past its limit", &past, BARE_HUB, &twin, false),
+            ("no namesake", &past, BARE_HUB, &[], true),
+            ("a closed set", CLOSED, BARE_HUB, &twin, false),
+            (
+                "a selector it comes to meet",
+                SELECTS,
+                BARE_HUB,
+                &twin,
+                false,
+            ),
+            (
+                "its extension kept, past",
+                &limited(13),
+                extension,
+                &twin,
+                false,
+            ),
+            (
+                "its extension kept, within",
+                &limited(14),
+                extension,
+                &twin,
+                true,
+            ),
+            ("a link no rewrite can place", &past, unplaced, &twin, true),
+            ("a link in the body", &past, body, &twin, true),
+        ] {
+            let mut documents = vec![ROOT_TASK, ("b.md", ROOT_TASK.1), ("h.md", hub)];
+            documents.extend(beside);
+            let planned = planned(&routing(extra), &documents, &["a.md", "b.md"]);
+            if moves {
+                assert_eq!(moved(&planned), ["a.md", "b.md"], "{case}");
+                assert!(planned.skipped.is_empty(), "{case}: {planned:?}");
+                continue;
+            }
+            assert_eq!(moved(&planned), ["b.md"], "{case}");
+            let [(finding, reason, note)] = skips(&planned)
+                .try_into()
+                .unwrap_or_else(|skips| panic!("{case}: one skip: {skips:?}"));
+            assert_eq!(
+                (finding, reason),
+                (1, SkipReason::RespellsAJudgedLink),
+                "{case}"
+            );
+            assert!(
+                note.contains("`h.md`") && note.contains("`up`"),
+                "{case}: {note}"
+            );
+        }
+    }
+
+    /// **Two such links in one field are judged together**, where each alone
+    /// stays within the limit: one route is made, and the other waits.
+    #[test]
+    fn bare_links_two_routes_respell_in_one_field_are_judged_together() {
+        for (limit, made) in [(23, &["a.md", "b.md"][..]), (22, &["a.md"]), (16, &[])] {
+            let planned = planned(
+                &routing(&limited(limit)),
+                &[
+                    ROOT_TASK,
+                    ("b.md", ROOT_TASK.1),
+                    NAMESAKE,
+                    ("other/b.md", "o\n"),
+                    ("h.md", "---\ntype: hub\nup: \"[[a]] [[b]]\"\n---\n"),
+                ],
+                &["a.md", "b.md"],
+            );
+            assert_eq!(moved(&planned), made, "{limit}");
+            assert_eq!(planned.skipped.len(), 2 - made.len(), "{limit}");
+        }
+    }
+
+    /// **A route skipped for one holder holds no other back**: the second task
+    /// would pass the first hub's limit only beside the first, which the second
+    /// hub's limit skips.
+    #[test]
+    fn a_route_one_holder_skips_is_not_counted_in_another() {
+        let schema = routing(
+            "  hubs:\n    match: {frontmatter: {type: hub}}\n    max_length:\n      up: 22\n  tight:\n    match: {frontmatter: {type: tight}}\n    max_length:\n      up: 10\n",
+        );
+        let planned = planned(
+            &schema,
+            &[
+                ROOT_TASK,
+                ("b.md", ROOT_TASK.1),
+                NAMESAKE,
+                ("other/b.md", "o\n"),
+                ("h.md", "---\ntype: hub\nup: \"[[a]] [[b]]\"\n---\n"),
+                ("t.md", "---\ntype: tight\nup: \"[[a]]\"\n---\n"),
+            ],
+            &["a.md", "b.md"],
+        );
+        assert_eq!(moved(&planned), ["b.md"]);
+        assert_eq!(planned.skipped.len(), 1);
+    }
+
+    /// **A namesake routed to the same place is counted as staying**: the one
+    /// that does not land there leaves the bare link naming two.
+    #[test]
+    fn a_namesake_colliding_with_the_route_is_judged_as_staying() {
+        for (limit, made) in [(11, "a.md"), (10, "other/a.md")] {
+            let planned = planned(
+                &routing(&limited(limit)),
+                &[ROOT_TASK, ("other/a.md", ROOT_TASK.1), ("h.md", BARE_HUB)],
+                &["a.md", "other/a.md"],
+            );
+            assert_eq!(moved(&planned), [made], "{limit}");
+            assert_eq!(planned.skipped.len(), 1, "{limit}");
+        }
+    }
+
+    /// **Where another route decides which spelling names the document, each
+    /// spelling it could take is judged**: `[[p/a]]` names it alone unless the
+    /// other route lands at `q/p/a.md`, and then `[[x/p/a]]` does.
+    #[test]
+    fn each_spelling_another_route_leaves_possible_is_judged() {
+        let schema = |limit: usize, to: &str| {
+            format!(
+                "version: 1\nrules:\n  tasks:\n    match: {{frontmatter: {{type: task}}}}\n    allowed_paths: {{paths: ['x/p/**'], route: 'x/p/'}}\n  kept:\n    match: {{frontmatter: {{type: kept}}}}\n    allowed_paths: {{paths: ['{to}**'], route: '{to}'}}\n{}",
+                limited(limit)
+            )
+        };
+        for (limit, to, moves) in [(7, "q/r/", true), (8, "q/p/", false), (9, "q/p/", true)] {
+            let planned = planned(
+                &schema(limit, to),
+                &[
+                    ROOT_TASK,
+                    ("other/a.md", "---\ntype: kept\n---\n"),
+                    ("h.md", BARE_HUB),
+                ],
+                &["a.md", "other/a.md"],
+            );
+            let expected = if moves {
+                &["a.md", "other/a.md"][..]
+            } else {
+                &["other/a.md"]
+            };
+            assert_eq!(moved(&planned), expected, "{limit} {to}");
+        }
+    }
+
+    /// **A holder of the batch is judged at every state it may end in**, and
+    /// a route whose link brings it under a rule reading by value a field
+    /// another route respells is the one that waits.
+    #[test]
+    fn a_batch_holder_is_judged_with_the_bare_link_respelled_where_it_lands() {
+        let shelved = routing(
+            "  hubs:\n    match: {frontmatter: {type: hub}}\n    allowed_paths: {paths: ['shelf/**'], route: 'shelf/'}\n  shelved:\n    match: {path: 'shelf/**'}\n    max_length:\n      up: 10\n",
+        );
+        let landed = planned(
+            &shelved,
+            &[ROOT_TASK, NAMESAKE, ("h/h.md", BARE_HUB)],
+            &["a.md", "h/h.md"],
+        );
+        assert_eq!(moved(&landed), ["h/h.md"]);
+
+        for (limit, made) in [(11, &["a.md", "loose/b.md"][..]), (10, &["loose/b.md"])] {
+            let selected = planned(
+                &routing(&format!(
+                    "  linked:\n    match: {{frontmatter: {{up: '[[tasks/a]]'}}}}\n    max_length:\n      see: {limit}\n"
+                )),
+                &[
+                    ROOT_TASK,
+                    NAMESAKE,
+                    ("h.md", "---\nup: \"[[a]]\"\nsee: \"[[loose/b]]\"\n---\n"),
+                    ("loose/b.md", ROOT_TASK.1),
+                ],
+                &["a.md", "loose/b.md"],
+            );
+            assert_eq!(moved(&selected), made, "{limit}");
+        }
+    }
+
+    /// One vault the routes off the root are settled over: its rules beside
+    /// the routing one, its documents, those misplaced, and those moved.
+    struct Settled<'a> {
+        case: &'a str,
+        rules: &'a str,
+        documents: &'a [(&'a str, &'a str)],
+        misplaced: &'a [&'a str],
+        moves: &'a [&'a str],
+    }
+
+    /// **A holder is judged as the plan leaves it, never as it may not end**:
+    /// a route a taken destination skips writes no link, a spelling the vault's
+    /// other documents rule out is never written, the holder's own route and
+    /// fixes are made, and two links respelled together are read together.
+    #[test]
+    fn a_holder_of_a_bare_link_is_judged_as_the_plan_leaves_it() {
+        const TASK: &str = ROOT_TASK.1;
+        const PLAIN: &str = "o\n";
+        for Settled {
+            case,
+            rules,
+            documents,
+            misplaced,
+            moves,
+        } in [
+            Settled {
+                case: "a destination taken leaves its link as written, which breaks a rule",
+                rules: "  pair:\n    match: {frontmatter: {up: '[[m]]'}}\n    max_length: {rel: 6}\n",
+                documents: &[
+                    ("0/m.md", TASK),
+                    ("m.md", TASK),
+                    ("n.md", TASK),
+                    ("other/n.md", PLAIN),
+                    (
+                        "h.md",
+                        "---\ntype: hub\nup: \"[[m]]\"\nrel: \"[[n]]\"\n---\n",
+                    ),
+                ],
+                misplaced: &["0/m.md", "m.md", "n.md"],
+                moves: &["0/m.md"],
+            },
+            Settled {
+                case: "a destination taken leaves room for the other link",
+                rules: "  hubs:\n    match: {frontmatter: {type: hub}}\n    max_length: {up: 17}\n",
+                documents: &[
+                    ("0/m.md", TASK),
+                    ("m.md", TASK),
+                    ("n.md", TASK),
+                    ("other/n.md", PLAIN),
+                    ("h.md", "---\ntype: hub\nup: \"[[m]] [[n]]\"\n---\n"),
+                ],
+                misplaced: &["0/m.md", "m.md", "n.md"],
+                moves: &["0/m.md", "n.md"],
+            },
+            Settled {
+                case: "the holder leaves the folder its limit reads",
+                rules: "  hubs:\n    match: {frontmatter: {type: hub}}\n    allowed_paths: {paths: ['shelf/**'], route: 'shelf/'}\n  inbox:\n    match: {path: 'in/**'}\n    max_length: {up: 6}\n",
+                documents: &[ROOT_TASK, NAMESAKE, ("in/h.md", BARE_HUB)],
+                misplaced: &["a.md", "in/h.md"],
+                moves: &["a.md", "in/h.md"],
+            },
+            Settled {
+                case: "two links meet a selector only while one of them moves",
+                rules: "  hubs:\n    match: {frontmatter: {up: '[[tasks/m]]', rel: '[[n]]'}}\n    required: {owner: }\n",
+                documents: &[
+                    ("m.md", TASK),
+                    ("n.md", TASK),
+                    ("other/m.md", PLAIN),
+                    ("other/n.md", PLAIN),
+                    (
+                        "h.md",
+                        "---\ntype: hub\nup: \"[[m]]\"\nrel: \"[[n]]\"\n---\n",
+                    ),
+                ],
+                misplaced: &["m.md", "n.md"],
+                moves: &["m.md", "n.md"],
+            },
+            Settled {
+                case: "a rule one link brings in is broken by the other",
+                rules: "  pair:\n    match: {frontmatter: {up: '[[tasks/m]]'}}\n    max_length: {rel: 6}\n",
+                documents: &[
+                    ("m.md", TASK),
+                    ("n.md", TASK),
+                    ("other/m.md", PLAIN),
+                    ("other/n.md", PLAIN),
+                    (
+                        "h.md",
+                        "---\ntype: hub\nup: \"[[m]]\"\nrel: \"[[n]]\"\n---\n",
+                    ),
+                ],
+                misplaced: &["m.md", "n.md"],
+                moves: &["m.md"],
+            },
+        ] {
+            let planned = planned(&routing(rules), documents, misplaced);
+            assert_eq!(moved(&planned), moves, "{case}");
+            assert_eq!(
+                planned.skipped.len(),
+                misplaced.len() - moves.len(),
+                "{case}"
+            );
+        }
+    }
+
+    /// **The spelling written is the one judged**, not a shorter one another
+    /// document shares for good, and one another route frees is.
+    #[test]
+    fn a_bare_link_is_judged_by_the_spelling_the_plan_writes() {
+        let deep = |rules: &str| {
+            format!(
+                "version: 1\nrules:\n  tasks:\n    match: {{frontmatter: {{type: task}}}}\n    allowed_paths: {{paths: ['x/p/**'], route: 'x/p/'}}\n  kept:\n    match: {{frontmatter: {{type: kept}}}}\n    allowed_paths: {{paths: ['z/**'], route: 'z/'}}\n{rules}"
+            )
+        };
+        const TASK: &str = ROOT_TASK.1;
+        let shared = planned(
+            &deep(
+                "  linked:\n    match: {frontmatter: {up: '[[p/a]]'}}\n    required: {owner: }\n",
+            ),
+            &[ROOT_TASK, ("r/x/p/a.md", "o\n"), ("h.md", BARE_HUB)],
+            &["a.md"],
+        );
+        assert_eq!(moved(&shared), ["a.md"]);
+
+        let freed = planned(
+            &deep("  pair:\n    match: {frontmatter: {up: '[[p/a]]'}}\n    max_length: {rel: 6}\n"),
+            &[
+                ROOT_TASK,
+                ("c.md", TASK),
+                NAMESAKE,
+                ("other/c.md", "o\n"),
+                ("q/p/a.md", "---\ntype: kept\n---\n"),
+                (
+                    "h.md",
+                    "---\ntype: hub\nup: \"[[a]]\"\nrel: \"[[c]]\"\n---\n",
+                ),
+            ],
+            &["a.md", "c.md", "q/p/a.md"],
+        );
+        assert_eq!(moved(&freed), ["a.md", "q/p/a.md"]);
+        assert_eq!(freed.skipped.len(), 1);
+    }
+
+    /// **A holder's judgment does not grow with the square of its links**:
+    /// forty more links cost twice what twenty more do, where a rule passes
+    /// them all and where it breaks each.
+    #[test]
+    fn judging_a_holder_grows_with_its_links_and_no_faster() {
+        for (limit, moves) in [(40, true), (10, false)] {
+            let paid = |links: usize| {
+                let roots: Vec<String> = (0..links).map(|at| format!("n{at:02}.md")).collect();
+                let twins: Vec<String> = roots.iter().map(|path| format!("other/{path}")).collect();
+                let items: String = (0..links)
+                    .map(|at| format!("  - \"[[n{at:02}]]\"\n"))
+                    .collect();
+                let hub = format!("---\ntype: hub\nup:\n{items}---\n");
+                let mut documents: Vec<(&str, &str)> = vec![("h.md", &hub)];
+                documents.extend(roots.iter().map(|path| (path.as_str(), ROOT_TASK.1)));
+                documents.extend(twins.iter().map(|path| (path.as_str(), "o\n")));
+                let routed: Vec<&str> = roots.iter().map(String::as_str).collect();
+                let (planned, work) = tallied(&routing(&limited(limit)), &documents, &routed);
+                assert_eq!(moved(&planned).len(), if moves { links } else { 0 });
+                work.counts().iter().map(|(_, value)| *value).sum::<u64>()
+            };
+            let [small, middle, large] = [20, 40, 80].map(paid);
+            assert_eq!(large - middle, 2 * (middle - small), "{limit}");
+        }
+    }
+
+    /// **The judgment grows with the holders and no faster**: each more hub
+    /// linking the root task costs the same rule work, and hubs whose link the
+    /// route leaves as written cost none.
+    #[test]
+    fn judging_a_respelled_bare_link_costs_the_same_for_each_holder() {
+        let schema = routing(&limited(40));
+        let paid = |hubs: usize, namesake: bool| {
+            let paths: Vec<String> = (0..hubs).map(|at| format!("hubs/h{at}.md")).collect();
+            let mut documents: Vec<(&str, &str)> = vec![ROOT_TASK];
+            documents.extend(namesake.then_some(NAMESAKE));
+            documents.extend(paths.iter().map(|path| (path.as_str(), BARE_HUB)));
+            let (planned, work) = tallied(&schema, &documents, &["a.md"]);
+            assert_eq!(moved(&planned), ["a.md"], "{hubs}");
+            work.counts().iter().map(|(_, value)| *value).sum::<u64>()
+        };
+        let [none, small, large] = [0, 20, 40].map(|hubs| paid(hubs, true));
+        assert!(small > none, "the holders are judged: {none} {small}");
+        assert_eq!(large - small, small - none);
+        assert_eq!(paid(40, false), paid(0, false));
     }
 
     /// **A body link's respelling never changes the body's tags**: the text

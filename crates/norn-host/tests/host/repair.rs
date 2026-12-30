@@ -3515,3 +3515,79 @@ fn a_reviewed_route_by_fields_refuses_a_changed_field_or_a_taken_place() {
         assert_eq!(tree_bytes(vault.path()), before, "{label}");
     }
 }
+
+/// **A repair moving a root note that shares its name skips that one route
+/// where the bare link it respells breaks a rule, and makes the rest**: the
+/// link's new text passes a limit, is outside a closed set, or meets a
+/// selector. Where it breaks nothing the note moves and the link follows.
+#[test]
+fn a_root_notes_route_waits_alone_where_the_bare_link_it_respells_breaks_a_rule() {
+    let hubs = "  hubs:\n    match: {frontmatter: {type: hub}}\n    ";
+    let task: &[u8] = b"---\ntype: task\n---\n";
+    let hub: &[u8] = b"---\ntype: hub\nup: \"[[zz-twin]]\"\n---\n";
+    for (label, rule, moves) in [
+        (
+            "root-link-past",
+            format!("{hubs}max_length: {{up: 12}}\n"),
+            false,
+        ),
+        (
+            "root-link-within",
+            format!("{hubs}max_length: {{up: 13}}\n"),
+            true,
+        ),
+        (
+            "root-link-closed",
+            format!("{hubs}one_of: {{up: {{values: [todo]}}}}\n"),
+            false,
+        ),
+        (
+            "root-link-selected",
+            "  linked:\n    match: {frontmatter: {up: '[[p/zz-twin]]'}}\n    required: {owner: }\n"
+                .to_string(),
+            false,
+        ),
+    ] {
+        let schema = format!(
+            "version: 1\nrules:\n  tasks:\n    match: {{frontmatter: {{type: task}}}}\n    allowed_paths: {{paths: ['p/**'], route: 'p/'}}\n{rule}"
+        );
+        // Each note but the namesake stands at the vault's root.
+        let (_sandbox, vault, host) = a_vault_under(
+            label,
+            &schema,
+            &[
+                ("zz-twin.md", b"o\n"),
+                ("../zz-twin.md", task),
+                ("../zz-other.md", task),
+                ("../zz-hub.md", hub),
+            ],
+        );
+        let _lease = attach::attach_and_wait(&host, vault.name());
+        let ApplyReport::Applied { plan, .. } = planned(
+            host.repair(
+                RepairParams::new(address(&vault), ApplyMode::Apply)
+                    .with_kinds([FindingKind::Misplaced]),
+            ),
+        ) else {
+            panic!("{label}: the repair applies");
+        };
+        let root = |name: &str| vault.path().join(name);
+        assert!(root("p/zz-other.md").exists(), "{label}: the other route");
+        assert_eq!(root("p/zz-twin.md").exists(), moves, "{label}");
+        assert_eq!(root("zz-twin.md").exists(), !moves, "{label}");
+        let up = if moves { "p/zz-twin" } else { "zz-twin" };
+        assert_eq!(
+            std::fs::read_to_string(root("zz-hub.md")).expect("read the hub"),
+            format!("---\ntype: hub\nup: \"[[{up}]]\"\n---\n"),
+            "{label}"
+        );
+        let expected = (!moves).then(|| {
+            (
+                DocumentPath::new("zz-twin.md").expect("a document path"),
+                FindingKind::Misplaced,
+                SkipReason::RespellsAJudgedLink,
+            )
+        });
+        assert_eq!(skips(&plan), Vec::from_iter(expected), "{label}");
+    }
+}

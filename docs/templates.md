@@ -226,7 +226,10 @@ The note stays where it is, with the reason, when:
 - another rule does not allow the note there, or its rules would require a field
   the note lacks or find something else wrong with it
 - the move would respell a link in the frontmatter that a rule judges: a link to
-  the note, or a relative link of its own that would then break a rule
+  the note, or a relative link of its own that would then break a rule. When the
+  route keeps the file name, a bare link to a note at the top of the vault, such
+  as `[[note]]`, changes only if another note has the same name, and keeps the
+  note in place only if the new text would break a rule
 
 The route reads the note as it stands before the repair. If the same repair
 changes a field so that any of the note's routes would lead elsewhere, it makes

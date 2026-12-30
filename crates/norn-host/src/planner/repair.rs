@@ -587,17 +587,131 @@ impl<V: VaultView, I: Following + ?Sized> Reading for Over<'_, V, I> {
 /// ([`declared`]). A route then skips where its link cascade may respell a
 /// link in a field a rule reads by value, judged on every state its holder
 /// may end in, so the answer depends on no other route's ([`declared`]'s
-/// respell check); and where its destination collides with an earlier route
-/// of the batch the plan makes, in batch order. Each document then takes the
+/// respell check); and where its destination collides with an earlier route of
+/// the batch the plan makes, in batch order. Each document then takes the
 /// composition its route's fate decides, and its link fixes compose onto it
 /// last, resolved over the routes so settled, as every link a fix writes is
 /// recorded.
+///
+/// **A route off the vault root is made until the plan making it breaks a
+/// rule.** The bare link such a route respells is judged in the finished plan,
+/// every fix composed ([`broken`]). Where a document holding one is broken,
+/// the batch is planned again with that document's links settled ([`Hold`]),
+/// and one plan after the last attempt holds every such route, so the plan
+/// answered breaks no rule by one.
 pub(crate) fn plan<R: Reading>(
     rows: &[FindingRow],
     links: &BTreeMap<u64, norn_store::FindingLink>,
     repairing: &Repairing<'_>,
     vault: &R,
 ) -> Result<Planned, R::Error> {
+    let mut found: BTreeSet<DocumentPath> = BTreeSet::new();
+    let mut hold = Hold::Nothing;
+    for attempt in 1.. {
+        let (planned, left) = planned(rows, links, repairing, vault, &hold)?;
+        if matches!(hold, Hold::Every) {
+            return Ok(planned);
+        }
+        let broken = broken(&planned, &left, repairing, vault)?;
+        if broken.is_empty() {
+            return Ok(planned);
+        }
+        let known = found.len();
+        found.extend(broken);
+        hold = if attempt < ATTEMPTS && found.len() > known {
+            Hold::Broken(found.clone())
+        } else {
+            Hold::Every
+        };
+    }
+    unreachable!("the attempt holding every route answers its plan")
+}
+
+/// How many plans are tried before every route off the root waits.
+const ATTEMPTS: usize = 4;
+
+/// Which routes taking a document off the vault root wait, for the bare links
+/// they respell.
+pub(crate) enum Hold {
+    /// None: each is made.
+    Nothing,
+    /// Those that would break one of these documents, by where each stands
+    /// before the plan, or a document their waiting reaches.
+    Broken(BTreeSet<DocumentPath>),
+    /// Every one respelling a link in a frontmatter.
+    Every,
+}
+
+impl Hold {
+    /// Whether the links of the document at `before` are settled.
+    fn settles(&self, before: &DocumentPath) -> bool {
+        match self {
+            Hold::Nothing => false,
+            Hold::Broken(broken) => broken.contains(before),
+            Hold::Every => true,
+        }
+    }
+}
+
+/// The documents of `left` that `planned` leaves breaking a rule, by where each
+/// stands before the plan: read through `vault`, its fixes and `left`'s
+/// rewrites made, one introduces a violation or belies what the plan claims of
+/// a finding, as the host's judgment of the whole plan refuses it
+/// (`crate::apply`).
+fn broken<R: Reading>(
+    planned: &Planned,
+    left: &[declared::Left],
+    repairing: &Repairing<'_>,
+    vault: &R,
+) -> Result<BTreeSet<DocumentPath>, R::Error> {
+    let mut broken = BTreeSet::new();
+    if left.is_empty() {
+        return Ok(broken);
+    }
+    let mut claims: BTreeMap<&DocumentPath, Vec<&Claim>> = BTreeMap::new();
+    for claim in &planned.claims {
+        claims.entry(&claim.at).or_default().push(claim);
+    }
+    for left in left {
+        let Before::Held(bytes) = vault.before(&left.before)? else {
+            continue;
+        };
+        let composed = planned.composed.get(&left.after).unwrap_or(&bytes);
+        let Ok(respelled) = crate::planner::edit::rewritten(composed, &left.rewrites) else {
+            continue;
+        };
+        let (declared, case) = (repairing.declared, repairing.case);
+        let before = crate::applier::standing(&left.before, &bytes, declared, case);
+        let after = crate::applier::verdict(
+            &before,
+            &before,
+            &left.after,
+            &respelled.bytes,
+            declared,
+            case,
+        );
+        let holds = after.standing.holds();
+        let belied = claims
+            .get(&left.after)
+            .into_iter()
+            .flatten()
+            .any(|claim| holds.iter().any(|held| held.is(&claim.held)) != claim.standing);
+        if belied || !after.introduced.is_empty() {
+            broken.insert(left.before.clone());
+        }
+    }
+    Ok(broken)
+}
+
+/// One plan of the batch, its routes off the vault root waiting as `hold`
+/// asks, with every document whose frontmatter holds a link they respell.
+fn planned<R: Reading>(
+    rows: &[FindingRow],
+    links: &BTreeMap<u64, norn_store::FindingLink>,
+    repairing: &Repairing<'_>,
+    vault: &R,
+    hold: &Hold,
+) -> Result<(Planned, Vec<declared::Left>), R::Error> {
     let mut follows = broken_links::read(rows, links, vault)?;
     let mut drafts = Vec::new();
     // A batch never splits a document, and it reads in path order, so one
@@ -605,10 +719,11 @@ pub(crate) fn plan<R: Reading>(
     for document in rows.chunk_by(|left, right| left.path == right.path) {
         drafts.push(declared::draft(document, repairing, vault, &follows)?);
     }
-    let mut respelled = declared::respelling(&drafts, repairing, vault)?;
+    let mut respelled = declared::respelling(&drafts, repairing, vault, hold)?;
     let mut refused: BTreeMap<usize, SkippedFinding> = std::mem::take(&mut respelled.refused);
     refused.extend(declared::colliding(&drafts, &refused));
     let respellable = respelled.respellable(&drafts, &refused);
+    let left = respelled.left;
     // The routes are settled: a link fix, composed last, is resolved with
     // them as the plan's moves, and so is every link a fix writes.
     let (settled, routes) = declared::settled(&drafts, &refused);
@@ -668,7 +783,7 @@ pub(crate) fn plan<R: Reading>(
         | PlanCondition::MatchSet { .. } => true,
     });
     planned.work = repairing.work.get();
-    Ok(planned)
+    Ok((planned, left))
 }
 
 /// Whether a rule the rule set `row` cites declares an `allowed_paths`
