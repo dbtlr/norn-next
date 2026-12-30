@@ -773,8 +773,10 @@ impl<'a, 'd, R: Reading> Settling<'a, 'd, R> {
                 }
             }
             free.retain(|route| !fits.contains(route) && !out.contains_key(route));
+            // A link respelled shorter, as one typed with decomposed accents
+            // is, makes room only while it moves, so these may pass a limit
+            // once it waits: its route's skip has the holder settled again.
             kept.extend(fits);
-            debug_assert!(breaks(&kept).is_none(), "the links kept break nothing");
             waits.extend(out);
         }
         let selecting = selecting.into_iter().filter(|route| !kept.contains(route));

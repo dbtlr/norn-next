@@ -1666,6 +1666,37 @@ mod tests {
         }
     }
 
+    /// **A link whose new text is shorter leaves room only while it moves**:
+    /// accents typed as letter and mark are respelled as the file name spells
+    /// them, so a value within its limit with both links moved is past it with
+    /// the other alone. A note no broken value links still moves.
+    #[test]
+    fn a_link_respelled_shorter_leaves_no_room_once_it_waits() {
+        let (composed, typed) = ("\u{e9}".repeat(12), "e\u{301}".repeat(12));
+        let accented = format!("{composed}.md");
+        let twin = format!("other/{composed}.md");
+        let hub = format!(
+            "---\ntype: hub\nup: \"[[{typed}]]\"\nsee: \"[[c]]\"\nrel: \"[[{typed}]] [[b]]\"\n---\n"
+        );
+        let planned = planned(
+            &routing(
+                "  hubs:\n    match: {frontmatter: {type: hub}}\n    one_of: {up: {values: [todo]}}\n    max_length: {rel: 37}\n",
+            ),
+            &[
+                ("b.md", ROOT_TASK.1),
+                ("c.md", ROOT_TASK.1),
+                (&accented, ROOT_TASK.1),
+                ("other/b.md", "o\n"),
+                ("other/c.md", "o\n"),
+                (&twin, "o\n"),
+                ("h.md", &hub),
+            ],
+            &["b.md", "c.md", &accented],
+        );
+        assert_eq!(moved(&planned), ["c.md"]);
+        assert_eq!(planned.skipped.len(), 2);
+    }
+
     /// **Offering a value's room again does not multiply the cost**: twice the
     /// values, each sharing a link with the next, take twice the work.
     #[test]
