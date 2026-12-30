@@ -213,25 +213,21 @@ jobs:
       # opt-level 0.
       - name: Host functional suite
         run: .github/scripts/flake-tripwire.sh cargo test --locked --config profile.dev.package.libsqlite3-sys.opt-level=3 -p norn-host --features induced-failure
-      # The drain cases that hold a real `norn serve`'s apply at a write stage
-      # arm norn-fs's write seam from the environment. `norn`'s
-      # `induced-failure` feature compiles them; without it they compile to
-      # nothing.
+      # The process suites gate their counter bars on `counters` and their
+      # drain-hold, lost-answer, interrupted-write and recovery cases on
+      # `induced-failure`; without the features those cases compile to nothing.
+      # With both on, each suite runs every case it holds, so a case gated on
+      # either feature cannot sit in a target no lane runs in full. The
+      # default-feature run of the serve, wire and MCP suites is in the build
+      # job.
       # `norn-workspace-hack` and aligned dev-dependencies keep `-p norn` on
       # the same dependency feature set as `-p norn-host` above, so this step
       # reuses `norn-host`'s target-side units (`rusqlite` through `norn-host`)
       # and compiles only what `norn` adds to the graph (`norn-mcp`,
-      # `norn-client`, `norn-console`, their third-party dependencies and
-      # host-side build copies, plus `norn-serve` and `norn`). The rest of the
-      # `serve` target runs in the build job; `test-suite.sh` rejects a
-      # selection that executes no case.
-      - name: Drain holds on a real host
-        run: .github/scripts/flake-tripwire.sh .github/scripts/test-suite.sh cargo test --locked --config profile.dev.package.libsqlite3-sys.opt-level=3 -p norn --features induced-failure --test serve -- --exact serve_drain::sigterm_during_publication_answers_the_apply_unknown_with_its_plan serve_drain::sigterm_before_publication_answers_the_apply_not_run
-      # The wire and MCP suites gate their counter bars on `counters` and their
-      # lost-answer, interrupted-write and recovery cases on `induced-failure`.
-      # With both on, each suite runs every case it holds, so a case gated on
-      # either feature cannot sit in a target no lane runs in full. The
-      # default-feature run of both suites is in the build job.
+      # `norn-client`, `norn-console`, `norn-trust`, their third-party
+      # dependencies and host-side build copies, plus `norn-serve` and `norn`).
+      - name: Serve suite with counters and faults
+        run: .github/scripts/flake-tripwire.sh .github/scripts/test-suite.sh cargo test --locked --config profile.dev.package.libsqlite3-sys.opt-level=3 -p norn --features counters,induced-failure --test serve
       - name: Wire suite with counters and faults
         run: .github/scripts/flake-tripwire.sh .github/scripts/test-suite.sh cargo test --locked --config profile.dev.package.libsqlite3-sys.opt-level=3 -p norn --features counters,induced-failure --test serve_wire
       - name: MCP suite with counters and faults

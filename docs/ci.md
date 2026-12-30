@@ -42,9 +42,9 @@ proc-macro features across `-p <crate>` test runs and CI shards without
 affecting `cargo build --workspace` or shipped libraries, while aligned
 dev-dependencies (`norn-config/test-support`, `norn-fs/{induced-failure,test-support}`,
 and `norn-testkit/store-induced-failure`) align the internal dev features. The
-host functional job runs `norn-host` with `induced-failure` enabled, plus the
-focused `norn` drain-hold cases and every ordinary case of three `norn` targets,
-`serve_wire`, `serve_mcp` and `serve_soak`, with `counters,induced-failure`. A
+host functional job runs `norn-host` with `induced-failure` enabled, plus every
+ordinary case of four `norn` targets, `serve`, `serve_wire`, `serve_mcp` and
+`serve_soak`, with `counters,induced-failure`. A
 `norn` case gated on `induced-failure` in any other target needs its own step
 there and in `regression.yml`'s full build job, which runs the same cases
 nightly: a default-feature run compiles it to nothing.
@@ -93,7 +93,7 @@ its build receipts.
 | Build and test | Default tests and doctests except norn-host, norn-testkit and norn-serve, followed by shipped-graph `cargo build --workspace` (SQLite opt-level 3, line-tables-only, mold) |
 | Build and test (norn-host and norn-testkit) | Default norn-testkit and norn-serve tests and doctests (SQLite opt-level 3, line-tables-only, mold) |
 | Lint and document | Format, clippy across default/shipped/induced-failure/counters contexts, performance-harness, release-driver (including the release evidence verifier) and dogfood-sampler unit tests, counters-route unit tests, denied-warning rustdoc (SQLite opt-level 3, line-tables-only, mold) |
-| Host functional (induced-failure) | The only PR run of norn-host's ordinary tests and doctests, feature-enabled, including churn and rolling-heal correctness, plus `norn`'s drain holds and its wire, MCP and ordinary soak-target cases with `counters,induced-failure` (SQLite opt-level 3, line-tables-only, mold) |
+| Host functional (induced-failure) | The only PR run of norn-host's ordinary tests and doctests, feature-enabled, including churn and rolling-heal correctness, plus `norn`'s serve, wire, MCP and ordinary soak-target cases with `counters,induced-failure` (SQLite opt-level 3, line-tables-only, mold) |
 | macOS platform | Embedding determinism, filesystem contracts, release authentication (the norn-trust suite beside the bootstrap verifier), measuring launcher, early reads, provisional registration, Obsidian parity, exact case-rename and unreadable-document/subtree cases, BSD port probe, folding-root spelling bar (line-tables-only via `RUSTFLAGS`) |
 | Architecture | Actionlint and the workspace architecture boundary gate |
 
@@ -115,8 +115,11 @@ remains required on every PR and nightly run.
 `serve-soak.yml` is the separate hour-long real-process soak, described under
 [The serving soak](#the-serving-soak).
 
-Fault, counter, and memory cases live in ignored lane targets adopted wholesale
-through `lane-suite.sh` with the features each target needs. Exact macOS native
+`norn-host`'s `lockdown`, `kill_recovery`, `counter_gate` and `folding_cost`
+targets, every memory lane and the hour-long soak hold ignored cases, adopted
+wholesale through `lane-suite.sh` with the features each target needs. The other
+fault and counter cases are ordinary cases behind features: `norn-host`'s run with
+its suite and `norn`'s through `test-suite.sh`. Exact macOS native
 cases use `test-suite.sh` with `--exact --include-ignored`, so moving a fault
 case cannot silently skip it.
 
