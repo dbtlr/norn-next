@@ -388,10 +388,12 @@ impl Service {
                 .budget
                 .bound(now, self.pace.verify)
                 .ok_or(Unreached::Deadline)?;
+            let mut launch_cuts = false;
             if let Some(by) = self.launch_by {
                 if now >= by {
                     return Err(Unreached::Launch(LaunchFailure::NotListening));
                 }
+                launch_cuts = by - now <= bound;
                 bound = bound.min(by - now);
             }
             let result = self.dial(bound, false).await?;
@@ -449,6 +451,11 @@ impl Service {
                 Dialed::Failed(failure) => return Err(Unreached::Failed(failure)),
                 Dialed::TimedOut if self.budget.expired(Instant::now()) => {
                     return Err(Unreached::Deadline);
+                }
+                // The launch bound cut this dial short: what ran out is the
+                // started host's time to answer, not the dial's own.
+                Dialed::TimedOut if launch_cuts => {
+                    return Err(Unreached::Launch(LaunchFailure::NotListening));
                 }
                 Dialed::TimedOut => return Err(Unreached::VerifyTimeout),
             }
