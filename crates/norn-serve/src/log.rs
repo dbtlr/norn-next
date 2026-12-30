@@ -6,8 +6,9 @@
 //! queue; a full queue drops the line and counts it, and the log thread says
 //! how many it lost once it writes again. So a sink nobody drains — a stderr
 //! pipe nobody reads, a log file on a stalled disk — can stall the log thread
-//! alone: it cannot hold the I/O thread, a drain, or a hard deadline, each of
-//! which exits without writing anything.
+//! alone: it cannot hold the I/O thread, a drain, or a hard deadline. The start
+//! bound's exit and a signal before listening queue their line with
+//! [`last_line`], which waits at most [`LAST_LINE_WAIT`] for the log thread.
 //!
 //! **An auto-launched host writes [`Sink::Private`]** (`norn-config`'s
 //! `HostLog`): `serve.log` in the channel's state directory, rotated at 5 MiB
@@ -18,7 +19,7 @@
 //! has already told its caller, since it opens the same log before launching.
 //!
 //! Where no log thread was started — this crate's own tests — a line is
-//! written from the thread that has it.
+//! written from the thread that has it, except by [`last_line`], which drops it.
 
 use std::fmt;
 use std::io::Write;
@@ -32,6 +33,10 @@ use norn_config::machine::host_log::HostLog;
 
 /// Lines the queue holds before a further line is dropped.
 const QUEUE_LINES: usize = 1024;
+
+/// The longest the line naming why a process is ending a start waits to be
+/// written, before the process exits whether or not it was.
+const LAST_LINE_WAIT: Duration = Duration::from_millis(100);
 
 /// Where the log thread writes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -155,15 +160,38 @@ pub(crate) fn log(line: fmt::Arguments<'_>) {
         return;
     }
     match QUEUE.get() {
-        Some(queue) => match queue.lines.try_send(line.to_string()) {
-            Ok(()) => {
-                queue.counts.sent.fetch_add(1, Ordering::SeqCst);
-            }
-            Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
-                queue.counts.dropped.fetch_add(1, Ordering::SeqCst);
-            }
-        },
+        Some(queue) => enqueue(queue, line),
         None => write_line(line),
+    }
+}
+
+/// Hand `line` to the log thread without waiting, dropping and counting it
+/// where the queue is full.
+fn enqueue(queue: &Queue, line: fmt::Arguments<'_>) {
+    match queue.lines.try_send(line.to_string()) {
+        Ok(()) => {
+            queue.counts.sent.fetch_add(1, Ordering::SeqCst);
+        }
+        Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
+            queue.counts.dropped.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+}
+
+/// The last line of a process about to `_exit`: queued, then given at most
+/// [`LAST_LINE_WAIT`] to be written.
+///
+/// Unlike [`log`], it never writes from the calling thread: with no log thread
+/// the line is dropped, since a write to stderr could block the exit. A host
+/// process starts the log thread before anything that calls this.
+pub(crate) fn last_line(line: fmt::Arguments<'_>) {
+    #[cfg(test)]
+    if capture::offer(&line) {
+        return;
+    }
+    if let Some(queue) = QUEUE.get() {
+        enqueue(queue, line);
+        flush_within(LAST_LINE_WAIT);
     }
 }
 
