@@ -65,7 +65,7 @@ use std::fmt;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use norn_config::machine::settings::{ServingSettings, SettingsSource};
 use norn_config::machine::tokens::WatchedTokens;
@@ -345,11 +345,11 @@ async fn serve_on_runtime(
     .map_err(Refusal::from)?;
 
     // Step 5: the start bound runs from the lock to listening. Its end is the
-    // timer thread's `_exit(1)`; what the start was waiting on was logged
-    // when it was entered.
+    // timer thread's `_exit(1)`, after one line naming the bound; what the
+    // start was waiting on was logged when it was entered.
     lifecycle
         .exits()
-        .arm(Instant::now() + bounds::START_BOUND, REFUSED);
+        .arm_start_bound(bounds::START_BOUND, REFUSED);
     let wire_settings = WireSettings {
         read_connections: settings.read_connections,
         ready_wait: settings.ready_wait,
@@ -562,7 +562,7 @@ async fn idle_for(drain: &drain::Drain, after: Duration) {
 }
 
 /// Log what the start is waiting on as it enters it, best effort: the
-/// watchdog's `_exit` writes nothing, so this line is what names the wait.
+/// watchdog's own line names only the bound, so this one names the wait.
 fn entering(what: fmt::Arguments<'_>) {
     log(format_args!("starting: {what}"));
 }

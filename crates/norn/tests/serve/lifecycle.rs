@@ -464,18 +464,47 @@ fn a_deleted_channel_lock_is_taken_again_and_the_host_keeps_serving() {
 }
 
 /// Bar 6i: the start-bound watchdog: a start that holds the lock and cannot reach
-/// listening within the start bound exits 1, and the last thing it logged
-/// names what it was waiting on. The suite holds the token file's lock, so
+/// listening within the start bound exits 1. Its last two lines name what it
+/// was waiting on, then the bound. The suite holds the token file's lock, so
 /// the mint waits.
+///
+/// The exit waits only a moment for the bound's own line, so a host whose log
+/// thread did not run in time may end without it. Such a start is made again,
+/// a few times at most; everything else holds of each start.
 #[test]
 fn a_start_that_passes_its_start_bound_exits_1_naming_its_wait() {
+    const ATTEMPTS: usize = 3;
     let fixture = Fixture::new("serve-watchdog");
     let lock = support::hold_file_lock(&fixture.config_dir().join(".tokens.toml.lock"));
+    let named = (1..=ATTEMPTS).any(|_| a_start_past_its_bound_names_it(&fixture));
+    assert!(
+        named,
+        "in {ATTEMPTS} starts none wrote the start bound's line"
+    );
+    drop(lock);
+    let (following, _) = fixture.serve_on(free_port());
+    let (status, lines) = following.terminate();
+    assert_eq!(status.code(), Some(0));
+    assert!(!lines.iter().any(|line| line == START_BOUND_LINE));
+}
+
+/// One start under a held token lock, run past its start bound: whether it
+/// wrote the bound's line before it exited.
+fn a_start_past_its_bound_names_it(fixture: &Fixture) -> bool {
     let started = std::time::Instant::now();
     let mut served = fixture.start(&["serve", "--port", &free_port().to_string()]);
     served.line_starting("starting:");
     let logged = std::time::Instant::now();
-    let (status, lines) = served.wait_within(Duration::from_secs(30));
+    // A suite waiting for `listening` on this start is told the child's status
+    // and every line it wrote.
+    let failure = failure_of(|| served.line_starting("listening:"));
+    assert!(
+        failure.starts_with(
+            "norn serve closed stderr before `listening:` (the child ended with exit status: 1): "
+        ),
+        "{failure}"
+    );
+    let (status, mut lines) = served.wait_within(Duration::from_secs(30));
     let stderr = lines.join("\n");
     assert_eq!(status.code(), Some(1), "{stderr}");
     // The start bound runs from taking the channel lock, which comes after
@@ -484,6 +513,8 @@ fn a_start_that_passes_its_start_bound_exits_1_naming_its_wait() {
     // for the timer thread's exit to be reaped and seen.
     assert!(started.elapsed() >= Duration::from_secs(10), "{stderr}");
     assert!(logged.elapsed() < Duration::from_secs(10 + 2), "{stderr}");
+    let named = lines.pop_if(|line| line == START_BOUND_LINE).is_some();
+    assert_eq!(failure.contains(START_BOUND_LINE), named, "{failure}");
     assert_eq!(
         lines.last().map(String::as_str),
         Some("starting: taking the token file's lock to mint or read the token"),
@@ -491,13 +522,140 @@ fn a_start_that_passes_its_start_bound_exits_1_naming_its_wait() {
     );
     assert!(!stderr.contains("listening"), "{stderr}");
     eprintln!(
-        "Bar 6i elapsed: {:?} from the spawn, {:?} from the first starting line",
+        "Bar 6i elapsed: {:?} from the spawn, {:?} from the first starting line, \
+         the bound's line written: {named}",
         started.elapsed(),
         logged.elapsed()
     );
-    drop(lock);
-    let (following, _) = fixture.serve_on(free_port());
-    assert_eq!(following.terminate().0.code(), Some(0));
+    named
+}
+
+/// The line the start bound's exit writes.
+const START_BOUND_LINE: &str =
+    "refused: the host did not start to listen within the 10 s start bound";
+
+/// **A stderr nobody reads never holds the start bound's exit**: the pipe is
+/// full before the host starts, so no line it logs can be written.
+#[test]
+fn a_full_stderr_pipe_does_not_delay_the_start_bounds_exit() {
+    let fixture = Fixture::new("serve-watchdog-full-pipe");
+    let _lock = support::hold_file_lock(&fixture.config_dir().join(".tokens.toml.lock"));
+    let (unread, full) = full_pipe();
+    let started = std::time::Instant::now();
+    let mut child = std::process::Command::new(&fixture.binary)
+        .args(["serve", "--port", &free_port().to_string()])
+        .env_clear()
+        .envs(fixture.sandbox.environment())
+        .current_dir(fixture.sandbox.work_dir())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(full)
+        .spawn()
+        .expect("starting norn serve");
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if started.elapsed() > Duration::from_secs(20) {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("a host whose stderr is full outlived its start bound");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    drop(unread);
+    assert_eq!(status.code(), Some(1), "{status}");
+    assert!(started.elapsed() >= Duration::from_secs(10), "{status}");
+}
+
+/// A pipe holding all it can, so the next write to it blocks until its reader,
+/// returned first, reads.
+fn full_pipe() -> (std::io::PipeReader, std::io::PipeWriter) {
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+    let (reader, writer) = std::io::pipe().expect("a pipe");
+    let set_flags = |flags: libc::c_int| {
+        // SAFETY: a live descriptor, and F_SETFL takes its flags as an integer.
+        let set = unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_SETFL, flags) };
+        assert_eq!(set, 0);
+    };
+    set_flags(libc::O_NONBLOCK);
+    // Whole pages first, then single bytes into whatever room is left.
+    for chunk in [&[b'.'; 4096][..], b"."] {
+        loop {
+            match (&writer).write(chunk) {
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(error) => panic!("filling the pipe failed: {error}"),
+            }
+        }
+    }
+    set_flags(0);
+    (reader, writer)
+}
+
+/// **A host that exits before it listens is named by its status**, so two
+/// different ends read differently.
+#[test]
+fn a_host_that_exits_before_listening_is_named_by_its_status() {
+    let fixture = Fixture::new("serve-ends-early");
+    fixture.write_settings("not toml [");
+    for (args, code) in [(&["serve"][..], 1), (&["serve", "--no-such-flag"][..], 2)] {
+        let mut served = fixture.start(args);
+        let failure = failure_of(|| served.line_starting("listening:"));
+        assert!(
+            failure.starts_with(&format!(
+                "norn serve closed stderr before `listening:` \
+                 (the child ended with exit status: {code}): "
+            )),
+            "{failure}"
+        );
+        assert!(!failure.contains(START_BOUND_LINE), "{failure}");
+    }
+}
+
+/// **A reply that never arrived says how the read ended**: a read that timed
+/// out and a connection the peer closed are told apart.
+#[test]
+fn a_missing_reply_says_whether_the_read_timed_out_or_the_connection_closed() {
+    // Nothing accepts: the connection opens from the backlog and stays silent.
+    let silent = bind_unissued();
+    let port = silent.local_addr().unwrap().port();
+    let within = Duration::from_millis(200);
+    let failure = failure_of(|| support::exchange_within(port, "GET", "/", None, b"", within));
+    assert!(
+        failure.starts_with("no HTTP head in \"\": the read timed out after 200ms: "),
+        "{failure}"
+    );
+
+    let closing = bind_unissued();
+    let port = closing.local_addr().unwrap().port();
+    let closer = std::thread::spawn(move || {
+        use std::io::Read;
+        let (mut stream, _) = closing.accept().unwrap();
+        // The whole request first: closing over unread bytes resets.
+        let mut request = Vec::new();
+        let mut byte = [0];
+        while !request.ends_with(b"\r\n\r\n") {
+            stream.read_exact(&mut byte).unwrap();
+            request.push(byte[0]);
+        }
+    });
+    let within = Duration::from_secs(30);
+    let failure = failure_of(|| support::exchange_within(port, "GET", "/", None, b"", within));
+    closer.join().unwrap();
+    assert_eq!(
+        failure,
+        "no HTTP head in \"\": the peer closed the connection"
+    );
+}
+
+/// The message `body` panics with.
+fn failure_of<R>(body: impl FnOnce() -> R) -> String {
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(body))
+        .err()
+        .expect("a failure");
+    *panic.downcast::<String>().expect("a formatted message")
 }
 
 /// **SIGHUP drains and exits 0** — a closed terminal.
@@ -636,6 +794,10 @@ fn a_second_sigint_during_a_drain_exits_1_at_once() {
         }
         assert_eq!(status.code(), Some(1), "{lines:?}");
         assert!(second.elapsed() < Duration::from_secs(5), "{lines:?}");
+        assert!(
+            !lines.iter().any(|line| line == START_BOUND_LINE),
+            "{lines:?}"
+        );
         return;
     }
     panic!("in {ATTEMPTS} attempts no drain had an unflushed answer in flight");

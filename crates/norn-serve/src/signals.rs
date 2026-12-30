@@ -30,14 +30,10 @@
 //! a drain or an exit from firing.
 
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
 
 use crate::lifecycle::{Lifecycle, REFUSED, StopReason};
-use crate::log::{flush_within, log};
+use crate::log::{last_line, log};
 use crate::sys::{self, SignalSet, c_int};
-
-/// The longest the line naming a signal before listening waits to be written.
-const LAST_LINE_WAIT: Duration = Duration::from_millis(100);
 
 /// The signals this process waits for, blocked in the main thread.
 pub(crate) struct Mask {
@@ -112,10 +108,9 @@ fn reason(signal: c_int) -> Option<StopReason> {
 
 /// End a start a signal arrived in before it listened: exit 1.
 fn exit_before_listening(reason: StopReason) -> ! {
-    log(format_args!(
+    last_line(format_args!(
         "refused: {reason} arrived before the host was listening"
     ));
-    flush_within(LAST_LINE_WAIT);
     sys::exit_now(REFUSED)
 }
 

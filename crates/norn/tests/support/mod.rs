@@ -279,11 +279,29 @@ impl Served {
                     )
                 }
                 Err(RecvTimeoutError::Disconnected) => {
+                    let end = self.how_it_ended();
                     panic!(
-                        "norn serve closed stderr before `{prefix}`: {:?}",
+                        "norn serve closed stderr before `{prefix}` ({end}): {:?}",
                         self.seen
                     )
                 }
+            }
+        }
+    }
+
+    /// The child's exit status, for a failure whose stderr has closed. A
+    /// process closes its streams a moment before it can be reaped, so this
+    /// waits briefly for the status.
+    fn how_it_ended(&mut self) -> String {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(status)) => return format!("the child ended with {status}"),
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Ok(None) => return "the child is still running".to_string(),
+                Err(error) => return format!("reading the child's status failed: {error}"),
             }
         }
     }
@@ -437,8 +455,27 @@ pub fn exchange_with(
     // under is not this helper's failure.
     let _ = stream.write_all(body);
     let mut answer = Vec::new();
-    let _ = stream.read_to_end(&mut answer);
-    parse_reply(&answer)
+    let read = stream.read_to_end(&mut answer);
+    parse(&answer).unwrap_or_else(|| {
+        panic!(
+            "no HTTP head in {:?}: {}",
+            String::from_utf8_lossy(&answer),
+            how_the_read_ended(read, within)
+        )
+    })
+}
+
+/// Why a read of an answer stopped: the peer's close, `within` passing, or
+/// another error.
+fn how_the_read_ended(read: std::io::Result<usize>, within: Duration) -> String {
+    use std::io::ErrorKind::{TimedOut, WouldBlock};
+    match read {
+        Ok(_) => "the peer closed the connection".to_string(),
+        Err(error) if matches!(error.kind(), WouldBlock | TimedOut) => {
+            format!("the read timed out after {within:?}: {error}")
+        }
+        Err(error) => format!("the read failed: {error}"),
+    }
 }
 
 /// The reply in `answer`, or nothing where no whole HTTP head arrived: a
@@ -454,7 +491,7 @@ fn parse_reply(answer: &[u8]) -> Reply {
     let split = answer
         .windows(4)
         .position(|window| window == b"\r\n\r\n")
-        .unwrap_or_else(|| panic!("no HTTP head in {:?}", String::from_utf8_lossy(answer)));
+        .expect("a whole HTTP head");
     let head = String::from_utf8_lossy(&answer[..split]).into_owned();
     let status = head
         .split_whitespace()
