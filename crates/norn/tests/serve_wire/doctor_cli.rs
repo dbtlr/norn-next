@@ -162,12 +162,18 @@ fn doctor_explains_what_wants_attention_in_sentences() {
             .wait()
             .unwrap();
     }
-    support::eventually("both vaults to want attention", || {
-        doctor_registry(port, &bearer)["roll_up"]["attention"]
-            .as_array()
-            .is_some_and(|attention| attention.len() == 2)
+    // The attention stands from the first failed attach on, also while a later
+    // attach runs, so it does not say that the vaults have come to rest. Their
+    // states do: only a read starts an attach, and none is waiting any more.
+    let native = support::observed("one vault ready and the broken one untrusted", || {
+        let report = doctor_registry(port, &bearer);
+        let roll_up = &report["roll_up"];
+        if roll_up["ready"] == 1 && roll_up["untrusted"] == 1 {
+            Observed::Met(report)
+        } else {
+            Observed::pending(report.to_string())
+        }
     });
-    let native = doctor_registry(port, &bearer);
     let kinds: Vec<&str> = native["roll_up"]["attention"]
         .as_array()
         .unwrap()

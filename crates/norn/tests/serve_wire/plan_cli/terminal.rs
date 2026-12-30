@@ -99,7 +99,7 @@ pub(super) fn answering(
             .spawn()
             .unwrap(),
     );
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut deadline = Instant::now() + Duration::from_secs(10);
     let mut buffer = [0_u8; 4096];
     let mut captured = Vec::new();
     let mut prompt = Some(at_prompt);
@@ -121,7 +121,10 @@ pub(super) fn answering(
                     && fresh.contains(marker)
                 {
                     if let Some(check) = prompt.take() {
+                        // What a case does at the prompt is its own time.
+                        let asked = Instant::now();
                         check(&text);
+                        deadline += asked.elapsed();
                     }
                     terminal.write_all(reply.as_bytes()).unwrap();
                     answered_at = text.len();
@@ -242,8 +245,13 @@ fn explicit_modes_ci_and_no_input_never_prompt_and_a_no_op_needs_no_approval() {
     assert_eq!(served.terminate().0.code(), Some(0));
 }
 
+/// The question stays unanswered for longer than the whole `--timeout`, so a
+/// client that counted that time could not finish. The limit itself is what a
+/// busy machine needs for the client's start, the preview and the apply.
 #[test]
 fn approval_uses_only_the_previewed_matches_and_excludes_time_at_the_prompt() {
+    const LIMIT: Duration = Duration::from_secs(5);
+    let limit = format!("{}s", LIMIT.as_secs());
     let (fixture, served, port, bearer) = host("cli-expansion", "");
     let root = a_vault(&fixture, "notes");
     assert_eq!(register(port, &bearer, "notes", &root).status, 200);
@@ -258,7 +266,7 @@ fn approval_uses_only_the_previewed_matches_and_excludes_time_at_the_prompt() {
         "--format",
         "jsonl",
         "--timeout",
-        "1s",
+        &limit,
     ];
     let (out, _) = terminal(&fixture, port, &args, false, 0, Some("yes\r"), |text| {
         assert!(
@@ -280,7 +288,7 @@ fn approval_uses_only_the_previewed_matches_and_excludes_time_at_the_prompt() {
             ],
             0,
         );
-        std::thread::sleep(Duration::from_millis(1050));
+        std::thread::sleep(LIMIT + Duration::from_millis(50));
     });
     let answer: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(

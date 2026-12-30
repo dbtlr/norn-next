@@ -118,12 +118,24 @@ impl Session {
         assert_eq!(
             out.status.code(),
             Some(code),
-            "norn {words:?}\nstdout: {}\nstderr: {}\nmanager log: {}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr),
-            self.host_output()
+            "norn {words:?}: {}",
+            self.account(&out)
         );
         serde_json::from_slice(&out.stdout).unwrap_or(Value::Null)
+    }
+
+    /// Everything that would explain how a service command ended: its status
+    /// and both streams, each call the manager was given, and what the managed
+    /// host logged.
+    fn account(&self, out: &Output) -> String {
+        format!(
+            "{}\nstdout: {}\nstderr: {}\nmanager calls: {:#?}\nmanaged host's log: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+            self.managers.calls(),
+            self.host_output()
+        )
     }
 
     fn status(&self) -> Value {
@@ -570,11 +582,17 @@ fn an_unreadable_channel_config_fails_the_commands_that_start_a_host() {
         words.extend(args);
         words.extend(["--format", "json"]);
         let out = session.run(&words);
+        let account = format!("norn {words:?}: {}", session.account(&out));
+        assert_eq!(out.status.code(), Some(24), "{account}");
         let stderr = String::from_utf8_lossy(&out.stderr);
-        assert_eq!(out.status.code(), Some(24), "{words:?}: {stderr}");
-        let error: Value = serde_json::from_str(stderr.lines().next().unwrap()).unwrap();
-        assert_eq!(error["error"]["code"], "service-host-unverified", "{error}");
-        assert!(stderr.contains("repair the TOML syntax"), "{stderr}");
+        let first = stderr.lines().next().unwrap_or_default();
+        let error: Value =
+            serde_json::from_str(first).unwrap_or_else(|error| panic!("{error}: {account}"));
+        assert_eq!(
+            error["error"]["code"], "service-host-unverified",
+            "{account}"
+        );
+        assert!(stderr.contains("repair the TOML syntax"), "{account}");
     }
     std::fs::remove_file(settings).unwrap();
     session.service(&["uninstall"], 0);
