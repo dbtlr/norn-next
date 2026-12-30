@@ -29944,15 +29944,14 @@ mod tests {
     }
 
     /// **A vault that never stops reporting facts still runs its maintenance.**
-    /// The clock maintenance is due on is the wall clock, and the poll that
-    /// reads it carries a watcher's facts as readily as it carries none: an
-    /// entry under sustained traffic answers every poll with a batch, so a
-    /// maintenance the poll only schedules where it found nothing is a
-    /// maintenance a busy vault never runs.
+    /// The clock maintenance is due on is the wall clock, and it comes due
+    /// whether or not a watcher poll has facts to carry: an entry under
+    /// sustained traffic answers every poll with a batch, so maintenance that
+    /// waited for an empty poll would never run on a busy vault.
     ///
-    /// The facts the poll carried are not spent by the maintenance that took
-    /// the claim ahead of them: they stay in the entry's pending set, and the
-    /// maintenance leg hands the reconcile on.
+    /// Neither the facts nor the maintenance is lost to the other: the poll
+    /// schedules the reconcile its facts are owed, and the maintenance that
+    /// is due runs as well.
     #[test]
     fn a_poll_carrying_facts_runs_the_maintenance_it_found_due() {
         let ops = Arc::new(FakeOps::default());
@@ -29960,24 +29959,38 @@ mod tests {
         let host = host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&name]), 1);
         let lease = host.demand(&name).unwrap();
         wait_for_state(&host, &name, TrustState::Ready);
+        // The wake `Ready` sent is still to be answered, and an ask answering
+        // it after maintenance comes due below would claim the entry for it.
+        wait_for_a_quiet_entry(&host, &name);
         let reconciles = ops.reconciles.load(Ordering::SeqCst);
 
-        // One poll that answers with facts and finds maintenance due — the
+        // One poll that answers with facts while maintenance is due — the
         // busy vault's poll, driven rather than waited for.
         // Maintenance comes due without a wake, so the poll is the first
         // thing to reach the entry: a wake first would let the background
         // scheduler take the claim for the maintenance, and a poll skips a
         // held entry, leaving its facts unread with no later poll here.
-        ops.off_thread_rescan_poll_batches
-            .store(1, Ordering::SeqCst);
         arrange_for(&ops.maintenance_due_at, &name);
-        poll_watchers(&host.shared);
+        report_through_a_driven_poll(&ops, &host, &name, &ops.off_thread_rescan_poll_batches);
         host.wake_background();
 
         wait_for_maintenance(&ops);
+        wait_for_reconciles(
+            &ops,
+            reconciles + 1,
+            "the reconcile the poll's batch is owed",
+        );
+        // The count rises as the reconcile starts, so its end is waited for.
+        wait_for_a_quiet_entry(&host, &name);
         wait_for_state(&host, &name, TrustState::Ready);
+        // A reconcile can run over no facts at all, so the count alone does
+        // not say the poll's rescan reached one.
         assert!(
-            ops.reconciles.load(Ordering::SeqCst) > reconciles,
+            ops.reconciled_batches
+                .lock()
+                .expect("reconciled batches poisoned")
+                .iter()
+                .any(|batch| !batch.rescans().is_empty()),
             "the facts the poll carried were dropped by the maintenance beside them"
         );
         drop(lease);
@@ -30267,7 +30280,9 @@ mod tests {
             let host = host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&name]), 1);
             let lease = host.demand(&name).unwrap();
             wait_for_state(&host, &name, TrustState::Ready);
-            wait_for_no_claim(&host, &name);
+            // An ask still to answer `Ready`'s wake would find the maintenance
+            // the busy case arms, and start it over a quiet entry.
+            wait_for_a_quiet_entry(&host, &name);
             if busy {
                 // Owed and not yet announced, so the reconcile below is what
                 // reaches it.
