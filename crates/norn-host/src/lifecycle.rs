@@ -16539,6 +16539,10 @@ mod tests {
         drop(host.demand(&b).unwrap());
         wait_for_state(&host, &a, TrustState::Ready);
         wait_for_state(&host, &b, TrustState::Ready);
+        // `Ready` is published before an attach leg ends, and that end clears a
+        // leg a case registers at the same epoch: both legs end first.
+        wait_for_no_leg(&host, &a);
+        wait_for_no_leg(&host, &b);
         (host, a, b)
     }
 
@@ -16629,6 +16633,9 @@ mod tests {
         let host = host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&name]), 1);
         drop(host.demand(&name).unwrap());
         wait_for_state(&host, &name, TrustState::Ready);
+        // The attach leg's end would end the leg stood below, which shares its
+        // epoch, so it ends first.
+        wait_for_no_leg(&host, &name);
         let entry = host
             .shared
             .entries
@@ -17949,6 +17956,7 @@ mod tests {
         let host = host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&name]), 1);
         drop(host.demand(&name).unwrap());
         wait_for_state(&host, &name, TrustState::Ready);
+        wait_for_no_leg(&host, &name);
         let entry = host
             .shared
             .entries
@@ -20192,6 +20200,7 @@ mod tests {
         let host = host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&name]), 1);
         drop(host.demand(&name).unwrap());
         wait_for_state(&host, &name, TrustState::Ready);
+        wait_for_no_leg(&host, &name);
         let shared = Arc::clone(&host.shared);
         let entry = shared.entries.get(&name).expect("the vault is registered");
 
@@ -20264,6 +20273,7 @@ mod tests {
         let host = host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&name]), 1);
         drop(host.demand(&name).unwrap());
         wait_for_state(&host, &name, TrustState::Ready);
+        wait_for_no_leg(&host, &name);
         let shared = Arc::clone(&host.shared);
         let entry = shared.entries.get(&name).expect("the vault is registered");
 
@@ -20340,6 +20350,7 @@ mod tests {
         let host = host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&name]), 1);
         drop(host.demand(&name).unwrap());
         wait_for_state(&host, &name, TrustState::Ready);
+        wait_for_no_leg(&host, &name);
         {
             let entry = host.shared.entries.get(&name).unwrap();
             let mut state = entry.gate.lock().unwrap();
@@ -22296,6 +22307,7 @@ mod tests {
         let host = host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&name]), 1);
         let held = host.demand(&name).unwrap();
         wait_for_state(&host, &name, TrustState::Ready);
+        wait_for_no_leg(&host, &name);
         let entry = host.shared.entries.get(&name).unwrap();
         let (epoch, attachment) = {
             let mut state = entry.gate.lock().unwrap();
@@ -24166,6 +24178,9 @@ mod tests {
         let host = host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&name]), 1);
         drop(host.demand(&name).unwrap());
         wait_for_state(&host, &name, TrustState::Ready);
+        // The attach leg's end would end the leg stood below, which shares its
+        // epoch, so it ends first.
+        wait_for_no_leg(&host, &name);
         let entry = host
             .shared
             .entries
@@ -24234,6 +24249,7 @@ mod tests {
         let host = host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&name]), 1);
         drop(host.demand(&name).unwrap());
         wait_for_state(&host, &name, TrustState::Ready);
+        wait_for_no_leg(&host, &name);
         let entry = host
             .shared
             .entries
@@ -25389,6 +25405,9 @@ mod tests {
         let host = Arc::new(host);
         drop(host.demand(&name).unwrap());
         wait_for_state(&host, &name, TrustState::Ready);
+        // The attach leg's end takes the gate, and over a poisoned one it would
+        // poison the gate again after the case clears it.
+        wait_for_no_leg(&host, &name);
         let entry = host
             .shared
             .entries
@@ -25634,6 +25653,9 @@ mod tests {
         let host = host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&name]), 1);
         drop(host.demand(&name).unwrap());
         wait_for_state(&host, &name, TrustState::Ready);
+        // The attach leg's end takes the gate, and over a poisoned one it would
+        // poison the gate again after the case clears it.
+        wait_for_no_leg(&host, &name);
         let entry = host
             .shared
             .entries
@@ -25674,6 +25696,9 @@ mod tests {
         let host = host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&name]), 1);
         drop(host.demand(&name).unwrap());
         wait_for_state(&host, &name, TrustState::Ready);
+        // The attach leg's end takes the gate, and over a poisoned one it would
+        // poison the gate again after the case clears it.
+        wait_for_no_leg(&host, &name);
         let entry = host
             .shared
             .entries
@@ -27596,6 +27621,7 @@ mod tests {
         .unwrap();
         drop(host.demand(&subject).unwrap());
         wait_for_state(&host, &subject, TrustState::Ready);
+        wait_for_no_leg(&host, &subject);
         ops.block_attach.store(true, Ordering::SeqCst);
         let holding_lease = host.demand(&holding).unwrap();
         wait_for_flag("attach_started", &ops.attach_started);
@@ -29224,6 +29250,7 @@ mod tests {
         let host = host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&name]), 1);
         drop(host.demand(&name).unwrap());
         wait_for_state(&host, &name, TrustState::Ready);
+        wait_for_no_leg(&host, &name);
 
         let entry = host.shared.entries.get(&name).unwrap();
         let (epoch, attachment) = {
@@ -29427,6 +29454,7 @@ mod tests {
         let host = host_without_ambient_polling(Arc::clone(&ops), Roots::Absent(&[&name]), 1);
         let lease = host.demand(&name).unwrap();
         wait_for_state(&host, &name, TrustState::Ready);
+        wait_for_no_leg(&host, &name);
 
         let entry = host.shared.entries.get(&name).unwrap();
         let newer = {
@@ -29793,6 +29821,7 @@ mod tests {
         if coverage {
             drop(host.demand(&name).unwrap());
             wait_for_state(&host, &name, TrustState::Ready);
+            wait_for_no_leg(&host, &name);
         }
         {
             let entry = host.shared.entries.get(&name).unwrap();
