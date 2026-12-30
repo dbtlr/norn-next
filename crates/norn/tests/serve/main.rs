@@ -3,8 +3,8 @@
 //!
 //! Groups the serve lifecycle, token, hello, drain, kill, launcher,
 //! regression-identity, version and soak-canary suites into one test binary. The counter,
-//! memory, soak, wire and MCP suites stay separate: each is a dedicated CI or
-//! scheduled lane with its own feature set and filters.
+//! memory, soak, wire and MCP suites stay separate, each with a CI step or
+//! scheduled lane of its own.
 
 #[path = "../support/mod.rs"]
 mod support;
