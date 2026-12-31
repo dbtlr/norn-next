@@ -131,6 +131,8 @@ impl Port {
 enum Reply {
     Answer(u16, Value),
     After(Duration, u16, Value),
+    /// Answer once the case has seen what must come before it.
+    AnswerAfter(Arc<tokio::sync::Notify>, u16, Value),
     DrainAfter(Arc<tokio::sync::Notify>),
     Hang,
     Close,
@@ -261,6 +263,10 @@ async fn answer(
         Reply::Answer(status, value) => reply(status, value),
         Reply::After(delay, status, value) => {
             tokio::time::sleep(delay).await;
+            reply(status, value)
+        }
+        Reply::AnswerAfter(observed, status, value) => {
+            observed.notified().await;
             reply(status, value)
         }
         Reply::DrainAfter(observed) => {
@@ -449,6 +455,34 @@ async fn exchange(connection: &mut Connection) -> Result<Answer, Unanswered> {
             Bytes::from_static(b"{}"),
             Some(&vault()),
             |_, _| std::future::ready(()),
+        )
+        .await
+}
+
+/// [`exchange`], signalling `progressed` once the client has taken in a
+/// reading that advances over its first. The client displays its first reading
+/// and then only advances, so its second display is that evidence. That display
+/// lasts until the request is answered, so no other check starts before then.
+async fn exchange_signalling_progress(
+    connection: &mut Connection,
+    progressed: &tokio::sync::Notify,
+) -> Result<Answer, Unanswered> {
+    let mut displays = 0;
+    connection
+        .exchange(
+            Verb::Count,
+            Bytes::from_static(b"{}"),
+            Some(&vault()),
+            |_, _| {
+                displays += 1;
+                let advanced = displays == 2;
+                async move {
+                    if advanced {
+                        progressed.notify_one();
+                        std::future::pending::<()>().await;
+                    }
+                }
+            },
         )
         .await
 }
@@ -992,25 +1026,26 @@ fn a_draining_refusal_sends_the_request_to_the_next_host() {
 /// during that attempt.
 #[test]
 fn a_warming_refusal_is_sent_again_only_after_progress() {
-    // Progress: checks see the count advance; the second send answers.
+    // Progress: checks see the count advance; the second send answers. The
+    // refusal reads higher than any check, so a check after it shows nothing:
+    // it waits until the client has taken in the advance.
     let case = Case::new("norn-connect-warming-progress");
     runtime().block_on(async {
-        let fake = Arc::new(Fake::new(|verb, call| match verb {
+        let progressed = Arc::new(tokio::sync::Notify::new());
+        let signal = Arc::clone(&progressed);
+        let fake = Arc::new(Fake::new(move |verb, call| match verb {
             "count" if call == 1 => {
-                Reply::After(Duration::from_millis(120), 503, not_ready(reading(1, 50)))
+                Reply::AnswerAfter(Arc::clone(&signal), 503, not_ready(reading(1, 50)))
             }
             "count" => Reply::Answer(200, json!({})),
             _ => Reply::Answer(200, status(1, 10 + call as u64)),
         }));
         let _serving = serve(Arc::clone(&fake), &case.port);
-        let mut connection = Connection::open(case.service(Reach::Launch, never(), None))
-            .await
-            .map_err(|(_, u)| u)
-            .unwrap();
-        assert!(matches!(
-            exchange(&mut connection).await,
-            Ok(Answer::Report(_))
-        ));
+        let mut service = case.service(Reach::Launch, never(), None);
+        service.pace = PATIENT;
+        let mut connection = Connection::open(service).await.map_err(|(_, u)| u).unwrap();
+        let answer = exchange_signalling_progress(&mut connection, &progressed).await;
+        assert!(matches!(answer, Ok(Answer::Report(_))), "{answer:?}");
         assert_eq!(fake.calls("count"), 2);
         assert!(fake.calls("vault_status") >= 2);
     });
@@ -1023,23 +1058,32 @@ fn a_warming_refusal_is_sent_again_only_after_progress() {
     );
     assert_eq!(counters.probe_hellos, 1);
 
-    // No progress: every check repeats one reading, so the refusal stands.
+    // No progress: every check repeats one reading, so the refusal stands. A
+    // repeat displays nothing, but checks run one at a time: once a third
+    // arrives, the client has taken in the second.
     let case = Case::new("norn-connect-warming-flat");
     runtime().block_on(async {
-        let fake = Arc::new(Fake::new(|verb, _| match verb {
-            "count" => Reply::After(Duration::from_millis(120), 503, not_ready(reading(1, 10))),
-            _ => Reply::Answer(200, status(1, 10)),
+        let repeated = Arc::new(tokio::sync::Notify::new());
+        let fake = Arc::new(Fake::new(move |verb, call| match verb {
+            "count" if call == 1 => {
+                Reply::AnswerAfter(Arc::clone(&repeated), 503, not_ready(reading(1, 10)))
+            }
+            "count" => Reply::Answer(200, json!({})),
+            _ => {
+                if call == 3 {
+                    repeated.notify_one();
+                }
+                Reply::Answer(200, status(1, 10))
+            }
         }));
         let _serving = serve(Arc::clone(&fake), &case.port);
-        let mut connection = Connection::open(case.service(Reach::Launch, never(), None))
-            .await
-            .map_err(|(_, u)| u)
-            .unwrap();
-        assert!(matches!(
-            exchange(&mut connection).await,
-            Ok(Answer::Refused(_))
-        ));
+        let mut service = case.service(Reach::Launch, never(), None);
+        service.pace = PATIENT;
+        let mut connection = Connection::open(service).await.map_err(|(_, u)| u).unwrap();
+        let answer = exchange(&mut connection).await;
+        assert!(matches!(answer, Ok(Answer::Refused(_))), "{answer:?}");
         assert_eq!(fake.calls("count"), 1);
+        assert!(fake.calls("vault_status") >= 3);
     });
     assert_eq!(case.counters().warming_retries, 0);
 }
@@ -1152,21 +1196,20 @@ fn a_lost_connection_is_never_sent_again() {
 fn an_unattached_refusal_is_not_retried_even_after_a_progress_probe() {
     let case = Case::new("norn-connect-unattached");
     runtime().block_on(async {
-        let fake = Arc::new(Fake::new(|verb, call| match verb {
-            "count" if call == 1 => Reply::After(
-                Duration::from_millis(140),
-                503,
-                not_ready(NotReady::unattached()),
-            ),
+        let progressed = Arc::new(tokio::sync::Notify::new());
+        let signal = Arc::clone(&progressed);
+        let fake = Arc::new(Fake::new(move |verb, call| match verb {
+            "count" if call == 1 => {
+                Reply::AnswerAfter(Arc::clone(&signal), 503, not_ready(NotReady::unattached()))
+            }
             "count" => Reply::Answer(200, json!({})),
             _ => Reply::Answer(200, status(1, call as u64)),
         }));
         let _serving = serve(Arc::clone(&fake), &case.port);
-        let mut connection = Connection::open(case.service(Reach::Launch, never(), None))
-            .await
-            .map_err(|(_, u)| u)
-            .unwrap();
-        let result = exchange(&mut connection).await;
+        let mut service = case.service(Reach::Launch, never(), None);
+        service.pace = PATIENT;
+        let mut connection = Connection::open(service).await.map_err(|(_, u)| u).unwrap();
+        let result = exchange_signalling_progress(&mut connection, &progressed).await;
         assert!(fake.calls("vault_status") >= 2);
         assert_eq!(fake.calls("count"), 1, "{result:?}");
         assert!(matches!(result, Ok(Answer::Refused(_))));
@@ -1239,8 +1282,15 @@ fn an_early_warming_refusal_waits_for_evidence_before_resending() {
     }
 }
 
+/// The fake has five seconds to return the refusal. The first check is due
+/// five seconds after the deadline, so the client should return the refusal
+/// without waiting for either timer.
 #[test]
 fn an_early_warming_refusal_cannot_renew_the_hard_deadline() {
+    let pace = Pace {
+        probe_after: Duration::from_secs(10),
+        ..PATIENT
+    };
     let case = Case::new("norn-short-window-budget");
     runtime().block_on(async {
         let fake = Arc::new(Fake::new(|verb, _| match verb {
@@ -1248,12 +1298,14 @@ fn an_early_warming_refusal_cannot_renew_the_hard_deadline() {
             _ => Reply::Answer(200, status(7, 11)),
         }));
         let _serving = serve(Arc::clone(&fake), &case.port);
-        let mut connection = Connection::open(case.service(Reach::Launch, never(), None))
-            .await
-            .map_err(|(_, u)| u)
-            .unwrap();
-        connection.service.budget = Budget::new(Instant::now(), Some(PACE.probe_after / 2));
+        let mut service = case.service(Reach::Launch, never(), None);
+        service.pace = pace;
+        let mut connection = Connection::open(service).await.map_err(|(_, u)| u).unwrap();
+        let budget = Budget::new(Instant::now(), Some(pace.probe_after / 2));
+        connection.service.budget = budget;
         let result = exchange(&mut connection).await;
+        assert!(!budget.expired(Instant::now()), "{result:?}");
+        assert_eq!(connection.service.budget.deadline(), budget.deadline());
         assert!(matches!(result, Ok(Answer::Refused(_))), "{result:?}");
         assert_eq!(fake.calls("count"), 1);
         assert_eq!(fake.calls("vault_status"), 0);
