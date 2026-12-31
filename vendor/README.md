@@ -222,7 +222,7 @@ them is not an alternative.
 ### Lints
 
 `src/number.rs` uses `i64::MAX` for both signed integer range checks because
-Rust 1.101 deprecates `i64::max_value()`.
+Rust deprecated `i64::max_value()` in 1.99.0.
 
 `Cargo.toml` also allows `dangerous_implicit_autorefs` and
 `mismatched_lifetime_syntaxes`. Cargo caps the lints of a registry dependency
