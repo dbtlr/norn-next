@@ -702,23 +702,58 @@ fn a_root_lost_during_the_wait_ends_it_at_once() {
 fn a_watcher_that_fails_answers_with_its_own_refusal() {
     let mut case = a_case("guarded-watcher");
     case.stop();
+    let hits = case.fixture.sandbox.root().join("watch-hits");
     case.start(&[
         ("NORN_FS_WATCH_ARMED_STAGES", "stream=fails"),
         ("NORN_FS_WATCH_ARMED_WATCHES", "1"),
+        ("NORN_FS_ARM_HITS", hits.to_str().unwrap()),
     ]);
     case.cli(&["find", "--vault", "notes", "--eq", "id:T-41"], 0);
-    // The first change the watcher would report is where it fails.
+    // Find can answer during the initial heal. Only a change after that
+    // window closes can trigger the armed stream failure.
+    await_standing(case.port, &case.bearer, "notes");
     std::fs::write(case.root.join("tasks/claimant.md"), CLAIMANT).unwrap();
     let refused = send(&case, Surface::Wire, &guarded("lost"));
-    let code = refused["error"]["detail"]["code"].as_str().unwrap();
-    assert!(code.starts_with("host/"), "{refused}");
+    let detail = &refused["error"]["detail"];
+    // A write already admitted when the watcher fails wraps the cause.
+    let cause = if detail["code"] == "host/apply-not-run" {
+        &detail["cause"]["detail"]
+    } else {
+        detail
+    };
+    assert_eq!(cause["code"], "host/entry-untrusted", "{refused}");
+    assert_eq!(cause["reason"]["kind"], "watcher_lost", "{refused}");
+    assert_eq!(cause["reason"]["cause"], "backend", "{refused}");
+    assert_eq!(
+        std::fs::read_to_string(hits).unwrap(),
+        "seam=norn-fs/watch stage=stream answer=fails\n"
+    );
     assert_eq!(
         std::fs::read_to_string(case.root.join("a.md")).unwrap(),
         TASK
     );
-    support::eventually("the vault watched again", || {
+    support::observed("the vault watched again", || {
         let answer = send(&case, Surface::Wire, &guarded("again"));
-        answer.to_string().contains("match_set_differs")
+        assert!(!answer["report"].is_object(), "{answer}");
+        if answer["error"]["detail"]["code"] != "vault/plan-refused" {
+            return Observed::pending(answer.to_string());
+        }
+        let failed = check(&answer);
+        // The replacement watcher can miss one write's five-second window.
+        if failed["check"] == "match_set_unknown"
+            && failed["detail"]
+                == "Norn did not receive every change made before this write within 5 seconds, \
+                    so which documents match is not known; send the plan again"
+        {
+            return Observed::pending(answer.to_string());
+        }
+        assert_eq!(failed["check"], "match_set_differs", "{answer}");
+        assert_eq!(
+            failed["unexpected"]["paths"],
+            json!(["tasks/claimant.md"]),
+            "{answer}"
+        );
+        Observed::Met(())
     });
     assert!(markers(&case.root).is_empty());
 }
