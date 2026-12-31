@@ -255,8 +255,7 @@ fn summed(big_endian: bool, [mut one, mut two]: [u32; 2], bytes: &[u8]) -> [u32;
         true => u32::from_be_bytes(bytes),
         false => u32::from_le_bytes(bytes),
     };
-    for pair in bytes.chunks_exact(8) {
-        let [a, b, c, d, e, f, g, h] = eight(pair, 0);
+    for &[a, b, c, d, e, f, g, h] in bytes.as_chunks::<8>().0 {
         one = one.wrapping_add(read([a, b, c, d])).wrapping_add(two);
         two = two.wrapping_add(read([e, f, g, h])).wrapping_add(one);
     }

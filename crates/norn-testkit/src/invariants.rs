@@ -172,20 +172,20 @@ pub const LINT_RULES: &[LintRule] = &[
         // second execution path. The kernel's own suites carve themselves out
         // at the use site, as the applier does.
         prefixes: &[
-            ("disallowed-methods", "norn_fs::stage"),
-            ("disallowed-methods", "norn_fs::publish"),
-            ("disallowed-methods", "norn_fs::confirm_landed"),
-            ("disallowed-methods", "norn_fs::confirm_staged"),
-            ("disallowed-methods", "norn_fs::discard"),
-            ("disallowed-methods", "norn_fs::remove_empty_folders"),
+            ("disallowed-methods", "norn_fs::write::stage"),
+            ("disallowed-methods", "norn_fs::write::publish"),
+            ("disallowed-methods", "norn_fs::write::confirm_landed"),
+            ("disallowed-methods", "norn_fs::write::confirm_staged"),
+            ("disallowed-methods", "norn_fs::write::discard"),
+            ("disallowed-methods", "norn_fs::write::remove_empty_folders"),
         ],
         required: &[
-            ("disallowed-methods", "norn_fs::stage"),
-            ("disallowed-methods", "norn_fs::publish"),
-            ("disallowed-methods", "norn_fs::confirm_landed"),
-            ("disallowed-methods", "norn_fs::confirm_staged"),
-            ("disallowed-methods", "norn_fs::discard"),
-            ("disallowed-methods", "norn_fs::remove_empty_folders"),
+            ("disallowed-methods", "norn_fs::write::stage"),
+            ("disallowed-methods", "norn_fs::write::publish"),
+            ("disallowed-methods", "norn_fs::write::confirm_landed"),
+            ("disallowed-methods", "norn_fs::write::confirm_staged"),
+            ("disallowed-methods", "norn_fs::write::discard"),
+            ("disallowed-methods", "norn_fs::write::remove_empty_folders"),
         ],
     },
 ];

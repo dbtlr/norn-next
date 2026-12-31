@@ -653,6 +653,10 @@ pub(crate) struct Connection {
 
 impl Connection {
     /// Dial `service` and verify, launching where it may.
+    #[expect(
+        clippy::result_large_err,
+        reason = "Both outcomes return the service to the caller. Boxing only the error would still leave it inline on success."
+    )]
     pub(crate) async fn open(mut service: Service) -> Result<Connection, (Service, Unreached)> {
         match service.verified().await {
             Ok(verified) => Ok(Connection { service, verified }),

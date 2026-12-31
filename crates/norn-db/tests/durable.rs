@@ -1830,7 +1830,7 @@ fn every_commit_in_a_log_names_its_database() {
     }
     let log = std::fs::read(beside(&path, "-wal")).unwrap();
     let mut commits = vec![Vec::new()];
-    for frame in log[LOG_HEADER..].chunks_exact(FRAME) {
+    for frame in log[LOG_HEADER..].as_chunks::<FRAME>().0 {
         commits.last_mut().unwrap().push(frame[..4] == [0, 0, 0, 2]);
         if frame[4..8] != [0; 4] {
             commits.push(Vec::new());
