@@ -14,9 +14,10 @@ license and ignore file. It omits the archive metadata, original manifest,
 changelog and package lockfile. The workspace locks the dependency graph.
 
 The patch changes `src/fsevent.rs`, `src/poll.rs` and `src/inotify.rs` and adds
-`src/inotify/watched.rs`. The only other difference in the copied files is
-trimmed trailing whitespace in `src/test.rs`. The workspace pins the version
-so an update cannot silently select an unpatched registry release.
+`src/inotify/watched.rs`. The comments in `src/config.rs` and `src/lib.rs`
+describe the patched polling and stream limits. The only other difference in
+the copied files is trimmed trailing whitespace in `src/test.rs`. The workspace
+pins the version so an update cannot silently select an unpatched release.
 
 ### FSEvents event-history barrier
 
@@ -37,12 +38,29 @@ A stream restarted in this mode replays from the same boundary again.
 `norn-fs` installs the entire plan with one `update_paths` call and publishes
 readiness only after the marker. Writes still awaiting an ID can arrive later.
 
-Version 9 already checks for a null `FSEventStreamCreate` result and a false
-`FSEventStreamStart` result. It returns startup failures through `watch`,
-`unwatch` and `update_paths`. If an edge fails, Norn returns the first error
-and drops the watcher, including any installed prefix. Teardown leaves the
-device event log intact, so another subscription can still replay it. These
-behaviours need no local FFI patch.
+### FSEvents descriptors and callback lifetime
+
+History streams keep the previous flags. Version 9 enables `WatchRoot` by
+default, which can hold a descriptor for every ancestor of each watched path.
+Even a one-document vault then exceeded the host's descriptor budget.
+Norn watches the vault's parent and the parents of registered symbolic links
+and checks root identity at synchronization and heal boundaries. It does not
+receive separate `RootChanged` events for renames higher in the directory tree.
+
+Ordinary watchers retain the upstream limit of one stream root per twelve
+available descriptor slots under the process's soft limit. This guards against
+FSEvents closing unrelated descriptors. History streams omit `WatchRoot` and
+its ancestor descriptors, so they neither reserve nor compete for those slots.
+Applying that limit to them would refuse an eleventh two-path vault at a soft
+limit of 256. Norn leaves the process limits alone.
+
+FSEvents can retain and release its callback context before
+`FSEventStreamCreate` returns null. The patch pairs the two callbacks so the
+stream holds its own reference and the caller drops only its own, regardless
+of the result. Creation and start failures return through `watch`, `unwatch`
+and `update_paths`. If an edge fails, Norn returns the first error and drops
+the watcher, including any installed prefix. Teardown leaves the device event
+log intact, so another subscription can still replay it.
 
 ### Stat-gated poll hashing
 

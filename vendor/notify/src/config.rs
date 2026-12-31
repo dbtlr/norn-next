@@ -115,7 +115,9 @@ impl Config {
 
     /// Compare file contents for [`PollWatcher`](crate::PollWatcher).
     ///
-    /// When enabled, each scan reads and hashes every regular file, increasing I/O and CPU usage.
+    /// Each scan hashes new files and files whose metadata changed. It rechecks
+    /// recent changes while timestamp precision could hide another write, then
+    /// reuses the hash until the next metadata change.
     /// Content changes produce `Modify(Data(Any))`; modification time changes with identical
     /// contents produce `Modify(Metadata(WriteTime))`.
     ///

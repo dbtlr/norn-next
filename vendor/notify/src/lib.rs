@@ -51,8 +51,9 @@
 //! Polling compares the state observed at each scan; changes that occur and are reverted between
 //! scans may be missed.
 //!
-//! Enable [`Config::with_compare_contents`] to detect changes that preserve modification times
-//! and file sizes. This reads and hashes every regular file on each scan.
+//! With [`Config::with_compare_contents`], the poller hashes new or changed files
+//! and rechecks recent changes. Once a file settles, it reuses the hash until
+//! the file's metadata changes.
 //!
 //! ### Docker with Linux on macOS M1
 //!
@@ -69,9 +70,10 @@
 //! ### macOS, FSEvents: limit on watched paths
 //!
 //! To avoid an FSEvents bug that closes unrelated file descriptors, notify limits the
-//! combined stream roots of its FSEvents watchers to `floor(soft RLIMIT_NOFILE / 12)`
+//! combined stream roots of watchers using `WatchRoot` to `floor(soft RLIMIT_NOFILE / 12)`
 //! per process (21 for a soft limit of 256). This is a precaution based on observed
 //! behavior, not a limit documented by Apple.
+//! Norn's history streams omit `WatchRoot` and do not count against this limit.
 //!
 //! Nested watches on the same volume share a recursive ancestor's stream root.
 //! Files beneath that root do not count separately.

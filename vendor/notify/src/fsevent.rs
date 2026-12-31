@@ -141,8 +141,7 @@ struct WatchInfo {
     deep_since: fs::FSEventStreamEventId,
 }
 
-// FSEvents applies the path limit across live streams, so all watcher instances
-// in this process must share the same count.
+// All streams using WatchRoot share the process's descriptor budget.
 static ACTIVE_FSEVENTS_PATHS: AtomicUsize = AtomicUsize::new(0);
 
 /// One watcher's share of the paths counted in [`ACTIVE_FSEVENTS_PATHS`].
@@ -443,19 +442,15 @@ struct StreamContextInfo {
     stop_flag: Arc<AtomicBool>,
 }
 
-// Free the context when the stream created by `FSEventStreamCreate` is released.
+unsafe extern "C-unwind" fn retain_context(info: *const libc::c_void) -> *const libc::c_void {
+    // SAFETY: The caller holds the Arc passed through into_raw throughout creation.
+    unsafe { Arc::increment_strong_count(info.cast::<StreamContextInfo>()) };
+    info
+}
+
 unsafe extern "C-unwind" fn release_context(info: *const libc::c_void) {
-    // Safety:
-    // - The [documentation] for `FSEventStreamContext` states that `release` is only
-    //   called when the stream is deallocated, so it is safe to convert `info` back into a
-    //   box and drop it.
-    //
-    // [docs]: https://developer.apple.com/documentation/coreservices/fseventstreamcontext?language=objc
-    unsafe {
-        drop(Box::from_raw(
-            info as *const StreamContextInfo as *mut StreamContextInfo,
-        ));
-    }
+    // SAFETY: Each release balances one reference taken by retain_context.
+    unsafe { Arc::decrement_strong_count(info.cast::<StreamContextInfo>()) };
 }
 
 impl FsEventWatcher {
@@ -463,6 +458,8 @@ impl FsEventWatcher {
     /// `history_done` runs after the historical events, even for an empty replay.
     /// The daemon may number earlier writes later, on the live side of the marker.
     /// `delivery_ended` runs after all reports in each callback, including live ones.
+    /// The caller watches the root's parent and checks root identity. This mode
+    /// does not request separate RootChanged reports for ancestor renames.
     pub fn with_event_history<F: EventHandler>(
         event_handler: F,
         since_when: fs::FSEventStreamEventId,
@@ -470,6 +467,8 @@ impl FsEventWatcher {
         delivery_ended: impl Fn() + Send + Sync + 'static,
     ) -> Result<Self> {
         let mut watcher = Self::new(event_handler, Config::default())?;
+        // WatchRoot holds a descriptor per ancestor of every watched path.
+        watcher.flags &= !fs::kFSEventStreamCreateFlagWatchRoot;
         watcher.history = Some(Arc::new(History {
             since: since_when,
             done: Box::new(history_done),
@@ -641,6 +640,11 @@ impl FsEventWatcher {
 
     /// Reserves replacement roots while retaining the running stream's reservation.
     fn reserve_roots(&mut self, roots: usize) -> Result<()> {
+        // History streams omit WatchRoot and its per-ancestor descriptors.
+        // Do not charge their paths against ordinary watchers' reservations.
+        if self.flags & fs::kFSEventStreamCreateFlagWatchRoot == 0 {
+            return Ok(());
+        }
         // Over roughly RLIMIT_NOFILE/10 paths across all live streams, FSEvents
         // closes fd 0, which this process owns. The corruption then surfaces as
         // EBADF on unrelated files.
@@ -887,15 +891,13 @@ impl FsEventWatcher {
         // on `CFRunLoopIsWaiting()` becoming true under heavy event load.
         let stop_flag = Arc::new(AtomicBool::new(false));
 
-        // The stream owns the callback context. Creation and spawn failures clean it up;
-        // panics before cleanup can still leak it.
         let recursive_info = Arc::new(Mutex::new(
             self.watches
                 .iter()
                 .map(|(path, entry)| (path.clone(), entry.info.clone()))
                 .collect(),
         ));
-        let context = Box::into_raw(Box::new(StreamContextInfo {
+        let context = Arc::into_raw(Arc::new(StreamContextInfo {
             history: self.history.clone(),
             event_handler: self.event_handler.clone(),
             recursive_info: recursive_info.clone(),
@@ -903,10 +905,10 @@ impl FsEventWatcher {
             stop_flag: stop_flag.clone(),
         }));
 
-        let stream_context = fs::FSEventStreamContext {
+        let mut stream_context = fs::FSEventStreamContext {
             version: 0,
-            info: context as *mut libc::c_void,
-            retain: None,
+            info: context.cast_mut().cast(),
+            retain: Some(retain_context),
             release: Some(release_context),
             copyDescription: None,
         };
@@ -927,19 +929,17 @@ impl FsEventWatcher {
             fs::FSEventStreamCreate(
                 cf::kCFAllocatorDefault,
                 Some(callback),
-                &stream_context as *const _ as *mut _,
+                &mut stream_context,
                 stream_paths.as_opaque(),
                 since_when,
                 self.latency,
                 self.flags,
             )
         };
+        // SAFETY: Drop only the caller's reference from into_raw. FSEvents
+        // can retain and release its own reference even when creation fails.
+        unsafe { drop(Arc::from_raw(context)) };
         if stream.is_null() {
-            // SAFETY: Apple documents `release` as called only when the stream is
-            // deallocated. No stream was created, so we still own the context.
-            unsafe {
-                release_context(context.cast());
-            }
             log::error!("FSEventStreamCreate returned NULL");
             return Err(Error::new(ErrorKind::WatchStartFailed));
         }
@@ -964,7 +964,7 @@ impl FsEventWatcher {
 
         // SAFETY: The stream is moved before it is scheduled or started. If spawning succeeds,
         // only the receiving thread accesses it: it schedules, starts, stops, invalidates and
-        // releases the stream on its own runloop. The stream owns its boxed StreamContextInfo until
+        // releases the stream on its own runloop. The stream retains its StreamContextInfo until
         // release_context runs; shared handler and watch data are protected by Arc<Mutex<_>>.
         // See Apple's create-then-schedule lifecycle:
         // https://developer.apple.com/library/archive/documentation/Darwin/Conceptual/FSEvents_ProgGuide/UsingtheFSEventsFramework/UsingtheFSEventsFramework.html
@@ -1143,7 +1143,7 @@ unsafe extern "C-unwind" fn callback(
 
     // An event handler may run this runloop itself. A stop that comes meanwhile ends that inner
     // run, which also performs the stop source, and leaves the runloop thread's own run going.
-    // SAFETY: The stream owns this boxed context and releases it only after callbacks finish.
+    // SAFETY: The stream retains the context until all callbacks finish.
     let info = unsafe { &*(info as *const StreamContextInfo) };
     if info.stop_flag.load(Ordering::Acquire) {
         // SAFETY: The callback runs on the runloop thread; the function does not use its argument.
@@ -1194,7 +1194,7 @@ unsafe fn callback_impl(
     event_ids: NonNull<fs::FSEventStreamEventId>,      // const FSEventStreamEventId eventIds[]
 ) {
     let event_paths = event_paths.as_ptr() as *const *const libc::c_char;
-    // SAFETY: The stream owns this boxed context and releases it only after callbacks finish.
+    // SAFETY: The stream retains the context until all callbacks finish.
     let info = unsafe { &*(info as *const StreamContextInfo) };
     let event_handler_mutex = &info.event_handler;
     let event_kinds = info.event_kinds;
@@ -3230,7 +3230,24 @@ mod tests {
         assert_eq!(ACTIVE_PATHS.load(Ordering::Relaxed), 0);
     }
 
-    // The `root_limit` tests fill the path budget, which every watcher in the
+    #[test]
+    fn history_streams_do_not_consume_the_watch_root_budget() {
+        static PATHS: AtomicUsize = AtomicUsize::new(0);
+        let mut history =
+            FsEventWatcher::with_event_history(|_| {}, current_event_id(), || {}, || {}).unwrap();
+        history.path_reservation = FseventsPathReservation::new(&PATHS);
+        history.reserve_roots(2).unwrap();
+        assert_eq!(PATHS.load(Ordering::Relaxed), 0);
+        assert_eq!(history.flags & fs::kFSEventStreamCreateFlagWatchRoot, 0);
+
+        let mut ordinary = FsEventWatcher::new(|_| {}, Config::default()).unwrap();
+        ordinary.path_reservation = FseventsPathReservation::new(&PATHS);
+        ordinary.reserve_roots(2).unwrap();
+        assert_eq!(PATHS.load(Ordering::Relaxed), 2);
+        assert_ne!(ordinary.flags & fs::kFSEventStreamCreateFlagWatchRoot, 0);
+    }
+
+    // The `root_limit` tests fill the path budget, which every ordinary watcher in the
     // process shares, and pin it to that of macOS's default descriptor limit.
     // They have to run without the other tests:
     // `fsevent::tests::root_limit -- --ignored --test-threads=1`.
@@ -3638,18 +3655,18 @@ mod tests {
 
         let event_handler: Arc<Mutex<dyn EventHandler>> =
             Arc::new(Mutex::new(|_: crate::Result<Event>| {}));
-        let info = Box::new(StreamContextInfo {
+        let info = Arc::new(StreamContextInfo {
             history: None,
             event_handler,
             recursive_info: Arc::default(),
             event_kinds: EventKindMask::ALL,
             stop_flag: handle.stop_flag.clone(),
         });
-        // The source owns its context and is released along with the runloop.
+        let raw = Arc::into_raw(info);
         let mut context = cf::CFRunLoopSourceContext {
             version: 0,
-            info: Box::into_raw(info).cast(),
-            retain: None,
+            info: raw.cast_mut().cast(),
+            retain: Some(retain_context),
             release: Some(release_context),
             copyDescription: None,
             equal: None,
@@ -3659,7 +3676,10 @@ mod tests {
             perform: Some(perform),
         };
         // SAFETY: `context` is valid for the call; the source copies it.
-        let source = unsafe { cf::CFRunLoopSource::new(None, 0, &mut context) }.expect("source");
+        let source = unsafe { cf::CFRunLoopSource::new(None, 0, &mut context) };
+        // SAFETY: The source retains its own reference through retain_context.
+        unsafe { drop(Arc::from_raw(raw)) };
+        let source = source.expect("source");
         (handle.runloop).add_source(Some(&source), unsafe { cf::kCFRunLoopDefaultMode });
 
         // As after an inner run that took the stop: the flag is set, the runloop is not stopped.
