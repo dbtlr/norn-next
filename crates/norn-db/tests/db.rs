@@ -589,10 +589,9 @@ mod ceremony {
 
     /// **A read-only connection cannot disarm itself.** The open flag is what
     /// refuses a write, and the authorizer is what keeps the connection from
-    /// reaching around it: the pragma that would relax `query_only`, the attach
-    /// that would reach a writable database, the temporary table that would be
-    /// writable inside the connection, and the table-valued pragma form that
-    /// spells a pragma as a table are each refused at statement preparation.
+    /// reaching around it. Setting pragmas, attaching a writable database and
+    /// creating a temporary table are refused at preparation. The table-valued
+    /// `pragma_table_info` query prepares but is refused on its first step.
     ///
     /// One pragma stands apart and is asserted here too: `data_version` is read
     /// with no value, sets nothing, and is what FTS5 runs on the connection for
@@ -644,10 +643,9 @@ mod ceremony {
     /// **A plan carries every column its statement reads, and taking it leaves the
     /// connection as it was.** The reads are SQLite's own report at preparation,
     /// so they name what the statement reads wherever in it the read is — a
-    /// subquery's included. On a sealed connection the seal judges the statement
-    /// while its plan is taken, so a statement the seal refuses has no plan, and
-    /// afterwards the seal and the handle's own transaction control stand as they
-    /// were; a writable connection writes afterwards as it did before.
+    /// subquery's included. A statement the seal refuses at preparation has
+    /// no plan. After an explain, the seal and the handle's transaction control
+    /// still apply, and a writable connection can still write.
     #[test]
     fn an_emitted_plan_carries_the_columns_its_statement_reads() {
         let scratch = Scratch::new("emitted-reads");
@@ -1167,8 +1165,8 @@ mod temporary {
         drop(writer);
         let mut snapshot = file.open_snapshot().unwrap();
         snapshot
-            .connection()
-            .trace_v2(TraceEventCodes::SQLITE_TRACE_CLOSE, Some(closing));
+            .trace_for_test(TraceEventCodes::SQLITE_TRACE_CLOSE, closing)
+            .unwrap();
         drop(file);
 
         assert!(
@@ -1333,6 +1331,33 @@ mod temporary {
         assert!(path.exists(), "the last reader keeps the file");
         drop(second);
         assert!(!path.exists(), "the last reader removes disposable storage");
+    }
+
+    #[test]
+    fn a_disposable_reader_records_the_same_columns_as_its_writer_and_stays_sealed() {
+        let scratch = norn_testkit::scratch::Scratch::new("result-plans");
+        let writer = TemporaryDatabase::create(&scratch.join("result.sqlite3"), 64, None).unwrap();
+        writer
+            .connection()
+            .execute_batch("CREATE TABLE result(value TEXT)")
+            .unwrap();
+        let sql = "SELECT value FROM result";
+        let expected = std::collections::BTreeSet::from([norn_db::ColumnRead {
+            table: "result".into(),
+            column: "value".into(),
+        }]);
+        assert_eq!(writer.emitted_plan(sql, []).unwrap().reads, expected);
+        let file = writer.shared_file().unwrap();
+        drop(writer);
+        let reader = file.open_reader().unwrap();
+        assert_eq!(reader.emitted_plan(sql, []).unwrap().reads, expected);
+        assert!(reader.emitted_plan("PRAGMA query_only = 0", []).is_err());
+        assert!(
+            reader
+                .connection()
+                .prepare("PRAGMA query_only = 0")
+                .is_err()
+        );
     }
 
     #[test]

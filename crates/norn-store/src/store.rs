@@ -222,7 +222,7 @@ impl SnapshotReader {
         };
         if grant.source.item.is_none() {
             let result = (|| {
-                let database = norn_db::open_read_only_until(
+                let mut database = norn_db::open_read_only_until(
                     self.source.as_ref().expect("pooled source"),
                     deadline,
                 )
@@ -237,7 +237,7 @@ impl SnapshotReader {
                 }
                 crate::read::register_functions(database.connection())?;
                 crate::resolve::register_functions(database.connection())?;
-                database.count_statements_begun();
+                database.count_statements_begun()?;
                 Ok::<_, StoreError>(database)
             })();
             match result {
@@ -1573,13 +1573,13 @@ impl Store {
         let reader = opened
             .adopted
             .map_err(StoreError::from)
-            .and_then(|database| {
+            .and_then(|mut database| {
                 crate::read::register_functions(database.connection())?;
                 crate::resolve::register_functions(database.connection())?;
                 // The connection counts from here, as it becomes a snapshot
                 // reader's: the open's statements above are the mint's, and
                 // are carried on the mint rather than on the count.
-                database.count_statements_begun();
+                database.count_statements_begun()?;
                 Ok(database)
             })
             .map(|database| SnapshotReader {

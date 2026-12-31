@@ -769,15 +769,27 @@ impl StopMark {
     }
 }
 
-/// Make `connection` stoppable by `mark` until the guard drops: its progress
-/// handler reads the mark, and a stop interrupts it. A mark already set is
-/// met here, under the interrupt's lock, so a stop is either met here or
-/// finds the handle.
-fn arm<'a>(mark: &'a Arc<StopMark>, connection: &Connection) -> Result<Armed<'a>, Halt> {
+/// Install the stop check through the sealed database handle.
+fn arm<'a>(mark: &'a Arc<StopMark>, database: &mut norn_db::Database) -> Result<Armed<'a>, Halt> {
+    let reading = Arc::clone(mark);
+    database
+        .interrupt_when(STOP_MARK_INTERVAL, move || reading.stopped())
+        .map_err(|error| error::sql("arming the verification's stop", error))?;
+    arm_interrupt(mark, database.connection())
+}
+
+/// The writable scratch copy has no database handle.
+fn arm_copy<'a>(mark: &'a Arc<StopMark>, connection: &mut Connection) -> Result<Armed<'a>, Halt> {
     let reading = Arc::clone(mark);
     connection
         .progress_handler(STOP_MARK_INTERVAL, Some(move || reading.stopped()))
         .map_err(|error| error::sql("arming the verification's stop", error))?;
+    arm_interrupt(mark, connection)
+}
+
+/// Check the mark under the interrupt's lock, so a stop is either met here
+/// or finds the handle. The progress check covers statements begun later.
+fn arm_interrupt<'a>(mark: &'a StopMark, connection: &Connection) -> Result<Armed<'a>, Halt> {
     let mut interrupt = mark.interrupt();
     if mark.stopped() {
         return Err(Halt::Stopped);
@@ -967,7 +979,7 @@ impl VerificationSource {
         let mut database =
             norn_db::open_read_only_to_verify(&self.path).map_err(StoreError::from)?;
         self.same_lifetime(&database)?;
-        let armed = arm(&self.mark, database.connection())?;
+        let armed = arm(&self.mark, &mut database)?;
         let checked = (|| -> Result<(), Halt> {
             self.in_snapshot(&mut database, between, |checks| checks.config_and_pages())?;
             self.in_snapshot(&mut database, between, |checks| checks.foreign_keys())?;
@@ -1010,13 +1022,13 @@ impl VerificationSource {
             let mut source =
                 norn_db::open_read_only_to_copy(&self.path, copy.0).map_err(StoreError::from)?;
             self.same_lifetime(&source)?;
-            let armed = arm(&self.mark, source.connection())?;
+            let armed = arm(&self.mark, &mut source)?;
             source.copy_into(copy.0).map_err(StoreError::from)?;
             crate::counters::observe_verification_wal_bytes(norn_db::wal_bytes(&self.path));
             drop(armed);
         }
         point(Some(&self.mark), between, VerificationPoint::CopyCheck)?;
-        let connection = match norn_db::connect(copy.0).map_err(StoreError::from)? {
+        let mut connection = match norn_db::connect(copy.0).map_err(StoreError::from)? {
             norn_db::Attempt::Connected(connection) => connection,
             norn_db::Attempt::Unreadable { detail } => {
                 // The copy was just written, so a copy that reads as no
@@ -1030,7 +1042,7 @@ impl VerificationSource {
                 .into());
             }
         };
-        let armed = arm(&self.mark, &connection)?;
+        let armed = arm_copy(&self.mark, &mut connection)?;
         // The copy's verdict stands for the store because `VACUUM INTO` keeps
         // every rowid this check compares: `documents` keys its rowid as `id`,
         // the index's content rowid, and each FTS5 shadow table keys its rows
@@ -1134,9 +1146,32 @@ mod tests {
     #[test]
     #[allow(clippy::disallowed_methods)] // Harness scaffolding: a connection with no file behind it.
     fn a_statement_begun_after_the_mark_is_set_is_stopped_by_the_connection() {
-        let connection = Connection::open_in_memory().unwrap();
+        let mut connection = Connection::open_in_memory().unwrap();
         let mark = Arc::new(StopMark::default());
-        let armed = arm(&mark, &connection).unwrap_or_else(|_| panic!("a mark nothing set"));
+        let armed =
+            arm_copy(&mark, &mut connection).unwrap_or_else(|_| panic!("a mark nothing set"));
+        assert_reads_stop_mark(&mark, &connection);
+        drop(armed);
+    }
+
+    #[test]
+    fn a_sealed_verification_reader_also_stops_inside_a_statement() {
+        use crate::{DerivationVersion, StoredPathOrder};
+        let scratch = norn_testkit::scratch::Scratch::new("verification-progress");
+        let store = Store::open_throwaway(
+            scratch.join("store.sqlite3"),
+            StoredPathOrder::Sensitive,
+            DerivationVersion::new(1),
+        )
+        .unwrap();
+        let mut database = norn_db::open_read_only_to_verify(store.database.path()).unwrap();
+        let mark = Arc::new(StopMark::default());
+        let armed = arm(&mark, &mut database).unwrap_or_else(|_| panic!("a mark nothing set"));
+        assert_reads_stop_mark(&mark, database.connection());
+        drop(armed);
+    }
+
+    fn assert_reads_stop_mark(mark: &StopMark, connection: &Connection) {
         let counted = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n \
                        WHERE i < 1000000) SELECT count(*) FROM n";
         let all: i64 = connection.query_row(counted, [], |row| row.get(0)).unwrap();
@@ -1153,6 +1188,5 @@ mod tests {
             Some(rusqlite::ErrorCode::OperationInterrupted),
             "{error:?}"
         );
-        drop(armed);
     }
 }

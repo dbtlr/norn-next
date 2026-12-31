@@ -662,7 +662,7 @@ impl Snapshot {
 fn query_problem(problem: &norn_db::rusqlite::Error) -> Option<String> {
     match problem {
         norn_db::rusqlite::Error::SqliteFailure(failure, message)
-            if failure.extended_code == norn_db::rusqlite::ffi::SQLITE_ERROR =>
+            if failure.extended_code.get() == norn_db::rusqlite::ffi::SQLITE_ERROR =>
         {
             Some(message.clone().unwrap_or_else(|| failure.to_string()))
         }

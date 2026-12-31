@@ -1695,7 +1695,7 @@ mod reconcile_query_tests {
         for models in [1, 2] {
             for count in [1024, 8192, 32768] {
                 let scratch = Scratch::new("semantic-reconcile-query-work");
-                let engine = Engine::open(
+                let mut engine = Engine::open(
                     scratch.join("semantic.sqlite3"),
                     Arc::new(StubEmbedder::new()),
                 )
@@ -1720,7 +1720,11 @@ mod reconcile_query_tests {
                     }
                 }
                 transaction.commit().unwrap();
-                connection.trace_v2(TraceEventCodes::SQLITE_TRACE_PROFILE, Some(capture_query));
+                engine
+                    .database
+                    .trace_for_test(TraceEventCodes::SQLITE_TRACE_PROFILE, capture_query)
+                    .unwrap();
+                let connection = engine.database.connection();
                 let late = format!("docs/{:06}.md", count - RECONCILE_PAGE - 1);
                 let end = format!("docs/{:06}.md", count - 1);
                 for (boundary, after, expected) in [

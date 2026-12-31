@@ -577,10 +577,10 @@ fn a_store_with_long_steps(
     let body = "a body long enough to fill pages of the database\n".repeat(128);
     let mut written = 0usize;
     let mut steps = [(VerificationPoint::Check, 1, Duration::ZERO); 3];
-    // Grow in batched chunks until every timed verification step works long
-    // enough (>= 30ms) to be interrupted mid-flight, whether SQLite is built
-    // at opt-level 0 or opt-level 3.
-    for _ in 0..4 {
+    // Stop growing as soon as every step takes at least 30 ms of CPU time.
+    // Optimized SQLite 3.55 can still copy 6,000 documents in under 30 ms,
+    // so leave room for another 6,000 on fast machines.
+    for _ in 0..8 {
         let mut request = store.begin_request();
         let docs: Vec<_> = (written..written + 1_500)
             .map(|at| document(&format!("{at}.md"), "hash-1", &body))

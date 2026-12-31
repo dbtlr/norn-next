@@ -111,12 +111,10 @@ pub struct Database {
     epoch: String,
     /// Raised while this handle runs its own transaction control, and down
     /// everywhere else. A sealed read-only connection reads it through its
-    /// authorizer; a writable one has no authorizer and is unaffected by it.
+    /// authorizer; a writable one admits every action.
     /// See [`arm_the_snapshot_control`].
     snapshot_control: Arc<AtomicBool>,
-    /// Whether the connection is read-only, and so sealed by the authorizer
-    /// [`arm_the_snapshot_control`] installs. A writable connection has none.
-    sealed: bool,
+    recorder: Arc<ReadRecorder>,
     /// The URI filename of the one target a copy connection writes a copy
     /// to, and `None` on every other connection: [`Database::copy_into`]
     /// refuses a connection without one, or another target.
@@ -125,19 +123,8 @@ pub struct Database {
 
 #[cfg(test)]
 thread_local! {
-    /// How many times the current thread's recorder authorizer has recorded a
-    /// read, since a test on that thread last reset it.
-    ///
-    /// The recorder's verdicts are provably identical to the connection's own
-    /// — both answer through [`sealed_verdict`] — so a suite cannot tell the
-    /// two apart by what a statement is allowed to do. This is the one place
-    /// they differ: the recorder counts here and the connection's own
-    /// authorizer never touches this counter, so a read prepared while the
-    /// recorder has outlived [`Database::recording_reads`] is the one thing
-    /// this counter can catch that an authorization verdict cannot.
-    /// Thread-local rather than a shared static so that `cargo test`'s
-    /// default one-thread-per-test does not let one suite's recording
-    /// pollute another's count.
+    /// Count captured reads independently of policy decisions, so a test can
+    /// detect a recording window that outlived a panic or preparation error.
     static RECORDER_INVOCATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -163,7 +150,7 @@ impl Database {
     /// The count is taken beside the epoch read and before it is run, for the
     /// reason [`connect_read_only_counting`] gives.
     fn adopt_counting(
-        connection: Connection,
+        mut connection: Connection,
         path: &Path,
         statements: &mut u64,
     ) -> Result<Self, DbError> {
@@ -179,16 +166,18 @@ impl Database {
         let sealed = connection
             .is_readonly(rusqlite::MAIN_DB)
             .map_err(|error| error::sql("reading the mode the database is open in", error))?;
-        if sealed {
-            arm_the_snapshot_control(&connection, Arc::clone(&snapshot_control))?;
-        }
+        let recorder = if sealed {
+            arm_the_snapshot_control(&mut connection, Arc::clone(&snapshot_control))?
+        } else {
+            ReadRecorder::for_writer(&mut connection)?
+        };
         Ok(Database {
             connection,
             temporary_file: None,
             path: path.to_path_buf(),
             epoch,
             snapshot_control,
-            sealed,
+            recorder,
             copy_target: None,
         })
     }
@@ -201,29 +190,14 @@ impl Database {
 
     /// Run `prepare`, reporting every column a statement it prepares reads.
     ///
-    /// **SQLite's authorizer is what reports a read**, once per column a
-    /// statement reads, while the statement is prepared, wherever in the
-    /// statement the read stands. A connection has one authorizer, so the one
-    /// installed for the length of `prepare` records each read and hands the
-    /// verdict to the connection's own: a sealed connection's seal, the
-    /// handle's transaction control included, judges every statement exactly
-    /// as it does outside, and a writable connection, which has no
-    /// authorizer, is refused nothing. The connection's own authorizer is
-    /// reinstated whichever way `prepare` ended, a panic out of `prepare`
-    /// included — [`ReinstateOwnAuthorizer`] is the guard that makes the panic
-    /// case true.
-    ///
-    /// Installing an authorizer expires the connection's prepared statements,
-    /// so each is prepared again the next time it runs.
+    /// The authorizer reports columns while SQLite prepares the statement.
+    /// Recording ends before the caller binds or steps it, even though the
+    /// prepared statement still borrows this connection.
     pub(crate) fn recording_reads<'a, T>(
         &'a self,
         prepare: impl FnOnce(&'a Connection) -> Result<T, DbError>,
     ) -> Result<(T, BTreeSet<ColumnRead>), DbError> {
-        recording_reads(
-            &self.connection,
-            self.sealed.then(|| Arc::clone(&self.snapshot_control)),
-            prepare,
-        )
+        self.recorder.record(|| prepare(&self.connection))
     }
 
     /// Count every statement SQLite begins on this connection from here on,
@@ -250,11 +224,28 @@ impl Database {
     /// that thread in that stretch. Statements this connection ran before this
     /// call are not counted, which is how an open's own statements stay out of
     /// the count of a connection that starts counting once it is opened.
-    pub fn count_statements_begun(&self) {
-        self.connection.trace_v2(
-            TraceEventCodes::SQLITE_TRACE_STMT,
-            Some(count_one_statement_begun),
-        );
+    pub fn count_statements_begun(&mut self) -> Result<(), DbError> {
+        count_statements_on(&mut self.connection)
+    }
+
+    /// Let a verification stop an in-flight statement without granting it
+    /// mutable access to the connection's authorizer.
+    pub fn interrupt_when(
+        &mut self,
+        interval: i32,
+        stopped: impl FnMut() -> bool + Send + 'static,
+    ) -> rusqlite::Result<()> {
+        self.connection.progress_handler(interval, Some(stopped))
+    }
+
+    /// Replace the statement trace for a test observing execution or close.
+    #[cfg(feature = "induced-failure")]
+    pub fn trace_for_test(
+        &mut self,
+        events: TraceEventCodes,
+        observe: fn(TraceEvent<'_>),
+    ) -> rusqlite::Result<()> {
+        self.connection.trace_v2(events, Some(observe))
     }
 
     /// The database file this handle is holding.
@@ -386,11 +377,20 @@ thread_local! {
     static STATEMENTS_BEGUN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+pub(crate) fn count_statements_on(connection: &mut Connection) -> Result<(), DbError> {
+    connection
+        .trace_v2(
+            TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(count_one_statement_begun),
+        )
+        .map_err(|error| error::sql("counting statements begun", error))
+}
+
 /// The statement trace [`Database::count_statements_begun`] installs: one
 /// statement begun, counted on the thread SQLite began it on. Where
 /// `induced-failure` keeps a statement record, its text is recorded too.
 #[cfg_attr(not(feature = "induced-failure"), allow(unused_variables))]
-pub(crate) fn count_one_statement_begun(event: TraceEvent<'_>) {
+fn count_one_statement_begun(event: TraceEvent<'_>) {
     if let TraceEvent::Stmt(_, sql) = event {
         STATEMENTS_BEGUN.with(|begun| begun.set(begun.get().saturating_add(1)));
         #[cfg(feature = "induced-failure")]
@@ -480,7 +480,7 @@ pub fn connect(path: &Path) -> Result<Attempt, DbError> {
     #[cfg(feature = "induced-failure")]
     crate::faults::cap_the_pages(&connection)?;
     #[cfg(feature = "induced-failure")]
-    crate::faults::trace_if_recording(&connection);
+    let connection = crate::faults::trace_if_recording(connection)?;
     Ok(Attempt::Connected(connection))
 }
 
@@ -561,7 +561,7 @@ fn connect_read_only_bounded(
             READ_ONLY_FLAGS.union(OpenFlags::SQLITE_OPEN_URI),
         ),
     };
-    let connection = opened.map_err(|error| DbError::Lifecycle {
+    let mut connection = opened.map_err(|error| DbError::Lifecycle {
         operation: "opening the database read-only",
         path: path.to_path_buf(),
         message: error.to_string(),
@@ -601,7 +601,7 @@ fn connect_read_only_bounded(
         .authorizer(Some(refuse_everything_but_reading))
         .map_err(|error| error::sql("sealing the read-only connection", error))?;
     #[cfg(feature = "induced-failure")]
-    crate::faults::trace_if_recording(&connection);
+    let connection = crate::faults::trace_if_recording(connection)?;
     Ok(connection)
 }
 
@@ -653,14 +653,12 @@ pub fn open_read_only(path: &Path) -> ReadOnlyOpen {
 /// to stop after a count or to check one table only. A read connection a
 /// request is answered on admits neither, because no read answers with them.
 pub fn open_read_only_to_verify(path: &Path) -> Result<Database, DbError> {
-    let database = open_read_only(path).adopted?;
+    let mut database = open_read_only(path).adopted?;
     let control = Arc::clone(&database.snapshot_control);
-    database
-        .connection
-        .authorizer(Some(move |context: AuthContext<'_>| {
-            verification_verdict(&control, context)
-        }))
-        .map_err(|error| error::sql("sealing the verification connection", error))?;
+    database.recorder = ReadRecorder::install(&mut database.connection, move |context| {
+        verification_verdict(&control, context)
+    })
+    .map_err(|error| error::sql("sealing the verification connection", error))?;
     Ok(database)
 }
 
@@ -690,12 +688,10 @@ pub fn open_read_only_to_copy(path: &Path, target: &Path) -> Result<Database, Db
     let control = Arc::clone(&database.snapshot_control);
     let target = uri_filename(target);
     let admitted = target.clone();
-    database
-        .connection
-        .authorizer(Some(move |context: AuthContext<'_>| {
-            copy_verdict(&control, &admitted, context)
-        }))
-        .map_err(|error| error::sql("sealing the copy connection", error))?;
+    database.recorder = ReadRecorder::install(&mut database.connection, move |context| {
+        copy_verdict(&control, &admitted, context)
+    })
+    .map_err(|error| error::sql("sealing the copy connection", error))?;
     database.copy_target = Some(target);
     Ok(database)
 }
@@ -849,92 +845,80 @@ impl Drop for SnapshotControl<'_> {
 /// adjudicated for, and go on reading whatever is committed next — while the
 /// reading that read carries still named the generation it started at.
 ///
-/// A writable connection has no authorizer, so nothing consults the flag on
-/// one and a writer's transactions are unaffected.
+/// The writable policy ignores the flag, so writer transactions are unaffected.
 pub(crate) fn arm_the_snapshot_control(
-    connection: &Connection,
+    connection: &mut Connection,
     control: Arc<AtomicBool>,
-) -> Result<(), DbError> {
-    connection
-        .authorizer(Some(move |context: AuthContext<'_>| {
-            sealed_verdict(&control, context)
-        }))
+) -> Result<Arc<ReadRecorder>, DbError> {
+    ReadRecorder::install(connection, move |context| sealed_verdict(&control, context))
         .map_err(|error| error::sql("binding the snapshot control to its handle", error))
 }
 
-/// Record column reads while preserving the connection's authorization policy.
-/// The original policy is restored on return and unwind.
-pub(crate) fn recording_reads<'a, T>(
-    connection: &'a Connection,
-    seal: Option<Arc<AtomicBool>>,
-    prepare: impl FnOnce(&'a Connection) -> Result<T, DbError>,
-) -> Result<(T, BTreeSet<ColumnRead>), DbError> {
-    let recorded = Arc::new(Mutex::new(BTreeSet::new()));
-    let sink = Arc::clone(&recorded);
-    let policy = seal.clone();
-    connection
-        .authorizer(Some(move |context: AuthContext<'_>| {
+/// The connection's authorizer stays installed across explains, so recording
+/// cannot change its policy or expire prepared statements. The connection is
+/// Send but not Sync. The hook runs synchronously on its borrower's thread,
+/// so the relaxed flag only keeps ordinary prepares out of the mutex.
+#[derive(Debug, Default)]
+pub(crate) struct ReadRecorder {
+    active: AtomicBool,
+    reads: Mutex<BTreeSet<ColumnRead>>,
+}
+
+impl ReadRecorder {
+    pub(crate) fn for_writer(connection: &mut Connection) -> Result<Arc<Self>, DbError> {
+        Self::install(connection, |_| Authorization::Allow)
+            .map_err(|error| error::sql("installing the read recorder", error))
+    }
+
+    fn install(
+        connection: &mut Connection,
+        policy: impl Fn(AuthContext<'_>) -> Authorization + Send + 'static,
+    ) -> rusqlite::Result<Arc<Self>> {
+        let recorder = Arc::new(Self::default());
+        let sink = Arc::clone(&recorder);
+        connection.authorizer(Some(move |context: AuthContext<'_>| {
             if let AuthAction::Read {
                 table_name,
                 column_name,
             } = context.action
+                && sink.active.load(Ordering::Relaxed)
             {
                 #[cfg(test)]
                 RECORDER_INVOCATIONS.with(|count| count.set(count.get() + 1));
-                sink.lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .insert(ColumnRead {
-                        table: table_name.to_string(),
-                        column: column_name.to_string(),
-                    });
+                sink.reads().insert(ColumnRead {
+                    table: table_name.to_string(),
+                    column: column_name.to_string(),
+                });
             }
-            match &policy {
-                Some(control) => sealed_verdict(control, context),
-                None => Authorization::Allow,
-            }
-        }))
-        .map_err(|error| error::sql("recording the columns a statement reads", error))?;
-    let restore = ReinstateOwnAuthorizer {
-        connection,
-        seal,
-        armed: true,
-    };
-    let prepared = prepare(connection);
-    let restored = restore.run();
-    let value = prepared?;
-    restored?;
-    let reads = std::mem::take(&mut *recorded.lock().unwrap_or_else(PoisonError::into_inner));
-    Ok((value, reads))
-}
-
-struct ReinstateOwnAuthorizer<'a> {
-    connection: &'a Connection,
-    seal: Option<Arc<AtomicBool>>,
-    armed: bool,
-}
-
-impl ReinstateOwnAuthorizer<'_> {
-    fn restore(&self) -> Result<(), DbError> {
-        match &self.seal {
-            Some(control) => arm_the_snapshot_control(self.connection, Arc::clone(control)),
-            None => self
-                .connection
-                .authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
-                .map_err(|error| error::sql("removing the read recorder", error)),
-        }
+            policy(context)
+        }))?;
+        Ok(recorder)
     }
 
-    fn run(mut self) -> Result<(), DbError> {
-        self.armed = false;
-        self.restore()
+    fn reads(&self) -> std::sync::MutexGuard<'_, BTreeSet<ColumnRead>> {
+        self.reads.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Only the uncached prepare of this explain runs inside the guard.
+    pub(crate) fn record<T>(
+        &self,
+        prepare: impl FnOnce() -> Result<T, DbError>,
+    ) -> Result<(T, BTreeSet<ColumnRead>), DbError> {
+        self.active.store(true, Ordering::Relaxed);
+        let _recording = Recording(self);
+        let value = prepare()?;
+        let reads = std::mem::take(&mut *self.reads());
+        Ok((value, reads))
     }
 }
 
-impl Drop for ReinstateOwnAuthorizer<'_> {
+/// Discard partial reads on a preparation error or unwind.
+struct Recording<'a>(&'a ReadRecorder);
+
+impl Drop for Recording<'_> {
     fn drop(&mut self) {
-        if self.armed {
-            let _ = self.restore();
-        }
+        self.0.active.store(false, Ordering::Relaxed);
+        self.0.reads().clear();
     }
 }
 
@@ -951,11 +935,10 @@ fn sealed_verdict(control: &AtomicBool, context: AuthContext<'_>) -> Authorizati
 ///
 /// **Deny by default.** The allowed set is reading a column, the `SELECT` that
 /// reads it, the functions a predicate applies, and the one pragma named
-/// below. Everything else is refused at statement preparation — the writes the
-/// file mode already refuses, and, past those, every setting `PRAGMA` so the
-/// connection cannot relax its own settings, `ATTACH` so it cannot reach a
-/// database that is writable, and temporary objects so there is no writable
-/// table inside the connection either.
+/// below. During preparation the authorizer refuses writes even when the
+/// file mode would already prevent them. It also refuses setting pragmas,
+/// `ATTACH` and temporary objects so the connection cannot relax its own
+/// settings, reach a writable database or create a writable table of its own.
 ///
 /// **Transaction control is denied here**, so the snapshot a read is
 /// adjudicated for cannot be ended by a statement composed over its
@@ -974,9 +957,9 @@ fn sealed_verdict(control: &AtomicBool, context: AuthContext<'_>) -> Authorizati
 /// opens no pragma surface: `PRAGMA query_only = 0`, `PRAGMA foreign_keys =
 /// OFF` and every other setting are refused exactly as they were.
 ///
-/// **The table-valued pragma form is a pragma here, and is refused.** `SELECT
-/// ... FROM pragma_table_info('documents')` reaches this as the pragma it
-/// spells rather than as a read of a table, so it is denied with the rest.
+/// **A table-valued pragma can prepare and still be refused.** `SELECT
+/// ... FROM pragma_table_info('documents')` prepares as a table read. The
+/// first step invokes the underlying pragma, which the authorizer denies.
 /// Nothing a read answers needs it: a read answers about a client's rows, and
 /// the schema facts a read reports are rows of the client's own meta table and
 /// of `sqlite_master`, both of which this connection reads.
@@ -1241,7 +1224,7 @@ fn open_standing(path: &Path, seen: Standing, seal: Seal) -> Result<Option<Conne
             format!("SQLite refused the read-only file layer (code {code})"),
         )
     })?;
-    let connection = Connection::open_with_flags_and_vfs(
+    let mut connection = Connection::open_with_flags_and_vfs(
         format!("{}?{parameter}", uri_filename(path)),
         READ_ONLY_FLAGS.union(OpenFlags::SQLITE_OPEN_URI),
         crate::at_rest_vfs::NAME,
@@ -1298,7 +1281,7 @@ mod tests {
 
     #[test]
     fn a_reused_connection_replaces_its_previous_busy_wait_budget() {
-        let (_scratch, database) = sealed_database("reused-busy-budget", "trial", "value");
+        let (_scratch, mut database) = sealed_database("reused-busy-budget", "trial", "value");
         database
             .bound_busy_waits_until(std::time::Instant::now() + std::time::Duration::from_secs(5))
             .unwrap();
@@ -1359,7 +1342,10 @@ mod tests {
         let database =
             Database::adopt(read_only, &path).expect("adopting the read-only trial database");
         assert!(
-            database.sealed,
+            database
+                .connection()
+                .is_readonly(rusqlite::MAIN_DB)
+                .unwrap(),
             "a read-only open is what recording_reads records against a seal"
         );
         database
@@ -1443,6 +1429,8 @@ mod tests {
         let elsewhere = scratch.join("elsewhere.sqlite3");
         let mut copying = open_read_only_to_copy(&path, &target).expect("a copy connection");
 
+        let plan = copying.emitted_plan("SELECT value FROM trial", []).unwrap();
+        assert_eq!(plan.reads.len(), 1);
         let refused = copying.copy_into(&elsewhere);
         assert!(refused.is_err() && !elsewhere.exists(), "{refused:?}");
         for statement in [
@@ -1474,26 +1462,58 @@ mod tests {
         assert_eq!(rows, 1, "the copy wrote the database it copied");
     }
 
-    /// A `prepare` that panics before touching the connection, standing in for
-    /// whatever real preparation panicked partway through: the recorder
-    /// [`Database::recording_reads`] installed for this call is what a caller
-    /// is left with either way.
-    fn panicking_prepare(_connection: &Connection) -> Result<(), DbError> {
+    #[test]
+    fn explaining_keeps_the_verification_seal_even_after_a_refusal() {
+        let (_scratch, sealed) = sealed_database("verify-after-plan", "trial", "value");
+        let verifying = open_read_only_to_verify(sealed.path()).unwrap();
+        let plan = verifying
+            .emitted_plan("SELECT value FROM trial", [])
+            .unwrap();
+        assert_eq!(
+            plan.reads,
+            BTreeSet::from([ColumnRead {
+                table: "trial".into(),
+                column: "value".into(),
+            }])
+        );
+        assert!(verifying.emitted_plan("PRAGMA query_only = 0", []).is_err());
+        let connection = verifying.connection();
+        RECORDER_INVOCATIONS.set(0);
+        connection.prepare("SELECT value FROM trial").unwrap();
+        assert_eq!(
+            RECORDER_INVOCATIONS.get(),
+            0,
+            "a refusal kept recording reads"
+        );
+        assert!(connection.prepare("PRAGMA query_only = 0").is_err());
+        assert!(connection.prepare("PRAGMA integrity_check(1)").is_err());
+        let verdict: String = connection
+            .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(verdict, "ok");
+    }
+
+    #[test]
+    fn explaining_does_not_expire_a_cached_statement() {
+        let (_scratch, database) = sealed_database("plan-cache", "trial", "value");
+        let sql = "SELECT value FROM trial";
+        let mut cached = database.connection().prepare_cached(sql).unwrap();
+        let plan = database.emitted_plan(sql, []).unwrap();
+        assert_eq!(plan.reads.len(), 1);
+        let value: String = cached.query_row([], |row| row.get(0)).unwrap();
+        assert_eq!(value, "x");
+        assert_eq!(cached.get_status(rusqlite::StatementStatus::RePrepare), 0);
+    }
+
+    /// Capture a read before unwinding to check both the recording window
+    /// and the fate of the partially collected columns.
+    fn panicking_prepare(connection: &Connection) -> Result<(), DbError> {
+        connection.prepare("SELECT label FROM trial").unwrap();
         panic!("a plan whose preparation panics")
     }
 
-    /// A panic out of `prepare` still leaves the connection with its own
-    /// authorizer, not the recorder installed for the call that panicked.
-    ///
-    /// The recorder's verdicts are provably identical to the connection's
-    /// own — both answer through [`sealed_verdict`] against the same seal —
-    /// so a write is refused whichever one answers it, fixed or not; that
-    /// assertion alone cannot fail on the pre-fix code. [`RECORDER_INVOCATIONS`]
-    /// is the one thing that can: the connection's own authorizer never
-    /// touches it, so a read that increments it after the panic is a read the
-    /// leaked recorder — not the reinstated seal — answered.
     #[test]
-    fn a_panic_out_of_prepare_still_reinstates_the_connections_own_authorizer() {
+    fn a_panic_out_of_prepare_ends_recording_and_keeps_the_seal() {
         let (_scratch, database) =
             sealed_database("norn-db-recording-reads-panic", "trial", "label");
 
@@ -1513,8 +1533,20 @@ mod tests {
         assert_eq!(
             RECORDER_INVOCATIONS.with(|count| count.get()),
             0,
-            "the connection's own authorizer answered this prepare, not the recorder \
-             the panicked call installed"
+            "the panicked call kept recording reads"
+        );
+        assert!(
+            database
+                .connection()
+                .prepare("PRAGMA query_only = 0")
+                .is_err()
+        );
+        assert!(
+            database
+                .emitted_plan("SELECT 1", [])
+                .unwrap()
+                .reads
+                .is_empty()
         );
 
         let write = database.connection().execute("DELETE FROM trial", []);
@@ -1547,7 +1579,7 @@ mod tests {
             "a connection that does not count its statements moved the count"
         );
 
-        database.count_statements_begun();
+        database.count_statements_begun().unwrap();
         let before = statements_begun_on_this_thread();
         database.open_snapshot().expect("a snapshot opens");
         read_the_epoch(&database);

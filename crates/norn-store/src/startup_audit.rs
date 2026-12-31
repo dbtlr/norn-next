@@ -303,7 +303,7 @@ fn validate_schema(connection: &Connection) -> Result<(), StoreError> {
     }
     for &(table, _) in COLUMNS {
         let statement = read(connection.prepare(&format!("SELECT * FROM {table} LIMIT 0")))?;
-        if statement.column_names() != columns(table).collect::<Vec<_>>() {
+        if statement.column_names().ne(columns(table)) {
             return Err(damaged(format!(
                 "startup audit found unexpected columns in {table}"
             )));
