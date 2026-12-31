@@ -1762,8 +1762,8 @@ fn is_platform_root_alias(_: &Path) -> bool {
 /// Install a whole coverage plan through the backend's bulk-registration seam.
 ///
 /// FSEvents starts one stream for the batch. Other backends can apply a
-/// prefix before refusing a path. Return the original refusal, including its
-/// path, and let the caller drop the whole watcher on any failure.
+/// prefix before refusing a path. Return the source error with any paths it
+/// carries. The caller drops the whole watcher on any failure.
 fn install(
     watcher: &mut dyn notify::Watcher,
     plan: Vec<(PathBuf, RecursiveMode)>,
