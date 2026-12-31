@@ -40,7 +40,6 @@ unify = [
     "dep:serde_json",
     "dep:smallvec",
     "dep:subtle",
-    "dep:syn",
     "dep:syn2",
     "dep:tokio",
 ]
@@ -71,14 +70,19 @@ regex-syntax = { version = "0.8", optional = true }
 rustix = { workspace = true, optional = true, features = ["net", "process", "termios"] }
 serde = { workspace = true, optional = true, features = ["alloc", "rc"] }
 serde_json = { workspace = true, optional = true, features = ["alloc", "preserve_order"] }
+# Hyper enables both features on smallvec 1. Without this entry, norn-store
+# reaches v1 through rusqlite and idna without const_new. Version 2 cannot
+# unify those builds.
 smallvec = { version = "1", optional = true, features = ["const_generics", "const_new"] }
 subtle = { version = "2.6", optional = true, features = ["const-generics", "i128", "std"] }
 tokio = { version = "1.52", optional = true, features = ["bytes", "fs", "io-std", "io-util", "macros", "net", "process", "rt", "signal", "sync", "time"] }
 
 [build-dependencies]
-# Unifies host/proc-macro features on `syn` v3 (activated by ICU4X derives in
-# the workspace graph) so `-p <crate>` test runs reuse proc-macro builds.
-syn = { version = "3", optional = true, features = ["extra-traits", "fold", "full", "visit"] }
-# Unifies `syn` v2, which `curve25519-dalek`'s derive builds with `full` and
-# `jsonschema`'s `strum` derives reach without it.
+# On x86_64 Linux, `curve25519-dalek`'s derive builds syn 2 with `full`.
+# `jsonschema`'s `strum` derives would otherwise build it without `full`.
 syn2 = { package = "syn", version = "2", optional = true, features = ["full"] }
+
+# This empty crate uses dependencies only for their effect on feature resolution.
+# The feature_unification test checks that effect across packages and CI shards.
+[lints.cargo]
+unused_dependencies = "allow"

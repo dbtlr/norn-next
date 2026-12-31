@@ -861,3 +861,24 @@ pub use write::new::{NewParams, NewSubject};
 pub use write::repair::RepairParams;
 pub use write::rewrite_wikilink::RewriteWikilinkParams;
 pub use write::set::{FieldChange, SetParams};
+
+// Keep the public TryFrom conversions as the single grammar for both entry points.
+macro_rules! parse_via_try_from {
+    ($ty:ty, $error:ty) => {
+        impl std::str::FromStr for $ty {
+            type Err = $error;
+
+            fn from_str(value: &str) -> Result<Self, Self::Err> {
+                Self::try_from(value)
+            }
+        }
+    };
+}
+
+parse_via_try_from!(Addressing, UnknownAddressing);
+parse_via_try_from!(FindingKind, UnknownFindingKind);
+parse_via_try_from!(FindingSelector, UnknownFindingKind);
+parse_via_try_from!(PollBackend, UnknownPollBackend);
+parse_via_try_from!(RequestScope, UnknownRequestScope);
+parse_via_try_from!(Severity, UnknownSeverity);
+parse_via_try_from!(Verb, UnknownVerb);

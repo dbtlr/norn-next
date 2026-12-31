@@ -1757,7 +1757,9 @@ case $url in
     "$origin/download/"*)
         file='{releases}'/${{url#"$origin/download/"}}
         [ -f "$file" ] || exit 22
-        cat "$file" > "$out" || exit $?
+        # Read before writing like curl. GNU cat can attempt another file
+        # copy at EOF and hit the size limit even for an exact fit.
+        dd if="$file" of="$out" bs=65536 2>/dev/null || exit $?
         case $file in *.tar.xz) echo received >> '{log}' ;; esac ;;
     *) exit 6 ;;
 esac

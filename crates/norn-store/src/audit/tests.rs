@@ -1055,7 +1055,9 @@ fn a_torn_database_file_still_says_whose_it_is() {
         let ([own_main, own_log], own_after) = make(&own, "/srv/notes");
         let ([_, _], other_after) = make(&other, &long);
         let pages: std::collections::BTreeSet<u8> = own_log[32..]
-            .chunks_exact(24 + 4096)
+            .as_chunks::<{ 24 + 4096 }>()
+            .0
+            .iter()
             .filter(|frame| frame[..3] == [0; 3])
             .map(|frame| frame[3])
             .collect();

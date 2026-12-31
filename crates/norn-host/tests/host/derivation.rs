@@ -60,8 +60,8 @@ use norn_wire::{FindingKind, LinkAddressKind, ValidateParams, ValidateReport, Va
 /// The digest the corpus derives to, and the derivation version it was taken
 /// under.
 const PINNED: (DerivationVersion, &str) = (
-    DerivationVersion::new(24),
-    "09147749f6b54eb4ffd0cb1b1dd2b3062a15a65fb583755344fb56c88896b60a",
+    DerivationVersion::new(25),
+    "1d89701e62b78c0146eeef2afb4f9ae0389971aa5072bd45a9f5bbc8a7db9d6f",
 );
 
 /// The vault schema the main corpus is derived under: a field of every
@@ -212,6 +212,14 @@ fn corpus() -> Vec<(&'static str, Vec<u8>)> {
         (
             "Ünïcode Straße.md",
             "## 日本語\n\nA #café tag and a [[Glossary|glossary]] link.\n"
+                .as_bytes()
+                .to_vec(),
+        ),
+        // Unicode 18 added a letter at U+18E00 and a lowercase mapping for
+        // U+A7DD. Both changes affect rows derived from unchanged documents.
+        (
+            "unicode-18.md",
+            "# A\u{18e00}B\n\n#x\u{18e00}y #\u{a7dd}t\n"
                 .as_bytes()
                 .to_vec(),
         ),
@@ -918,6 +926,21 @@ fn assert_the_corpus_exercises_every_fact(rows: &DerivedRows) {
         "the exempt template originated a finding"
     );
     assert!(!document("Glossary.md").validation_exempt);
+
+    let unicode = document("unicode-18.md");
+    assert_eq!(unicode.headings[0].slug, "a\u{18e00}b");
+    assert!(
+        unicode
+            .tags
+            .iter()
+            .any(|tag| tag.fact.name == "x\u{18e00}y")
+    );
+    assert!(
+        unicode
+            .tags
+            .iter()
+            .any(|tag| tag.fact.name == "\u{a7dd}t" && tag.folded_name == "\u{277}t")
+    );
 
     assert_eq!(
         document("values/anchors.md").frontmatter.as_deref(),
