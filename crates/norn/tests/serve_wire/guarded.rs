@@ -763,6 +763,36 @@ fn a_root_that_takes_no_new_file_refuses_only_a_guarded_write() {
     assert!(send(&case, Surface::Wire, &guarded("second"))["report"].is_object());
 }
 
+/// After a watcher overflow, writes are refused until the vault is read again.
+/// The case probe, root open or directory walk may still report the earlier
+/// denial, and the reset's own changes can overtake its plan. Other unknown
+/// match sets, such as unreadable fields, must still fail the case.
+#[cfg(target_os = "linux")]
+fn reset_pending(answer: &Value, root: &Path) -> bool {
+    let detail = &answer["error"]["detail"];
+    match detail["code"].as_str() {
+        Some("host/entry-untrusted") => {
+            let reason = &detail["reason"];
+            if reason["kind"] != "environmental_refusal" {
+                return reason["kind"] == "watcher_overflow";
+            }
+            let denied = std::io::Error::from_raw_os_error(libc::EACCES);
+            reason["detail"] == format!("reading directory : {denied}")
+                || reason["detail"]
+                    == format!("cannot inspect vault root {}: {denied}", root.display())
+                || reason["detail"] == format!("opening directory {}: {denied}", root.display())
+        }
+        Some("vault/plan-refused") => {
+            let failed = check(answer);
+            failed["check"] == "match_set_unknown"
+                && failed["detail"]
+                    == "files in the vault changed while the plan was being checked, so which \
+                        documents match is not known; send the plan again"
+        }
+        _ => false,
+    }
+}
+
 /// **A change of mode hides no claimant**: neither one of the vault's root, nor
 /// one of a folder above it, of which no report comes, nor one within. Each is
 /// denied while the watcher looks at a new folder, and searched again before the
@@ -835,16 +865,14 @@ fn a_folder_denied_for_a_moment_hides_no_claimant() {
                     std::fs::remove_file(&claimant).unwrap();
                     mode(&root.join("a"), 0o755);
                     std::fs::write(root.join("a.md"), TASK).unwrap();
-                    // A watcher that lost reports has the vault read again,
-                    // and until that ends every write is refused.
-                    support::eventually("the vault to take a write", || {
+                    support::observed("the vault to take a write", || {
                         let applied = send(&case, Surface::Wire, &asked("todo"));
-                        let lost = &applied["error"]["detail"]["reason"]["kind"];
-                        assert!(
-                            applied["report"].is_object() || lost == "watcher_overflow",
-                            "{label} {saved_first} {new} {wait}: {applied}"
-                        );
-                        applied["report"].is_object()
+                        if applied["report"].is_object() {
+                            return Observed::Met(());
+                        }
+                        let why = format!("{label} {saved_first} {new} {wait}: {applied}");
+                        assert!(reset_pending(&applied, &root), "{why}");
+                        Observed::pending(why)
                     });
                 }
             }
