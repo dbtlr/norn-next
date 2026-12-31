@@ -1,6 +1,5 @@
 //! Disposable result storage, separate from durable database opens.
 
-use rusqlite::trace::TraceEventCodes;
 use rusqlite::{Connection, OpenFlags, Params, StatementStatus};
 #[allow(clippy::disallowed_types)] // norn-db owns disposable SQLite files, not vault handles.
 use std::fs::{self, OpenOptions};
@@ -10,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, atomic::AtomicBool};
 
 use crate::EmittedPlan;
-use crate::database::{count_one_statement_begun, recording_reads};
+use crate::database::{ReadRecorder, count_statements_on};
 use crate::error::{self, DbError};
 
 /// One statement run while opening disposable storage, with its measured work.
@@ -29,7 +28,7 @@ pub struct TemporarySetup {
 pub struct TemporaryDatabase {
     connection: Connection,
     opening: Vec<TemporarySetup>,
-    seal: Option<Arc<AtomicBool>>,
+    recorder: Arc<ReadRecorder>,
     file: Option<Arc<TemporaryFile>>,
 }
 
@@ -169,7 +168,7 @@ impl TemporaryFile {
     #[allow(clippy::disallowed_methods)] // Driver and disposable-file mechanics live here.
     pub fn open_reader(self: &Arc<Self>) -> Result<TemporaryDatabase, TemporaryReadError> {
         self.verify_identity()?;
-        let connection = Connection::open_with_flags(
+        let mut connection = Connection::open_with_flags(
             &self.path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
@@ -186,16 +185,15 @@ impl TemporaryFile {
         connection
             .pragma_update(None, "query_only", true)
             .map_err(|error| error::sql("making result access read-only", error))?;
-        let seal = Arc::new(AtomicBool::new(false));
-        crate::database::arm_the_snapshot_control(&connection, Arc::clone(&seal))?;
-        connection.trace_v2(
-            TraceEventCodes::SQLITE_TRACE_STMT,
-            Some(count_one_statement_begun),
-        );
+        let recorder = crate::database::arm_the_snapshot_control(
+            &mut connection,
+            Arc::new(AtomicBool::new(false)),
+        )?;
+        count_statements_on(&mut connection)?;
         Ok(TemporaryDatabase {
             connection,
             opening: Vec::new(),
-            seal: Some(seal),
+            recorder,
             file: Some(Arc::clone(self)),
         })
     }
@@ -444,7 +442,7 @@ impl TemporaryDatabase {
     }
 
     fn configure(
-        connection: Connection,
+        mut connection: Connection,
         file: Option<Arc<TemporaryFile>>,
         cache_kib: u32,
         max_bytes: Option<u64>,
@@ -457,10 +455,7 @@ impl TemporaryDatabase {
                 message: "scratch storage needs a nonzero cache and at least two pages".to_string(),
             });
         }
-        connection.trace_v2(
-            TraceEventCodes::SQLITE_TRACE_STMT,
-            Some(count_one_statement_begun),
-        );
+        count_statements_on(&mut connection)?;
         let mut opening = Vec::new();
         let mut settings = vec![
             "PRAGMA page_size=4096".to_string(),
@@ -498,10 +493,11 @@ impl TemporaryDatabase {
                 vm_steps: count(StatementStatus::VmStep),
             });
         }
+        let recorder = ReadRecorder::for_writer(&mut connection)?;
         Ok(Self {
             connection,
             opening,
-            seal: None,
+            recorder,
             file,
         })
     }
@@ -519,8 +515,8 @@ impl TemporaryDatabase {
     /// Explain a statement on the disposable database that executes it.
     pub fn emitted_plan(&self, sql: &str, parameters: impl Params) -> Result<EmittedPlan, DbError> {
         crate::plan::explain(sql, parameters, |sql| {
-            recording_reads(&self.connection, self.seal.clone(), |connection| {
-                connection
+            self.recorder.record(|| {
+                self.connection
                     .prepare(sql)
                     .map_err(|error| error::sql("explaining a result statement", error))
             })

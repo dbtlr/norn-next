@@ -309,7 +309,7 @@ impl DurableRefusal {
         };
         let detail = format!(
             "{operation} failed: {}",
-            rusqlite::ffi::code_to_str(failure.extended_code)
+            rusqlite::ffi::code_to_str(failure.extended_code.get())
         );
         if error::is_damaged(error) {
             return DurableRefusal::Damaged { detail };
@@ -1774,7 +1774,8 @@ fn connect(path: &Path) -> Result<Connection, DurableRefusal> {
     #[cfg(feature = "induced-failure")]
     crate::faults::cap_the_pages(&connection).map_err(DurableRefusal::shared)?;
     #[cfg(feature = "induced-failure")]
-    crate::faults::trace_if_recording(&connection);
+    let connection =
+        crate::faults::trace_if_recording(connection).map_err(DurableRefusal::shared)?;
     Ok(connection)
 }
 

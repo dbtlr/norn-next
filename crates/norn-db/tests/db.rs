@@ -1167,8 +1167,8 @@ mod temporary {
         drop(writer);
         let mut snapshot = file.open_snapshot().unwrap();
         snapshot
-            .connection()
-            .trace_v2(TraceEventCodes::SQLITE_TRACE_CLOSE, Some(closing));
+            .trace_for_test(TraceEventCodes::SQLITE_TRACE_CLOSE, closing)
+            .unwrap();
         drop(file);
 
         assert!(
@@ -1333,6 +1333,33 @@ mod temporary {
         assert!(path.exists(), "the last reader keeps the file");
         drop(second);
         assert!(!path.exists(), "the last reader removes disposable storage");
+    }
+
+    #[test]
+    fn a_disposable_reader_records_the_same_columns_as_its_writer_and_stays_sealed() {
+        let scratch = norn_testkit::scratch::Scratch::new("result-plans");
+        let writer = TemporaryDatabase::create(&scratch.join("result.sqlite3"), 64, None).unwrap();
+        writer
+            .connection()
+            .execute_batch("CREATE TABLE result(value TEXT)")
+            .unwrap();
+        let sql = "SELECT value FROM result";
+        let expected = std::collections::BTreeSet::from([norn_db::ColumnRead {
+            table: "result".into(),
+            column: "value".into(),
+        }]);
+        assert_eq!(writer.emitted_plan(sql, []).unwrap().reads, expected);
+        let file = writer.shared_file().unwrap();
+        drop(writer);
+        let reader = file.open_reader().unwrap();
+        assert_eq!(reader.emitted_plan(sql, []).unwrap().reads, expected);
+        assert!(reader.emitted_plan("PRAGMA query_only = 0", []).is_err());
+        assert!(
+            reader
+                .connection()
+                .prepare("PRAGMA query_only = 0")
+                .is_err()
+        );
     }
 
     #[test]

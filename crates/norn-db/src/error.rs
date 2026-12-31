@@ -98,7 +98,7 @@ pub fn sql(operation: &'static str, error: rusqlite::Error) -> DbError {
 fn condition(error: &rusqlite::Error) -> Option<&'static str> {
     match error {
         rusqlite::Error::SqliteFailure(failure, _) => {
-            Some(rusqlite::ffi::code_to_str(failure.extended_code))
+            Some(rusqlite::ffi::code_to_str(failure.extended_code.get()))
         }
         _ => None,
     }

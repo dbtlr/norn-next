@@ -202,10 +202,13 @@ pub fn take_recorded_statements() -> Vec<String> {
 
 /// Trace this connection's statements into the record, where one is being
 /// kept. A build without the feature never reads the arm.
-pub(crate) fn trace_if_recording(connection: &Connection) {
+pub(crate) fn trace_if_recording(mut connection: Connection) -> Result<Connection, DbError> {
     if RECORDING_STATEMENTS.load(Ordering::SeqCst) {
-        connection.trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(record_one));
+        connection
+            .trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(record_one))
+            .map_err(|error| error::sql("recording statements begun", error))?;
     }
+    Ok(connection)
 }
 
 /// The statement trace [`trace_if_recording`] installs.
