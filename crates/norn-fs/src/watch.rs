@@ -1442,7 +1442,7 @@ fn establish(
         ),
     };
 
-    install(watcher.as_watcher(), &plan, &faults)?;
+    install(watcher.as_watcher(), plan, &faults)?;
     let watcher = Arc::new(watcher);
     shared.lock().expect("watch state poisoned").backend = Arc::downgrade(&watcher);
 
@@ -1657,10 +1657,14 @@ fn native_watcher(
     if let Some(refusal) = native_kind_refusal(notify::RecommendedWatcher::kind()) {
         return Err(refusal);
     }
-    // As for polling: inotify following a link would install watches across
-    // whatever tree an in-vault link points at.
-    notify::RecommendedWatcher::new(handler, Config::default().with_follow_symlinks(false))
-        .map_err(backend)
+    // Watch a new directory before reporting it, without following links
+    // out of the vault. The table also repairs coverage after queue loss.
+    #[cfg(target_os = "linux")]
+    let watcher = notify::INotifyWatcher::with_watch_table(handler);
+    #[cfg(not(target_os = "linux"))]
+    let watcher =
+        notify::RecommendedWatcher::new(handler, Config::default().with_follow_symlinks(false));
+    watcher.map_err(backend)
 }
 
 /// Every coverage edge one subscription installs, in registration order.
@@ -1757,22 +1761,12 @@ fn is_platform_root_alias(_: &Path) -> bool {
 
 /// Install a whole coverage plan through the backend's bulk-registration seam.
 ///
-/// A native backend can commit every edge together and avoid rebuilding its
-/// event stream per edge. Notify's polling backend implements the same seam as
-/// sequential registrations with a no-op commit; [`watch`] still exposes no
-/// subscription until the whole plan is installed, so no intermediate prefix
-/// of coverage reaches a caller.
-///
-/// **The batch is committed whether or not every edge was accepted.** A
-/// `PathsMut` dropped without a commit leaves the watcher in a state notify
-/// declines to specify — started, stopped, changes applied or ignored — so a
-/// refused edge commits what was staged before it and then returns that first
-/// refusal unchanged, path identity included. Partial coverage is never
-/// returned as success: the caller of a failed install has a watcher whose
-/// only sound use is to drop it, and dropping it is now deterministic.
+/// FSEvents starts one stream for the batch. Other backends can apply a
+/// prefix before refusing a path. Return the original refusal, including its
+/// path, and let the caller drop the whole watcher on any failure.
 fn install(
     watcher: &mut dyn notify::Watcher,
-    plan: &[(PathBuf, RecursiveMode)],
+    plan: Vec<(PathBuf, RecursiveMode)>,
     faults: &WatchFaults,
 ) -> Result<(), WatchError> {
     // The install stage stands ahead of the registration it simulates, and what
@@ -1780,15 +1774,13 @@ fn install(
     // nothing is committed, and the refusal reaches the caller through the same
     // teardown a refused edge reaches it through.
     faults.registration()?;
-    let mut paths = watcher.paths_mut();
-    let refused = plan
-        .iter()
-        .find_map(|(path, mode)| paths.add(path, *mode).err());
-    let committed = paths.commit();
-    match refused {
-        Some(error) => Err(backend(error)),
-        None => committed.map_err(backend),
-    }
+    let ops = plan
+        .into_iter()
+        .map(|(path, mode)| notify::PathOp::Watch(path, notify::WatchPathConfig::new(mode)))
+        .collect();
+    watcher
+        .update_paths(ops)
+        .map_err(|error| backend(error.source))
 }
 
 #[allow(clippy::disallowed_methods)] // norn-fs owns vault/schema path resolution.

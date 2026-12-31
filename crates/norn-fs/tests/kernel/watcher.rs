@@ -582,6 +582,73 @@ fn a_write_issued_before_synchronization_is_reported_for_its_own_path() {
     );
 }
 
+/// The daemon has numbered both writes before registration. A stream started
+/// at the right ID still loses them if either path filters at registration time.
+#[cfg(target_os = "macos")]
+#[test]
+fn history_reaches_every_edge_before_the_marker_and_delivery_end() {
+    use notify::{PathOp, Watcher, fsevent};
+    use std::sync::mpsc;
+
+    enum Report {
+        Event(notify::Result<notify::Event>),
+        History,
+        End,
+    }
+
+    let scratch = Scratch::new("history");
+    let _lease = Lease::hold_exclusive(isolation::REAL_WATCHER, lease_budget());
+    let deep = scratch.vault().join("folder/note.md");
+    let direct = scratch.schema().with_file_name("extra.toml");
+    std::fs::create_dir(deep.parent().unwrap()).unwrap();
+    let since = fsevent::current_event_id();
+    std::fs::write(&deep, "saved").unwrap();
+    std::fs::write(&direct, "version = 1").unwrap();
+    norn_fs::watch::settle_prior_changes(scratch.tree.root(), budget().work()).unwrap();
+
+    let (events, reports) = mpsc::channel();
+    let history = events.clone();
+    let end = events.clone();
+    let mut watcher = fsevent::FsEventWatcher::with_event_history(
+        move |event| {
+            let _ = events.send(Report::Event(event));
+        },
+        since,
+        move || {
+            let _ = history.send(Report::History);
+        },
+        move || {
+            let _ = end.send(Report::End);
+        },
+    )
+    .unwrap();
+    watcher
+        .update_paths(vec![
+            PathOp::watch_recursive(scratch.vault()),
+            PathOp::watch_non_recursive(direct.parent().unwrap()),
+        ])
+        .unwrap();
+
+    let deadline = std::time::Instant::now() + budget().work();
+    let mut seen = BTreeSet::new();
+    let mut done = false;
+    loop {
+        match reports
+            .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+            .unwrap()
+        {
+            Report::Event(event) => seen.extend(event.unwrap().paths),
+            Report::History => {
+                assert!(seen.contains(&deep) && seen.contains(&direct), "{seen:?}");
+                assert!(!done);
+                done = true;
+            }
+            Report::End if done => break,
+            Report::End => {}
+        }
+    }
+}
+
 /// **A dot-led path is no part of the vault, and a control file beneath one
 /// still reports.** The subscription is given `.norn/config.toml` as a
 /// control file: a write to it is reported for its own path though `.norn` is
@@ -746,7 +813,7 @@ fn a_denied_subdirectory_withholds_native_coverage_there_only() {
         }
     });
 
-    let mut root_watcher = notify::INotifyWatcher::new(|_| {}, notify::Config::default()).unwrap();
+    let mut root_watcher = notify::INotifyWatcher::with_watch_table(|_| {}).unwrap();
     let refusal = root_watcher
         .watch(&denied, notify::RecursiveMode::Recursive)
         .expect_err("denial at the watched root still refuses installation");
@@ -902,7 +969,7 @@ impl NativeReports {
 
         let vault = std::fs::canonicalize(vault).unwrap();
         let (report, reports) = std::sync::mpsc::channel();
-        let mut watcher = notify::INotifyWatcher::new(
+        let mut watcher = notify::INotifyWatcher::with_watch_table(
             move |result: notify::Result<notify::Event>| {
                 // A case that ended early has dropped its receiver.
                 let _ = report.send(result.as_ref().map(Clone::clone).map_err(|error| {
@@ -915,7 +982,6 @@ impl NativeReports {
                     let _ = report.send(Ok(notify::Event::new(notify::EventKind::Other)));
                 }
             },
-            notify::Config::default().with_follow_symlinks(false),
         )
         .unwrap();
         watcher
@@ -1348,12 +1414,15 @@ fn folders_that_vanish_while_the_tree_is_watched_again_are_no_error() {
         }
         event.need_rescan()
     });
-    let stop = std::sync::atomic::AtomicBool::new(false);
     std::thread::scope(|scope| {
-        scope.spawn(|| {
-            while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+        // A timed-out delivery panics. Disconnect the writer on unwind too,
+        // or the scope waits forever and hides the failed assertion.
+        let (running, stopped) = std::sync::mpsc::channel::<()>();
+        let vault = &native.vault;
+        scope.spawn(move || {
+            while let Err(std::sync::mpsc::TryRecvError::Empty) = stopped.try_recv() {
                 for index in 0..20 {
-                    let tree = native.vault.join(format!("folder{index}/brief"));
+                    let tree = vault.join(format!("folder{index}/brief"));
                     std::fs::create_dir_all(tree.join("a/b")).unwrap();
                     std::fs::remove_dir_all(&tree).unwrap();
                 }
@@ -1364,7 +1433,7 @@ fn folders_that_vanish_while_the_tree_is_watched_again_are_no_error() {
             native.acted();
             std::fs::remove_file(native.vault.join("gate")).unwrap();
         }
-        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        drop(running);
     });
     let (_, errors) = native.up_to_now();
     assert!(errors.is_empty(), "{errors:?}");

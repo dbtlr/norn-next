@@ -94,16 +94,13 @@ impl Table {
         let vault = scratch.join("above/home/vault");
         let told = Told::default();
         let (tells, at) = (Arc::clone(&told), vault.clone());
-        let mut watcher = notify::INotifyWatcher::new(
-            move |result| {
-                if let Ok(event) = &result {
-                    tells.lock().unwrap().extend(told_by(event, &at));
-                }
-                let _ = report.send(result);
-                held.pass();
-            },
-            notify::Config::default().with_follow_symlinks(false),
-        )
+        let mut watcher = notify::INotifyWatcher::with_watch_table(move |result| {
+            if let Ok(event) = &result {
+                tells.lock().unwrap().extend(told_by(event, &at));
+            }
+            let _ = report.send(result);
+            held.pass();
+        })
         .unwrap();
         watcher
             .watch(&vault, notify::RecursiveMode::Recursive)

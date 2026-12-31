@@ -73,7 +73,12 @@
 //!   its own change of mode, the caller is told to read everything. So it is at
 //!   each event while a debt stands.
 
-use super::{inotify_sys, is_path_io_error, Error, ErrorKind, Result};
+use super::{Error, ErrorKind, EventTarget, Result, inotify_sys};
+use crate::{
+    Event, EventHandler, RecursiveMode, WatchedPath,
+    event::{EventKind, Flag, RemoveKind},
+};
+use inotify_sys::EventMask;
 use inotify_sys::{Inotify, WatchDescriptor, WatchMask};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
@@ -82,6 +87,7 @@ use std::io;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// How many directories of one path a walk holds open. One that goes deeper
 /// opens the others again on its way back.
@@ -172,7 +178,125 @@ pub(super) struct Watched {
     by_handle: bool,
 }
 
+/// A failed path may be left uncovered; exhausted process resources may not.
+fn is_path_io_error(error: &std::io::Error) -> bool {
+    !matches!(
+        error.raw_os_error(),
+        Some(libc::EMFILE | libc::ENFILE | libc::ENOMEM | libc::ENOBUFS | libc::EINTR)
+    )
+}
+
+/// Tell `handler` to read everything again, and how the table was brought up to
+/// date for that.
+fn tell_rescan(handler: &mut dyn EventHandler, looked: Result<()>) {
+    handler.handle_event(Ok(Event::new(EventKind::Other).set_flag(Flag::Rescan)));
+    if let Err(error) = looked {
+        handler.handle_event(Err(error));
+    }
+}
+
 impl Watched {
+    pub(super) fn roots(&self) -> Vec<WatchedPath> {
+        self.asked
+            .iter()
+            .map(|(path, at)| {
+                let mode = if self.nodes.get(at).is_some_and(|node| node.recursive) {
+                    RecursiveMode::Recursive
+                } else {
+                    RecursiveMode::NonRecursive
+                };
+                WatchedPath::new(path.clone(), mode)
+            })
+            .collect()
+    }
+
+    pub(super) fn retry_after(&self) -> Option<Duration> {
+        self.is_cut_off().then_some(Duration::from_secs(1))
+    }
+
+    pub(super) fn retry(&mut self, inotify: &Inotify, handler: &mut dyn EventHandler) {
+        match self.look_where_cut_off(inotify) {
+            Ok(false) => {}
+            looked => tell_rescan(handler, looked.map(drop)),
+        }
+    }
+
+    /// Capture the name from the table, then reconcile it before translation.
+    /// A resource failure follows the event whose coverage could not be installed.
+    pub(super) fn prepare(
+        &mut self,
+        inotify: &Inotify,
+        event: &inotify_sys::Event<&OsStr>,
+        handler: &mut dyn EventHandler,
+    ) -> Option<(EventTarget, Result<()>)> {
+        let at = &event.wd;
+        if event.mask.contains(EventMask::Q_OVERFLOW) {
+            tell_rescan(handler, self.look_everywhere(inotify));
+            return None;
+        }
+        if self.is_cut_off() && self.nodes.contains_key(at) {
+            // A handler can take the next event as proof that it has seen
+            // everything before it. Report uncertainty even if still cut off.
+            tell_rescan(handler, self.look_where_cut_off(inotify).map(drop));
+        }
+        let mut path = self.path(at)?;
+        if let Some(name) = event.name {
+            path.push(name);
+        }
+        if event.mask.contains(EventMask::IGNORED) {
+            self.dropped(inotify, at);
+            return None;
+        }
+        if event
+            .mask
+            .intersects(EventMask::UNMOUNT | EventMask::DELETE_SELF)
+        {
+            let kind = if self.is_dir(at) {
+                RemoveKind::Folder
+            } else {
+                RemoveKind::File
+            };
+            let coverage = if event.mask.contains(EventMask::UNMOUNT) {
+                self.unmounted(inotify, at)
+            } else {
+                Ok(())
+            };
+            handler.handle_event(Ok(Event::new(EventKind::Remove(kind)).add_path(path)));
+            if let Err(error) = coverage {
+                handler.handle_event(Err(error));
+            }
+            return None;
+        }
+        let coverage = match event.name {
+            Some(name)
+                if event.mask.contains(EventMask::ISDIR)
+                    && (!event.mask.contains(EventMask::ATTRIB) || self.is_unread(at, name)) =>
+            {
+                self.look(inotify, at, name)
+            }
+            None if event.mask.contains(EventMask::ATTRIB) => {
+                // The event names the root alone, not what we found below it.
+                self.look_again(inotify, at).map(|recovered| {
+                    if recovered {
+                        tell_rescan(handler, Ok(()));
+                    }
+                })
+            }
+            _ => Ok(()),
+        };
+        Some((
+            EventTarget {
+                event_path: Some(path.clone()),
+                path,
+                user_watch: None,
+                reports_subdirectories: false,
+                requested: true,
+                user_data: None,
+            },
+            coverage,
+        ))
+    }
+
     pub(super) fn new(follow_links: bool) -> Self {
         Watched {
             nodes: HashMap::new(),
