@@ -935,11 +935,10 @@ fn sealed_verdict(control: &AtomicBool, context: AuthContext<'_>) -> Authorizati
 ///
 /// **Deny by default.** The allowed set is reading a column, the `SELECT` that
 /// reads it, the functions a predicate applies, and the one pragma named
-/// below. Everything else is refused at statement preparation — the writes the
-/// file mode already refuses, and, past those, every setting `PRAGMA` so the
-/// connection cannot relax its own settings, `ATTACH` so it cannot reach a
-/// database that is writable, and temporary objects so there is no writable
-/// table inside the connection either.
+/// below. During preparation the authorizer refuses writes even when the
+/// file mode would already prevent them. It also refuses setting pragmas,
+/// `ATTACH` and temporary objects so the connection cannot relax its own
+/// settings, reach a writable database or create a writable table of its own.
 ///
 /// **Transaction control is denied here**, so the snapshot a read is
 /// adjudicated for cannot be ended by a statement composed over its
@@ -958,9 +957,9 @@ fn sealed_verdict(control: &AtomicBool, context: AuthContext<'_>) -> Authorizati
 /// opens no pragma surface: `PRAGMA query_only = 0`, `PRAGMA foreign_keys =
 /// OFF` and every other setting are refused exactly as they were.
 ///
-/// **The table-valued pragma form is a pragma here, and is refused.** `SELECT
-/// ... FROM pragma_table_info('documents')` reaches this as the pragma it
-/// spells rather than as a read of a table, so it is denied with the rest.
+/// **A table-valued pragma can prepare and still be refused.** `SELECT
+/// ... FROM pragma_table_info('documents')` prepares as a table read. The
+/// first step invokes the underlying pragma, which the authorizer denies.
 /// Nothing a read answers needs it: a read answers about a client's rows, and
 /// the schema facts a read reports are rows of the client's own meta table and
 /// of `sqlite_master`, both of which this connection reads.

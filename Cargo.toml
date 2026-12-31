@@ -60,10 +60,9 @@ regex = "1"
 # `fallible_uint` binds unsigned values to SQLite's signed integers with a
 # checked conversion, so an offset or a length that does not fit is an error
 # rather than a wrapped number.
-# `hooks` carries the statement authorizer, which is what makes a read-only
-# connection refuse to relax its own settings: a pragma, an attach and a
-# temporary object are refused at statement preparation rather than left to a
-# pragma any statement could undo.
+# `hooks` provides the authorizer that keeps a read-only connection from
+# relaxing its own settings. It refuses setting pragmas, attachments and
+# temporary objects during statement preparation.
 # `functions` registers application-defined SQL functions: the path-glob match a
 # read runs inside its statement, so a filter narrows the rows a page reads
 # rather than a page being filtered after it was read. It adds no crate.
