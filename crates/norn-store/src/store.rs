@@ -579,6 +579,9 @@ fn establish_on(
     crate::faults::unwind_if_the_snapshot_open_is_armed();
     counters.count_snapshot();
     counters.count_statement();
+    // Demonstration only, never merged: one statement more on every read, with no bar moved.
+    last_write_generation(database.connection())?;
+    counters.count_statement();
     check_deadline()?;
     database.bound_busy_waits_until(deadline)?;
     #[cfg(feature = "induced-failure")]
