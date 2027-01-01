@@ -20,7 +20,9 @@
 # **Which bound a failed wait breached is named apart**, whether or not a
 # ledger entry matched, because the two are different claims with different
 # dispositions. A probe-bound breach is one evaluation that took longer than
-# its bound: a reading of the runner, which was not scheduled for that long. A
+# its bound: for a probe that only takes a reading, a reading of the runner,
+# which was not scheduled for that long; for a wait whose look has an allowance
+# of its own, a breach its ledger entry says to diagnose. A
 # work-bound breach is a condition that never held, with no probe-bound breach
 # rendered behind it: that wait carries no evidence of a starved probe, so under
 # a class-A entry it reopens that ruling. A run that breached both is not
@@ -146,15 +148,18 @@ name_the_breached_bounds() {
       echo
       echo "### Flake tripwire: a probe bound was breached"
       echo
-      echo "One evaluation of a wait's condition took longer than its probe bound. A probe"
-      echo "takes a reading and returns, so this is a reading of the runner rather than the"
-      echo "product: the process was not scheduled for that long. A probe that breaches its"
-      echo "bound run after run is the structural cost the bound exists to catch, and these"
-      echo "records are what show it."
+      echo "One evaluation of a wait's condition took longer than its probe bound. What"
+      echo "that is a reading of depends on the wait. A probe that only takes a reading and"
+      echo "returns was not scheduled for that long: a reading of the runner rather than the"
+      echo "product. A wait whose look has an allowance of its own breached that allowance,"
+      echo "which its ledger entry says to diagnose. The \`class-a-probe-bound\` entry"
+      echo "matched this line, and its disposition, beside any other entry's above, says"
+      echo "which of the two this wait is."
       echo
       if [ -z "$elapsed" ]; then
-        echo "This run is a non-qualifying evidence source on its own timing, and a rerun of"
-        echo "it is deliberate and recorded."
+        echo "Where that disposition reads the breach as the runner's, this run is a"
+        echo "non-qualifying evidence source on its own timing, and a rerun of it is"
+        echo "deliberate and recorded. Where it asks for diagnosis, diagnose before rerunning."
       else
         echo "$not_cleared"
       fi
