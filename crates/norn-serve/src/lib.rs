@@ -147,10 +147,6 @@ impl fmt::Display for Launch {
 /// fails every accept (descriptor exhaustion) is not a busy loop.
 const ACCEPT_RETRY_PAUSE: Duration = Duration::from_millis(100);
 
-/// The longest the process waits for its last log lines to be written before
-/// it exits: best effort, and never a hold on the exit.
-const LAST_LINES_WAIT: Duration = Duration::from_millis(200);
-
 /// A start that cannot go on: the status it exits with, and what refused it
 /// and how to resolve it, as the one log line the refusal is.
 #[derive(Debug)]
@@ -237,7 +233,7 @@ pub fn run(
     match serve_channel(BuildIdentity::new(build), arguments, exits, &target) {
         Ok(reason) => {
             log(format_args!("stopped: {reason}"));
-            log::flush_within(LAST_LINES_WAIT);
+            log::flush_within(bounds::LAST_LINES_WAIT);
             ExitCode::from(reason.status())
         }
         Err(refusal) => refused(&refusal),
@@ -261,9 +257,20 @@ pub(crate) fn induced_gate(var: &str) {
     gate.read_exact(&mut [0]).unwrap();
 }
 
+/// End a start that refused: its line, given at most
+/// [`bounds::LAST_LINES_WAIT`] to be written, then its status.
+///
+/// The start bound's watchdog is armed from the channel lock until just before
+/// the host listens, and a refusal in between leaves it armed: it is what ends
+/// a process whose exit is stuck. A refusal near the bound whose line is late
+/// normally keeps its own status, because its wait began before the
+/// watchdog's and is no longer. Once the bound has passed, the watchdog waits
+/// for its own line too. Where a log that was not being written then writes
+/// both lines together, both waits end together and either exit can come
+/// first, so the watchdog's status 1 can take the refusal's place.
 fn refused(refusal: &Refusal) -> ExitCode {
     log(format_args!("refused: {}", refusal.reason));
-    log::flush_within(LAST_LINES_WAIT);
+    log::flush_within(bounds::LAST_LINES_WAIT);
     ExitCode::from(refusal.status)
 }
 
@@ -297,7 +304,8 @@ fn serve_channel(
             exits,
         ));
         // From here a signal reaches the start through the lifecycle, which
-        // still ends it at once until the host listens.
+        // still ends it at once until the host listens. A signal taken before
+        // this holds the target until its exit, and the start waits here.
         let _ = target.set(Arc::clone(&lifecycle));
         serve_on_runtime(build, &serve, dirs, settings, lifecycle).await
     });

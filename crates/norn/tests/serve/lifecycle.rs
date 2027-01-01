@@ -468,18 +468,15 @@ fn a_deleted_channel_lock_is_taken_again_and_the_host_keeps_serving() {
 /// was waiting on, then the bound. The suite holds the token file's lock, so
 /// the mint waits.
 ///
-/// The exit waits only a moment for the bound's own line, so a host whose log
-/// thread did not run in time may end without it. Such a start is made again,
-/// a few times at most; everything else holds of each start.
+/// The exit waits up to two seconds for the bound's own line, so a log thread
+/// that runs late still writes it.
 #[test]
 fn a_start_that_passes_its_start_bound_exits_1_naming_its_wait() {
-    const ATTEMPTS: usize = 3;
     let fixture = Fixture::new("serve-watchdog");
     let lock = support::hold_file_lock(&fixture.config_dir().join(".tokens.toml.lock"));
-    let named = (1..=ATTEMPTS).any(|_| a_start_past_its_bound_names_it(&fixture));
     assert!(
-        named,
-        "in {ATTEMPTS} starts none wrote the start bound's line"
+        a_start_past_its_bound_names_it(&fixture),
+        "the start wrote no line naming its start bound"
     );
     drop(lock);
     let (following, _) = fixture.serve_on(free_port());
@@ -509,10 +506,14 @@ fn a_start_past_its_bound_names_it(fixture: &Fixture) -> bool {
     assert_eq!(status.code(), Some(1), "{stderr}");
     // The start bound runs from taking the channel lock, which comes after
     // the spawn and before the first `starting:` line: at least the bound
-    // from the spawn, and at most the bound from that line, with two seconds
-    // for the timer thread's exit to be reaped and seen.
+    // from the spawn, and at most the bound from that line, with the two
+    // seconds the bound's line may wait to be written and two more for the
+    // timer thread's exit to be reaped and seen.
     assert!(started.elapsed() >= Duration::from_secs(10), "{stderr}");
-    assert!(logged.elapsed() < Duration::from_secs(10 + 2), "{stderr}");
+    assert!(
+        logged.elapsed() < Duration::from_secs(10 + 2 + 2),
+        "{stderr}"
+    );
     let named = lines.pop_if(|line| line == START_BOUND_LINE).is_some();
     assert_eq!(failure.contains(START_BOUND_LINE), named, "{failure}");
     assert_eq!(
@@ -592,6 +593,57 @@ fn full_pipe() -> (std::io::PipeReader, std::io::PipeWriter) {
     }
     set_flags(0);
     (reader, writer)
+}
+
+/// **A stderr nobody reads never holds a stop**: the host's last lines wait
+/// their bound for a log thread that cannot write, and the host then exits
+/// with the status of its stop.
+#[test]
+fn a_full_stderr_pipe_does_not_hold_a_stop() {
+    let fixture = Fixture::new("serve-stop-full-pipe");
+    let port = free_port();
+    let (unread, full) = full_pipe();
+    let mut child = std::process::Command::new(&fixture.binary)
+        .args(["serve", "--port", &port.to_string()])
+        .env_clear()
+        .envs(fixture.sandbox.environment())
+        .current_dir(fixture.sandbox.work_dir())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(full)
+        .spawn()
+        .expect("starting norn serve");
+    // No line can be read, so the host is listening once it takes a connect.
+    support::eventually("the host to listen", || {
+        std::net::TcpStream::connect(("127.0.0.1", port)).is_ok()
+    });
+    assert_eq!(hello(port, "default").status, 200);
+    let pid = libc::pid_t::try_from(child.id()).unwrap();
+    // SAFETY: a plain signal to the child this case spawned and has not
+    // reaped, so the pid still names it.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+    let signalled = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if signalled.elapsed() > support::STOP_WITHIN {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("a host whose stderr is full outlived its stop");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    drop(unread);
+    assert_eq!(status.code(), Some(0), "{status}");
+    // The wait's own bound ended the stop, well before the drain bound and
+    // the margin, whose hard exit would give the same status five seconds
+    // later still.
+    assert!(
+        signalled.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        signalled.elapsed()
+    );
 }
 
 /// **A host that exits before it listens is named by its status**, so two
@@ -695,6 +747,141 @@ fn sighup_drains_and_exits_0() {
     assert_eq!(status.code(), Some(0), "{lines:?}");
     assert!(
         lines.iter().any(|line| line == "stopped: SIGHUP"),
+        "{lines:?}"
+    );
+}
+
+/// A host whose log thread writes each line 400 ms late, as on a machine too
+/// busy to run it.
+#[cfg(feature = "induced-failure")]
+fn start_with_a_late_log(fixture: &Fixture, args: &[&str]) -> support::Served {
+    fixture.start_with(args, |command| {
+        command.env("NORN_TEST_LOG_WRITE_DELAY_MS", "400");
+    })
+}
+
+/// **A refused start says why, though its log thread runs late.** The line is
+/// the only one this start logs.
+#[cfg(feature = "induced-failure")]
+#[test]
+fn a_late_log_thread_still_writes_why_a_start_refused() {
+    let fixture = Fixture::new("serve-late-log-refused");
+    let path = fixture.write_settings("[endpoint\nport = 1\n");
+    let served = start_with_a_late_log(&fixture, &["serve", "--port", &free_port().to_string()]);
+    let (status, lines) = served.wait_within(support::STOP_WITHIN);
+    assert_eq!(status.code(), Some(1), "{lines:?}");
+    assert!(
+        lines.iter().any(|line| {
+            line.starts_with("refused: ") && line.contains(&path.display().to_string())
+        }),
+        "{lines:?}"
+    );
+}
+
+/// **A signal before listening is named, though the log thread runs late.**
+/// The suite holds the channel lock, as in
+/// `signals_during_start_refuse_with_a_log_line`.
+#[cfg(feature = "induced-failure")]
+#[test]
+fn a_late_log_thread_still_writes_the_signal_that_ended_a_start() {
+    let fixture = Fixture::new("serve-late-log-signal");
+    fixture.config_dir();
+    let _held = ChannelLock::try_take(&fixture.dirs())
+        .unwrap()
+        .expect("a free lock");
+    let mut served =
+        start_with_a_late_log(&fixture, &["serve", "--port", &free_port().to_string()]);
+    served.line_starting("the channel lock in");
+    let (status, lines) = served.signal(libc::SIGTERM);
+    assert_eq!(status.code(), Some(1), "{status}: {lines:?}");
+    assert!(
+        lines
+            .iter()
+            .any(|line| line == "refused: SIGTERM arrived before the host was listening"),
+        "{lines:?}"
+    );
+}
+
+/// **A start whose signal is being answered serves nothing.** The signal is
+/// pending when the process starts, so the signal thread takes it before the
+/// start has built its lifecycle. The suite holds that thread at its exit, and
+/// in the second it is held there the start answers no request: it cannot go
+/// on to listen and serve under an exit that will drain nothing.
+#[cfg(feature = "induced-failure")]
+#[test]
+fn a_start_whose_signal_is_being_answered_serves_nothing() {
+    use std::io::{Read, Write};
+    use std::os::unix::process::CommandExt;
+    let fixture = Fixture::new("serve-pending-signal");
+    let port = free_port();
+    let gate = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let gate_port = gate.local_addr().unwrap().port().to_string();
+    let served = fixture.start_with(&["serve", "--port", &port.to_string()], |command| {
+        command.env("NORN_TEST_EARLY_SIGNAL_GATE", &gate_port);
+        // SAFETY: each call is async-signal-safe, and the closure neither
+        // allocates nor locks. The signal is sent to the process and not to
+        // this thread, so the host's signal thread can take it.
+        unsafe {
+            command.pre_exec(|| {
+                let mut set: libc::sigset_t = std::mem::zeroed();
+                libc::sigemptyset(&mut set);
+                libc::sigaddset(&mut set, libc::SIGTERM);
+                libc::sigprocmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+                libc::kill(libc::getpid(), libc::SIGTERM);
+                Ok(())
+            });
+        }
+    });
+    // The signal thread is at its exit once it reaches the gate.
+    let (mut held, _) = gate.accept().expect("the signalled exit reaching its gate");
+    let began = std::time::Instant::now();
+    let mut answered = None;
+    while answered.is_none() && began.elapsed() < Duration::from_secs(1) {
+        answered = any_answer(port);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    held.write_all(&[0]).unwrap();
+    let (status, lines) = served.wait_within(support::STOP_WITHIN);
+    assert_eq!(answered, None, "{lines:?}");
+    assert_eq!(status.code(), Some(1), "{status}: {lines:?}");
+    assert!(
+        lines
+            .iter()
+            .any(|line| line == "refused: SIGTERM arrived before the host was listening"),
+        "{lines:?}"
+    );
+
+    /// The first line of whatever a host on `port` answers to a request, if it
+    /// answers one within a moment. A listening socket nobody accepts from
+    /// answers nothing.
+    fn any_answer(port: u16) -> Option<String> {
+        let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).ok()?;
+        stream
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        stream
+            .write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            .ok()?;
+        let mut answer = Vec::new();
+        let _ = stream.read_to_end(&mut answer);
+        let text = String::from_utf8_lossy(&answer);
+        text.lines().next().map(str::to_owned)
+    }
+}
+
+/// **A stop is named, though the log thread runs late.** The drain's line and
+/// the stop's are both queued when the host comes to exit.
+#[cfg(feature = "induced-failure")]
+#[test]
+fn a_late_log_thread_still_writes_why_a_host_stopped() {
+    let fixture = Fixture::new("serve-late-log-stopped");
+    let port = free_port();
+    let mut served = start_with_a_late_log(&fixture, &["serve", "--port", &port.to_string()]);
+    assert_eq!(served.listening_port(), port);
+    let (status, lines) = served.terminate();
+    assert_eq!(status.code(), Some(0), "{lines:?}");
+    assert!(
+        lines.iter().any(|line| line == "stopped: SIGTERM"),
         "{lines:?}"
     );
 }
