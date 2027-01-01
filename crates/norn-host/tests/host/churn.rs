@@ -17,10 +17,12 @@
 //!   re-derivation is on the path it takes.
 //! - **The tree is settled, deterministically.** The wait is on a census: every
 //!   markdown place in the tree either has the document row its bytes imply, or
-//!   is one of the places the workload declared derives none. Nothing here sleeps
-//!   for a fixed time and calls that convergence, and the budget is a runaway
-//!   bound rather than a bar — how *long* a settle takes is a clock, and clocks
-//!   belong to the scheduled lane. **Two claims stand between the acts and the
+//!   is one of the places the workload declared derives none. It is also on the
+//!   host having received and derived every change the workload made, which the
+//!   census cannot say: the last of them can move a finding and no row. Nothing
+//!   here sleeps for a fixed time and calls that convergence, and the budget is
+//!   a runaway bound rather than a bar — how *long* a settle takes is a clock,
+//!   and clocks belong to the scheduled lane. **Two claims stand between the acts and the
 //!   wait**, because a phase that changed nothing satisfies every bar after it:
 //!   a non-empty script has to leave a census the phase's opening one does not
 //!   equal, and every place that stopped deriving is a death the store is then
@@ -35,11 +37,12 @@
 //!
 //! # The census is coarse and the bar is not
 //!
-//! The wait asks about paths and content hashes, which is the cheapest signal
-//! that says the host has caught up. What is then judged is everything a store
-//! holds — bodies, links, headings, blocks, tags, indexed terms, findings, the
-//! pinned schema — so a host that landed the right hashes and derived the wrong
-//! facts from them fails the bar it passed the wait for.
+//! The wait asks about paths and content hashes, and whether the host still has
+//! a change to take in. It never asks what was derived from one. What is then
+//! judged is everything a store holds — bodies, links, headings, blocks, tags,
+//! indexed terms, findings, the pinned schema — so a host that landed the right
+//! hashes and derived the wrong facts from them fails the bar it passed the wait
+//! for.
 //!
 //! # What the work bounds say
 //!
@@ -81,7 +84,10 @@ use norn_testkit::equivalence::{
 use norn_testkit::process::Sandbox;
 use norn_testkit::wait::{Convergence, Observed, wait_until};
 
-use norn_wire::{FindingKind, TrustState, VaultName, WarmingPhase};
+use norn_wire::{
+    ApplyMode, AuthorCondition, AuthorMatch, ErrorDetail, FindingKind, NewParams, RefusedCheck,
+    TrustState, VaultAddress, VaultName, WarmingPhase,
+};
 use tree::{
     Census, REPLACEMENT_SCHEMA, RULED_SCHEMA, census, declared_folding, derived_hashes, ground,
     identity,
@@ -1970,19 +1976,43 @@ fn apply(script: &Script, root: &Path, applied: &mut Applied) {
         .unwrap_or_else(|problem| panic!("{problem}\n{script}"));
 }
 
-/// **The settle.** Wait until the derived store agrees with the tree about
-/// which places hold documents, at which spellings, and what bytes they hold.
+/// **The settle.** Wait until the host has taken in every change the workload
+/// made, and the derived store agrees with the tree about which places hold
+/// documents, at which spellings, and what bytes they hold.
 ///
-/// The condition is coarse on purpose: paths and content hashes are the
-/// cheapest signal that says the host caught up. What is judged afterwards is
-/// everything a store holds. A wait on the whole judgment would be the bar
-/// waiting for itself.
+/// **Neither half is enough alone.** The agreement is coarse on purpose: paths
+/// and content hashes are the cheapest signal that says the host caught up. But
+/// one act on the tree can reach the host as several watcher batches, and a
+/// batch that moves only a finding leaves every path and hash as it was. So the
+/// store can agree with the tree while the last batch is still on its way, and
+/// [`receive_every_change`] is what says none is. It names no row and no
+/// finding, so what a bar reads afterwards is never what was waited on.
+///
+/// **The store agrees once before that wait**, so the reconcile turns that
+/// watcher reports drive are what converge a phase's documents, and the wait
+/// takes in only what they left. It is asked again behind the wait, over an
+/// entry that serves.
+///
+/// What is judged afterwards is everything a store holds. A wait on the whole
+/// judgment would be the bar waiting for itself.
 ///
 /// **A settle that runs out says what the workload did.** The steps that really
 /// ran are printed beside the disagreement, because a wait failing on a hash at
 /// a path names one place and the script names the acts that put every place in
 /// the state the host is behind on.
 fn settle(vault: &attach::Vault, host: &attach::ServingHost, census: &Census, applied: &Applied) {
+    agree_with_the_tree(vault, host, census, applied);
+    receive_every_change(vault, host, applied);
+    agree_with_the_tree(vault, host, census, applied);
+}
+
+/// Wait until the entry serves and its store agrees with `census`.
+fn agree_with_the_tree(
+    vault: &attach::Vault,
+    host: &attach::ServingHost,
+    census: &Census,
+    applied: &Applied,
+) {
     let mut store = vault.store();
     let budget = SETTLING.budget_for(applied.steps());
     wait_until(
@@ -1996,6 +2026,56 @@ fn settle(vault: &attach::Vault, host: &attach::ServingHost, census: &Census, ap
             match census.disagreement(&mut store) {
                 None => Observed::Met(()),
                 Some(why) => Observed::pending(why),
+            }
+        },
+    )
+    .unwrap_or_else(|failure| panic!("{failure}\n{applied}"));
+}
+
+/// Wait until the host has received and derived every change made to the vault
+/// before this call.
+///
+/// **A write requiring a match set is what waits for that**: before the host
+/// judges the set, its watcher has received every change made before the write,
+/// and the host has derived them all. The write here requires a document that
+/// does not stand, so the host always refuses it, and it changes neither the
+/// tree nor the store. It creates rather than edits, so refusing it opens no
+/// document and the cost bars read the workload's work alone.
+///
+/// **Only the refusal that says the set differs ends the wait.** The host gives
+/// it once it knows the set. Where it could not tell that it had received every
+/// change, it says the set is unknown, and the write is sent again.
+fn receive_every_change(vault: &attach::Vault, host: &attach::ServingHost, applied: &Applied) {
+    const ABSENT: &str = "no-such-document";
+    let path =
+        |stem: &str| norn_wire::DocumentPath::new(format!("{stem}.md")).expect("a document path");
+    let guarded = NewParams::new(
+        VaultAddress::name(vault.name().clone()),
+        ApplyMode::Apply,
+        path("never-written"),
+        "",
+    )
+    .with_conditions(vec![AuthorCondition::match_set(
+        AuthorMatch::stem(ABSENT),
+        vec![path(ABSENT)],
+    )]);
+    wait_until(
+        "the host to receive and derive every change the workload made",
+        SETTLING.budget_for(applied.steps()),
+        || {
+            let refused = match host.new_document(guarded.clone()).map(|sent| sent.wait()) {
+                Ok(Err(refused)) | Err(refused) => refused,
+                Ok(Ok(answer)) => panic!("a write no vault admits went through: {answer:?}"),
+            };
+            let differs = matches!(
+                refused.detail(),
+                ErrorDetail::PlanRefused { checks, .. }
+                    if checks.iter().any(|check| matches!(check, RefusedCheck::MatchSetDiffers { .. }))
+            );
+            if differs {
+                Observed::Met(())
+            } else {
+                Observed::pending(format!("the write was refused with {refused:?}"))
             }
         },
     )
