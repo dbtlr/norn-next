@@ -634,7 +634,8 @@ Rss:                   8 kB
     ///
     /// **`/proc/<pid>/exe` naming the new image is no such sign.** An `exec`
     /// installs that name before it maps the image's segments, one at a time,
-    /// so a reading taken on it can meet none of them, or all but the last.
+    /// so a reading taken on it can meet none of them, or only the ones mapped
+    /// so far.
     #[cfg(target_os = "linux")]
     #[allow(clippy::disallowed_methods, clippy::disallowed_types)] // Harness scaffolding: a child's pipe and memory map.
     fn wait_for_answer(
@@ -694,10 +695,18 @@ Rss:                   8 kB
         let own_residency = residency().unwrap().unwrap();
         assert!(own_residency.mapped > 0 && own_residency.resident == own_residency.mapped);
 
-        // The child is this binary because it is far larger than what starting
-        // it touches: a small system tool is wholly resident once it runs, and
-        // a prefault that did nothing would pass over it.
-        let mut child = std::process::Command::new("/proc/self/exe")
+        // The child runs this binary because it is far larger than what
+        // starting it touches: a small system tool is wholly resident once it
+        // runs, and a prefault that did nothing would pass over it. It runs a
+        // copy because mappings are matched by device and inode: this process
+        // is wholly resident already, so if both ran one file, a reading of
+        // this process would pass for a reading of the child. The sandbox
+        // holds the copy until the child is reaped.
+        let sandbox = crate::process::Sandbox::new(&std::env::temp_dir(), "image-child").unwrap();
+        let copy = sandbox
+            .install_binary(&std::env::current_exe().unwrap())
+            .unwrap();
+        let mut child = std::process::Command::new(&copy)
             .args([
                 "--exact",
                 "image::tests::prefaulting_self_and_child_makes_executable_wholly_resident",
