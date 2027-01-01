@@ -41,6 +41,15 @@ impl AcceptedRoots {
         *self.authority.lock().unwrap() = Some(authority.clone());
     }
 
+    /// Wait until the watcher has received every change made before this call.
+    #[allow(dead_code)] // Called by early_reads; the lib's own tests do not.
+    pub fn settle(&self) {
+        let authority = self.authority.lock().unwrap().clone();
+        if let Some(authority) = authority {
+            authority.settle_changes(Duration::from_secs(20)).unwrap();
+        }
+    }
+
     /// Make `change`, then wait until the watcher has accepted a report
     /// made since at each of `paths`, which are vault-relative or absolute paths under the vault,
     /// and has ingested every other report the change made.
@@ -173,6 +182,32 @@ impl AcceptedRoots {
             format!(
                 "wait ended at report {through}, now {sequence}; late at changed roots: {late:?}"
             )
+        })
+    }
+
+    /// What the build's watcher authority holds now: whether it stands, and
+    /// every root it accepted a report at, with whether a build has yet to
+    /// take that report in. A failing assertion names it beside a refusal,
+    /// since a read waits out a report at its target and a withdrawn authority
+    /// admits none.
+    #[allow(dead_code)] // Named by early_reads; the lib's own tests do not.
+    pub fn held(&self) -> String {
+        let Some(authority) = self.authority.lock().unwrap().clone() else {
+            return "no watcher authority".to_owned();
+        };
+        let standing = if authority.held_is_current() {
+            "current"
+        } else {
+            "withdrawn"
+        };
+        authority.visit_roots(|sequence, accepted| {
+            let roots: Vec<String> = accepted
+                .map(|(root, reported, underived, _)| {
+                    let owed = if underived.is_some() { "owed" } else { "taken" };
+                    format!("{} at {reported}, {owed}", root.as_path().display())
+                })
+                .collect();
+            format!("authority {standing}, {sequence} reports accepted: {roots:?}")
         })
     }
 }
