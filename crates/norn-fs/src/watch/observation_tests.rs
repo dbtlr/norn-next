@@ -602,8 +602,8 @@ fn a_failure_of_the_watcher_ends_the_wait_at_once() {
     // wait.
     end_polling(&mut watch);
     let began = Instant::now();
-    // A heal window holds the coalescer off the failure, so that it stands
-    // where the wait reads it.
+    // A heal window holds the coalescer off the failure, so that the wait reads
+    // it still recorded and not yet taken.
     watch.begin_heal();
     let (state, control, anchor) = (&watch.state, &watch.control, &watch.root_anchor);
     std::thread::scope(|scope| {
@@ -628,6 +628,55 @@ fn a_failure_of_the_watcher_ends_the_wait_at_once() {
     assert!(matches!(again, Err(Unreceived::Lost(_))), "{again:?}");
     assert!(began.elapsed() < Duration::from_secs(10));
     assert!(markers(&root).is_empty());
+}
+
+/// **The backend's handler records a failure before it publishes it**, and the
+/// coalescer can take it in between. A wait that looks then answers the
+/// failure's own cause, and so do control and the stream after it.
+#[test]
+fn a_wait_begun_after_a_failure_is_taken_and_before_it_is_published_answers_its_cause() {
+    let (_lease, _scratch, watch) = fixture();
+    let cause = ingest(
+        &watch.state,
+        Err(notify::Error::generic("the case ends it")),
+    )
+    .expect("a failure is terminal");
+    // The handler's wake, without its publication: the gap stays open.
+    let _ = watch.wake.as_ref().unwrap().try_send(());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while watch.state.lock().unwrap().terminal.is_some() {
+        assert!(Instant::now() < deadline, "the coalescer takes no failure");
+        std::thread::yield_now();
+    }
+    assert_eq!(watch.state(), SubscriptionState::Live);
+
+    assert_eq!(
+        watch.receive_all(Duration::from_secs(30), &|| false),
+        Err(Unreceived::Lost(cause.clone()))
+    );
+    assert_eq!(watch.state(), SubscriptionState::Terminal(cause.clone()));
+    let streamed = loop {
+        match watch.try_recv() {
+            Ok(_) => assert!(Instant::now() < deadline, "the stream carries no failure"),
+            Err(error) => break error,
+        }
+        std::thread::yield_now();
+    };
+    assert_eq!(streamed, cause);
+}
+
+/// A coalescer that died with no failure recorded leaves no cause to answer, so
+/// the wait says only that the watcher stopped.
+#[test]
+fn a_wait_over_a_dead_coalescer_with_no_failure_answers_a_stopped_watcher() {
+    let (_lease, _scratch, watch) = fixture();
+    watch.state.lock().unwrap().coalescer_died = true;
+    assert_eq!(
+        watch.receive_all(Duration::from_secs(30), &|| false),
+        Err(Unreceived::Lost(WatchError::Backend(
+            "watcher stopped".into()
+        )))
+    );
 }
 
 /// **A leftover marker goes, and nothing else does**: not a young one, not a
