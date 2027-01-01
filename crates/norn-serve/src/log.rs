@@ -214,10 +214,23 @@ pub(crate) fn last_line(line: fmt::Arguments<'_>) {
 /// Wait at most `bound` for every line queued so far to be written: the last
 /// lines of a process that is about to exit, given a bounded chance.
 pub(crate) fn flush_within(bound: Duration) {
-    let Some(queue) = QUEUE.get() else { return };
-    let sent = queue.counts.sent.load(Ordering::SeqCst);
+    if let Some(queue) = QUEUE.get() {
+        written_within(&queue.counts, bound);
+    }
+}
+
+/// Wait until every line sent before the call is written, and no longer than
+/// `bound`; whether they were written.
+fn written_within(counts: &Counts, bound: Duration) -> bool {
+    let sent = counts.sent.load(Ordering::SeqCst);
     let deadline = Instant::now() + bound;
-    while queue.counts.written.load(Ordering::SeqCst) < sent && Instant::now() < deadline {
+    loop {
+        if counts.written.load(Ordering::SeqCst) >= sent {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
         std::thread::sleep(Duration::from_millis(1));
     }
 }
@@ -249,5 +262,55 @@ pub(crate) mod capture {
             }
             None => false,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A count of lines sent, with none of them written yet.
+    fn sent(lines: u64) -> Arc<Counts> {
+        let counts = Arc::new(Counts::default());
+        counts.sent.store(lines, Ordering::SeqCst);
+        counts
+    }
+
+    /// **The wait ends when the lines are written, not at its bound**: a log
+    /// thread that is only late costs an exit the time it is late by. The
+    /// bound here is one no test run reaches.
+    #[test]
+    fn the_wait_for_the_last_lines_ends_as_soon_as_they_are_written() {
+        let counts = sent(2);
+        let bound = Duration::from_secs(600);
+        let began = Instant::now();
+        let writer = {
+            let counts = Arc::clone(&counts);
+            std::thread::spawn(move || {
+                for _ in 0..2 {
+                    std::thread::sleep(Duration::from_millis(20));
+                    counts.written.fetch_add(1, Ordering::SeqCst);
+                }
+            })
+        };
+        assert!(written_within(&counts, bound));
+        assert!(began.elapsed() < bound);
+        writer.join().unwrap();
+    }
+
+    /// **A log nobody writes costs an exit the bound and no more.**
+    #[test]
+    fn the_wait_for_the_last_lines_gives_up_at_its_bound() {
+        let counts = sent(1);
+        let bound = Duration::from_millis(30);
+        let began = Instant::now();
+        assert!(!written_within(&counts, bound));
+        assert!(began.elapsed() >= bound);
+    }
+
+    /// Nothing queued is nothing to wait for.
+    #[test]
+    fn with_no_line_queued_there_is_no_wait() {
+        assert!(written_within(&sent(0), Duration::from_secs(600)));
     }
 }

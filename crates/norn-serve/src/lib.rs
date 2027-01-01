@@ -257,6 +257,15 @@ pub(crate) fn induced_gate(var: &str) {
     gate.read_exact(&mut [0]).unwrap();
 }
 
+/// End a start that refused: its line, given its bounded wait, then its
+/// status.
+///
+/// A start that refuses after it took the channel lock still has the start
+/// bound's watchdog armed, and it stays armed here: it is what ends a process
+/// whose exit is stuck. So a refusal reached in the last
+/// [`bounds::LAST_LINES_WAIT`] of the start bound, whose line the log thread
+/// has not written by the bound, exits 1 with the watchdog's line in place of
+/// its own status. That window is accepted.
 fn refused(refusal: &Refusal) -> ExitCode {
     log(format_args!("refused: {}", refusal.reason));
     log::flush_within(bounds::LAST_LINES_WAIT);
