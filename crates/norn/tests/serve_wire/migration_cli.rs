@@ -444,7 +444,7 @@ fn a_legacy_only_copy_applies_no_rule_and_the_converted_copy_applies_each() {
 fn a_registered_schema_replaces_the_one_in_the_vault_and_legacy_settings_are_none() {
     let walk = Walk::over("migrate-schema", GUIDE, &[], &VAULT);
     // The walk's first read can answer while the first build still runs, and
-    // the host refuses a registration change over its own work. A reader
+    // the host refuses a registration change over that build. A reader
     // reaches this step with the vault long since Ready, so the case waits
     // for that and never retries the refusal.
     await_standing(walk.port, &walk.bearer, "notes");
