@@ -1529,7 +1529,7 @@ serving, or any command that reads the vault, if its first attach failed and
 a reload would be refused. `norn vault status --vault NAME` explains the same
 conditions in its state, control files, last reload and warning lines, and
 names only the step that applies to where the vault stands. A settings file
-that does not parse leaves the endpoint unresolved, and the `Endpoint` line shows
+that does not parse leaves the endpoint unresolved, and the `endpoint` line shows
 the parser's message on its own lines, each under the first.
 
 The host log check names the log's path and is `usable`, `not_created_yet`

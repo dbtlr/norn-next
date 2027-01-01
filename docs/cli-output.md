@@ -174,8 +174,11 @@ due     "2027-01-10"
   nothing.
 - **Labels.** A label is the JSON key when the line shows that key's value.
   A value that Norn translates or composes from several keys takes a plain
-  lowercase word or phrase, such as `watch`, `kept` or `config directory`.
-  A name that is written in capitals keeps them, as `SHA-256` does.
+  lowercase word, such as `watch` or `kept`. The record blocks of the
+  [installation commands](#installation-commands) label every line with a
+  plain lowercase word or phrase, including a line that shows one key's
+  value: `data_directory` is labelled `data directory`. A name that is
+  written in capitals keeps them, as `SHA-256` does.
 - **Several lines.** A value with several lines continues under the value
   column, and at a terminal a long value wraps there too. Loom indents the
   later lines at a terminal only, so off a terminal Norn indents them before
@@ -772,8 +775,8 @@ created  2026-12-29 05:30:29 UTC
 
 `doctor`, `serve --check`, `serve --prepare`, `install`, `self-update`,
 `service` and `--version` each print one record block under a section header
-or after a status line. `service status` prints its record block alone. Each
-value is composed for a reader, so its label is a plain lowercase phrase.
+or after a status line. `service status` prints its record block alone. Their
+labels are plain lowercase words or phrases.
 
 `doctor` adds the registry: the vaults by state as tally rows, the engines as
 a record set whose identifier is `name`, then the state of the registry. A
