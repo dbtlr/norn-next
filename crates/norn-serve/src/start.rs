@@ -745,9 +745,11 @@ mod tests {
     }
 
     /// An endpoint nothing listens on, for as long as the socket is kept. It is
-    /// bound and never listens, so a dial is refused and no other case's
-    /// stand-in can be given the port. A released port can go to a stand-in,
-    /// which answers for any case using the same secret.
+    /// bound and never listens, so no other case's stand-in can be given the
+    /// port. On Linux a dial to it is refused; on macOS it gets no answer and
+    /// ends at the dial bound. Either way nothing verified answers. A released
+    /// port can go to a stand-in, which answers for any case using the same
+    /// secret.
     pub(super) fn nothing_listens() -> (TcpSocket, SocketAddr) {
         let socket = TcpSocket::new_v4().unwrap();
         socket
@@ -867,8 +869,9 @@ mod tests {
     #[test]
     fn a_held_lock_with_no_verified_answer_ends_at_the_release_bound_with_the_facts() {
         // The cap stays two release bounds, so a wait one bound too long
-        // reaches it, and a final wakeup late by less than a bound does not.
-        // The bound is seconds so a starved runner stays inside that.
+        // reaches it, and a final wakeup late by less than a bound, less one
+        // poll and one dial, does not. The bound is seconds so a starved
+        // runner stays inside that.
         let pace = Pace {
             release: Duration::from_secs(2),
             cap: Duration::from_secs(4),
