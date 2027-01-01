@@ -9,16 +9,15 @@
 # name-typo spelling of that hazard; **asserting the pass count is what closes
 # it**, and that is what this script exists to do.
 #
-# Which lane a case belongs to is its `#[ignore]` reason, and the reasons are
-# checked by norn_testkit::lanes, which walks each crate's tests/ directory
-# against a table that crate owns (its tests/lanes.rs). A stray `#[ignore]`
-# therefore cannot be silently adopted by whichever lane runs its suite.
+# Which lane a case belongs to is its `#[ignore]` reason. No test checks those
+# reasons, so a stray `#[ignore]` in a suite is adopted by whichever lane runs
+# that suite.
 #
 # A suite whose cases sit behind a feature compiles to zero tests without it, so
 # the step that runs one names the feature in `LANE_FEATURES`. It arrives in the
 # environment rather than in the argument list because the two tokens after this
-# script are the pairing `norn_testkit::lanes` reads as the package and the
-# target a step adopts, and a flag between them would be read as one of those.
+# script are the package and the target a step adopts, and a flag between them
+# would be read as one of those. No test checks that pairing against the suites.
 #
 # usage: lane-suite.sh <package> <test-target> [extra harness args...]
 #        LANE_FEATURES=<features> lane-suite.sh ...

@@ -28,8 +28,10 @@
 # then, and one started in a group of its own in the moment between the
 # stop's listing of the step's processes and its TERM.
 #
-# It does not run the nightly lanes (counter_gate, the compiled audits, the
-# fault lanes): regression.yml owns them. See docs/ci.md, "Local runs".
+# It runs the Linux counter bars (counter_gate), which are a job of ci.yml. It
+# does not run the lanes regression.yml alone owns: the folding-root counter
+# bars, the distinct-root spelling control, the serving counters, the memory
+# bars and the fault lanes. See docs/ci.md, "Local runs".
 #
 # usage: scripts/gate.sh [--list] [--job <job-key>] [--step <number|name>]
 #                        [--workflow <file>]
@@ -62,14 +64,17 @@
 # environment.
 #
 # What a caller should know. No step of the Linux PR gate runs the build-profile
-# guard (crates/norn-testkit/src/build_subject/): only the ignored lanes of
-# regression.yml and the macOS job reach it, and the gate runs none of them. The
-# four Linux PR jobs in ci.yml already set CARGO_PROFILE_DEV_DEBUG and
-# CARGO_PROFILE_TEST_DEBUG to line-tables-only (which this script inherits). The
-# guard itself refuses any CARGO_PROFILE_* variable, an optimization flag in
-# RUSTFLAGS or CARGO_ENCODED_RUSTFLAGS, a profile table in a cargo config or the
-# workspace Cargo.toml, and a relative or unresolved CARGO_HOME; keep those out
-# of a shell that runs the ignored lanes.
+# guard (crates/norn-testkit/src/build_subject/). The lanes that call it are the
+# folding_cost lanes (the folding-root spelling bar of the macOS jobs and the
+# distinct-root spelling control of regression.yml) and the memory lanes of
+# norn-fixtures, norn-host and norn; the counter bars this gate runs do not
+# call it. The four Linux build, lint and test jobs
+# in ci.yml already set CARGO_PROFILE_DEV_DEBUG and CARGO_PROFILE_TEST_DEBUG to
+# line-tables-only (which this script inherits). The guard itself refuses any
+# CARGO_PROFILE_* variable, an optimization flag in RUSTFLAGS or
+# CARGO_ENCODED_RUSTFLAGS, a profile table in a cargo config or the workspace
+# Cargo.toml, and a relative or unresolved CARGO_HOME; keep those out of a
+# shell that runs the lanes that call it.
 # CARGO_INCREMENTAL=0 is safe and shrinks the target directory.
 
 set -uo pipefail
