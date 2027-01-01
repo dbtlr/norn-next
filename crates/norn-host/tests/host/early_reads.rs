@@ -47,6 +47,11 @@ struct ProbeState {
 
 /// Holds construction at each boundary of its queue in turn until released,
 /// and checks the derived directory for disposable stores at every boundary.
+///
+/// A build walks nothing until its watcher has received every change made
+/// before its authority was captured. A report of the fixture's own writes
+/// that arrived during a hold would be a fact the held build cannot take in,
+/// and a read waits for such a fact until its bound refuses it.
 struct Probe {
     state: Mutex<ProbeState>,
     moved: Condvar,
@@ -108,6 +113,9 @@ impl LoadingProbe for Probe {
         self.accepted.keep(authority);
     }
     fn at(&self, boundary: LoadingBoundary) {
+        if boundary == LoadingBoundary::AuthorityCaptured {
+            self.accepted.settle();
+        }
         let loading = self.derived.as_ref().map(|derived| {
             std::fs::read_dir(derived)
                 .into_iter()
@@ -328,12 +336,14 @@ fn waits(host: &Host<ProductionEntryOps>, at_least: u64) {
     })
     .unwrap();
 }
-/// Assert that an early read answered, naming its refusal and any watcher
-/// report that reached a changed root after the probe's change settled.
+/// Assert that an early read answered, naming its refusal, what the build's
+/// watcher authority holds, and any watcher report that reached a changed root
+/// after the probe's change settled.
 fn assert_answered<T>(answer: Result<T, norn_wire::ErrorEnvelope>, probe: &Probe) {
     if let Err(refusal) = answer {
         panic!(
-            "the early read refused: {refusal:?}; {}",
+            "the early read refused: {refusal:?}; {}; {}",
+            probe.accepted.held(),
             probe.accepted.late_reports()
         );
     }
@@ -817,7 +827,7 @@ fn an_overflow_withdraws_every_capability_and_ready_still_follows() {
         let _release = Release(&probe);
         let _demand = host.demand(&name()).unwrap();
         probe.wait(LoadingBoundary::StepComplete(Step::Structure));
-        assert!(host.get(&get("first")).is_ok());
+        assert_answered(host.get(&get("first")), &probe);
         // The watcher's authored cardinality boundary, not a timing load.
         for index in 0..=norn_fs::watch::DIRTY_ROOT_CAP {
             std::fs::write(
@@ -837,7 +847,7 @@ fn an_overflow_withdraws_every_capability_and_ready_still_follows() {
         probe.release();
     });
     ready(&host);
-    assert!(host.get(&get("first")).is_ok());
+    host.get(&get("first")).unwrap();
 }
 
 /// Contract item 18: an established early hold survives healthy promotion.
@@ -1048,6 +1058,9 @@ struct CapacityProbe {
     readers: Arc<Readers>,
 }
 impl LoadingProbe for CapacityProbe {
+    fn authority(&self, authority: &norn_fs::watch::BuildAuthority) {
+        self.construction.authority(authority);
+    }
     fn at(&self, boundary: LoadingBoundary) {
         match boundary {
             LoadingBoundary::QueryEstablished => self.readers.established(),
@@ -1203,7 +1216,7 @@ fn early_damage_takes_the_rebuild_path() {
     // store the read found damaged.
     ready(&host);
     assert_eq!(account.read().from_zero_builds, 2);
-    assert!(host.get(&get("first")).is_ok());
+    host.get(&get("first")).unwrap();
     assert_eq!(
         host.find(&ranked("2"))
             .unwrap()
@@ -1319,7 +1332,8 @@ fn an_early_environmental_failure_is_not_damage() {
             &ReasonCode::HostReaderUnavailable,
             "{refused:?}"
         );
-        assert!(host.find(&ranked("2")).is_ok(), "the capability stands");
+        // The capability stands.
+        assert_answered(host.find(&ranked("2")), &probe);
         probe.release();
     });
     ready(&host);
@@ -1401,7 +1415,7 @@ fn an_empty_store_recovery_over_damage_an_early_read_met_rebuilds() {
     // the store the read found damaged.
     ready(&host);
     assert_eq!(account.read().rebuilds_run, 1);
-    assert!(host.get(&get("first")).is_ok());
+    host.get(&get("first")).unwrap();
     assert_eq!(
         host.find(&ranked("2"))
             .unwrap()
@@ -2020,7 +2034,7 @@ fn untouched_gets_answer_through_the_pre_ready_reconcile() {
         waits(&host, start + 1);
         probe.release();
         probe.wait(LoadingBoundary::Reconciling);
-        assert!(host.get(&get("/first")).is_ok());
+        assert_answered(host.get(&get("/first")), &probe);
         assert!(waiting.try_recv().is_err());
         probe.release();
         assert_answered(waiting.recv_timeout(BUDGET.work()).unwrap(), &probe);
@@ -2106,7 +2120,7 @@ fn name_changes_land_before_ready_and_step_five_facts_wait_for_reconcile() {
         "created.md",
         "the new exact candidate wins"
     );
-    assert!(host.get(&get("renamed")).is_ok());
+    assert_answered(host.get(&get("renamed")), &probe);
     for target in ["doc01", "doc02"] {
         assert_eq!(
             host.get(&get(target)).unwrap_err().code(),
@@ -2616,7 +2630,8 @@ fn a_rename_after_a_takes_read_waits_for_ready() {
             "a Get of the renamed path answered early"
         );
         assert!(all.try_recv().is_err(), "a Find answered early");
-        assert!(host.get(&get("/doc02")).is_ok(), "an untouched Get waits");
+        // An untouched Get does not wait.
+        assert_answered(host.get(&get("/doc02")), &probe);
         probe.release();
         probe.wait(LoadingBoundary::Reconciling);
         assert!(first.try_recv().is_err());
@@ -2629,7 +2644,7 @@ fn a_rename_after_a_takes_read_waits_for_ready() {
         let moved = serde_json::to_string(&moved.answer.report).unwrap();
         assert!(first.contains("Recreated"), "/first answered {first}");
         assert!(moved.contains("During take"), "/moved answered {moved}");
-        assert!(all.recv_timeout(BUDGET.work()).unwrap().is_ok());
+        assert_answered(all.recv_timeout(BUDGET.work()).unwrap(), &probe);
     });
     ready(&host);
     drop(host);
@@ -2637,6 +2652,41 @@ fn a_rename_after_a_takes_read_waits_for_ready() {
         &from_scratch(&fixture, "reference"),
         "a rename and recreate after a take's read",
     );
+}
+
+/// A field Find that waits from Names is woken and answered by the end of
+/// Content, equal to its Ready answer.
+///
+/// **The case claims an order, not a speed.** The host bounds a read for
+/// longer than the case's own three waits together, so a stalled runner ends
+/// the case at one of those waits and never at the host's bound on the read.
+#[test]
+fn a_field_find_waiting_from_names_is_answered_at_content() {
+    let fixture = Fixture::new("early-waiting-field-find");
+    let probe = Probe::new([
+        LoadingBoundary::StepComplete(Step::Names),
+        LoadingBoundary::StepComplete(Step::Content),
+    ]);
+    let host = fixture.host_bound(probe.clone(), BUDGET.work() * 3);
+    let early = std::thread::scope(|scope| {
+        let _release = Release(&probe);
+        let _demand = host.demand(&name()).unwrap();
+        probe.wait(LoadingBoundary::StepComplete(Step::Names));
+        let waiting = spawn_find(scope, &host, ranked("7"));
+        waits(&host, 1);
+        assert!(
+            waiting.try_recv().is_err(),
+            "a field Find waits for content"
+        );
+        probe.release();
+        probe.wait(LoadingBoundary::StepComplete(Step::Content));
+        let early = waiting.recv_timeout(BUDGET.work()).unwrap();
+        assert_answered(early.as_ref().map(|_| ()).map_err(Clone::clone), &probe);
+        probe.release();
+        early
+    });
+    ready(&host);
+    assert_exact!("a waiting field Find", &early, &host.find(&ranked("7")));
 }
 
 /// Shared multi-boundary probe walking Names -> Content -> Structure ->
@@ -2703,24 +2753,20 @@ fn every_loading_boundary_opens_its_verbs_and_matches_ready() {
         ft_search,
         ft_filtered,
         ft_matching,
-    ) = std::thread::scope(|scope| {
+    ) = std::thread::scope(|_| {
         let _release = Release(&probe);
         let _demand = host.demand(&name()).unwrap();
 
-        // 1. Names complete: field Find waits for Content.
+        // 1. Names complete: field Find still refuses StillIndexing. This host's
+        //    bound is short, so no read here waits across a step's work.
         probe.wait(LoadingBoundary::StepComplete(Step::Names));
-        let waiting = spawn_find(scope, &host, ranked("7"));
-        waits(&host, 1);
-        assert!(
-            waiting.try_recv().is_err(),
-            "a field Find waits for content"
-        );
+        assert_still_indexing(&host.find(&ranked("7")).unwrap_err());
         probe.release();
 
         // 2. Content complete: field Find opens, cursor order & unknown key work,
         //    structure shapes still refuse StillIndexing.
         probe.wait(LoadingBoundary::StepComplete(Step::Content));
-        let content_find = waiting.recv_timeout(BUDGET.work()).unwrap().unwrap();
+        let content_find = host.find(&ranked("7")).unwrap();
         let first_page = host.find(&paged).unwrap();
         let reordered = find()
             .with_after(first_page.answer.report.page.next.clone().unwrap())
@@ -2762,7 +2808,7 @@ fn every_loading_boundary_opens_its_verbs_and_matches_ready() {
 
         // 5. FullTextBatch: Validate stands, Search & Find(matches) still refuse.
         probe.wait(LoadingBoundary::FullTextBatch);
-        assert!(host.validate(&validate_shapes[0]).is_ok());
+        assert_answered(host.validate(&validate_shapes[0]), &probe);
         assert_still_indexing(&host.search(&search).unwrap_err());
         assert_still_indexing(&host.find(&matching).unwrap_err());
         probe.release();
