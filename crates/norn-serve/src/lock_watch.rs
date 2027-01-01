@@ -58,7 +58,9 @@ pub(crate) enum Verdict {
 }
 
 /// How long another start may hold the re-made name before the holder
-/// drains: one start bound plus one tick.
+/// drains: one start bound plus one tick. A start that dies at its start bound
+/// holds the name while its last line waits to be written, which is shorter
+/// than the tick (`bounds.rs`), so it is gone inside the grace.
 pub(crate) const GRACE: Duration = START_BOUND.saturating_add(LOCK_RECHECK);
 
 /// The recheck's memory between ticks: since when another start has held the

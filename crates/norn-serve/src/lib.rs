@@ -147,10 +147,6 @@ impl fmt::Display for Launch {
 /// fails every accept (descriptor exhaustion) is not a busy loop.
 const ACCEPT_RETRY_PAUSE: Duration = Duration::from_millis(100);
 
-/// The longest the process waits for its last log lines to be written before
-/// it exits: best effort, and never a hold on the exit.
-const LAST_LINES_WAIT: Duration = Duration::from_millis(200);
-
 /// A start that cannot go on: the status it exits with, and what refused it
 /// and how to resolve it, as the one log line the refusal is.
 #[derive(Debug)]
@@ -237,7 +233,7 @@ pub fn run(
     match serve_channel(BuildIdentity::new(build), arguments, exits, &target) {
         Ok(reason) => {
             log(format_args!("stopped: {reason}"));
-            log::flush_within(LAST_LINES_WAIT);
+            log::flush_within(bounds::LAST_LINES_WAIT);
             ExitCode::from(reason.status())
         }
         Err(refusal) => refused(&refusal),
@@ -263,7 +259,7 @@ pub(crate) fn induced_gate(var: &str) {
 
 fn refused(refusal: &Refusal) -> ExitCode {
     log(format_args!("refused: {}", refusal.reason));
-    log::flush_within(LAST_LINES_WAIT);
+    log::flush_within(bounds::LAST_LINES_WAIT);
     ExitCode::from(refusal.status)
 }
 

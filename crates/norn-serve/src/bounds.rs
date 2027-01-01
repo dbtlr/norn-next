@@ -15,6 +15,20 @@
 //! two dial bounds + the poll interval: 10 + 20 + 5 + 2 + 0.1 = 37.1 s. 40 s is
 //! that plus slack, and a test holds the inequality over these constants, so a
 //! change to any term re-checks it.
+//!
+//! **The last lines' wait.** A process about to exit gives the log thread a
+//! bounded moment to write what it has queued ([`LAST_LINES_WAIT`]), and ends
+//! that wait as soon as the lines are written. Only a log nobody is writing
+//! costs it, and each exit has a harder bound behind it:
+//!
+//! - A stop after a drain waits inside the shutdown margin, whose end is the
+//!   timer thread's exit, so the release bound's inequality is unchanged.
+//! - A start that refuses has dropped the channel lock before it waits.
+//! - The start bound's exit, and a signal before listening, wait with the
+//!   lock still held. A serving host that finds another start holding its
+//!   re-made lock name drains after one start bound and one recheck tick
+//!   (`lock_watch.rs`), so the wait must stay below that tick: the start is
+//!   then gone inside the grace.
 
 use std::time::Duration;
 
@@ -64,6 +78,13 @@ pub(crate) const PREPARE_ANSWER_BOUND: Duration = Duration::from_secs(40);
 /// descriptor it holds.
 pub(crate) const LOCK_RECHECK: Duration = Duration::from_secs(5);
 
+/// The longest a process waits for its last log lines to be written before it
+/// exits: the line naming a stop or a refusal, the start bound's line, and
+/// the line of a signal before listening. Best effort, and never a hold on
+/// the exit: the wait ends as soon as the lines are written, and what caps
+/// each exit is in the module doc.
+pub(crate) const LAST_LINES_WAIT: Duration = Duration::from_secs(2);
+
 /// The drain bound a host keeps: its setting, clamped to [`DRAIN_CAP`].
 pub(crate) fn drain_bound(setting: Duration) -> Duration {
     setting.min(DRAIN_CAP)
@@ -111,6 +132,24 @@ mod tests {
     #[test]
     fn a_takeover_tries_the_lock_several_times_a_poll() {
         assert!(LOCK_TRY_INTERVAL * 5 <= POLL_INTERVAL);
+    }
+
+    /// A start that dies at its start bound still holds the channel lock
+    /// while its last line waits, so the wait is shorter than the recheck
+    /// tick: the lock name is free again inside the grace a serving host
+    /// gives another start that holds it.
+    #[test]
+    fn a_start_that_dies_at_its_bound_frees_the_lock_inside_the_holders_grace() {
+        assert!(LAST_LINES_WAIT < LOCK_RECHECK);
+        assert!(START_BOUND + LAST_LINES_WAIT < crate::lock_watch::GRACE);
+    }
+
+    /// The last lines of a stop wait inside the shutdown margin, so a stop
+    /// that took its whole drain can still write them before the margin's
+    /// hard exit.
+    #[test]
+    fn the_last_lines_wait_fits_inside_the_shutdown_margin() {
+        assert!(LAST_LINES_WAIT < SHUTDOWN_MARGIN);
     }
 
     /// A host that begins draining after preparation sent its request still

@@ -6,9 +6,11 @@
 //! queue; a full queue drops the line and counts it, and the log thread says
 //! how many it lost once it writes again. So a sink nobody drains — a stderr
 //! pipe nobody reads, a log file on a stalled disk — can stall the log thread
-//! alone: it cannot hold the I/O thread, a drain, or a hard deadline. The start
-//! bound's exit and a signal before listening queue their line with
-//! [`last_line`], which waits at most [`LAST_LINE_WAIT`] for the log thread.
+//! alone: it cannot hold the I/O thread, a drain, or a hard deadline. A
+//! process about to exit waits at most [`LAST_LINES_WAIT`] for the log thread
+//! to write what is queued, and no longer than the writing takes: the start
+//! bound's exit and a signal before listening through [`last_line`], a stop
+//! and a refusal through [`flush_within`].
 //!
 //! **An auto-launched host writes [`Sink::Private`]** (`norn-config`'s
 //! `HostLog`): `serve.log` in the channel's state directory, rotated at 5 MiB
@@ -31,12 +33,10 @@ use std::time::{Duration, Instant};
 use norn_config::StateDir;
 use norn_config::machine::host_log::HostLog;
 
+use crate::bounds::LAST_LINES_WAIT;
+
 /// Lines the queue holds before a further line is dropped.
 const QUEUE_LINES: usize = 1024;
-
-/// The longest the line naming why a process is ending a start waits to be
-/// written, before the process exits whether or not it was.
-const LAST_LINE_WAIT: Duration = Duration::from_millis(100);
 
 /// Where the log thread writes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -93,7 +93,11 @@ pub(crate) fn start(sink: Sink) -> std::io::Result<()> {
 }
 
 fn write_from(receiver: &Receiver<String>, counts: &Counts, out: &mut Out) {
+    #[cfg(feature = "induced-failure")]
+    let delay = induced_write_delay();
     while let Ok(line) = receiver.recv() {
+        #[cfg(feature = "induced-failure")]
+        std::thread::sleep(delay);
         let dropped = counts.dropped.swap(0, Ordering::SeqCst);
         if dropped > 0 {
             out.write(&format!(
@@ -103,6 +107,18 @@ fn write_from(receiver: &Receiver<String>, counts: &Counts, out: &mut Out) {
         out.write(&line);
         counts.written.fetch_add(1, Ordering::SeqCst);
     }
+}
+
+/// The process suite's late log thread: with `NORN_TEST_LOG_WRITE_DELAY_MS`
+/// set, the log thread waits that many milliseconds before each line it
+/// writes, as a thread the machine does not schedule would. Unset, it waits
+/// for nothing.
+#[cfg(feature = "induced-failure")]
+fn induced_write_delay() -> Duration {
+    std::env::var("NORN_TEST_LOG_WRITE_DELAY_MS")
+        .ok()
+        .and_then(|millis| millis.parse().ok())
+        .map_or(Duration::ZERO, Duration::from_millis)
 }
 
 /// The log thread's sink once opened: the private log, or stderr.
@@ -179,7 +195,7 @@ fn enqueue(queue: &Queue, line: fmt::Arguments<'_>) {
 }
 
 /// The last line of a process about to `_exit`: queued, then given at most
-/// [`LAST_LINE_WAIT`] to be written.
+/// [`LAST_LINES_WAIT`] to be written.
 ///
 /// Unlike [`log`], it never writes from the calling thread: with no log thread
 /// the line is dropped, since a write to stderr could block the exit. A host
@@ -191,7 +207,7 @@ pub(crate) fn last_line(line: fmt::Arguments<'_>) {
     }
     if let Some(queue) = QUEUE.get() {
         enqueue(queue, line);
-        flush_within(LAST_LINE_WAIT);
+        flush_within(LAST_LINES_WAIT);
     }
 }
 
