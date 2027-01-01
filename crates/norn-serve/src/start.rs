@@ -713,6 +713,15 @@ mod tests {
         endpoint: SocketAddr,
         launch: Launch,
     ) -> (Result<ChannelLock, Ended>, Duration) {
+        wait_at(dirs, endpoint, launch, SMALL)
+    }
+
+    fn wait_at(
+        dirs: &ConfigDirs,
+        endpoint: SocketAddr,
+        launch: Launch,
+        pace: Pace,
+    ) -> (Result<ChannelLock, Ended>, Duration) {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -724,7 +733,7 @@ mod tests {
             launch,
         };
         let began = Instant::now();
-        let outcome = runtime.block_on(wait_on_held_lock(&start, SMALL));
+        let outcome = runtime.block_on(wait_on_held_lock(&start, pace));
         (outcome, began.elapsed())
     }
 
@@ -735,10 +744,19 @@ mod tests {
         }
     }
 
-    /// A port nothing listens on.
-    fn nothing_listens() -> SocketAddr {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.local_addr().unwrap()
+    /// An endpoint nothing listens on, for as long as the socket is kept. It is
+    /// bound and never listens, so no other case's stand-in can be given the
+    /// port. On Linux a dial to it is refused; on macOS it gets no answer and
+    /// ends at the dial bound. Either way nothing verified answers. A released
+    /// port can go to a stand-in, which answers for any case using the same
+    /// secret.
+    pub(super) fn nothing_listens() -> (TcpSocket, SocketAddr) {
+        let socket = TcpSocket::new_v4().unwrap();
+        socket
+            .bind(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0))
+            .unwrap();
+        let address = socket.local_addr().unwrap();
+        (socket, address)
     }
 
     /// **An explicit start meeting a verified explicit host exits 1 at
@@ -850,14 +868,28 @@ mod tests {
     /// bound a launched start exits 11 and an explicit one 1, with the facts.
     #[test]
     fn a_held_lock_with_no_verified_answer_ends_at_the_release_bound_with_the_facts() {
+        // The cap stays two release bounds, so a wait one bound too long
+        // reaches it, and a final wakeup late by less than a bound, less one
+        // poll and one dial, does not. The bound is seconds so a starved
+        // runner stays inside that.
+        let pace = Pace {
+            release: Duration::from_secs(2),
+            cap: Duration::from_secs(4),
+            ..SMALL
+        };
         for (launch, status) in [(Launch::Auto, CHANNEL_HELD), (Launch::Explicit, REFUSED)] {
             let scratch = Scratch::new("norn-serve-wait-nothing");
             let dirs = channel_dirs(&scratch, b"the secret");
             let _held = ChannelLock::try_take(&dirs).unwrap().unwrap();
-            let (outcome, took) = wait(&dirs, nothing_listens(), launch);
+            let (_unheard, endpoint) = nothing_listens();
+            let (outcome, took) = wait_at(&dirs, endpoint, launch, pace);
             let ended = ended(outcome);
             assert_eq!(ended.status, status);
-            assert!(took >= SMALL.release && took < SMALL.cap, "{took:?}");
+            assert!(
+                took >= pace.release && took < pace.cap,
+                "{took:?}: {}",
+                ended.line
+            );
             assert!(
                 ended.line.contains("nothing verified answers"),
                 "{}",
@@ -984,6 +1016,7 @@ mod owner_tests {
     use norn_config::machine::tokens::{self, TokenLabel};
     use norn_testkit::scratch::Scratch;
 
+    use super::tests::nothing_listens;
     use super::*;
 
     const SMALL: Pace = Pace {
@@ -1020,23 +1053,14 @@ mod owner_tests {
             .block_on(find_owner(&start, SMALL))
     }
 
-    fn nothing_listens() -> SocketAddr {
-        std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-    }
-
     /// **A free lock is the owner**: the step takes it, and no host is
     /// dialed.
     #[test]
     fn a_free_lock_is_taken() {
         let scratch = Scratch::new("norn-serve-owner-free");
         let dirs = channel_dirs(&scratch);
-        assert!(matches!(
-            found(&dirs, nothing_listens()),
-            Ok(Owner::Lock(_))
-        ));
+        let (_unheard, endpoint) = nothing_listens();
+        assert!(matches!(found(&dirs, endpoint), Ok(Owner::Lock(_))));
     }
 
     /// **A held lock with nothing verified answering** ends at the release
@@ -1045,9 +1069,10 @@ mod owner_tests {
     fn a_held_lock_with_no_verified_answer_ends_with_the_facts() {
         let scratch = Scratch::new("norn-serve-owner-held");
         let dirs = channel_dirs(&scratch);
+        let (_unheard, endpoint) = nothing_listens();
         let _held = ChannelLock::try_take(&dirs).unwrap().unwrap();
         let began = Instant::now();
-        let Err(ended) = found(&dirs, nothing_listens()) else {
+        let Err(ended) = found(&dirs, endpoint) else {
             panic!("an owner was found");
         };
         assert!(began.elapsed() >= SMALL.release);
@@ -1066,15 +1091,13 @@ mod owner_tests {
     fn a_lock_freed_during_the_wait_is_taken() {
         let scratch = Scratch::new("norn-serve-owner-freed");
         let dirs = channel_dirs(&scratch);
+        let (_unheard, endpoint) = nothing_listens();
         let held = ChannelLock::try_take(&dirs).unwrap().unwrap();
         let release = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(100));
             drop(held);
         });
-        assert!(matches!(
-            found(&dirs, nothing_listens()),
-            Ok(Owner::Lock(_))
-        ));
+        assert!(matches!(found(&dirs, endpoint), Ok(Owner::Lock(_))));
         release.join().unwrap();
     }
 }
