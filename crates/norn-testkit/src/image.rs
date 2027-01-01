@@ -173,6 +173,11 @@ pub fn prefault() -> io::Result<()> {
 /// them itself. Reading another process's memory needs the right to trace it,
 /// which an ancestor of the target holds under Yama's default scope. Elsewhere
 /// this does nothing and reports `None`: a macOS reading gates nothing.
+///
+/// **Call it only once the target's own code has answered**, as by a byte on
+/// a pipe or a first reply. `/proc/<pid>/exe` names a new image before the
+/// `exec` has mapped its segments, so an earlier call finds no mapping of the
+/// executable, or prefaults only the ones mapped so far.
 pub fn prefault_process(pid: libc::pid_t) -> io::Result<Option<Residency>> {
     platform::prefault_process(pid)
 }
@@ -619,30 +624,109 @@ Rss:                   8 kB
         assert!(ResidencyReport::from_stdout("executable residency mapped x").is_err());
     }
 
+    /// Set in the child [`prefaulting_self_and_child_makes_executable_wholly_resident`]
+    /// starts, which is this test again.
+    #[cfg(target_os = "linux")]
+    const CHILD_ANSWERS: &str = "NORN_IMAGE_CASE_CHILD_ANSWERS";
+
+    /// Wait until the child behind `answers` has written its byte there, which
+    /// only its own code can do.
+    ///
+    /// **`/proc/<pid>/exe` naming the new image is no such sign.** An `exec`
+    /// installs that name before it maps the image's segments, one at a time,
+    /// so a reading taken on it can meet none of them, or only the ones mapped
+    /// so far.
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::disallowed_methods, clippy::disallowed_types)] // Harness scaffolding: a child's pipe and memory map.
+    fn wait_for_answer(
+        pid: libc::pid_t,
+        answers: &mut std::process::ChildStderr,
+    ) -> Result<(), String> {
+        use crate::wait::{Budget, Observed, wait_until};
+        use std::io::Read;
+        use std::os::fd::AsRawFd;
+        use std::time::Duration;
+
+        let budget = Budget::new(Duration::from_secs(30), Duration::from_secs(5));
+        wait_until("the child to answer from its own code", budget, || {
+            let mut ready = libc::pollfd {
+                fd: answers.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: `ready` is one live `pollfd`, and a zero timeout only
+            // asks whether a read of the pipe would return at once.
+            if unsafe { libc::poll(&mut ready, 1, 0) } == 1 {
+                return Observed::Met(());
+            }
+            let exe = std::fs::read_link(format!("/proc/{pid}/exe"));
+            let maps = std::fs::read(format!("/proc/{pid}/maps")).unwrap_or_default();
+            Observed::pending(format!(
+                "no answer; its executable is {exe:?} and its maps are:\n{}",
+                String::from_utf8_lossy(&maps)
+            ))
+        })
+        .map_err(|failure| failure.to_string())?;
+        let mut answer = [0u8; 1];
+        answers
+            .read_exact(&mut answer)
+            .map_err(|error| format!("the child ended before it answered: {error}"))?;
+        if answer != *b"x" {
+            return Err(format!("the child answered {answer:?}, not its byte"));
+        }
+        Ok(())
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
     fn prefaulting_self_and_child_makes_executable_wholly_resident() {
+        use std::io::{Read, Write};
+        use std::process::Stdio;
+
+        if std::env::var_os(CHILD_ANSWERS).is_some() {
+            // Stand still until the parent closes the pipe or kills this child.
+            std::io::stderr().write_all(b"x").unwrap();
+            let _ = std::io::stdin().read(&mut [0u8; 1]);
+            return;
+        }
+
         prefault().unwrap();
         let own_residency = residency().unwrap().unwrap();
         assert!(own_residency.mapped > 0 && own_residency.resident == own_residency.mapped);
 
-        let mut child = std::process::Command::new("sleep")
-            .arg("30")
+        // The child runs this binary because it is far larger than what
+        // starting it touches: a small system tool is wholly resident once it
+        // runs, and a prefault that did nothing would pass over it. It runs a
+        // copy because mappings are matched by device and inode: this process
+        // is wholly resident already, so if both ran one file, a reading of
+        // this process would pass for a reading of the child. The sandbox
+        // holds the copy until the child is reaped.
+        let sandbox = crate::process::Sandbox::new(&std::env::temp_dir(), "image-child").unwrap();
+        let copy = sandbox
+            .install_binary(&std::env::current_exe().unwrap())
+            .unwrap();
+        let mut child = std::process::Command::new(&copy)
+            .args([
+                "--exact",
+                "image::tests::prefaulting_self_and_child_makes_executable_wholly_resident",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD_ANSWERS, "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .unwrap();
         let pid = libc::pid_t::try_from(child.id()).unwrap();
-        let own = std::fs::read_link("/proc/self/exe").unwrap();
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while std::fs::read_link(format!("/proc/{pid}/exe")).ok().as_ref() == Some(&own)
-            && std::time::Instant::now() < until
-        {
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        let after_prefault = prefault_process(pid);
-        let at_end = residency_of(pid);
+        let _held_open = child.stdin.take().unwrap();
+        let mut answers = child.stderr.take().unwrap();
+        let readings =
+            wait_for_answer(pid, &mut answers).map(|()| (prefault_process(pid), residency_of(pid)));
         child.kill().unwrap();
         child.wait().unwrap();
+        let (after_prefault, at_end) = readings.unwrap_or_else(|problem| panic!("{problem}"));
         let after_prefault = after_prefault.unwrap().unwrap();
         let at_end = at_end.unwrap().unwrap();
         assert_eq!(
