@@ -775,8 +775,11 @@ created  2026-12-29 05:30:29 UTC
 
 `doctor`, `serve --check`, `serve --prepare`, `install`, `self-update`,
 `service` and `--version` each print one record block under a section header
-or after a status line. `service status` prints its record block alone. Their
-labels are plain lowercase words or phrases.
+or after a status line. `service status` prints its record block alone, and
+the other `service` actions print it after a status line. Their labels are
+plain lowercase words or phrases, also where a line shows one key's value,
+and a name written in capitals keeps them, as the
+[record block](#record-block) says of labels.
 
 `doctor` adds the registry: the vaults by state as tally rows, the engines as
 a record set whose identifier is `name`, then the state of the registry. A
