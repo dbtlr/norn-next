@@ -406,7 +406,7 @@ fn diagnosed(doctor: &Doctor, ctx: &ViewContext) -> Result<String, Error> {
     let directory = &installation.config_directory;
     let entries = [
         (
-            "Config directory",
+            "config directory",
             format!(
                 "{} ({})",
                 literal(&directory.path),
@@ -414,11 +414,11 @@ fn diagnosed(doctor: &Doctor, ctx: &ViewContext) -> Result<String, Error> {
             ),
         ),
         (
-            "Token file",
+            "token file",
             token_words(&installation.token_file, installation.held_unverified),
         ),
-        ("Host log", log_words(&installation.host_log)),
-        ("Endpoint", endpoint_words(&installation.endpoint)),
+        ("host log", log_words(&installation.host_log)),
+        ("endpoint", endpoint_words(&installation.endpoint)),
     ];
     let mut text = section("Installation", ctx)?;
     text.push_str(&block(&entries, ctx)?);
@@ -664,10 +664,10 @@ mod tests {
     }
 
     const INSTALLATION: &str = "Installation\n\
-         Config directory  /test/config/norn\\u001b[31m (absent)\n\
-         Token file        absent: the host writes the first token when it first starts\n\
-         Host log          /test/state/norn/serve.log (not created yet: the first launch makes it)\n\
-         Endpoint          127.0.0.1:47001 unavailable: no host is listening\n\
+         config directory  /test/config/norn\\u001b[31m (absent)\n\
+         token file        absent: the host writes the first token when it first starts\n\
+         host log          /test/state/norn/serve.log (not created yet: the first launch makes it)\n\
+         endpoint          127.0.0.1:47001 unavailable: no host is listening\n\
          \n\
          Registry\n";
 

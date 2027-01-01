@@ -36,8 +36,9 @@ pub struct CheckArgs {
 /// The serving side's installation check, handed in by the composition root.
 pub type CheckEntry = Arc<dyn Fn(&CheckArgs) -> CompatibilityReport + Send + Sync>;
 
-/// A block of an installation report. It lists properties under plain phrases,
-/// so it has no identifier and highlights nothing (`docs/cli-output.md`).
+/// A block of an installation report. It lists properties under plain
+/// lowercase phrases, so it has no identifier and highlights nothing
+/// (`docs/cli-output.md`).
 pub(crate) fn block(entries: &[(&str, String)], ctx: &ViewContext) -> Result<String, Error> {
     record("", entries, ctx)
 }
@@ -48,9 +49,9 @@ pub(crate) fn block(entries: &[(&str, String)], ctx: &ViewContext) -> Result<Str
 pub(crate) fn checked(report: &CompatibilityReport, ctx: &ViewContext) -> Result<String, Error> {
     let machine = &report.machine;
     let mut entries = vec![
-        ("Target build", literal(&report.target.identity)),
+        ("target build", literal(&report.target.identity)),
         (
-            "Verdict",
+            "verdict",
             format!(
                 "{} (exit {})",
                 verdict_words(report.verdict),
@@ -58,7 +59,7 @@ pub(crate) fn checked(report: &CompatibilityReport, ctx: &ViewContext) -> Result
             ),
         ),
         (
-            "Config directory",
+            "config directory",
             machine
                 .config_directory
                 .as_deref()
@@ -66,13 +67,13 @@ pub(crate) fn checked(report: &CompatibilityReport, ctx: &ViewContext) -> Result
         ),
     ];
     if let Some(directory) = &machine.data_directory {
-        entries.push(("Data directory", literal(directory)));
+        entries.push(("data directory", literal(directory)));
     }
     entries.extend([
-        ("Token file", token_words(machine.tokens).to_owned()),
-        ("Registry", registry_words(machine.registry)),
-        ("Transition ledger", ledger_words(machine.ledger)),
-        ("Installer receipts", receipts_words(machine.installations)),
+        ("token file", token_words(machine.tokens).to_owned()),
+        ("registry", registry_words(machine.registry)),
+        ("transition ledger", ledger_words(machine.ledger)),
+        ("installer receipts", receipts_words(machine.installations)),
     ]);
     let mut text = section("Installation check", ctx)?;
     text.push_str(&block(&entries, ctx)?);
@@ -310,14 +311,14 @@ mod tests {
         assert_eq!(
             text,
             "Installation check\n\
-             Target build        0.2.0+b\n\
-             Verdict             blocked (exit 9)\n\
-             Config directory    /c/norn\n\
-             Data directory      /d/norn\n\
-             Token file          present, holding no token\n\
-             Registry            2 registrations\n\
-             Transition ledger   refused\n\
-             Installer receipts  0 managed copies\n\
+             target build        0.2.0+b\n\
+             verdict             blocked (exit 9)\n\
+             config directory    /c/norn\n\
+             data directory      /d/norn\n\
+             token file          present, holding no token\n\
+             registry            2 registrations\n\
+             transition ledger   refused\n\
+             installer receipts  0 managed copies\n\
              \n\
              Registrations\n\
              name           notes\n\

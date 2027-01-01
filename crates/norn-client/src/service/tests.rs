@@ -648,11 +648,11 @@ async fn launchd_status_is_enabled_at_login_only_with_the_agent_file() {
 #[test]
 fn a_report_is_a_status_line_a_block_and_its_notice() {
     let context = view_context(ViewValues::new());
-    let block = "Service     norn.service (systemd)\n\
-         Definition  /c/norn.service (installed)\n\
-         At login    enabled\n\
-         Process     stopped\n\
-         Host        none answering at 127.0.0.1:1\n";
+    let block = "service     norn.service (systemd)\n\
+         definition  /c/norn.service (installed)\n\
+         at login    enabled\n\
+         process     stopped\n\
+         host        none answering at 127.0.0.1:1\n";
     let told = |action, steps: &[Step], notice: Option<&str>| {
         let report = Report {
             action,

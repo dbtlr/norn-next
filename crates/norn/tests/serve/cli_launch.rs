@@ -333,7 +333,7 @@ fn a_failed_launch_with_an_unusable_log_stays_one_line_and_doctor_reports_the_lo
     let human = client(&fixture, &["doctor"]);
     let human = text(&human.stdout);
     assert!(
-        human.contains("Host log") && human.contains("unusable"),
+        human.contains("host log") && human.contains("unusable"),
         "{human}"
     );
     assert!(!fixture.host_log().exists());
@@ -388,7 +388,7 @@ fn doctor_reports_a_log_a_launch_cannot_create_as_unusable() {
     );
     let human = text(&human.stdout);
     assert!(
-        human.contains("Host log") && human.contains("unusable"),
+        human.contains("host log") && human.contains("unusable"),
         "{human}"
     );
     assert!(!state.dir().exists(), "doctor made the state directory");
@@ -698,7 +698,7 @@ fn doctor_without_a_host_reports_the_installation_and_launches_nothing() {
     assert!(!human.contains("\\u000a"), "{human}");
     let row = human
         .lines()
-        .position(|line| line.starts_with("Endpoint"))
+        .position(|line| line.starts_with("endpoint"))
         .unwrap_or_else(|| panic!("{human}"));
     let lines: Vec<&str> = human.lines().skip(row).collect();
     assert!(
@@ -767,9 +767,9 @@ fn doctor_without_a_host_reports_the_installation_and_launches_nothing() {
     let human = text(&out.stdout);
     for expected in [
         "Installation",
-        "Config directory",
-        "Token file",
-        "Endpoint",
+        "config directory",
+        "token file",
+        "endpoint",
         "\n\nRegistry\nReport unavailable: ",
         "norn serve",
     ] {
