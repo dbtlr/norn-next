@@ -279,6 +279,9 @@ fn capture_refuses_terminal_rootless_taken_failure_and_dead_coalescer() {
     assert!(watch.capture_build_authority(&[]).is_none());
     watch.state.lock().unwrap().coalescer_died = false;
 
+    // A heal window holds the coalescer off the failure, which leaves the take
+    // to this case.
+    watch.begin_heal();
     ingest(&watch.state, Err(notify::Error::generic("backend failure")));
     assert!(watch.state.lock().unwrap().take_terminal().is_some());
     assert!(watch.capture_build_authority(&[]).is_none());
@@ -599,6 +602,9 @@ fn a_failure_of_the_watcher_ends_the_wait_at_once() {
     // wait.
     end_polling(&mut watch);
     let began = Instant::now();
+    // A heal window holds the coalescer off the failure, so that it stands
+    // where the wait reads it.
+    watch.begin_heal();
     let (state, control, anchor) = (&watch.state, &watch.control, &watch.root_anchor);
     std::thread::scope(|scope| {
         let waiting = scope.spawn(|| {
