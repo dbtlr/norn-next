@@ -257,15 +257,17 @@ pub(crate) fn induced_gate(var: &str) {
     gate.read_exact(&mut [0]).unwrap();
 }
 
-/// End a start that refused: its line, given its bounded wait, then its
-/// status.
+/// End a start that refused: its line, given at most
+/// [`bounds::LAST_LINES_WAIT`] to be written, then its status.
 ///
 /// The start bound's watchdog is armed from the channel lock until just before
 /// the host listens, and a refusal in between leaves it armed: it is what ends
 /// a process whose exit is stuck. A refusal near the bound whose line is late
-/// still exits with its own status, because its wait began before the
-/// watchdog's and is no longer. The watchdog's line may be logged as well, and
-/// its status 1 takes the refusal's place only in a near tie.
+/// normally keeps its own status, because its wait began before the
+/// watchdog's and is no longer. Once the bound has passed, the watchdog waits
+/// for its own line too. Where a log that was not being written then writes
+/// both lines together, both waits end together and either exit can come
+/// first, so the watchdog's status 1 can take the refusal's place.
 fn refused(refusal: &Refusal) -> ExitCode {
     log(format_args!("refused: {}", refusal.reason));
     log::flush_within(bounds::LAST_LINES_WAIT);
