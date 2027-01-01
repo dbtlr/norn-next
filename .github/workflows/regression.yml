@@ -406,10 +406,10 @@ jobs:
   #
   # The host's account of its jobs is read only behind `induced-failure`, so
   # this step names the feature. A build without it refuses the cases that
-  # read the account, and the lane table's own test holds this step to every feature
-  # the suite puts a case or a helper behind.
+  # read the account.
   #
-  # The counter_gate cases live in this full job and the full macOS
+  # The counter_gate cases live in this full job, the `counters` job of ci.yml
+  # that runs the same step on every pull request, and the full macOS
   # folding-root counter job, `#[ignore]`d with a `counter-lane case:` reason
   # so the ordinary workspace suite does not attach thousands of documents
   # beside every other test. The script is what makes the wholesale

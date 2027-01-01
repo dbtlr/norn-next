@@ -9,7 +9,7 @@ that qualify a stable release.
 
 ## PR and full-regression coverage
 
-`ci.yml` runs six jobs on PRs, main pushes and manual runs. Ordinary default
+`ci.yml` runs seven jobs on PRs, main pushes and manual runs. Ordinary default
 workspace tests and doctests split by package across three of them. `build and test`
 runs everything except `norn-host`, `norn-testkit` and `norn-serve`.
 `build and test (norn-host and norn-testkit)`, whose required name predates the
@@ -60,14 +60,13 @@ exports `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS` with
 `scripts/gate.sh` because it is a `uses:` step). They share the
 `sqlite-opt3-mold-lt` `rust-cache` key so optimized SQLite and slim debug
 artifacts stay cached across runs and a cold local `scripts/gate.sh` run keeps
-all four jobs on one uniform workspace build instead of rebuilding across jobs
-(in a default local gate run without caller debuginfo env vars,
-`scripts/gate.sh`'s `norn-gate-steps` helper and the `architecture` job stay at
-opt-level 0 with default debuginfo and therefore build `norn-testkit`'s full
-dependency graph separately from the four `line-tables-only` jobs; setting
-`CARGO_PROFILE_DEV_DEBUG=line-tables-only` and
+all four jobs on one uniform workspace build instead of rebuilding across jobs.
+In a local gate run, `scripts/gate.sh`'s `norn-gate-steps` helper and the
+`architecture` and `counters` jobs stay at opt-level 0 with default debuginfo,
+so they build their dependency graphs separately from the four
+`line-tables-only` jobs. Setting `CARGO_PROFILE_DEV_DEBUG=line-tables-only` and
 `CARGO_PROFILE_TEST_DEBUG=line-tables-only` in the caller shell shares the
-non-SQLite third-party crates between them).
+non-SQLite third-party crates between them.
 
 Per-package profile overrides are passed as a `--config` flag, because Cargo
 does not read `profile.<name>.package.<name>` settings from environment
@@ -81,7 +80,11 @@ every run.
 The macOS PR job (`platform`) runs `folding_cost`, whose `build_subject` guard
 refuses `CARGO_PROFILE_*` variables and optimization flags, so it keeps
 opt-level 0 and instead sets `RUSTFLAGS: -C debuginfo=line-tables-only` (which
-the guard allows, and `Swatinem/rust-cache@v2` hashes into its cache key). Every
+the guard allows, and `Swatinem/rust-cache@v2` hashes into its cache key). The
+Linux `counters` PR job sets none of the four jobs' overrides, so that it
+builds as the `gates` job of `regression.yml` it is taken from does. That is a
+choice and nothing enforces it: `counter_gate` does not call the guard, and its
+bars pass under the four jobs' build too. Every
 nightly correctness and measurement lane in `regression.yml` and the
 `architecture` job (which never opens SQLite) run without those flags so their
 builds stay at opt-level 0 with default debuginfo. The nightly performance
@@ -94,6 +97,7 @@ its build receipts.
 | Build and test (norn-host and norn-testkit) | Default norn-testkit and norn-serve tests and doctests (SQLite opt-level 3, line-tables-only, mold) |
 | Lint and document | Format, clippy across default/shipped/induced-failure/counters contexts, performance-harness, release-driver (including the release evidence verifier) and dogfood-sampler unit tests, counters-route unit tests, denied-warning rustdoc (SQLite opt-level 3, line-tables-only, mold) |
 | Host functional (induced-failure) | The only PR run of norn-host's ordinary tests and doctests, feature-enabled, including churn and rolling-heal correctness, plus `norn`'s serve, wire, MCP and ordinary soak-target cases with `counters,induced-failure` (SQLite opt-level 3, line-tables-only, mold) |
+| Counter gates | norn-host's Linux counter bars (`counter_gate`), with `induced-failure` on so the host's account of its jobs can be read (opt-level 0, default debuginfo, no profile override) |
 | macOS platform | Embedding determinism, filesystem contracts, release authentication (the norn-trust suite beside the bootstrap verifier), measuring launcher, early reads, provisional registration, Obsidian parity, exact case-rename and unreadable-document/subtree cases, BSD port probe, folding-root spelling bar (line-tables-only via `RUSTFLAGS`) |
 | Architecture | Actionlint and the workspace architecture boundary gate |
 
@@ -104,8 +108,19 @@ induced-failure, full macOS platform, folding-counter, architecture, Linux count
 Linux memory (including `serve_memory`), and the two nightly performance jobs,
 current and serve.
 The complete lockdown and process-death recovery targets run in its Linux
-induced-failure and macOS platform jobs. Counter and memory lanes run in full
-regression; the focused PR macOS spelling bar also runs `folding_cost`.
+induced-failure and macOS platform jobs. The Linux counter bars run on every
+PR and again in full regression. The folding-root counter bars, the
+distinct-root spelling control, `serve_counters` and every memory lane run in
+full regression only; the focused PR macOS spelling bar also runs
+`folding_cost`.
+
+A change that moves a count a bar pins, or makes a count differ between the two
+vault sizes a bar compares, fails the `counter gates` job until the bar is
+authored again. A constant extra statement on a path whose bar only compares
+the two sizes passes. Before the job ran on PRs, a change of the first kind
+reached main and turned the next nightly red. The job takes no path filter: a filtered job that
+is skipped must still report or a required check waits on it, and the forms a
+filter takes are ones `scripts/gate.sh` refuses on a Linux job.
 
 The dormant pinned-candidate soak/certification campaign (`certify.yml`,
 `soak.yml`), legacy coverage corpus, and regression JSON ratchet have been
@@ -627,23 +642,33 @@ The script holds no machine policy: it writes no absolute path and takes no
 lock. The caller supplies `CARGO_TARGET_DIR`, `TMPDIR`, `CARGO_BUILD_JOBS`, the
 toolchain on `PATH` and any lock that serializes heavy cargo runs, for example
 `flock <lockfile> scripts/gate.sh`. No step of the Linux gate runs the
-build-profile guard: only the ignored lanes of `regression.yml` and the macOS
-job reach it. The four Linux PR jobs in `ci.yml` already set
-`CARGO_PROFILE_DEV_DEBUG` and `CARGO_PROFILE_TEST_DEBUG` to `line-tables-only`
-(which `scripts/gate.sh` inherits); a caller may also export both variables in
-their shell so `norn-gate-steps` and the `architecture` job share third-party
+build-profile guard. The lanes that call it are the `folding_cost` lanes (the
+folding-root spelling bar of the macOS jobs and the distinct-root spelling
+control of `regression.yml`) and the memory lanes of `norn-fixtures`,
+`norn-host` and `norn`; the counter bars do not call it. The four Linux
+build, lint and test PR jobs in `ci.yml` already set `CARGO_PROFILE_DEV_DEBUG`
+and `CARGO_PROFILE_TEST_DEBUG` to `line-tables-only` (which `scripts/gate.sh`
+inherits); a caller may also export both variables in their shell so
+`norn-gate-steps` and the `architecture` and `counters` jobs share third-party
 dependencies with them. The guard itself refuses any
 `CARGO_PROFILE_*` variable, an optimization flag in `RUSTFLAGS` or
 `CARGO_ENCODED_RUSTFLAGS`, a profile table in a cargo config or the workspace
 `Cargo.toml`, and a relative or unresolved `CARGO_HOME`; keep those out of any
-shell that runs the ignored lanes.
+shell that runs the lanes that call it.
 
-The gate does not run the nightly lanes: `counter_gate`, `serve_counters`,
-`serve_memory`, and the `lockdown` and `kill_recovery` fault lanes run in
-`regression.yml` only. A green gate is therefore the PR's Linux checks, not the
-full regression. When a change touches store-open or watcher semantics, or a
-statement or path a counter or memory bar measures, run the deep lanes on the
-candidate:
+The gate runs the Linux counter bars (`counter_gate`), because the `counters`
+job is a Linux job of `ci.yml`. The job builds `norn-host` a second time,
+without the other jobs' overrides, and adds about five minutes to a gate run,
+more where that build starts cold: the bars themselves took 246 s on a 12-core
+machine and 274 s on a hosted runner, whose whole job took 368 s with no cache.
+It does not run the other deep lanes:
+the folding-root counter bars, the distinct-root spelling control,
+`serve_counters`, every memory lane, and the `lockdown` and `kill_recovery`
+fault lanes run in `regression.yml` only. A green gate is therefore the PR's Linux
+checks, not the full regression. When a change touches store-open or watcher
+semantics, a path a memory bar or a serving counter measures, or spelling
+confirmation on a folding root, run those lanes on the candidate by manual
+dispatch:
 
 ```sh
 gh workflow run regression.yml --ref <branch> -f candidate=<full sha>
