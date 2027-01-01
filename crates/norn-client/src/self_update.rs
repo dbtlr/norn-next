@@ -791,11 +791,11 @@ fn updated_text(updated: &Updated, ctx: &ViewContext) -> Result<String, Error> {
             (&available.release, available.class, &available.build)
         });
     let mut entries = vec![
-        ("Destination", literal(&copy.destination)),
-        ("Installed", format!("{} ({class})", literal(release))),
-        ("Build", literal(build)),
+        ("destination", literal(&copy.destination)),
+        ("installed", format!("{} ({class})", literal(release))),
+        ("build", literal(build)),
         (
-            "Preference",
+            "preference",
             if updated.preference.recorded {
                 format!("{} (recorded now)", updated.preference.follows)
             } else {
@@ -805,7 +805,7 @@ fn updated_text(updated: &Updated, ctx: &ViewContext) -> Result<String, Error> {
     ];
     if let Some(available) = &updated.available {
         entries.push((
-            "Available",
+            "available",
             format!(
                 "{} ({}, {})",
                 literal(&available.release),
@@ -813,14 +813,14 @@ fn updated_text(updated: &Updated, ctx: &ViewContext) -> Result<String, Error> {
                 offer_words(available.offer)
             ),
         ));
-        entries.push(("Available build", literal(&available.build)));
+        entries.push(("available build", literal(&available.build)));
     }
     if let Some(sha256) = &updated.sha256 {
         entries.push(("SHA-256", literal(sha256)));
     }
     if let Some(replaced) = &updated.replaced {
         entries.push((
-            "Replaced",
+            "replaced",
             format!(
                 "{} ({})\nbuild {}\nSHA-256 {}",
                 replaced.words(),
@@ -831,7 +831,7 @@ fn updated_text(updated: &Updated, ctx: &ViewContext) -> Result<String, Error> {
         ));
     }
     if let Some(why) = &copy.unmanaged {
-        entries.push(("Unmanaged", literal(why)));
+        entries.push(("unmanaged", literal(why)));
     }
     let mut text = format!(
         "{} norn {}\n\n",

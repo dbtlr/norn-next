@@ -1046,13 +1046,13 @@ fn reported(report: &Report, ctx: &ViewContext) -> Result<String, Error> {
     }
     let entries = [
         (
-            "Service",
+            "service",
             format!("{} ({})", literal(&status.service), status.manager),
         ),
-        ("Definition", definition_words(&status.definition)),
-        ("At login", login_words(&status.unit)),
-        ("Process", process_words(&status.unit)),
-        ("Host", host_words(&status.host)),
+        ("definition", definition_words(&status.definition)),
+        ("at login", login_words(&status.unit)),
+        ("process", process_words(&status.unit)),
+        ("host", host_words(&status.host)),
     ];
     text.push_str(&super::check::block(&entries, ctx)?);
     if let Some(notice) = &report.notice {

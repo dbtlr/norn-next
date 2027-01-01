@@ -62,7 +62,7 @@ fn doctor_reports_the_installation_beside_the_hosts_registry_report() {
     let out = cli(&fixture, port, &["doctor"], 0);
     let human = out.stdout_text();
     let (installation, registry) = human.split_once("\n\nRegistry\n").expect(&human);
-    let labels = ["Config directory", "Token file", "Host log", "Endpoint"];
+    let labels = ["config directory", "token file", "host log", "endpoint"];
     let mut lines = installation.lines();
     assert_eq!(lines.next(), Some("Installation"), "{human}");
     for label in labels {

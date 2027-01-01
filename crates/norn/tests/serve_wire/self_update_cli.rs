@@ -1004,16 +1004,16 @@ fn the_text_report_of_an_update_shows_the_new_release_as_installed() {
             .to_owned()
     };
     assert!(
-        text.starts_with("Updated norn 0.52.0\n\nDestination  "),
+        text.starts_with("Updated norn 0.52.0\n\ndestination  "),
         "{text}"
     );
-    assert_eq!(row("Installed"), "0.52.0 (stable)", "{text}");
-    assert_eq!(row("Build"), json["available"]["build"], "{text}");
-    assert_eq!(row("Available build"), json["available"]["build"], "{text}");
+    assert_eq!(row("installed"), "0.52.0 (stable)", "{text}");
+    assert_eq!(row("build"), json["available"]["build"], "{text}");
+    assert_eq!(row("available build"), json["available"]["build"], "{text}");
     assert_eq!(row("SHA-256"), json["sha256"], "{text}");
     let words: Vec<&str> = text.split_whitespace().collect();
     let replaced = format!(
-        "Replaced managed release 0.51.0 (stable) build {} SHA-256 {}",
+        "replaced managed release 0.51.0 (stable) build {} SHA-256 {}",
         json["copy"]["build"].as_str().unwrap(),
         json["replaced"]["sha256"].as_str().unwrap()
     );

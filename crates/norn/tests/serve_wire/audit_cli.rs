@@ -334,7 +334,7 @@ fn an_operator_recovers_a_history_or_approves_a_new_one() {
     }
     let whole = recover(&[], 0).stdout_text();
     assert!(
-        whole.contains("\nWrites              accepted, and recorded\n"),
+        whole.contains("\nwrites              accepted, and recorded\n"),
         "{whole}"
     );
     assert_eq!(

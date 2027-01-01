@@ -1694,13 +1694,13 @@ fn outcome_words(outcome: Outcome) -> &'static str {
 /// The report as text.
 fn installed_text(installed: &Installed, ctx: &ViewContext) -> Result<String, Error> {
     let mut entries = vec![
-        ("Destination", literal(&installed.destination)),
-        ("Build", literal(&installed.build)),
-        ("Target", installed.target.to_owned()),
+        ("destination", literal(&installed.destination)),
+        ("build", literal(&installed.build)),
+        ("target", installed.target.to_owned()),
         ("SHA-256", installed.sha256.clone()),
     ];
     if let Some(replaced) = &installed.replaced {
-        entries.push(("Replaced", replaced.words()));
+        entries.push(("replaced", replaced.words()));
     }
     let mut text = format!(
         "{} norn {} ({})\n\n",
@@ -1807,9 +1807,9 @@ mod tests {
 
     const BLOCK: &str = "Installed norn 0.52.0 (stable)\n\
          \n\
-         Destination  /home/sam/bin/norn\n\
-         Build        0.52.0+b\n\
-         Target       t\n\
+         destination  /home/sam/bin/norn\n\
+         build        0.52.0+b\n\
+         target       t\n\
          SHA-256      ab\n";
 
     #[test]

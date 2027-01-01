@@ -156,12 +156,12 @@ pub(super) fn told(report: &VaultRecoverAuditReport, ctx: &ViewContext) -> Resul
                     literal(name.as_str())
                 ),
                 vec![
-                    ("Writes", writes(*writable).to_owned()),
-                    ("History", history.to_string()),
-                    ("Found", found),
-                    ("Saved", counted(*saved, "outcome the host still knew")),
+                    ("writes", writes(*writable).to_owned()),
+                    ("history", history.to_string()),
+                    ("found", found),
+                    ("saved", counted(*saved, "outcome the host still knew")),
                     (
-                        "Settled as unknown",
+                        "settled as unknown",
                         counted(*settled, "record a stopped host left"),
                     ),
                 ],
@@ -176,8 +176,8 @@ pub(super) fn told(report: &VaultRecoverAuditReport, ctx: &ViewContext) -> Resul
             ..
         } => {
             let mut entries = vec![
-                ("Writes", writes(*writable).to_owned()),
-                ("History", history.to_string()),
+                ("writes", writes(*writable).to_owned()),
+                ("history", history.to_string()),
             ];
             entries.extend(replaced_entries(replaced));
             (
@@ -220,7 +220,7 @@ fn replaced_entries(replaced: &ReplacedHistory) -> [(&'static str, String); 3] {
     };
     [
         (
-            "Replaced",
+            "replaced",
             format!(
                 "{} ({}: {})",
                 replaced.history,
@@ -228,8 +228,8 @@ fn replaced_entries(replaced: &ReplacedHistory) -> [(&'static str, String); 3] {
                 literal(&replaced.detail)
             ),
         ),
-        ("Its directory", literal(&replaced.directory)),
-        ("Its files, left as they were", files),
+        ("its directory", literal(&replaced.directory)),
+        ("its files, left as they were", files),
     ]
 }
 
@@ -298,12 +298,12 @@ mod tests {
             format!(
                 "The audit history of \"notes\" is usable.\n\
                  \n\
-                 Writes              accepted, and recorded\n\
-                 History             {id}\n\
-                 Found               what is left of the history is whole now; writes were \
+                 writes              accepted, and recorded\n\
+                 history             {id}\n\
+                 found               what is left of the history is whole now; writes were \
                  refused before (lost)\n\
-                 Saved               1 outcome the host still knew\n\
-                 Settled as unknown  2 records a stopped host left\n\
+                 saved               1 outcome the host still knew\n\
+                 settled as unknown  2 records a stopped host left\n\
                  \n\
                  Warning: the history's write-ahead log was gone, cut short or damaged, so \
                  entries saved before this may be missing. The recovery's mark says so.\n\
@@ -318,11 +318,11 @@ mod tests {
             RecoveryWork::default(),
         ));
         assert!(
-            whole.ends_with("Settled as unknown  0 records a stopped host left\n"),
+            whole.ends_with("settled as unknown  0 records a stopped host left\n"),
             "{whole}"
         );
         assert!(
-            whole.contains("Found               the history is whole\n"),
+            whole.contains("found               the history is whole\n"),
             "{whole}"
         );
     }
@@ -348,12 +348,12 @@ mod tests {
             format!(
                 "\"notes\" has a new audit history.\n\
                  \n\
-                 Writes                        refused until the registry file's change is \
+                 writes                        refused until the registry file's change is \
                  confirmed on the disk, which each write tries again\n\
-                 History                       {new}\n\
-                 Replaced                      {old} (damaged: torn)\n\
-                 Its directory                 /data/audit/x\n\
-                 Its files, left as they were  odd\\u001b[2J (7 bytes)\n\
+                 history                       {new}\n\
+                 replaced                      {old} (damaged: torn)\n\
+                 its directory                 /data/audit/x\n\
+                 its files, left as they were  odd\\u001b[2J (7 bytes)\n\
                  \n\
                  Warning: the earlier history could not take the outcome of 1 change to \
                  \"notes\": {}. The new history's first entry names each with its outcome.\n",
