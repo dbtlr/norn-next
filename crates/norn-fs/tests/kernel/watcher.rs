@@ -8,7 +8,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use norn_fs::{
     Batch, CaseSensitivity, OwnWrites, PathNormalizer, RescanScope, Subscription, WatchError,
@@ -39,6 +39,35 @@ type Establish = fn(&Path, &Path, &[&Path]) -> Result<(Subscription, OwnWrites),
 
 const fn budget() -> Budget {
     Budget::new(Duration::from_secs(15), Duration::from_millis(250))
+}
+
+/// The bounds on a wait whose look writes a file: the target's work bound, with
+/// a ten-second allowance for each look, as the isolation module gives a lease
+/// attempt. A write can stall on a slow disk, which says the machine was slow
+/// and nothing about the watcher, so one slow look must not end the wait. A
+/// look that outlasts the allowance is still a breach of its own.
+const fn writing_look_budget() -> Budget {
+    Budget::new(budget().work(), Duration::from_secs(10))
+}
+
+/// Wait on a look that writes a file and reads what the backend reported of it,
+/// under [`writing_look_budget`]. A failure at the work bound names the slowest
+/// look beside the wait's own count of looks, so it shows whether the looks
+/// were slow or the backend reported nothing across many of them.
+fn wait_for_a_write(what: &str, mut look: impl FnMut() -> Observed<()>) {
+    let mut slowest = Duration::ZERO;
+    wait_until(what, writing_look_budget(), || {
+        let started = Instant::now();
+        let observed = look();
+        slowest = slowest.max(started.elapsed());
+        match observed {
+            Observed::Pending(state) => {
+                Observed::Pending(format!("slowest look {slowest:?}; {state}"))
+            }
+            met => met,
+        }
+    })
+    .unwrap_or_else(|failure| panic!("{failure}"));
 }
 
 /// The bound on taking the real-watcher lease, derived from the window a case
@@ -212,7 +241,7 @@ impl Collector {
             establish(vault, schema, &[]).expect("watch coverage is active");
         let mut collector = Self::adopt(subscription, lease);
         let canary = vault.join(CANARY);
-        wait_until("the backend to report a canary write", budget(), || {
+        wait_for_a_write("the backend to report a canary write", || {
             std::fs::write(&canary, b"canary\n").expect("the canary write");
             collector.drain();
             if collector.seen.reported(Path::new(CANARY)) {
@@ -223,8 +252,7 @@ impl Collector {
                     collector.seen.state()
                 ))
             }
-        })
-        .unwrap_or_else(|failure| panic!("{failure}"));
+        });
         // The canary proves the stream is live and nothing else, so the case
         // starts from empty coverage: the canary's own root is not the case's
         // action, and neither is anything settling coverage reported beside
@@ -1037,7 +1065,7 @@ impl NativeReports {
     /// Wait until a write to `note` is reported at its own path: its folder is
     /// watched, whenever that came to be.
     fn comes_to_cover(&self, note: &str) {
-        wait_until(&format!("a write to {note}"), budget(), || {
+        wait_for_a_write(&format!("a write to {note}"), || {
             std::fs::write(self.vault.join(note), b"later").unwrap();
             let (paths, errors) = self.up_to_now();
             assert!(errors.is_empty(), "{note}: {errors:?}");
@@ -1046,8 +1074,7 @@ impl NativeReports {
             } else {
                 Observed::Pending(format!("{paths:?}"))
             }
-        })
-        .unwrap_or_else(|failure| panic!("{failure}"));
+        });
     }
 }
 
