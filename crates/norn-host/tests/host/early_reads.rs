@@ -494,6 +494,11 @@ fn damage_every_table(database: &Path) {
 }
 
 /// Contract item 25, second half.
+///
+/// **The case claims an order, not a speed.** The host bounds a read for
+/// longer than the three waits the case makes while its read is held, so a
+/// stalled runner ends the case at one of those waits and never at the host's
+/// bound on the read.
 #[test]
 fn an_open_time_rebuild_refuses_before_its_construction_begins_and_waits_after() {
     let fixture = Fixture::new("early-open-time-rebuild");
@@ -509,8 +514,9 @@ fn an_open_time_rebuild_refuses_before_its_construction_begins_and_waits_after()
     let probe = Probe::new([
         LoadingBoundary::AuthorityCaptured,
         LoadingBoundary::CanonicalPage,
+        LoadingBoundary::StepComplete(Step::Structure),
     ]);
-    let host = fixture.host(probe.clone());
+    let host = fixture.host_bound(probe.clone(), BUDGET.work() * 3);
     std::thread::scope(|scope| {
         let _release = Release(&probe);
         let _demand = host.demand(&name()).unwrap();
@@ -528,8 +534,11 @@ fn an_open_time_rebuild_refuses_before_its_construction_begins_and_waits_after()
         let waiting = spawn_get(scope, &host, get("first"));
         waits(&host, 1);
         probe.release();
+        // Held short of Ready, so the waiting read answers from the build.
+        probe.wait(LoadingBoundary::StepComplete(Step::Structure));
         let answered = waiting.recv_timeout(BUDGET.work()).unwrap().unwrap();
         assert!(warming(&answered.answer.reading.trust));
+        probe.release();
     });
     ready(&host);
 }
@@ -1412,7 +1421,10 @@ fn an_empty_store_recovery_over_damage_an_early_read_met_rebuilds() {
 /// Whether `early` is `ready` with relation parts read as loading: a link's
 /// targets null beside `health: loading`, and a findings column or page
 /// `unknown(loading)`. A page cursor names its snapshot, so either both pages
-/// continue or neither does. Every other part is equal.
+/// continue or neither does. A finding's generation names the write that filed
+/// it, and a build that takes a report at its path files it again, so it can
+/// move forward with nothing else about the finding changed. Every other part
+/// is equal.
 fn modulo_loading(early: &serde_json::Value, ready: &serde_json::Value) -> bool {
     use serde_json::Value;
     let loading = serde_json::json!({"state": "unknown", "reason": "loading"});
@@ -1421,6 +1433,9 @@ fn modulo_loading(early: &serde_json::Value, ready: &serde_json::Value) -> bool 
             let link = early_object.get("health") == Some(&Value::from("loading"))
                 && early_object.get("targets") == Some(&Value::Null)
                 && ready_object.contains_key("targets");
+            let finding = ["kind", "severity", "message"]
+                .iter()
+                .all(|key| early_object.contains_key(*key));
             early_object.len() == ready_object.len()
                 && early_object.iter().all(|(key, value)| {
                     let Some(standing) = ready_object.get(key) else {
@@ -1430,6 +1445,13 @@ fn modulo_loading(early: &serde_json::Value, ready: &serde_json::Value) -> bool 
                         || (*value == loading && standing.get("state").is_some())
                         // A cursor names its snapshot's generation.
                         || (key == "next" && value.is_string() && standing.is_string())
+                        // A finding's names the write that filed it.
+                        || (finding
+                            && key == "generation"
+                            && matches!(
+                                (value.as_u64(), standing.as_u64()),
+                                (Some(early), Some(ready)) if early <= ready
+                            ))
                         || modulo_loading(value, standing)
                 })
         }
@@ -1444,29 +1466,51 @@ fn modulo_loading(early: &serde_json::Value, ready: &serde_json::Value) -> bool 
     }
 }
 
+/// A whole answer, or its refusal, for a failed comparison to print.
+macro_rules! printed {
+    ($answer:expr) => {
+        match $answer {
+            Ok(answered) => format!("{:#}", json!(&answered.answer)),
+            Err(refusal) => format!("refusal {:#}", json!(refusal)),
+        }
+    };
+}
+
 /// An early answer, or its refusal, against the same request's Ready answer:
-/// equal modulo loading parts, or the not-ready refusal.
+/// equal modulo loading parts, or the not-ready refusal. A failed comparison
+/// prints both answers whole. An early not-ready refusal is not compared with
+/// Ready, and its check prints only that refusal.
 macro_rules! assert_exact {
     ($what:expr, $early:expr, $ready:expr $(,)?) => {{
-        let what = $what;
-        match ($early, $ready) {
-            (Ok(early), Ok(ready)) => {
-                assert!(warming(&early.answer.reading.trust), "{what}");
-                let (early, ready) = (json!(&early.answer.report), json!(&ready.answer.report));
-                assert!(
-                    modulo_loading(&early, &ready),
-                    "{what}: early {early:#} against ready {ready:#}"
-                );
+        let (what, early, ready) = ($what, $early, $ready);
+        let differs = |why: &str| -> ! {
+            panic!(
+                "{what}: {why}: early {} against ready {}",
+                printed!(early),
+                printed!(ready)
+            )
+        };
+        match (early, ready) {
+            (Ok(answered), Ok(settled)) => {
+                if !warming(&answered.answer.reading.trust) {
+                    differs("the early read was not answered early");
+                }
+                if !modulo_loading(
+                    &json!(&answered.answer.report),
+                    &json!(&settled.answer.report),
+                ) {
+                    differs("the reports differ");
+                }
             }
-            (Err(early), _) if early.code() == &ReasonCode::HostEntryNotReady => {
-                assert_still_indexing(early)
+            (Err(refusal), _) if refusal.code() == &ReasonCode::HostEntryNotReady => {
+                assert_still_indexing(refusal)
             }
-            (Err(early), Err(ready)) => assert_eq!(json!(early), json!(ready), "{what}"),
-            (early, ready) => panic!(
-                "{what}: early {:?} against ready {:?}",
-                early.as_ref().err(),
-                ready.as_ref().err()
-            ),
+            (Err(refusal), Err(settled)) => {
+                if json!(refusal) != json!(settled) {
+                    differs("the refusals differ");
+                }
+            }
+            _ => differs("one answered and the other refused"),
         }
     }};
 }
@@ -1638,6 +1682,11 @@ fn a_get_of_named_sections_is_admitted_as_an_anchored_get_is() {
 /// ambiguous only once every candidate passed step 2; a byte-quarantined
 /// candidate leaves a unique answer; a class over one chunk, and a Get naming
 /// an undeclared field, wait for vault-wide Structure.
+///
+/// **The case claims an order, not a speed.** The host bounds a read for
+/// longer than the seven waits the case makes while its reads are held, so a
+/// stalled runner ends the case at one of those waits and never at the host's
+/// bound on the read.
 #[test]
 fn a_provisional_ambiguity_waits_for_its_candidates() {
     let fixture = Fixture::new("early-provisional-ambiguity");
@@ -1651,8 +1700,9 @@ fn a_provisional_ambiguity_waits_for_its_candidates() {
     let probe = Probe::new([
         LoadingBoundary::StepComplete(Step::Names),
         LoadingBoundary::StepComplete(Step::Content),
+        LoadingBoundary::StepComplete(Step::Structure),
     ]);
-    let host = fixture.host(probe.clone());
+    let host = fixture.host_bound(probe.clone(), BUDGET.work() * 7);
     let undeclared = get("solo").with_columns([Column::path(), Column::field("color")]);
     let (dup, solo, many, colored) = std::thread::scope(|scope| {
         let _release = Release(&probe);
@@ -1677,12 +1727,14 @@ fn a_provisional_ambiguity_waits_for_its_candidates() {
             "an undeclared field was answered before vault-wide Structure"
         );
         probe.release();
-        (
-            dup,
-            solo,
-            many.recv_timeout(BUDGET.work()).unwrap(),
-            colored.recv_timeout(BUDGET.work()).unwrap(),
-        )
+        // Held at the step that admits them, so neither read can wake to an
+        // entry that is already Ready and answer from it instead.
+        probe.wait(LoadingBoundary::StepComplete(Step::Structure));
+        let many = many.recv_timeout(BUDGET.work()).unwrap();
+        let colored = colored.recv_timeout(BUDGET.work()).unwrap();
+        assert_answered(colored.as_ref().map(|_| ()).map_err(Clone::clone), &probe);
+        probe.release();
+        (dup, solo, many, colored)
     });
     ready(&host);
     let ambiguous = dup.as_ref().unwrap_err();
@@ -1705,6 +1757,60 @@ fn a_provisional_ambiguity_waits_for_its_candidates() {
         many.unwrap_err().code(),
         &ReasonCode::VaultAmbiguousTarget,
         "three candidates"
+    );
+}
+
+/// Contract item 21, for a document whose bytes cannot be read: its record,
+/// pulled ahead during content, equals its Ready answer, though a report at it
+/// makes the build file its finding again in between.
+///
+/// The report lands while the document's finding is the only one filed, so the
+/// finding filed again takes the same id and its generation alone moves.
+///
+/// **The case claims an order, not a speed.** The host bounds a read for
+/// longer than the case's own three waits together, so a stalled runner ends
+/// the case at one of those waits and never at the host's bound on the read.
+#[test]
+fn an_unreadable_documents_early_answer_equals_ready() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = Fixture::new("early-unreadable-document");
+    fixture.add("broken.md", "# Broken\n");
+    let withhold = |mode| {
+        let permissions = std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(fixture.root.join("broken.md"), permissions).unwrap();
+    };
+    withhold(0o000);
+    let probe = Probe::new([
+        LoadingBoundary::StepComplete(Step::Names),
+        LoadingBoundary::RequestsDrained,
+    ]);
+    let host = fixture.host_bound(probe.clone(), BUDGET.work() * 3);
+    let early = std::thread::scope(|scope| {
+        let _release = Release(&probe);
+        let _demand = host.demand(&name()).unwrap();
+        probe.wait(LoadingBoundary::StepComplete(Step::Names));
+        let early = spawn_get(scope, &host, get("broken"));
+        waits(&host, 1);
+        probe.release();
+        probe.wait(LoadingBoundary::RequestsDrained);
+        let early = early.recv_timeout(BUDGET.work()).unwrap();
+        // Still unreadable: the report changes nothing an answer says of it.
+        probe.change(&["broken.md"], || withhold(0o200));
+        probe.release();
+        early
+    });
+    ready(&host);
+    let settled = host.get(&get("broken"));
+    assert_exact!("an unreadable document", &early, &settled);
+    let filed_at = |answer: &GetAnswer| {
+        let report = json!(&answer.as_ref().unwrap().answer.report);
+        let finding = &report["document"]["findings"]["value"]["items"][0];
+        assert_eq!(finding["kind"], "document/unreadable", "{report:#}");
+        finding["generation"].as_u64().unwrap()
+    };
+    assert!(
+        filed_at(&early) < filed_at(&settled),
+        "the report never made the build file the finding again"
     );
 }
 
