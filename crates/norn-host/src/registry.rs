@@ -217,9 +217,15 @@ impl<O: EntryOps> Host<O> {
     /// Answer a `vault unregister`: the name removed, and whether its derived
     /// state was discarded.
     ///
-    /// A name the host serves nothing under is refused `host/unknown-vault`,
-    /// and an entry something holds — coverage, work, a read, a lease — is
-    /// refused `host/entry-held`; the operator asks again once it is idle. An
+    /// A name the host serves nothing under is refused `host/unknown-vault`.
+    /// A request in flight (a read or a lease), a job other than routine work,
+    /// running or queued, and an attach that parked the vault or failed and is
+    /// still ending each refuse it `host/entry-held` at once. Routine work,
+    /// the end of a job that left the vault's coverage in hand, and an idle
+    /// detach already under way are waited for, and refuse it the same way
+    /// where they have not finished within five seconds. The operator asks
+    /// again once the entry is idle. An attachment nothing else holds refuses
+    /// nothing: the change detaches it itself. An
     /// entry standing on a park that nothing holds is unregistered, and the
     /// park leaves with it: a name parked beside it on one root is classified
     /// again at once, and serves where nothing else reaches that root.
@@ -308,10 +314,11 @@ impl<O: EntryOps> Host<O> {
     /// Answer a `vault set`: the registration as it now stands, and what its
     /// entry publishes after the edit.
     ///
-    /// **The entry's standing is answered first.** An entry something holds
-    /// is refused `host/entry-held`, and one standing on a park in the park's
-    /// own code, before the edit's root is checked and whether or not the
-    /// edit changes anything.
+    /// **The entry's standing is answered first.** An entry held as
+    /// [`Self::vault_unregister`] describes is refused `host/entry-held`, and
+    /// one standing on a park that admits no edit in the park's own code,
+    /// before the edit's root is checked and whether or not the edit changes
+    /// anything.
     ///
     /// A field the edit keeps stands as it was, a field it sets holds the
     /// value, and a field it clears falls back to its default. **A root the
@@ -341,13 +348,14 @@ impl<O: EntryOps> Host<O> {
     /// start.
     ///
     /// A name the host serves nothing under is refused `host/unknown-vault`,
-    /// and an entry something holds is refused `host/entry-held`; the
-    /// operator asks again once it is idle. **An entry standing on a park is
-    /// refused in the park's own code**, and the park stands: an edit never
-    /// withdraws a park unseen. The first-use guard's park is the exception:
-    /// an edit is among its remedies, so it is admitted over it. So a vault parked `host/duplicate-root` cannot
-    /// be moved off the shared root by an edit; `vault unregister` of one of
-    /// the names is the remedy.
+    /// and an entry held as [`Self::vault_unregister`] describes is refused
+    /// `host/entry-held`; the operator asks again once it is idle. **An entry
+    /// standing on a park is refused in the park's own code**, and the park
+    /// stands: an edit never withdraws a park unseen. The first-use guard's
+    /// park is the exception: an edit is among its remedies, so it is
+    /// admitted over it once the attach that left it has ended. So a vault
+    /// parked `host/duplicate-root` cannot be moved off the shared root by an
+    /// edit; `vault unregister` of one of the names is the remedy.
     ///
     /// Otherwise the change takes the path an unregistration takes. The entry
     /// is withdrawn, and from then until the change commits or is refused

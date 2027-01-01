@@ -247,6 +247,7 @@ fn a_withheld_vault_recovers_through_an_approved_rebuild() {
     assert_eq!(case.ledger_file(), ledger, "nor the ledger");
     discard_of(&withheld(&host, &name));
 
+    at_rest(&host, &name);
     let started = rebuild(&host, &rebuild_of(&name).approving(&regeneration.approval)).unwrap();
     assert!(started.started);
     assert_eq!(started.regeneration, Some(regeneration));
@@ -308,6 +309,7 @@ fn a_changed_root_after_preview_refuses_the_approval() {
         .regeneration
         .unwrap();
     assert_ne!(now.approval, shown.approval);
+    at_rest(&host, &name);
     rebuild(&host, &rebuild_of(&name).approving(&now.approval)).unwrap();
     settled(&host, &engines, &name);
 }
@@ -421,6 +423,7 @@ fn a_failed_regeneration_keeps_the_sidecar_and_a_retry_completes_it() {
         .regeneration
         .unwrap();
     engines.refuse_model_setup(Some("the model's weights did not load"));
+    at_rest(&host, &name);
     rebuild(&host, &rebuild_of(&name).approving(&shown.approval)).unwrap();
     ready(&host, &name);
     let detail = wait_until("the engine's failure", lifecycle_budget(), || {

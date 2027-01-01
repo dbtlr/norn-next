@@ -1687,8 +1687,9 @@ const SERVING_RECHECK: Duration = Duration::from_millis(50);
 /// The longest a registration change waits, each time, on work over its
 /// entry that it did not start, before it refuses as held: the host's own
 /// work that ends by itself — a watcher poll, a maintenance leg, a reconcile
-/// turn, or a job leg past its verdict — and an idle detach a worker is
-/// already running over an entry held only by its own attachment.
+/// turn, or a job leg past its verdict that left its coverage in the entry's
+/// hand — and an idle detach a worker is already running over an entry held
+/// only by its own attachment.
 ///
 /// A detach the change schedules itself runs on the change's own thread and
 /// waits for no worker, so it has no bound of its own. A poll takes one
@@ -3004,11 +3005,19 @@ impl<A: SnapshotSource> EntryState<A> {
     /// yet begun is the same work waiting for a worker. These are the units
     /// a reload already waits out, for the same reason.
     ///
-    /// **A job leg that has given its claim back is the other.** It has
-    /// published its verdict at its own epoch, parked its coverage in the
-    /// entry's hand and opened the gate, so what is left of it is the end
-    /// that gives back its registration — a few holds of the gate. A read
-    /// that saw an attach publish `Ready` can be answered before that end.
+    /// **A job leg that has given its claim back with its coverage in the
+    /// entry's hand is the other.** It has published its verdict at its own
+    /// epoch, parked its coverage and opened the gate, so what is left of it
+    /// is the end that gives back its registration — a few holds of the gate.
+    /// A read that saw an attach publish `Ready` can be answered before that
+    /// end.
+    ///
+    /// **A job leg that ends having parked the entry, or having failed without
+    /// parking it, is not waited out.** It left no coverage in the entry's
+    /// hand. A change asked before its end is refused as held, and the same
+    /// change asked after it is judged over what the leg left. This is
+    /// deliberate: the leg still holds the entry, so the refusal is truthful,
+    /// and a retry succeeds where what the leg left admits the change.
     ///
     /// Every other hold refuses at once: a job running under the claim —
     /// an attach, a from-zero build, a recovery, a rebuild, a reload or an
@@ -4449,8 +4458,11 @@ impl<'a, A: SnapshotSource> Withdrawal<'a, A> {
     /// at once**, as `admitted` answers them. Where the only work holding the
     /// entry is work that [`EntryState::held_by_work_that_ends_by_itself`]
     /// names — a watcher poll, a maintenance leg, a reconcile turn, or a job
-    /// leg past its verdict — the change gives the gate back and waits for
-    /// that work to end, then admits again. The host polls every attached
+    /// leg past its verdict that left its coverage in the entry's hand — the
+    /// change gives the gate back and waits for that work to end, then
+    /// admits again. A job leg that ended by parking the entry, or by failing
+    /// without parking it, left no coverage in hand and refuses at once, as
+    /// that function sets out. The host polls every attached
     /// vault's watcher every few dozen milliseconds, so without this wait a
     /// change asked of an idle vault is refused whenever it meets a poll.
     ///
@@ -4797,7 +4809,7 @@ fn reclaim_unwound_leg<O: EntryOps>(
 /// at-rest entry carries anyway, and coverage out with a leg, which every taker
 /// moves under the same hold of the gate that registers the leg or opens the
 /// release, so it is never out while the five fields all read false.
-#[cfg(feature = "induced-failure")]
+#[cfg(any(test, feature = "induced-failure"))]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct WorkInFlight {
     /// A claim stands on the entry's scheduling gate.
@@ -4813,7 +4825,7 @@ pub struct WorkInFlight {
     pub pinned: bool,
 }
 
-#[cfg(feature = "induced-failure")]
+#[cfg(any(test, feature = "induced-failure"))]
 impl WorkInFlight {
     /// Whether nothing at all is running against the entry.
     pub fn is_quiet(&self) -> bool {
@@ -5946,16 +5958,6 @@ impl<O: EntryOps> DemandLease<O> {
         &self.outcome
     }
 
-    /// Whether the host this lease holds has begun its shutdown.
-    #[cfg(test)]
-    pub(crate) fn host_shutdown_started(&self) -> bool {
-        self.held
-            .as_ref()
-            .unwrap()
-            .shutting_down
-            .load(Ordering::SeqCst)
-    }
-
     /// The current completion of the asynchronous demand that created this
     /// lease. In particular, maintainer contention becomes observable here on
     /// the same lease whose first answer was `Warming`.
@@ -6576,8 +6578,9 @@ impl<O: EntryOps> Host<O> {
     /// gate, in the hold that finds nothing but its own attachment holding
     /// it**, and an entry a request or the host's own work holds is refused
     /// as held, naming which. Work that ends by itself — a watcher poll, a
-    /// maintenance leg, a reconcile turn, a job leg past its verdict — is
-    /// first waited out, bounded, with the entry in service, as
+    /// maintenance leg, a reconcile turn, a job leg past its verdict that
+    /// left its coverage in the entry's hand — is first waited out, bounded,
+    /// with the entry in service, as
     /// [`Withdrawal::admit_once_its_own_work_ends`] sets out, and refuses
     /// the change as held by work only where it is still running at the
     /// bound. An entry still attached is then detached by
@@ -6695,10 +6698,12 @@ impl<O: EntryOps> Host<O> {
         // The entry's standing is answered before anything about the edit, so
         // a held or parked entry is refused in its own terms whether or not
         // the edit changes anything and whatever its root would be refused
-        // for. This read only orders the answers: the entry may change once
-        // the gate is let go, so the withdrawal below — or, for an edit that
-        // changes nothing, the hold that reads what the entry publishes —
-        // decides again in its own hold, and that decision is the authority.
+        // for. The first-use guard's park is the one park that admits an
+        // edit, which is among its remedies. This read only orders the
+        // answers: the entry may change once the gate is let go, so the
+        // withdrawal below — or, for an edit that changes nothing, the hold
+        // that reads what the entry publishes — decides again in its own
+        // hold, and that decision is the authority.
         drop(Withdrawal::admit_once_its_own_work_ends(
             shared,
             &entry,
@@ -7528,11 +7533,12 @@ impl<O: EntryOps> Host<O> {
     /// every pass, so a caller that wants "the host went quiet" reads this under
     /// a bounded wait rather than once.
     ///
-    /// **Behind `induced-failure`.** A client asks [`Host::state`] what an entry
+    /// **Behind `induced-failure`, and open to this crate's own tests on every
+    /// build.** A client asks [`Host::state`] what an entry
     /// is; what is running against it is internal bookkeeping, opened here for
     /// the suites that have to know the host stopped working before they measure
     /// it at rest.
-    #[cfg(feature = "induced-failure")]
+    #[cfg(any(test, feature = "induced-failure"))]
     pub fn work_in_flight(&self, name: &VaultName) -> Result<WorkInFlight, Demand> {
         let entry = self.shared.entries.get(name).ok_or(Demand::UnknownVault)?;
         let state = entry.gate.lock().expect("entry gate poisoned");
@@ -32157,6 +32163,88 @@ mod tests {
                     "{work:?}: the change did not go through once the work ended"
                 );
                 assert!(listed(&host).is_empty(), "{work:?}");
+            }
+        }
+
+        /// Run `name`'s attach to its verdict, `failure`, as a worker does, and
+        /// stop before the end of its leg: the claim given back, no coverage
+        /// held and the leg still registered. [`OwnWork::LegPastItsVerdict`]
+        /// ends that leg.
+        fn failed_by_an_ending_leg(
+            ops: &Arc<FakeOps>,
+            name: &VaultName,
+            failure: JobFailure,
+        ) -> Host<Arc<FakeOps>> {
+            let host = host_without_ambient_polling(Arc::clone(ops), Roots::Absent(&[name]), 1);
+            record_startup(&host, ops, name);
+            *ops.failing_attach.lock().unwrap() = Some(failure);
+            let entry = host.shared.entries.get(name).unwrap();
+            let epoch = {
+                let mut state = entry.gate.lock().unwrap();
+                let epoch = state.claim.epoch();
+                state.claim.begin_job_leg(epoch);
+                epoch
+            };
+            let held = run_job_inner(&host.shared, Job::Attach(name.clone(), epoch));
+            assert!(held.is_none(), "a failed attach hands up no coverage");
+            {
+                let state = entry.gate.lock().unwrap();
+                assert!(state.claim.leg().is_some() && !state.claim.is_held());
+                assert!(!state.coverage.accounted_for() && !state.detach_in_flight);
+            }
+            host
+        }
+
+        /// **A change over the ending leg of an attach that parked the entry,
+        /// or that failed without parking it, is refused as held at once**: it
+        /// does not wait that end out, and the park or verdict and the
+        /// registration stand. The same change asked once the leg has ended
+        /// goes through.
+        #[test]
+        fn a_change_over_an_ending_leg_that_left_no_coverage_is_refused_at_once() {
+            let park = crate::transition::TransitionPark::LedgerRefused {
+                path: "/config/transitions.toml".to_string(),
+                detail: "a later build wrote it".to_string(),
+                remedy: "upgrade".to_string(),
+            };
+            for (failure, parked) in [
+                (
+                    JobFailure::Transition(park.clone()),
+                    Some(Demand::Transition(park)),
+                ),
+                (JobFailure::Environmental("the root is gone".into()), None),
+                (JobFailure::LostMaintainership, None),
+            ] {
+                for unregistering in [true, false] {
+                    let case = format!("{failure:?}, unregistering: {unregistering}");
+                    let ops = Arc::new(FakeOps::default());
+                    let name = VaultName::new("notes").unwrap();
+                    let host = failed_by_an_ending_leg(&ops, &name, failure.clone());
+                    let (standing, verdict) =
+                        (serving(&host, &name), host.state_without_run(&name));
+                    assert_eq!(entry_park(&host, &name), parked, "{case}");
+
+                    let refusal = change(&host, &name, unregistering)
+                        .expect_err("a change ran over a leg that had not ended");
+                    assert_eq!(
+                        refusal.detail(),
+                        &ErrorDetail::entry_held(name.clone()),
+                        "{case}"
+                    );
+                    assert!(refusal.message().contains("work"), "{case}: {refusal:?}");
+                    assert_eq!(
+                        host.shared.registration_waits.load(Ordering::SeqCst),
+                        0,
+                        "{case}: the change waited rather than refusing at once"
+                    );
+                    assert_eq!(entry_park(&host, &name), parked, "{case}");
+                    assert_eq!(host.state_without_run(&name), verdict, "{case}");
+                    assert_eq!(serving(&host, &name), standing, "{case}");
+                    assert_eq!(recorded(&ops, &name), Some(standing), "{case}");
+
+                    OwnWork::LegPastItsVerdict.end(&host, &ops, &name);
+                    assert_eq!(change(&host, &name, unregistering), Ok(()), "{case}");
+                }
             }
         }
 
