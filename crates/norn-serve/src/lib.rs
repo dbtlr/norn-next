@@ -260,12 +260,12 @@ pub(crate) fn induced_gate(var: &str) {
 /// End a start that refused: its line, given its bounded wait, then its
 /// status.
 ///
-/// A start that refuses after it took the channel lock still has the start
-/// bound's watchdog armed, and it stays armed here: it is what ends a process
-/// whose exit is stuck. So a refusal reached in the last
-/// [`bounds::LAST_LINES_WAIT`] of the start bound, whose line the log thread
-/// has not written by the bound, exits 1 with the watchdog's line in place of
-/// its own status. That window is accepted.
+/// The start bound's watchdog is armed from the channel lock until just before
+/// the host listens, and a refusal in between leaves it armed: it is what ends
+/// a process whose exit is stuck. A refusal near the bound whose line is late
+/// still exits with its own status, because its wait began before the
+/// watchdog's and is no longer. The watchdog's line may be logged as well, and
+/// its status 1 takes the refusal's place only in a near tie.
 fn refused(refusal: &Refusal) -> ExitCode {
     log(format_args!("refused: {}", refusal.reason));
     log::flush_within(bounds::LAST_LINES_WAIT);
@@ -302,7 +302,8 @@ fn serve_channel(
             exits,
         ));
         // From here a signal reaches the start through the lifecycle, which
-        // still ends it at once until the host listens.
+        // still ends it at once until the host listens. A signal taken before
+        // this holds the target until its exit, and the start waits here.
         let _ = target.set(Arc::clone(&lifecycle));
         serve_on_runtime(build, &serve, dirs, settings, lifecycle).await
     });

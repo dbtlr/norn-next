@@ -636,6 +636,14 @@ fn a_full_stderr_pipe_does_not_hold_a_stop() {
     };
     drop(unread);
     assert_eq!(status.code(), Some(0), "{status}");
+    // The wait's own bound ended the stop, well before the drain bound and
+    // the margin, whose hard exit would give the same status five seconds
+    // later still.
+    assert!(
+        signalled.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        signalled.elapsed()
+    );
 }
 
 /// **A host that exits before it listens is named by its status**, so two
@@ -792,6 +800,73 @@ fn a_late_log_thread_still_writes_the_signal_that_ended_a_start() {
             .any(|line| line == "refused: SIGTERM arrived before the host was listening"),
         "{lines:?}"
     );
+}
+
+/// **A start whose signal is being answered serves nothing.** The signal is
+/// pending when the process starts, so the signal thread takes it before the
+/// start has built its lifecycle. The suite holds that thread at its exit, and
+/// in the second it is held there the start answers no request: it cannot go
+/// on to listen and serve under an exit that will drain nothing.
+#[cfg(feature = "induced-failure")]
+#[test]
+fn a_start_whose_signal_is_being_answered_serves_nothing() {
+    use std::io::{Read, Write};
+    use std::os::unix::process::CommandExt;
+    let fixture = Fixture::new("serve-pending-signal");
+    let port = free_port();
+    let gate = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let gate_port = gate.local_addr().unwrap().port().to_string();
+    let served = fixture.start_with(&["serve", "--port", &port.to_string()], |command| {
+        command.env("NORN_TEST_EARLY_SIGNAL_GATE", &gate_port);
+        // SAFETY: each call is async-signal-safe, and the closure neither
+        // allocates nor locks. The signal is sent to the process and not to
+        // this thread, so the host's signal thread can take it.
+        unsafe {
+            command.pre_exec(|| {
+                let mut set: libc::sigset_t = std::mem::zeroed();
+                libc::sigemptyset(&mut set);
+                libc::sigaddset(&mut set, libc::SIGTERM);
+                libc::sigprocmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+                libc::kill(libc::getpid(), libc::SIGTERM);
+                Ok(())
+            });
+        }
+    });
+    // The signal thread is at its exit once it reaches the gate.
+    let (mut held, _) = gate.accept().expect("the signalled exit reaching its gate");
+    let began = std::time::Instant::now();
+    let mut answered = None;
+    while answered.is_none() && began.elapsed() < Duration::from_secs(1) {
+        answered = any_answer(port);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    held.write_all(&[0]).unwrap();
+    let (status, lines) = served.wait_within(support::STOP_WITHIN);
+    assert_eq!(answered, None, "{lines:?}");
+    assert_eq!(status.code(), Some(1), "{status}: {lines:?}");
+    assert!(
+        lines
+            .iter()
+            .any(|line| line == "refused: SIGTERM arrived before the host was listening"),
+        "{lines:?}"
+    );
+
+    /// The first line of whatever a host on `port` answers to a request, if it
+    /// answers one within a moment. A listening socket nobody accepts from
+    /// answers nothing.
+    fn any_answer(port: u16) -> Option<String> {
+        let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).ok()?;
+        stream
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        stream
+            .write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            .ok()?;
+        let mut answer = Vec::new();
+        let _ = stream.read_to_end(&mut answer);
+        let text = String::from_utf8_lossy(&answer);
+        text.lines().next().map(str::to_owned)
+    }
 }
 
 /// **A stop is named, though the log thread runs late.** The drain's line and

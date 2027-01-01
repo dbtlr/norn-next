@@ -54,7 +54,8 @@ pub(crate) fn block() -> std::io::Result<Mask> {
 }
 
 /// The lifecycle the signal thread acts on, once the start has built it.
-/// Until it is set, every handled signal ends the start.
+/// Until it is set, every handled signal ends the start, and the signal
+/// thread holds the target's initialization until the process has exited.
 pub(crate) type Target = Arc<OnceLock<Arc<Lifecycle>>>;
 
 /// Start the signal thread over `mask`.
@@ -80,9 +81,11 @@ fn receive(set: &SignalSet, target: &Target) {
         let Some(reason) = reason(signal) else {
             continue;
         };
-        let Some(lifecycle) = target.get() else {
-            exit_before_listening(reason);
-        };
+        // Where the start has not published its lifecycle, this thread
+        // claims the target for as long as its exit takes: `set` waits behind
+        // an initialization in progress, so the start stops there and cannot
+        // go on to listen while the exit's line waits to be written.
+        let lifecycle = target.get_or_init(|| exit_before_listening(reason));
         if lifecycle.if_starting(|| exit_before_listening(reason)) {
             continue;
         }
@@ -108,6 +111,10 @@ fn reason(signal: c_int) -> Option<StopReason> {
 
 /// End a start a signal arrived in before it listened: exit 1.
 fn exit_before_listening(reason: StopReason) -> ! {
+    // The process suite holds the exit here, to see what the start does
+    // while a signalled exit is under way.
+    #[cfg(feature = "induced-failure")]
+    crate::induced_gate("NORN_TEST_EARLY_SIGNAL_GATE");
     last_line(format_args!(
         "refused: {reason} arrived before the host was listening"
     ));

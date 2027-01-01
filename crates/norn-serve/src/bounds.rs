@@ -19,16 +19,18 @@
 //! **The last lines' wait.** A process about to exit gives the log thread a
 //! bounded moment to write what it has queued ([`LAST_LINES_WAIT`]), and ends
 //! that wait as soon as the lines are written. Only a log nobody is writing
-//! costs it, and each exit has a harder bound behind it:
+//! costs it. The wait is its own cap, and what it means for the channel lock
+//! differs by exit:
 //!
 //! - A stop after a drain waits inside the shutdown margin, whose end is the
 //!   timer thread's exit, so the release bound's inequality is unchanged.
 //! - A start that refuses has dropped the channel lock before it waits.
-//! - The start bound's exit, and a signal before listening, wait with the
-//!   lock still held. A serving host that finds another start holding its
-//!   re-made lock name drains after one start bound and one recheck tick
-//!   (`lock_watch.rs`), so the wait must stay below that tick: the start is
-//!   then gone inside the grace.
+//! - The start bound's exit waits with the lock still held, and so does a
+//!   signal before listening where the start had taken the lock. A serving
+//!   host that finds another start holding its re-made lock name drains
+//!   after one start bound and one recheck tick (`lock_watch.rs`), so the
+//!   wait must stay below that tick: the start is then gone inside the
+//!   grace.
 
 use std::time::Duration;
 
@@ -81,8 +83,8 @@ pub(crate) const LOCK_RECHECK: Duration = Duration::from_secs(5);
 /// The longest a process waits for its last log lines to be written before it
 /// exits: the line naming a stop or a refusal, the start bound's line, and
 /// the line of a signal before listening. Best effort, and never a hold on
-/// the exit: the wait ends as soon as the lines are written, and what caps
-/// each exit is in the module doc.
+/// the exit: the wait ends as soon as the lines are written, and the module
+/// doc says what it means for each exit.
 pub(crate) const LAST_LINES_WAIT: Duration = Duration::from_secs(2);
 
 /// The drain bound a host keeps: its setting, clamped to [`DRAIN_CAP`].
