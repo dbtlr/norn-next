@@ -31,9 +31,10 @@ the host detaches it first. Routine work the host does on its own, such as a
 watcher poll, a maintenance pass or taking in an edit, does not stop them:
 they wait up to five seconds for it to end. They stop with `host/entry-held`
 (exit 24) while a request is in flight, while a job such as an attach, a
-rebuild, a recovery, an apply or a reload runs on the vault, when routine work
-is still running after five seconds, or when an idle detach the host had
-already begun does not finish within five seconds. The message names which.
+rebuild, a recovery, an apply or a reload runs on the vault, in the moment an
+attach that withheld the vault or failed is still ending, when routine work is
+still running after five seconds, or when an idle detach the host had already
+begun does not finish within five seconds. The message names which.
 Retry once that work has finished, or once more after routine work or a
 detach that did not finish.
 
@@ -1757,7 +1758,10 @@ token commands, and `doctor` names the ledger as a machine finding.
 opened it, and a prepared transition's builds, direction, offline marker and
 whether its consent stands. `doctor` lists a vault with a prepared transition,
 an offline marker or a withheld transition as needing attention. `vault set`
-and `vault unregister` are accepted over a withheld vault.
+and `vault unregister` are accepted over a withheld vault, except in the moment
+the job that withheld it is still ending. The command then stops with
+`host/entry-held` (exit 24), and the same command succeeds when sent again
+once that job has ended.
 
 ## Rebuild a vault
 
@@ -1777,7 +1781,11 @@ rebuild runs, and changes nothing. A rebuild that starts says so and exits
 0 while the host builds the index; follow it with `norn vault status --vault
 NAME`. It works on a vault no read has attached, and on one a version change
 withheld, whose park it withdraws. While a request or a job holds the vault
-it stops with `host/entry-held` (exit 24), as `vault set` does.
+it stops with `host/entry-held` (exit 24), as `vault set` does. That includes
+the moment the job that withheld the vault is still ending: a rebuild that
+would otherwise run, with the approval it needs, stops there and succeeds when
+sent again once that job has ended. A `--dry-run` is answered in that moment,
+and a rebuild refused for a reason of its own is refused for that reason.
 
 Where this build would discard the embeddings, because another build or
 model wrote them, the rebuild runs only with the approval the dry run

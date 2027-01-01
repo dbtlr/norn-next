@@ -202,6 +202,24 @@ fn withheld(host: &crate::Host<ProductionEntryOps>, name: &VaultName) -> Transit
     }
 }
 
+/// Wait until nothing of the host's own runs against `name`.
+///
+/// The attach that parks a vault publishes the park before its leg ends, and
+/// a registration change asked before that end is refused as held. Nothing
+/// starts over a parked entry without a demand, so a vault found at rest
+/// under its park stays at rest until the case asks something of it.
+fn at_rest(host: &crate::Host<ProductionEntryOps>, name: &VaultName) {
+    wait_until("the host's own work to end", lifecycle_budget(), || {
+        let work = host.work_in_flight(name).unwrap();
+        if work.is_quiet() {
+            Observed::Met(())
+        } else {
+            Observed::Pending(format!("{work:?}"))
+        }
+    })
+    .unwrap_or_else(|failure| panic!("{failure}"));
+}
+
 fn discard_of(withheld: &TransitionWithheld) -> String {
     match withheld {
         TransitionWithheld::RegenerationUnapproved { discard, .. } => discard.clone(),
@@ -889,6 +907,7 @@ fn an_edit_over_a_park_voids_consent_and_an_unregistration_forgets_the_record() 
     });
     let (host, _) = case.host(THIS);
     withheld(&host, &name);
+    at_rest(&host, &name);
     let edited = host
         .vault_set(
             &VaultSetParams::new(name.clone())

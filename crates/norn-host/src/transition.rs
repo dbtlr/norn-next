@@ -116,6 +116,11 @@
 //! the registration with the same judgment, refuses what the guard would block, and otherwise
 //! serves a fresh entry in place of the parked one and asks for its acquisition at once,
 //! having recorded the regeneration it was approved for as consent this build's guard honors.
+//! None of the three is admitted in the moment the attach that parked the vault is still
+//! ending: an edit, an unregistration and a rebuild that would otherwise run are refused
+//! `host/entry-held`, and the same command succeeds when sent again once that attach has
+//! ended. A dry run of the rebuild is answered in that moment, and a rebuild its own judgment
+//! refuses is refused for that.
 //!
 //! **Preparation.** `norn serve --prepare --report FILE` is the host-owned step a version change
 //! runs after the operator has reviewed `serve --check`'s report and before the executable is
@@ -259,8 +264,9 @@ pub(crate) const LEDGER_SUBJECT: &str = "transition ledger";
 /// Withdrawn as the registry's parks are, by a demand asking for the
 /// acquisition that classifies the registration again: that acquisition's
 /// attach runs the guard again over what stands then. A read withdraws
-/// neither. A registration edit and an unregistration are admitted over it,
-/// because they are among its remedies.
+/// neither. A registration edit and an unregistration are admitted over it
+/// once the attach that left it has ended, because they are among its
+/// remedies.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum TransitionPark {
     /// The ledger reads as nothing this build accepts.

@@ -16,7 +16,10 @@
 //! `{"change":"clear"}` is not a `VaultReplace` a reader accepts.
 //!
 //! **An edit under a standing park is refused under the park's own code**, so
-//! a `vault set` never silently withdraws a park. A vault parked
+//! a `vault set` never silently withdraws a park. The first-use guard's park
+//! is the exception: an edit is among its remedies, so it is admitted over a
+//! vault refused `vault/transition-withheld`, once the job that withheld the
+//! vault has ended. A vault parked
 //! `host/duplicate-root` therefore cannot be moved off the shared root by a
 //! `vault set`; `vault unregister` of one of the names is the remedy.
 //!

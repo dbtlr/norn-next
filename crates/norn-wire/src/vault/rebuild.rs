@@ -19,7 +19,12 @@
 //!
 //! **A rebuild needs no attach.** It is admitted over a vault a version change
 //! withheld (`vault/transition-withheld`), and it is that park's recovery
-//! command: the vault leaves the park and a fresh attach starts at once.
+//! command: the vault leaves the park and a fresh attach starts at once. In
+//! the moment the job that withheld the vault is still ending, a rebuild that
+//! would otherwise run is refused `host/entry-held`, and the same request
+//! succeeds when sent again once that job has ended. A dry run is answered in
+//! that moment, and a rebuild refused for a reason of its own is refused for
+//! that reason.
 //!
 //! **A dry run changes nothing.** It judges the vault as a rebuild would,
 //! reports the work, the impact on embeddings and the approval a regeneration

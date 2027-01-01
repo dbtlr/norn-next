@@ -762,13 +762,15 @@ stands, it refuses the request.
 `vault_rebuild` builds a vault's index again from its documents, and takes
 `dry_run` as `vault_reload` does: `true` reports what the rebuild would do and
 changes nothing. It is the recovery for a vault refused with
-`vault/transition-withheld`, and needs no attach. It keeps the vault's
-embeddings. Where it would discard them, the report's `vectors` is
-`regenerated` and its `regeneration` names the sidecar, the discard and an
-`approval`. Show the user what would be discarded, and only with their
-approval call `vault_rebuild` again with that `approval` as
-`approve_regeneration`. The approval binds the vault, its root, the build
-and the discard: one that no longer matches is refused with
+`vault/transition-withheld`, and needs no attach. In the moment the job that
+withheld the vault is still ending, a dry run is answered, and a rebuild that
+would otherwise run is refused with `host/entry-held`: it succeeds when sent
+again once that job has ended. It keeps the vault's embeddings. Where it would
+discard them, the report's `vectors` is `regenerated` and its `regeneration`
+names the sidecar, the discard and an `approval`. Show the user what would be
+discarded, and only with their approval call `vault_rebuild` again with that
+`approval` as `approve_regeneration`. The approval binds the vault, its root,
+the build and the discard: one that no longer matches is refused with
 `vault/rebuild-refused` (`approval_stale`, class `conflict`), so preview
 again. Without it the call is refused as `regeneration_unapproved`, naming
 the same approval. `blocked` (class `operator`) names a file to repair, and
