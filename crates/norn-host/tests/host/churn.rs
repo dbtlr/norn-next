@@ -17,10 +17,12 @@
 //!   re-derivation is on the path it takes.
 //! - **The tree is settled, deterministically.** The wait is on a census: every
 //!   markdown place in the tree either has the document row its bytes imply, or
-//!   is one of the places the workload declared derives none. Nothing here sleeps
-//!   for a fixed time and calls that convergence, and the budget is a runaway
-//!   bound rather than a bar — how *long* a settle takes is a clock, and clocks
-//!   belong to the scheduled lane. **Two claims stand between the acts and the
+//!   is one of the places the workload declared derives none. It is then on the
+//!   host having taken in, by itself, a change made after the workload's last,
+//!   because that last one can move a finding and no row the census reads.
+//!   Nothing here sleeps for a fixed time and calls that convergence, and the
+//!   budget is a runaway bound rather than a bar — how *long* a settle takes is
+//!   a clock, and clocks belong to the scheduled lane. **Two claims stand between the acts and the
 //!   wait**, because a phase that changed nothing satisfies every bar after it:
 //!   a non-empty script has to leave a census the phase's opening one does not
 //!   equal, and every place that stopped deriving is a death the store is then
@@ -35,11 +37,14 @@
 //!
 //! # The census is coarse and the bar is not
 //!
-//! The wait asks about paths and content hashes, which is the cheapest signal
-//! that says the host has caught up. What is then judged is everything a store
-//! holds — bodies, links, headings, blocks, tags, indexed terms, findings, the
-//! pinned schema — so a host that landed the right hashes and derived the wrong
-//! facts from them fails the bar it passed the wait for.
+//! The wait asks for two things: that the store agrees with the tree about paths
+//! and content hashes, and that it shows a later change, which the host took in
+//! by itself. It asks nothing about what was derived from the workload beyond
+//! its paths and hashes, and it asks the host to do nothing. What is then judged
+//! is everything a store holds — bodies, links, headings, blocks, tags,
+//! indexed terms, findings, the pinned schema — so a host that landed the right
+//! hashes and derived the wrong facts from them fails the bar it passed the wait
+//! for.
 //!
 //! # What the work bounds say
 //!
@@ -68,6 +73,7 @@ mod tree;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 #[cfg(feature = "induced-failure")]
@@ -900,7 +906,9 @@ fn a_hubs_stem_class_change_and_its_rename_converges_on_a_build_from_zero() {
 /// **The phase lands on an attached, settled host**, so the watcher's own
 /// scoped increment is the leg that reads it: the dirty paths it reports all
 /// sit at or under the name that is now a link, and the increment converges the
-/// rows and the findings there together. The sibling case below lands its phase
+/// rows and the findings there. The watcher can report the replacement in one
+/// batch or in several, so the rows can converge a turn before the findings do,
+/// and [`settle`] waits past both. The sibling case below lands its phase
 /// detached and puts the same tree in front of the attach heal.
 ///
 /// Neither case pins one leg against a mutation of the other — a real watcher
@@ -1971,18 +1979,53 @@ fn apply(script: &Script, root: &Path, applied: &mut Applied) {
 }
 
 /// **The settle.** Wait until the derived store agrees with the tree about
-/// which places hold documents, at which spellings, and what bytes they hold.
+/// which places hold documents, at which spellings, and what bytes they hold,
+/// and until the host has by itself taken in a change made after all of the
+/// workload's.
 ///
-/// The condition is coarse on purpose: paths and content hashes are the
-/// cheapest signal that says the host caught up. What is judged afterwards is
-/// everything a store holds. A wait on the whole judgment would be the bar
-/// waiting for itself.
+/// **The agreement is not enough alone.** It is coarse on purpose: paths and
+/// content hashes are the cheapest signal that says the host caught up. But one
+/// act on the tree can reach the host as several watcher batches, and a batch
+/// that moves only a finding leaves every path and hash as it was. So the store
+/// can agree with the tree while the last batch is still on its way, and
+/// [`see_a_later_change`] is what says that none is.
+///
+/// **The host is asked for nothing.** Between a phase's acts and a bar, this
+/// reads the trust state and the store and changes the tree, and no more. A
+/// request can make a host take in and derive what it was holding, and a suite
+/// that sent one would judge a host it had just repaired.
+///
+/// **The agreement is waited for first**, before the tree is changed again, so
+/// what converges a phase's documents is the turns its own reports drive. **It
+/// is read again at the end**, over an entry that serves: the later change can
+/// be committed before the findings of the same turn, and an entry is `Ready`
+/// again only once that turn is over.
+///
+/// **What this does not show** is that a batch holding only the workload's last
+/// change is derived when it arrives alone. The later change can join that batch
+/// while it is still open, and keeping them apart would take a sleep or a wait
+/// on the finding itself.
+///
+/// What is judged afterwards is everything a store holds. A wait on the whole
+/// judgment would be the bar waiting for itself.
 ///
 /// **A settle that runs out says what the workload did.** The steps that really
 /// ran are printed beside the disagreement, because a wait failing on a hash at
 /// a path names one place and the script names the acts that put every place in
 /// the state the host is behind on.
 fn settle(vault: &attach::Vault, host: &attach::ServingHost, census: &Census, applied: &Applied) {
+    agree_with_the_tree(vault, host, census, applied);
+    see_a_later_change(vault, applied);
+    agree_with_the_tree(vault, host, census, applied);
+}
+
+/// Wait until the entry serves and its store agrees with `census`.
+fn agree_with_the_tree(
+    vault: &attach::Vault,
+    host: &attach::ServingHost,
+    census: &Census,
+    applied: &Applied,
+) {
     let mut store = vault.store();
     let budget = SETTLING.budget_for(applied.steps());
     wait_until(
@@ -2000,6 +2043,59 @@ fn settle(vault: &attach::Vault, host: &attach::ServingHost, census: &Census, ap
         },
     )
     .unwrap_or_else(|failure| panic!("{failure}\n{applied}"));
+}
+
+/// Make a file in the vault's root and wait until the store lists it, then
+/// remove it and wait until the store does not.
+///
+/// **Nothing but the watcher tells the host of either**, so seeing them says
+/// that every change made before this call has reached it too:
+///
+/// - **inotify** queues one watcher's reports in the order the changes were
+///   made, so the file's birth alone would say so.
+/// - **FSEvents** keeps order between its deliveries and not within one, so an
+///   earlier change can stand behind the birth in the delivery that holds both.
+///   The removal is made only once the birth has been seen, so its report comes
+///   in a later delivery, and every delivery holding an earlier change is over
+///   by then. The product's own marker waits for both for the same reason.
+///
+/// **The file is the settle's own.** It is no document, so the store lists it
+/// and holds no document row for it, and no rule judges it. No link in a vault
+/// here names it. Its name is new each time, because a host can be told
+/// again of a change from before it attached, and a name used twice could then
+/// be seen ahead of its own report. It is gone afterwards, so a build from zero
+/// reads the tree the workload left.
+fn see_a_later_change(vault: &attach::Vault, applied: &Applied) {
+    static SERIAL: AtomicU64 = AtomicU64::new(0);
+    let stem = format!("settle-witness-{}", SERIAL.fetch_add(1, Ordering::Relaxed));
+    let name = format!("{stem}.bin");
+    let file = vault.path().join(&name);
+    // The listing is in path order and its cursor is exclusive, so the file is
+    // the first entry past its own stem.
+    let before = DocumentPath::new(&stem).expect("a stored path");
+    let mut store = vault.store();
+    let mut wait_until_listed = |listed: bool| {
+        wait_until(
+            &format!("the store to list `{name}`: {listed}"),
+            SETTLING.budget_for(applied.steps()),
+            || {
+                let next = store
+                    .begin_request()
+                    .vault_file_keys_after(Some(&before), 1)
+                    .expect("the vault-file inventory");
+                if next.iter().any(|entry| entry.path.as_str() == name) == listed {
+                    Observed::Met(())
+                } else {
+                    Observed::pending(format!("the listing goes on with {next:?}"))
+                }
+            },
+        )
+        .unwrap_or_else(|failure| panic!("{failure}\n{applied}"));
+    };
+    std::fs::write(&file, b"").expect("making the settle's own file");
+    wait_until_listed(true);
+    std::fs::remove_file(&file).expect("removing the settle's own file");
+    wait_until_listed(false);
 }
 
 /// **The reload.** Ask the host to activate the vault's control files as the

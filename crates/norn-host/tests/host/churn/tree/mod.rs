@@ -14,7 +14,10 @@
 //! rows the store derived. That is the [`Census`], and it is not a bar: what a
 //! store holds is bodies, links, headings, blocks, tags, indexed terms,
 //! findings and the pinned schema, and only `norn_testkit::equivalence` reads
-//! those. A suite stops waiting here and judges there.
+//! those. Nor does it say that no change is still on its way to the host. For
+//! that the suite's settle makes a later change of its own and waits until the
+//! store shows that the host took it in by itself. A suite stops waiting there
+//! and judges with the comparator.
 #![allow(clippy::disallowed_methods)] // Harness scaffolding: reads the suite's own generated tree.
 
 use std::collections::{BTreeMap, BTreeSet};
