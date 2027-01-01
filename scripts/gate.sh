@@ -28,8 +28,10 @@
 # then, and one started in a group of its own in the moment between the
 # stop's listing of the step's processes and its TERM.
 #
-# It does not run the nightly lanes (counter_gate, the compiled audits, the
-# fault lanes): regression.yml owns them. See docs/ci.md, "Local runs".
+# It runs the Linux counter bars (counter_gate), which are a job of ci.yml. It
+# does not run the lanes regression.yml alone owns: the folding-root counter
+# bars, the serving counters, the memory bars and the fault lanes. See
+# docs/ci.md, "Local runs".
 #
 # usage: scripts/gate.sh [--list] [--job <job-key>] [--step <number|name>]
 #                        [--workflow <file>]
@@ -61,15 +63,15 @@
 # The helper that reads the workflow is built with cargo under that same
 # environment.
 #
-# What a caller should know. No step of the Linux PR gate runs the build-profile
-# guard (crates/norn-testkit/src/build_subject/): only the ignored lanes of
-# regression.yml and the macOS job reach it, and the gate runs none of them. The
-# four Linux PR jobs in ci.yml already set CARGO_PROFILE_DEV_DEBUG and
-# CARGO_PROFILE_TEST_DEBUG to line-tables-only (which this script inherits). The
-# guard itself refuses any CARGO_PROFILE_* variable, an optimization flag in
-# RUSTFLAGS or CARGO_ENCODED_RUSTFLAGS, a profile table in a cargo config or the
+# What a caller should know. One step of the Linux PR gate runs the
+# build-profile guard (crates/norn-testkit/src/build_subject/): the counter
+# bars of the `counters` job. The four Linux build, lint and test jobs in ci.yml
+# set CARGO_PROFILE_DEV_DEBUG and CARGO_PROFILE_TEST_DEBUG to line-tables-only
+# for their own steps, and this script layers them over those steps alone. The
+# guard refuses any CARGO_PROFILE_* variable, an optimization flag in RUSTFLAGS
+# or CARGO_ENCODED_RUSTFLAGS, a profile table in a cargo config or the
 # workspace Cargo.toml, and a relative or unresolved CARGO_HOME; keep those out
-# of a shell that runs the ignored lanes.
+# of the shell that runs this script, or the counter bars refuse to run.
 # CARGO_INCREMENTAL=0 is safe and shrinks the target directory.
 
 set -uo pipefail

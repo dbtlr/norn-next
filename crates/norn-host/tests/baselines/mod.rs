@@ -213,9 +213,9 @@
 //! indicative of what a developer sees and gates nothing.
 //!
 //! Five integration binaries compile this module: `memory.rs` for the full-regression
-//! memory lane, `counter_gate.rs` for the full-regression counter lane, `fd_budget.rs`
-//! for the per-PR workspace suite, `host_soak.rs` for the scheduled lane and
-//! `settle.rs` for the scheduled lane's churn clock. Each asserts against
+//! memory lane, `counter_gate.rs` for the counter lane of every pull request and of
+//! full regression, `fd_budget.rs` for the per-PR workspace suite, `host_soak.rs` for
+//! the scheduled lane and `settle.rs` for the scheduled lane's churn clock. Each asserts against
 //! the values its lane owns, so the remainder being unused in any one of them
 //! is the layout rather than a defect. The values stay in one file because the
 //! file is the trend's whole memory, and a reviewer reads it as one diff.
@@ -1159,8 +1159,8 @@ pub const SOAK_RECOVERY_DOSE: u32 = 1;
 /// took fewer.
 ///
 /// **Platform scope: every platform.** A count is not a machine's reading, so
-/// it may gate a pull request. The full-regression `counter gates` job on
-/// `ubuntu-latest` x86_64-glibc is one place it gates; macOS counter steps also run it.
+/// it gates every pull request. The `counter gates` job on `ubuntu-latest`
+/// x86_64-glibc runs it there and again in full regression; macOS counter steps also run it.
 pub const READ_GATE_ROUNDS_AFTER_THE_FIRST_PER_ACQUISITION: u64 = 1;
 
 /// **The write-through read budgets: how many times an apply reads each file
@@ -1200,8 +1200,8 @@ pub const READ_GATE_ROUNDS_AFTER_THE_FIRST_PER_ACQUISITION: u64 = 1;
 /// ceiling.
 ///
 /// **Platform scope: every platform.** A count is not a machine's reading, so
-/// it may gate a pull request. The full-regression `counter gates` job on
-/// `ubuntu-latest` x86_64-glibc is one place it gates; macOS counter steps also run it.
+/// it gates every pull request. The `counter gates` job on `ubuntu-latest`
+/// x86_64-glibc runs it there and again in full regression; macOS counter steps also run it.
 ///
 /// A replaced document's document reads: three — **planning** reads the file
 /// for its before-state, **the applier's recomposition** reads it again to

@@ -1,5 +1,6 @@
-//! The full-regression counter gate: what a request costs over a vault a real host
-//! attached, counted rather than timed.
+//! The counter gate: what a request costs over a vault a real host attached,
+//! counted rather than timed. It runs on every pull request and again in full
+//! regression.
 //!
 //! Counters measure stable work. Unlike a clock they say the same
 //! thing on a loaded machine, and unlike a store-level unit test they say it
@@ -199,7 +200,7 @@ const PROBE_PATH: &str = "counter-gate/probe.md";
 /// derived, the files opened, the changesets and the upserts; removing it
 /// again moves the deletes and the tombstones.
 #[test]
-#[ignore = "counter-lane case: runs in dedicated full-regression counter steps"]
+#[ignore = "counter-lane case: runs in the dedicated counter steps of pull requests and full regression"]
 fn warm_requests_under_a_live_attachment_finish_at_zero() {
     the_hosts_account_is_readable();
     let profile = norn_fixtures::Profile::by_name("realistic").expect("the gate profile");
@@ -577,7 +578,7 @@ fn record_the_counters(heading: &str, snapshot: &CounterSnapshot) {
 /// and `realistic` 2000, so a write whose cost were the store's contents would
 /// count differently across the pair.
 #[test]
-#[ignore = "counter-lane case: runs in dedicated full-regression counter steps"]
+#[ignore = "counter-lane case: runs in the dedicated counter steps of pull requests and full regression"]
 fn a_bounded_write_costs_the_same_at_both_scales() {
     let small = norn_fixtures::Profile::by_name("ambiguous").expect("the ambiguity profile");
     let large = norn_fixtures::Profile::by_name("realistic").expect("the gate profile");
@@ -640,7 +641,7 @@ scratch: x
 /// constraints judged, glob characters matched, the placement walk and its
 /// weight, and the findings minted.
 #[test]
-#[ignore = "counter-lane case: runs in dedicated full-regression counter steps"]
+#[ignore = "counter-lane case: runs in the dedicated counter steps of pull requests and full regression"]
 fn rule_judgment_of_one_document_costs_the_same_at_both_scales() {
     the_hosts_account_is_readable();
     let small = norn_fixtures::Profile::by_name("ambiguous").expect("the ambiguity profile");
@@ -750,7 +751,7 @@ const CARRIED_MOVED: u64 = 3;
 /// costs the same rule work, documents derived and every other logical rule
 /// count at `ambiguous` (300 documents) as at `realistic` (2000).
 #[test]
-#[ignore = "counter-lane case: runs in dedicated full-regression counter steps"]
+#[ignore = "counter-lane case: runs in the dedicated counter steps of pull requests and full regression"]
 fn a_carried_moves_rejudgment_follows_the_documents_it_moves_at_both_scales() {
     the_hosts_account_is_readable();
     let small = norn_fixtures::Profile::by_name("ambiguous").expect("the ambiguity profile");
@@ -1001,7 +1002,7 @@ fn assert_the_hub_stem_is_the_neighborhoods_alone(store: &mut Store) {
 /// broken findings the in-links held, and files none in their place, at
 /// `ambiguous` (300 documents) exactly as at `realistic` (2000).
 #[test]
-#[ignore = "counter-lane case: runs in dedicated full-regression counter steps"]
+#[ignore = "counter-lane case: runs in the dedicated counter steps of pull requests and full regression"]
 fn a_hub_writes_link_health_work_follows_its_in_links_at_both_scales() {
     let small = norn_fixtures::Profile::by_name("ambiguous").expect("the ambiguity profile");
     let large = norn_fixtures::Profile::by_name("realistic").expect("the gate profile");
@@ -1126,7 +1127,7 @@ const HELD_TO_A_TYPE: &str = "version: 1\nrules:\n  part:\n    match: { path: \"
 /// reaches, judge none. As many links to it that no rule constrains stand in
 /// the holders' bodies and are never read.
 #[test]
-#[ignore = "counter-lane case: runs in dedicated full-regression counter steps"]
+#[ignore = "counter-lane case: runs in the dedicated counter steps of pull requests and full regression"]
 fn a_hubs_type_change_follows_its_constrained_in_links_at_both_scales() {
     let small = norn_fixtures::Profile::by_name("ambiguous").expect("the ambiguity profile");
     let large = norn_fixtures::Profile::by_name("realistic").expect("the gate profile");
@@ -1250,7 +1251,7 @@ fn hub_retypes(
 /// steps no table or index end to end, at `ambiguous` (300 documents)
 /// exactly as at `realistic` (2000).
 #[test]
-#[ignore = "counter-lane case: runs in dedicated full-regression counter steps"]
+#[ignore = "counter-lane case: runs in the dedicated counter steps of pull requests and full regression"]
 fn a_hub_deletes_resolution_change_set_follows_its_in_links_at_both_scales() {
     let small = norn_fixtures::Profile::by_name("ambiguous").expect("the ambiguity profile");
     let large = norn_fixtures::Profile::by_name("realistic").expect("the gate profile");
@@ -1451,7 +1452,7 @@ fn moved_hub_path() -> String {
 /// index stepped end to end, at `ambiguous` (300 documents) exactly as at
 /// `realistic` (2000).
 #[test]
-#[ignore = "counter-lane case: runs in dedicated full-regression counter steps"]
+#[ignore = "counter-lane case: runs in the dedicated counter steps of pull requests and full regression"]
 fn a_hub_moves_cascade_follows_its_in_links_at_both_scales() {
     let small = norn_fixtures::Profile::by_name("ambiguous").expect("the ambiguity profile");
     let large = norn_fixtures::Profile::by_name("realistic").expect("the gate profile");
@@ -1627,7 +1628,7 @@ const RETARGET_STEM: &str = "hub-gate-retarget";
 /// ends and reading the cascade's backlinks seek the admitted members without
 /// reading those namesakes.
 #[test]
-#[ignore = "counter-lane case: runs in dedicated full-regression counter steps"]
+#[ignore = "counter-lane case: runs in the dedicated counter steps of pull requests and full regression"]
 fn a_hubs_wikilink_rewrite_follows_its_in_links_at_both_scales() {
     let small = norn_fixtures::Profile::by_name("ambiguous").expect("the ambiguity profile");
     let large = norn_fixtures::Profile::by_name("realistic").expect("the gate profile");
@@ -1782,7 +1783,7 @@ const WHERE_FOLDER: &str = "apply-gate";
 /// selector matched among them — in one changeset upserting the matches
 /// alone.
 #[test]
-#[ignore = "counter-lane case: runs in dedicated full-regression counter steps"]
+#[ignore = "counter-lane case: runs in the dedicated counter steps of pull requests and full regression"]
 fn a_where_apply_costs_the_same_at_both_scales() {
     the_hosts_account_is_readable();
     let small = norn_fixtures::Profile::by_name("ambiguous").expect("the ambiguity profile");
@@ -1926,7 +1927,7 @@ const MASS_DELETE_STEM: &str = "mass-gate";
 /// [`baselines::APPLY_TARGET_READS_PER_REMOVED_TARGET`]) per document it
 /// removes and none of any other file.
 #[test]
-#[ignore = "counter-lane case: runs in dedicated full-regression counter steps"]
+#[ignore = "counter-lane case: runs in the dedicated counter steps of pull requests and full regression"]
 fn a_mass_delete_through_the_host_costs_a_constant_per_key_at_both_scales() {
     the_hosts_account_is_readable();
     let small = norn_fixtures::Profile::by_name("ambiguous").expect("the ambiguity profile");
@@ -2644,7 +2645,7 @@ fn one_apply(
 /// Every failure names its shape and its scale, and every failure is
 /// reported at once.
 #[test]
-#[ignore = "counter-lane case: runs in dedicated full-regression counter steps"]
+#[ignore = "counter-lane case: runs in the dedicated counter steps of pull requests and full regression"]
 fn every_read_shape_costs_the_same_at_both_scales_and_reads_no_vault_document() {
     the_hosts_account_is_readable();
     let small = norn_fixtures::Profile::by_name("ambiguous").expect("the ambiguity profile");
@@ -2754,7 +2755,7 @@ const REPAIR_HOLDS: u64 = 1;
 /// crowd's broken documents stand under, so it must read more at the larger
 /// scale on the batch's steps and the snapshot's.
 #[test]
-#[ignore = "counter-lane case: runs in dedicated full-regression counter steps"]
+#[ignore = "counter-lane case: runs in the dedicated counter steps of pull requests and full regression"]
 fn a_narrowed_repair_costs_the_same_at_both_scales() {
     let small = norn_fixtures::Profile::by_name("ambiguous").expect("the ambiguity profile");
     let large = norn_fixtures::Profile::by_name("realistic").expect("the gate profile");
@@ -3357,7 +3358,7 @@ fn read_the_continuations(
 /// `a_continuation_a_document_part_drives_costs_its_batch_not_the_matched_set`
 /// in the store suite hold the same narrowings over both.
 #[test]
-#[ignore = "counter-lane case: runs in dedicated full-regression counter steps"]
+#[ignore = "counter-lane case: runs in the dedicated counter steps of pull requests and full regression"]
 fn a_repair_continuation_costs_the_same_at_both_scales_for_every_rule_narrowing() {
     let small = norn_fixtures::Profile::by_name("ambiguous").expect("the ambiguity profile");
     let large = norn_fixtures::Profile::by_name("realistic").expect("the gate profile");
@@ -3548,7 +3549,7 @@ const ROUTE_LINKS: usize = 10;
 /// leave `judgments`, `keys_resolved`, `head_rows`, the statements run and
 /// every batch counter where they were.
 #[test]
-#[ignore = "counter-lane case: runs in dedicated full-regression counter steps"]
+#[ignore = "counter-lane case: runs in the dedicated counter steps of pull requests and full regression"]
 fn a_routes_cascade_costs_the_links_it_touches_and_not_the_vault_through_a_repair() {
     let small = norn_fixtures::Profile::by_name("ambiguous").expect("the ambiguity profile");
     let large = norn_fixtures::Profile::by_name("realistic").expect("the gate profile");
@@ -3658,7 +3659,7 @@ fn a_routes_cascade_costs_the_links_it_touches_and_not_the_vault_through_a_repai
 /// every counter is the same, and the links rewritten and documents opened are
 /// those a folder route of the same document reads.
 #[test]
-#[ignore = "counter-lane case: runs in dedicated full-regression counter steps"]
+#[ignore = "counter-lane case: runs in the dedicated counter steps of pull requests and full regression"]
 fn a_route_by_fields_costs_what_a_folder_route_does_at_every_vault_size() {
     let small = norn_fixtures::Profile::by_name("ambiguous").expect("the ambiguity profile");
     let large = norn_fixtures::Profile::by_name("realistic").expect("the gate profile");
@@ -4676,7 +4677,7 @@ fn record_the_concurrency_readings(heading: &str, readings: &ConcurrencyReadings
 /// attest nothing about sharing the connection, and a control that failed on
 /// another term would say nothing about this one.
 #[test]
-#[ignore = "counter-lane case: runs in dedicated full-regression counter steps"]
+#[ignore = "counter-lane case: runs in the dedicated counter steps of pull requests and full regression"]
 fn overlapping_reads_on_one_entry_each_run_only_their_establishment_under_the_gate() {
     let sandbox = Sandbox::new(
         Path::new(env!("CARGO_TARGET_TMPDIR")),
@@ -4717,7 +4718,7 @@ fn overlapping_reads_on_one_entry_each_run_only_their_establishment_under_the_ga
 
 /// A similarity prefix reads only the same planted stems at both profile sizes.
 #[test]
-#[ignore = "counter-lane case: runs in dedicated full-regression counter steps"]
+#[ignore = "counter-lane case: runs in the dedicated counter steps of pull requests and full regression"]
 fn a_similar_stems_read_costs_the_same_at_both_scales() {
     let small = norn_fixtures::Profile::by_name("ambiguous").expect("the ambiguity profile");
     let large = norn_fixtures::Profile::by_name("realistic").expect("the gate profile");
@@ -4871,7 +4872,7 @@ fn alone_in_a_child(case: &str, child: &str) -> bool {
 /// The record is process-wide, so the case runs alone in a child.
 #[cfg(feature = "induced-failure")]
 #[test]
-#[ignore = "counter-lane case: runs in dedicated full-regression counter steps"]
+#[ignore = "counter-lane case: runs in the dedicated counter steps of pull requests and full regression"]
 fn every_admitted_early_statement_seeks_under_the_indexes_its_step_built() {
     if alone_in_a_child(
         "every_admitted_early_statement_seeks_under_the_indexes_its_step_built",
@@ -5413,7 +5414,7 @@ mod early_census {
 
 #[cfg(feature = "induced-failure")]
 #[test]
-#[ignore = "counter-lane case: runs in dedicated full-regression counter steps"]
+#[ignore = "counter-lane case: runs in the dedicated counter steps of pull requests and full regression"]
 fn a_requeued_edit_costs_the_same_at_both_scales() {
     if !alone_in_a_child(
         "a_requeued_edit_costs_the_same_at_both_scales",

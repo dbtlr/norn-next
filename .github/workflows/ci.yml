@@ -1,17 +1,18 @@
 # PR/main functional gate lane.
 #
-# CI is two-tier: functional correctness and structure gate per PR, while
-# heavy counter, memory, fault, and nightly performance lanes live in
-# regression.yml. See docs/ci.md.
+# CI is two-tier: functional correctness, structure and the Linux counter bars
+# gate per PR, while the folding-root and serving counters and the memory,
+# fault, and nightly performance lanes live in regression.yml. See docs/ci.md.
 #
 # **Every suite here runs through the flake tripwire.**
 # `.github/scripts/flake-tripwire.sh` runs the suite, matches a failing run's
 # output against `.github/flake-ledger`, and writes annotations without
 # changing exit codes or retrying.
 #
-# Dedicated full fault suites, counter matrices, serving counters, and memory
-# bars run in regression.yml. This gate keeps ordinary functional coverage and
-# focused macOS filesystem/architecture evidence. docs/ci.md governs cadence
+# Dedicated full fault suites, the folding-root counter matrix, serving
+# counters, and memory bars run in regression.yml. This gate keeps ordinary
+# functional coverage, the Linux counter bars and focused macOS
+# filesystem/architecture evidence. docs/ci.md governs cadence
 # and the required checks in the `main` ruleset.
 name: ci
 
@@ -236,6 +237,36 @@ jobs:
       # adopts its ignored case alone. Its ordinary case runs here.
       - name: Soak target's ordinary cases
         run: .github/scripts/flake-tripwire.sh .github/scripts/test-suite.sh cargo test --locked --config profile.dev.package.libsqlite3-sys.opt-level=3 -p norn --features counters,induced-failure --test serve_soak
+
+  # The Linux counter bars, on every pull request. They are exact: a change that
+  # makes a counted path run one statement more or one fewer fails them until
+  # its bar is authored again, and a nightly run finds that only after the merge.
+  # The bars are counts, so they say the same thing on a loaded runner.
+  #
+  # The job takes no path filter. A filtered job that is skipped must still
+  # report or a required check waits on it, and the forms a filter takes (`if:`,
+  # `needs`, job outputs) are ones scripts/gate.sh refuses on a Linux job.
+  #
+  # The bars hold only for the build they were authored on, so this job sets
+  # none of the profile overrides the four jobs above share: no
+  # `CARGO_PROFILE_*` variable and no optimized SQLite. It builds as the
+  # `gates` job of regression.yml does, and the suite's own guard refuses any
+  # other build. That job still runs the same step nightly, beside the
+  # distinct-root spelling control, and the folding-root counter bars stay in
+  # regression.yml with the macOS runner they need.
+  counters:
+    name: counter gates
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@v2
+      - name: Counter bars
+        run: .github/scripts/flake-tripwire.sh .github/scripts/lane-suite.sh norn-host counter_gate --nocapture --test-threads=1
+        env:
+          LANE_FEATURES: induced-failure
 
   # A targeted second-architecture gate. The three Linux test jobs above cover
   # the full workspace on x86_64; this job holds contracts whose answers can
