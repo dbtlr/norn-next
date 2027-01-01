@@ -747,7 +747,9 @@ impl Subscription {
         let should_wake = {
             let mut locked = self.state.lock().expect("watch state poisoned");
             locked.batch_waker = Some(waker.clone());
-            locked.settled_in_slot > 0 || locked.unplaced.is_some() || locked.terminal_taken
+            locked.settled_in_slot > 0
+                || locked.unplaced.is_some()
+                || locked.terminal_taken.is_some()
         };
         if should_wake {
             waker.wake();
@@ -1970,20 +1972,29 @@ struct State {
     /// over, and no terminal error follows it into the delivery slot, so the
     /// subscription carries no fact past this one.
     coalescer_died: bool,
-    /// A terminal cause was taken for delivery. Control publishes it only
-    /// after the lock is released, and the subscription never recovers, so a
-    /// capture in that gap must refuse as it does once control is terminal.
-    terminal_taken: bool,
+    /// The terminal cause that was taken for delivery. Control publishes it
+    /// only after the lock is released, and the subscription never recovers,
+    /// so in that gap a capture must refuse as it does once control is
+    /// terminal, and a wait answers this cause unless another has been
+    /// recorded since.
+    terminal_taken: Option<WatchError>,
     /// Optional waker signalled whenever a closed batch or terminal error is
     /// placed into the delivery slot so consumers do not wait on a poll tick.
     batch_waker: Option<std::task::Waker>,
 }
 
 impl State {
-    /// Take the terminal cause for delivery, remembering that one was taken.
+    /// Take the terminal cause for delivery, and keep it in
+    /// [`State::terminal_taken`]. One taken later replaces it only where
+    /// control would let it.
     fn take_terminal(&mut self) -> Option<WatchError> {
         let terminal = self.terminal.take();
-        self.terminal_taken |= terminal.is_some();
+        if let Some(taken) = &terminal {
+            self.terminal_taken = Some(preferred_terminal(
+                self.terminal_taken.as_ref(),
+                taken.clone(),
+            ));
+        }
         terminal
     }
 
@@ -2023,7 +2034,7 @@ impl State {
             settled_in_slot: 0,
             unsubscribed: false,
             coalescer_died: false,
-            terminal_taken: false,
+            terminal_taken: None,
             batch_waker: None,
         }
     }

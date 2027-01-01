@@ -159,12 +159,15 @@ impl State {
         }
     }
 
-    /// Why no report will come any more, where none will.
+    /// Why no report will come any more, where none will. A failure answers its
+    /// own cause, whether it is still recorded here or was taken for delivery
+    /// and may not be in control yet. Only an end without one is answered from
+    /// control, or as a stopped watcher.
     fn ended(&self, control: &Mutex<SubscriptionState>) -> Option<WatchError> {
-        if let Some(error) = &self.terminal {
+        if let Some(error) = self.terminal.as_ref().or(self.terminal_taken.as_ref()) {
             return Some(error.clone());
         }
-        if !(self.terminal_taken || self.unsubscribed || self.coalescer_died) {
+        if !(self.unsubscribed || self.coalescer_died) {
             return None;
         }
         match &*control.lock().unwrap_or_else(PoisonError::into_inner) {

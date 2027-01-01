@@ -416,7 +416,7 @@ impl Subscription {
         self.check_root_anchor().ok()?;
         let mut state = self.state.lock().ok()?;
         if state.terminal.is_some()
-            || state.terminal_taken
+            || state.terminal_taken.is_some()
             || state.unsubscribed
             || state.coalescer_died
         {
