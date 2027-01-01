@@ -13624,20 +13624,31 @@ rules:
                 many_documents(&f, 600);
                 let (engines, ops) = engines_and_ops(&f);
                 let (embedding_entered, resume) = hold_next_embedding(&engines);
-                let (host, _name, lease) = polling_ready_host(&f, ops);
+                let (host, name, _lease) = polling_ready_host(&f, ops);
                 embedding_entered
                     .recv_timeout(Duration::from_secs(15))
                     .expect("the lane to embed the backlog's first page");
                 let units = engines.reading().units;
+                assert!(
+                    engines.owes_work(&name),
+                    "the held page's delivery is current"
+                );
 
+                // The shutdown stops the lane and then retires every
+                // delivery. Only the retirement discards the held page, so
+                // the page is let go once its delivery owes nothing more.
                 let dropping = thread::spawn(move || drop(host));
-                wait_until("the host to begin its shutdown", lifecycle_budget(), || {
-                    if lease.host_shutdown_started() {
-                        Observed::Met(())
-                    } else {
-                        Observed::pending("the host has not begun its shutdown")
-                    }
-                })
+                wait_until(
+                    "the shutdown to retire the delivery",
+                    lifecycle_budget(),
+                    || {
+                        if engines.owes_work(&name) {
+                            Observed::pending("the delivery is current")
+                        } else {
+                            Observed::Met(())
+                        }
+                    },
+                )
                 .unwrap_or_else(|failure| panic!("{failure}"));
                 resume.send(()).unwrap();
                 dropping.join().expect("the host drop");

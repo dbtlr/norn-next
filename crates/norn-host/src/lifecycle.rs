@@ -3005,10 +3005,15 @@ impl<A: SnapshotSource> EntryState<A> {
     /// a reload already waits out, for the same reason.
     ///
     /// **A job leg that has given its claim back is the other.** It has
-    /// published its verdict at its own epoch, parked its coverage in the
-    /// entry's hand and opened the gate, so what is left of it is the end
-    /// that gives back its registration — a few holds of the gate. A read
-    /// that saw an attach publish `Ready` can be answered before that end.
+    /// published its verdict at its own epoch and opened the gate, so what is
+    /// left of it is the end that gives back its registration — a few holds
+    /// of the gate. It leaves the entry in one of two states: with its
+    /// coverage in the entry's hand, as an attach that published `Ready`
+    /// does, or on a park, as an attach that was refused does, having
+    /// installed none. A read that saw either verdict can be answered before
+    /// that end, and the change its caller asks for next is judged once the
+    /// end has come: under the park, where one stands. A park whose coverage
+    /// is still going back is a release in flight, and refuses.
     ///
     /// Every other hold refuses at once: a job running under the claim —
     /// an attach, a from-zero build, a recovery, a rebuild, a reload or an
@@ -3027,7 +3032,7 @@ impl<A: SnapshotSource> EntryState<A> {
         let ending_leg = matches!(self.claim.leg(), Some(Leg::Job(_)))
             && !self.claim.is_held()
             && !self.claim.slot_taken()
-            && self.coverage.in_hand()
+            && (self.coverage.in_hand() || self.stands_parked())
             && !self.pinned();
         routine || ending_leg
     }
@@ -5944,16 +5949,6 @@ impl<O: EntryOps> Deref for DemandLease<O> {
 impl<O: EntryOps> DemandLease<O> {
     pub fn outcome(&self) -> &Demand {
         &self.outcome
-    }
-
-    /// Whether the host this lease holds has begun its shutdown.
-    #[cfg(test)]
-    pub(crate) fn host_shutdown_started(&self) -> bool {
-        self.held
-            .as_ref()
-            .unwrap()
-            .shutting_down
-            .load(Ordering::SeqCst)
     }
 
     /// The current completion of the asynchronous demand that created this
@@ -32157,6 +32152,160 @@ mod tests {
                     "{work:?}: the change did not go through once the work ended"
                 );
                 assert!(listed(&host).is_empty(), "{work:?}");
+            }
+        }
+
+        /// The first-use guard's park, as an attach it withheld leaves it.
+        fn transition_park() -> crate::transition::TransitionPark {
+            crate::transition::TransitionPark::LedgerRefused {
+                path: "/config/transitions.toml".to_string(),
+                detail: "a later build wrote it".to_string(),
+                remedy: "upgrade".to_string(),
+            }
+        }
+
+        /// A host whose `notes` stands where an attach that parked it stands
+        /// until its end: the park published by `park`, no coverage held, the
+        /// claim given back and the leg still registered.
+        /// [`OwnWork::LegPastItsVerdict`] ends that leg.
+        fn parked_by_an_ending_leg(
+            ops: &Arc<FakeOps>,
+            name: &VaultName,
+            park: impl FnOnce(&mut EntryState<FakeCoverage>),
+        ) -> Host<Arc<FakeOps>> {
+            let host = host_without_ambient_polling(Arc::clone(ops), Roots::Absent(&[name]), 1);
+            record_startup(&host, ops, name);
+            let entry = host.shared.entries.get(name).unwrap();
+            let mut state = entry.gate.lock().unwrap();
+            let epoch = state.claim.epoch();
+            state.claim.begin_job_leg(epoch);
+            state.claim.release();
+            park(&mut state);
+            drop(state);
+            host
+        }
+
+        /// **A change that arrives while a parking job's leg is ending is
+        /// answered under the park, not refused as held**: it waits the end
+        /// out, and then the first-use guard's park admits it, while another
+        /// process's maintainership refuses an edit in the park's own terms
+        /// and admits an unregistration. A read does not wait for that end:
+        /// it is refused with the park at once.
+        #[test]
+        fn a_change_over_a_parking_jobs_ending_leg_is_answered_under_the_park() {
+            let contended = MaintainerIdentity::unknown;
+            for transition in [true, false] {
+                for unregistering in [true, false] {
+                    let ops = Arc::new(FakeOps::default());
+                    let name = VaultName::new("notes").unwrap();
+                    let host = parked_by_an_ending_leg(&ops, &name, |state| {
+                        if transition {
+                            state.transition_parked = Some(transition_park());
+                        } else {
+                            state.maintainer_contended = Some(contended());
+                        }
+                    });
+                    let park = if transition {
+                        Demand::Transition(transition_park())
+                    } else {
+                        Demand::MaintainerContended(contended())
+                    };
+                    let case = format!("{park:?}, unregistering: {unregistering}");
+                    let (waits, go) = hold_the_next_wait(&host);
+
+                    let changed = thread::scope(|scope| {
+                        let changing = scope.spawn(|| change(&host, &name, unregistering));
+                        let waited = waits.recv_timeout(Duration::from_secs(30));
+                        let read = host.begin_read(&name).err();
+                        OwnWork::LegPastItsVerdict.end(&host, &ops, &name);
+                        let _ = go.send(());
+                        let changed = changing.join().expect("the change ran");
+                        assert!(waited.is_ok(), "{case}: did not wait, answered {changed:?}");
+                        assert!(
+                            matches!(&read, Some(ReadRefusal::NotServing(met)) if *met == park),
+                            "{case}: a read met {read:?}"
+                        );
+                        changed
+                    });
+
+                    if transition || unregistering {
+                        assert_eq!(changed, Ok(()), "{case}");
+                    } else {
+                        let refusal = changed.expect_err("an edit withdrew a contention park");
+                        assert_eq!(
+                            refusal.detail(),
+                            &ErrorDetail::maintainer_contended(contended()),
+                            "{case}"
+                        );
+                    }
+                }
+            }
+        }
+
+        /// A parking job's leg that never ends refuses the change as held by
+        /// work at the bound, and leaves the park and the registration as they
+        /// stood.
+        #[test]
+        fn a_parking_jobs_leg_still_registered_at_the_bound_refuses_the_change_as_held() {
+            for unregistering in [true, false] {
+                let ops = Arc::new(FakeOps::default());
+                let name = VaultName::new("notes").unwrap();
+                let host = parked_by_an_ending_leg(&ops, &name, |state| {
+                    state.transition_parked = Some(transition_park());
+                });
+                let standing = serving(&host, &name);
+                *host.shared.release_bound_for_cases.lock().unwrap() =
+                    Some(Duration::from_millis(50));
+
+                let refusal = change(&host, &name, unregistering)
+                    .expect_err("a change ran over a leg still registered");
+                assert_eq!(refusal.detail(), &ErrorDetail::entry_held(name.clone()));
+                assert!(refusal.message().contains("work"), "{refusal:?}");
+                assert!(host.shared.registration_waits.load(Ordering::SeqCst) > 0);
+                assert_eq!(
+                    entry_park(&host, &name),
+                    Some(Demand::Transition(transition_park()))
+                );
+                assert_eq!(serving(&host, &name), standing);
+                assert_eq!(recorded(&ops, &name), Some(standing));
+            }
+        }
+
+        /// A park beside anything more than an ending leg shortens no hold: a
+        /// job running under the claim, a release in flight and a demand lease
+        /// each refuse the change at once.
+        #[test]
+        fn a_park_beside_a_running_job_a_release_or_a_lease_refuses_the_change_at_once() {
+            type Hold = fn(&mut EntryState<FakeCoverage>);
+            let holds: [(&str, Hold); 3] = [
+                ("a job under the claim", |state| {
+                    let epoch = state.claim.epoch();
+                    state.claim.begin_job_leg(epoch);
+                }),
+                ("a release", |state| state.detach_in_flight = true),
+                ("a lease", |state| state.demand_leases = 1),
+            ];
+            for (held, hold) in holds {
+                for unregistering in [true, false] {
+                    let ops = Arc::new(FakeOps::default());
+                    let name = VaultName::new("notes").unwrap();
+                    let host = parked_by_an_ending_leg(&ops, &name, |state| {
+                        state.transition_parked = Some(transition_park());
+                        hold(state);
+                    });
+                    let refusal = change(&host, &name, unregistering)
+                        .expect_err("a change ran over an entry held by more than an ending leg");
+                    assert_eq!(
+                        refusal.detail(),
+                        &ErrorDetail::entry_held(name.clone()),
+                        "{held}"
+                    );
+                    assert_eq!(
+                        host.shared.registration_waits.load(Ordering::SeqCst),
+                        0,
+                        "{held}: the change waited rather than refusing at once"
+                    );
+                }
             }
         }
 
