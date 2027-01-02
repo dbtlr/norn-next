@@ -8,6 +8,12 @@ use std::os::fd::FromRawFd;
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
+/// How long a command at a terminal may run, without what its case does at the
+/// prompt. This bounds only a command that never ends, so it is longer than any
+/// `--timeout` a case here passes: a slow run then ends with what the command
+/// says of it.
+const ENDS_WITHIN: Duration = Duration::from_secs(30);
+
 struct Running(Child);
 
 impl Drop for Running {
@@ -99,7 +105,7 @@ pub(super) fn answering(
             .spawn()
             .unwrap(),
     );
-    let mut deadline = Instant::now() + Duration::from_secs(10);
+    let mut deadline = Instant::now() + ENDS_WITHIN;
     let mut buffer = [0_u8; 4096];
     let mut captured = Vec::new();
     let mut prompt = Some(at_prompt);
@@ -246,11 +252,15 @@ fn explicit_modes_ci_and_no_input_never_prompt_and_a_no_op_needs_no_approval() {
 }
 
 /// The question stays unanswered for longer than the whole `--timeout`, so a
-/// client that counted that time could not finish. The limit itself is what a
-/// busy machine needs for the client's start, the preview and the apply.
+/// client that counted that time could not finish.
+///
+/// The client's start, the preview and the apply share the limit, and take about
+/// a tenth of a second on an idle machine. The rest is room for a machine that
+/// stalls. The limit stays well below 30 seconds, after which the host closes an
+/// idle connection and the client would have to connect again.
 #[test]
 fn approval_uses_only_the_previewed_matches_and_excludes_time_at_the_prompt() {
-    const LIMIT: Duration = Duration::from_secs(5);
+    const LIMIT: Duration = Duration::from_secs(20);
     let limit = format!("{}s", LIMIT.as_secs());
     let (fixture, served, port, bearer) = host("cli-expansion", "");
     let root = a_vault(&fixture, "notes");
