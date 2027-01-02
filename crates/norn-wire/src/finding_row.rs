@@ -47,12 +47,11 @@
 //! allowed names ([`AllowedTypes`]), held to [`VALUE_HEAD_BYTES`] together, so
 //! that expectation is bounded where it rides.
 //!
-//! **The row's identity and its subject are two fields.** `id` is the
-//! finding's identity in the findings pillar, minted vault-wide, and it is
-//! what a `validate` page continues by after the kind and the path. `target`
-//! is the finding's subject as written, which is not the
-//! hint: the hint is a request a client can send, and the subject is the text
-//! the document holds.
+//! **The row's identity and its subject are two fields.** `id` identifies
+//! the stored row within the snapshot. A `validate` page uses it to break
+//! ties after the kind, path and link ordinal. `target` is the finding's
+//! subject as written in the document. The hint is a request a client can
+//! send.
 
 use std::borrow::Cow;
 
@@ -1041,9 +1040,8 @@ impl Hint {
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[non_exhaustive]
 pub struct FindingRow {
-    /// The finding's identity in the vault's findings, which is what a
-    /// continuation stops at and what a later report names the same finding
-    /// by.
+    /// The ID of the stored finding row in this snapshot. A recheck can
+    /// file the same issue again under a different ID.
     pub id: u64,
     /// The cause class it is filed under.
     pub kind: FindingKind,
