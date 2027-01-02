@@ -43,6 +43,7 @@ const PACE: Pace = Pace {
 /// wait, and a passing run never waits this long.
 const PATIENT: Pace = Pace {
     verify: Duration::from_secs(30),
+    launch: Duration::from_secs(30),
     release: Duration::from_secs(30),
     stall: Duration::from_secs(30),
     ..PACE
@@ -153,6 +154,33 @@ struct Fake {
     drains: AtomicUsize,
     /// Stop serving this long after a drain request.
     stop_after_drain: Option<Duration>,
+    drain_answer: DrainSays,
+    /// Hellos that say the host is draining before one says it is serving, as
+    /// a draining host and the one after it would on one port.
+    draining_hellos: AtomicUsize,
+    loses: Option<Loses>,
+    lost: AtomicUsize,
+}
+
+/// What the fake says to a drain request.
+#[derive(Clone, Copy, PartialEq)]
+enum DrainSays {
+    Accepted,
+    /// As a host whose drain had already begun.
+    AlreadyDraining,
+    /// It closes the connection unanswered.
+    Nothing,
+}
+
+/// A host that closes the connections it accepts without answering their
+/// hello, as a stopping host's listener does to those it had not yet read.
+#[derive(Clone, Copy)]
+struct Loses {
+    /// How many connections it answers first.
+    after: usize,
+    /// How many it loses before its listener closes. With none, the listener
+    /// closes as soon as the last connection it answers is accepted.
+    count: usize,
 }
 
 impl Fake {
@@ -167,7 +195,23 @@ impl Fake {
             requests: Mutex::default(),
             drains: AtomicUsize::new(0),
             stop_after_drain: None,
+            drain_answer: DrainSays::Accepted,
+            draining_hellos: AtomicUsize::new(0),
+            loses: None,
+            lost: AtomicUsize::new(0),
         }
+    }
+
+    /// A draining host that answers one connection, loses the next `count` and
+    /// closes its listener.
+    fn losing(count: usize) -> Fake {
+        let mut fake = Fake::new(|_, _| Reply::Answer(503, draining()));
+        fake.loses = Some(Loses { after: 1, count });
+        fake
+    }
+
+    fn lost(&self) -> usize {
+        self.lost.load(Ordering::SeqCst)
     }
 
     fn calls(&self, verb: &str) -> usize {
@@ -189,11 +233,29 @@ fn serve(fake: Arc<Fake>, port: &Port) -> Serving {
     Serving(tokio::spawn(async move {
         let mut connections = tokio::task::JoinSet::new();
         let stop = Arc::new(tokio::sync::Notify::new());
+        let mut accepted_before = 0;
         loop {
+            if let Some(Loses { after, count: 0 }) = fake.loses
+                && accepted_before >= after
+            {
+                drop(listener);
+                while connections.join_next().await.is_some() {}
+                return;
+            }
             let (stream, peer) = tokio::select! {
                 accepted = listener.accept() => accepted.unwrap(),
                 () = stop.notified() => return,
             };
+            if let Some(Loses { after, count }) = fake.loses
+                && accepted_before >= after
+            {
+                drop(stream);
+                if fake.lost.fetch_add(1, Ordering::SeqCst) + 1 >= count {
+                    return;
+                }
+                continue;
+            }
+            accepted_before += 1;
             let local = stream.local_addr().unwrap();
             let fake = Arc::clone(&fake);
             let stop = Arc::clone(&stop);
@@ -228,7 +290,17 @@ async fn answer(
     };
     if path == "/v1/hello" {
         let hello: HelloRequest = serde_json::from_slice(&body).unwrap();
-        let state = *fake.state.lock().unwrap();
+        let drains_first = fake
+            .draining_hellos
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok();
+        let state = if drains_first {
+            HelloState::Draining
+        } else {
+            *fake.state.lock().unwrap()
+        };
         let facts = HelloFacts::new(
             HelloChannel::Dev,
             BuildIdentity::new(fake.build),
@@ -245,6 +317,13 @@ async fn answer(
     if path == DRAIN_PATH {
         fake.drains.fetch_add(1, Ordering::SeqCst);
         *fake.state.lock().unwrap() = HelloState::Draining;
+        match fake.drain_answer {
+            DrainSays::Accepted => {}
+            DrainSays::AlreadyDraining => return reply(503, draining()),
+            DrainSays::Nothing => {
+                return Err(std::io::Error::other("closing the connection unanswered"));
+            }
+        }
         if let Some(after) = fake.stop_after_drain {
             tokio::time::sleep(after).await;
             stop.notify_one();
@@ -387,6 +466,21 @@ impl Case {
         // A simulated launch must never prepare a log in the caller's
         // state directory. Process tests exercise the real private log.
         service.log = LogState::At(self.scratch.join("serve.log"));
+        service
+    }
+
+    /// [`Self::service`] for a case that tests no bound.
+    fn patient(&self, reach: Reach, launcher: Arc<dyn Launcher>) -> Service {
+        let mut service = self.service(reach, launcher, None);
+        service.pace = PATIENT;
+        service
+    }
+
+    /// [`Self::patient`] with the scaled release bound, for a case where a
+    /// wrong client would otherwise go on dialing for the patient one.
+    fn bounded(&self, reach: Reach, launcher: Arc<dyn Launcher>) -> Service {
+        let mut service = self.patient(reach, launcher);
+        service.pace.release = PACE.release;
         service
     }
 
@@ -922,6 +1016,203 @@ fn a_draining_host_is_waited_out_then_replaced() {
             Connection::open(case.service(Reach::ConnectOnly, never(), None)).await,
             Err((_, Unreached::Draining))
         ));
+    });
+}
+
+/// A launcher whose host answers every request, kept serving in `held`.
+fn replacing(port: &Port, held: &Arc<Mutex<Option<Serving>>>) -> Arc<FakeLauncher> {
+    let (port, held) = (port.clone(), Arc::clone(held));
+    launcher(move |_| {
+        let next = Fake::new(|_, _| Reply::Answer(200, json!({})));
+        *held.lock().unwrap() = Some(serve(Arc::new(next), &port));
+        running()
+    })
+}
+
+/// A verified host that said it is draining may lose a later connection as its
+/// listener closes. The client dials again and launches once the host is gone,
+/// whichever answer told it of the drain.
+#[test]
+fn a_connection_a_draining_host_loses_is_dialed_again() {
+    // The hello says it.
+    let case = Case::new("norn-connect-draining-lost");
+    runtime().block_on(async {
+        let old = Arc::new(Fake::losing(2));
+        *old.state.lock().unwrap() = HelloState::Draining;
+        let _old = serve(Arc::clone(&old), &case.port);
+        let held = Arc::default();
+        let next = replacing(&case.port, &held);
+        let opened = Connection::open(case.patient(Reach::Launch, next.clone())).await;
+        assert!(opened.is_ok(), "{:?}", opened.err().map(|(_, why)| why));
+        assert_eq!((old.lost(), next.launches.load(Ordering::SeqCst)), (2, 1));
+    });
+
+    // The refusal of a request says it.
+    let case = Case::new("norn-connect-refused-lost");
+    runtime().block_on(async {
+        let old = Arc::new(Fake::losing(2));
+        let _old = serve(Arc::clone(&old), &case.port);
+        let held = Arc::default();
+        let next = replacing(&case.port, &held);
+        let Ok(mut connection) = Connection::open(case.patient(Reach::Launch, next.clone())).await
+        else {
+            panic!("the host serves until it is asked");
+        };
+        let answer = exchange(&mut connection).await;
+        assert!(matches!(answer, Ok(Answer::Report(_))), "{answer:?}");
+        assert_eq!((old.lost(), next.launches.load(Ordering::SeqCst)), (2, 1));
+    });
+
+    // The refusal of this client's drain request says it, because another
+    // client's came first. A host that does not answer may be draining too.
+    for says in [DrainSays::AlreadyDraining, DrainSays::Nothing] {
+        let case = Case::new("norn-connect-drain-asked-lost");
+        runtime().block_on(async {
+            let mut old = Fake::losing(2);
+            old.build = "0.0.0+older";
+            old.drain_answer = says;
+            let old = Arc::new(old);
+            let _old = serve(Arc::clone(&old), &case.port);
+            let held = Arc::default();
+            let next = replacing(&case.port, &held);
+            let opened = Connection::open(case.patient(Reach::Launch, next.clone())).await;
+            assert!(opened.is_ok(), "{:?}", opened.err().map(|(_, why)| why));
+            assert_eq!((old.lost(), next.launches.load(Ordering::SeqCst)), (2, 1));
+            assert_eq!(old.drains.load(Ordering::SeqCst), 1);
+        });
+    }
+}
+
+/// A draining host met after a dial found nothing listening has a release bound
+/// of its own. The first one here is gone at once, and the host launched in its
+/// place listens only after that bound would have passed. It is draining too,
+/// and is waited out.
+#[test]
+fn a_later_draining_host_is_waited_out_from_when_it_is_met() {
+    for asked_to_drain in [false, true] {
+        let case = Case::new("norn-connect-draining-twice");
+        runtime().block_on(async {
+            let mut old = Fake::losing(0);
+            if asked_to_drain {
+                old.build = "0.0.0+older";
+            }
+            let _old = serve(Arc::new(old), &case.port);
+            let held: Arc<Mutex<Option<Serving>>> = Arc::default();
+            let next = {
+                let (port, held) = (case.port.clone(), Arc::clone(&held));
+                launcher(move |_| {
+                    let (port, held) = (port.clone(), Arc::clone(&held));
+                    tokio::spawn(async move {
+                        tokio::time::sleep(PACE.release + Duration::from_millis(100)).await;
+                        let later = Fake::new(|_, _| Reply::Answer(200, json!({})));
+                        later.draining_hellos.store(1, Ordering::SeqCst);
+                        *held.lock().unwrap() = Some(serve(Arc::new(later), &port));
+                    });
+                    running()
+                })
+            };
+            let opened = Connection::open(case.bounded(Reach::Launch, next.clone())).await;
+            let mut connection = match opened {
+                Ok(connection) => connection,
+                Err((_, unreached)) => panic!("asked to drain {asked_to_drain}: {unreached:?}"),
+            };
+            let answer = exchange(&mut connection).await;
+            assert!(
+                matches!(answer, Ok(Answer::Report(_))),
+                "asked to drain {asked_to_drain}: {answer:?}"
+            );
+            assert_eq!(next.launches.load(Ordering::SeqCst), 1);
+        });
+    }
+}
+
+/// A listener that keeps losing connections after the drain was seen is given
+/// up on at the release bound, as the failure it is, and nothing is launched.
+#[test]
+fn connections_lost_past_the_release_bound_are_a_failure() {
+    let case = Case::new("norn-connect-draining-never-gone");
+    runtime().block_on(async {
+        let old = Arc::new(Fake::losing(usize::MAX));
+        *old.state.lock().unwrap() = HelloState::Draining;
+        let _old = serve(Arc::clone(&old), &case.port);
+        let mut service = case.bounded(Reach::Launch, never());
+        // Only the release bound may end the wait, never this.
+        service.budget = Budget::new(Instant::now(), Some(Duration::from_secs(10)));
+        let began = Instant::now();
+        let Err((_, unreached)) = Connection::open(service).await else {
+            panic!("nothing verified serves");
+        };
+        assert!(
+            matches!(unreached, Unreached::Failed(HelloFailure::Exchange { .. })),
+            "{unreached:?}"
+        );
+        // The client went on dialing until the bound.
+        assert!(began.elapsed() >= PACE.release);
+        assert!(old.lost() > 0);
+    });
+}
+
+/// A listener that accepts a connection and fails its hello is a failure at
+/// the first such dial wherever no verified host is being waited out: at first
+/// contact, after a host that was serving, and once the drained host is gone.
+#[test]
+fn a_lost_hello_outside_a_drain_wait_is_a_failure_at_once() {
+    fn lost_once(unreached: &Unreached, host: &Fake) {
+        assert!(
+            matches!(unreached, Unreached::Failed(HelloFailure::Exchange { .. })),
+            "{unreached:?}"
+        );
+        assert_eq!(host.lost(), 1);
+    }
+    fn losing_from(after: usize) -> Arc<Fake> {
+        let mut host = Fake::losing(usize::MAX);
+        host.loses = Some(Loses {
+            after,
+            count: usize::MAX,
+        });
+        Arc::new(host)
+    }
+
+    let case = Case::new("norn-connect-first-lost");
+    runtime().block_on(async {
+        let host = losing_from(0);
+        let _serving = serve(Arc::clone(&host), &case.port);
+        let Err((_, unreached)) = Connection::open(case.bounded(Reach::Launch, never())).await
+        else {
+            panic!("no hello was answered");
+        };
+        lost_once(&unreached, &host);
+    });
+
+    let case = Case::new("norn-connect-serving-lost");
+    runtime().block_on(async {
+        let host = losing_from(1);
+        let _serving = serve(Arc::clone(&host), &case.port);
+        let mut service = case.bounded(Reach::Launch, never());
+        assert!(service.verified().await.is_ok());
+        let unreached = service.verified().await.unwrap_err();
+        lost_once(&unreached, &host);
+    });
+
+    let case = Case::new("norn-connect-launched-lost");
+    runtime().block_on(async {
+        let old = Arc::new(Fake::losing(1));
+        *old.state.lock().unwrap() = HelloState::Draining;
+        let _old = serve(Arc::clone(&old), &case.port);
+        let launched = losing_from(0);
+        let held: Arc<Mutex<Option<Serving>>> = Arc::default();
+        let next = {
+            let (launched, port) = (Arc::clone(&launched), case.port.clone());
+            launcher(move |_| {
+                *held.lock().unwrap() = Some(serve(Arc::clone(&launched), &port));
+                running()
+            })
+        };
+        let Err((_, unreached)) = Connection::open(case.patient(Reach::Launch, next)).await else {
+            panic!("the launched host answers no hello");
+        };
+        assert_eq!(old.lost(), 1);
+        lost_once(&unreached, &launched);
     });
 }
 
