@@ -26,7 +26,7 @@
 use std::fmt;
 use std::io::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
+use std::sync::mpsc::{Receiver, Sender, SyncSender, TrySendError, channel, sync_channel};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -35,7 +35,7 @@ use norn_config::machine::host_log::HostLog;
 
 use crate::bounds::LAST_LINES_WAIT;
 
-/// Lines the queue holds before a further line is dropped.
+/// Slots for log lines. During exit a flush also takes one slot.
 const QUEUE_LINES: usize = 1024;
 
 /// Where the log thread writes.
@@ -51,19 +51,41 @@ pub(crate) enum Sink {
 static QUEUE: OnceLock<Queue> = OnceLock::new();
 
 struct Queue {
-    lines: SyncSender<String>,
+    items: SyncSender<Item>,
     counts: Arc<Counts>,
+}
+
+enum Item {
+    Line(String),
+    Flush(Sender<()>),
 }
 
 /// What the queue and its log thread both count.
 #[derive(Default)]
 struct Counts {
-    /// Lines handed to the queue.
-    sent: AtomicU64,
-    /// Lines the log thread has written, or dropped on a failed write.
-    written: AtomicU64,
-    /// Lines dropped because the queue was full, not yet reported.
+    /// Lines being sent, queued or being written. Only zero proves the
+    /// queue is idle: a sender can still fail or be overtaken by another.
+    pending: AtomicU64,
+    /// Failed sends the writer has yet to report.
     dropped: AtomicU64,
+}
+
+impl Counts {
+    /// Reserve before publishing the line. On success only the writer
+    /// retires it, even if the write finishes before the send returns.
+    fn track_send(&self, send: impl FnOnce() -> Result<(), TrySendError<Item>>) {
+        self.pending.fetch_add(1, Ordering::SeqCst);
+        if send().is_err() {
+            self.pending.fetch_sub(1, Ordering::SeqCst);
+            self.dropped.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+}
+
+fn queue(capacity: usize) -> (Queue, Receiver<Item>) {
+    let (items, receiver) = sync_channel(capacity);
+    let counts = Arc::new(Counts::default());
+    (Queue { items, counts }, receiver)
 }
 
 /// Start the log thread. Every later [`log`] line goes through its queue.
@@ -75,37 +97,43 @@ pub(crate) fn start(sink: Sink) -> std::io::Result<()> {
     if QUEUE.get().is_some() {
         return Ok(());
     }
-    let (lines, receiver) = sync_channel(QUEUE_LINES);
-    let counts = Arc::new(Counts::default());
+    let (queue, receiver) = queue(QUEUE_LINES);
     {
-        let counts = Arc::clone(&counts);
+        let counts = Arc::clone(&queue.counts);
         std::thread::Builder::new()
             .name("norn-log".into())
             .spawn(move || {
                 let mut out = Out::open(sink);
-                write_from(&receiver, &counts, &mut out);
+                write_from(&receiver, &counts, |line| out.write(line));
             })?;
     }
     // A start that lost a race to another keeps the first queue; this one's
     // sender goes, and its thread ends with it.
-    let _ = QUEUE.set(Queue { lines, counts });
+    let _ = QUEUE.set(queue);
     Ok(())
 }
 
-fn write_from(receiver: &Receiver<String>, counts: &Counts, out: &mut Out) {
+fn write_from(receiver: &Receiver<Item>, counts: &Counts, mut write: impl FnMut(&str)) {
     #[cfg(feature = "induced-failure")]
     let delay = induced_write_delay();
-    while let Ok(line) = receiver.recv() {
+    while let Ok(item) = receiver.recv() {
+        let line = match item {
+            Item::Line(line) => line,
+            Item::Flush(done) => {
+                let _ = done.send(());
+                continue;
+            }
+        };
         #[cfg(feature = "induced-failure")]
         std::thread::sleep(delay);
         let dropped = counts.dropped.swap(0, Ordering::SeqCst);
         if dropped > 0 {
-            out.write(&format!(
+            write(&format!(
                 "warning: {dropped} server log lines were dropped while the log was not written"
             ));
         }
-        out.write(&line);
-        counts.written.fetch_add(1, Ordering::SeqCst);
+        write(&line);
+        counts.pending.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -184,14 +212,8 @@ pub(crate) fn log(line: fmt::Arguments<'_>) {
 /// Hand `line` to the log thread without waiting, dropping and counting it
 /// where the queue is full.
 fn enqueue(queue: &Queue, line: fmt::Arguments<'_>) {
-    match queue.lines.try_send(line.to_string()) {
-        Ok(()) => {
-            queue.counts.sent.fetch_add(1, Ordering::SeqCst);
-        }
-        Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
-            queue.counts.dropped.fetch_add(1, Ordering::SeqCst);
-        }
-    }
+    let line = Item::Line(line.to_string());
+    queue.counts.track_send(|| queue.items.try_send(line));
 }
 
 /// The last line of a process about to `_exit`: queued, then given at most
@@ -215,23 +237,36 @@ pub(crate) fn last_line(line: fmt::Arguments<'_>) {
 /// lines of a process that is about to exit, given a bounded chance.
 pub(crate) fn flush_within(bound: Duration) {
     if let Some(queue) = QUEUE.get() {
-        written_within(&queue.counts, bound);
+        written_within(queue, bound);
     }
 }
 
-/// Wait until every line sent before the call is written, and no longer than
-/// `bound`; whether they were written.
-fn written_within(counts: &Counts, bound: Duration) -> bool {
-    let sent = counts.sent.load(Ordering::SeqCst);
+/// An idle queue needs no wait. Otherwise the writer acknowledges a flush
+/// in queue order, after trying every earlier write, even if a sender
+/// stopped just after handing its line over. Finding room for the flush
+/// and waiting for its reply share one deadline.
+fn written_within(queue: &Queue, bound: Duration) -> bool {
+    if queue.counts.pending.load(Ordering::SeqCst) == 0 {
+        return true;
+    }
     let deadline = Instant::now() + bound;
+    let (done, reply) = channel();
+    let mut flush = Item::Flush(done);
     loop {
-        if counts.written.load(Ordering::SeqCst) >= sent {
-            return true;
+        match queue.items.try_send(flush) {
+            Ok(()) => {
+                return reply
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .is_ok();
+            }
+            Err(TrySendError::Disconnected(_)) => return false,
+            Err(TrySendError::Full(item)) => flush = item,
         }
-        if Instant::now() >= deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
             return false;
         }
-        std::thread::sleep(Duration::from_millis(1));
+        std::thread::sleep(remaining.min(Duration::from_millis(1)));
     }
 }
 
@@ -269,48 +304,108 @@ pub(crate) mod capture {
 mod tests {
     use super::*;
 
-    /// A count of lines sent, with none of them written yet.
-    fn sent(lines: u64) -> Arc<Counts> {
-        let counts = Arc::new(Counts::default());
-        counts.sent.store(lines, Ordering::SeqCst);
-        counts
-    }
+    const PATIENCE: Duration = Duration::from_secs(5);
+    const SHORT: Duration = Duration::from_millis(30);
 
-    /// **The wait ends when the lines are written, not at its bound**: a log
-    /// thread that is only late costs an exit the time it is late by. The
-    /// bound here is one no test run reaches.
     #[test]
-    fn the_wait_for_the_last_lines_ends_as_soon_as_they_are_written() {
-        let counts = sent(2);
-        let bound = Duration::from_secs(600);
-        let began = Instant::now();
-        let writer = {
-            let counts = Arc::clone(&counts);
-            std::thread::spawn(move || {
-                for _ in 0..2 {
-                    std::thread::sleep(Duration::from_millis(20));
-                    counts.written.fetch_add(1, Ordering::SeqCst);
+    fn handling_an_earlier_line_cannot_end_the_wait_for_the_exit_line() {
+        let (queue, receiver) = queue(4);
+        let counts = Arc::clone(&queue.counts);
+        let (writing, entered) = sync_channel(1);
+        let (release, wait) = sync_channel(1);
+        let writer = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            write_from(&receiver, &counts, |line| {
+                if line == "exit" {
+                    writing.send(()).unwrap();
+                    wait.recv_timeout(PATIENCE).unwrap();
                 }
-            })
-        };
-        assert!(written_within(&counts, bound));
-        assert!(began.elapsed() < bound);
-        writer.join().unwrap();
-    }
+                seen.push(line.to_owned());
+            });
+            seen
+        });
+        // Stop the first sender just after publication. Run the exiting
+        // sender before the first can do any bookkeeping after the send.
+        queue.counts.track_send(|| {
+            queue.items.try_send(Item::Line("earlier".into())).unwrap();
+            enqueue(&queue, format_args!("exit"));
+            entered.recv_timeout(PATIENCE).unwrap();
+            let began = Instant::now();
+            assert!(!written_within(&queue, SHORT));
+            assert!(began.elapsed() >= SHORT);
+            Ok(())
+        });
 
-    /// **A log nobody writes costs an exit the bound and no more.**
-    #[test]
-    fn the_wait_for_the_last_lines_gives_up_at_its_bound() {
-        let counts = sent(1);
-        let bound = Duration::from_millis(30);
+        release.send(()).unwrap();
         let began = Instant::now();
-        assert!(!written_within(&counts, bound));
-        assert!(began.elapsed() >= bound);
+        assert!(written_within(&queue, PATIENCE));
+        assert!(began.elapsed() < PATIENCE);
+        drop(queue);
+        assert_eq!(writer.join().unwrap(), ["earlier", "exit"]);
     }
 
-    /// Nothing queued is nothing to wait for.
+    #[test]
+    fn a_full_queue_drops_only_the_excess_line_and_reports_it_once() {
+        let (queue, receiver) = queue(1);
+        enqueue(&queue, format_args!("first"));
+        enqueue(&queue, format_args!("excess"));
+        assert!(!written_within(&queue, SHORT));
+        let counts = Arc::clone(&queue.counts);
+        let writer = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            write_from(&receiver, &counts, |line| seen.push(line.to_owned()));
+            seen
+        });
+        assert!(written_within(&queue, PATIENCE));
+        assert!(written_within(&queue, Duration::ZERO));
+        enqueue(&queue, format_args!("next"));
+        assert!(written_within(&queue, PATIENCE));
+        drop(queue);
+        assert_eq!(
+            writer.join().unwrap(),
+            [
+                "warning: 1 server log lines were dropped while the log was not written",
+                "first",
+                "next"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_failed_send_still_returning_cannot_hold_up_a_drained_queue() {
+        let (queue, receiver) = queue(1);
+        enqueue(&queue, format_args!("first"));
+        let counts = Arc::clone(&queue.counts);
+        std::thread::scope(|scope| {
+            queue.counts.track_send(|| {
+                let failed = queue.items.try_send(Item::Line("excess".into()));
+                assert!(matches!(failed, Err(TrySendError::Full(_))));
+                scope.spawn(move || {
+                    write_from(&receiver, &counts, |line| assert_eq!(line, "first"));
+                });
+                assert!(written_within(&queue, PATIENCE));
+                failed
+            });
+            drop(queue);
+        });
+    }
+
+    #[test]
+    fn a_disconnected_queue_creates_no_work_and_cannot_confirm_a_lost_line() {
+        let (empty, receiver) = queue(1);
+        drop(receiver);
+        enqueue(&empty, format_args!("dropped"));
+        assert!(written_within(&empty, Duration::ZERO));
+
+        let (lost, receiver) = queue(1);
+        enqueue(&lost, format_args!("lost"));
+        drop(receiver);
+        assert!(!written_within(&lost, Duration::ZERO));
+    }
+
     #[test]
     fn with_no_line_queued_there_is_no_wait() {
-        assert!(written_within(&sent(0), Duration::from_secs(600)));
+        let (queue, _receiver) = queue(1);
+        assert!(written_within(&queue, Duration::ZERO));
     }
 }
