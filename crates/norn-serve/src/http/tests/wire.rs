@@ -739,9 +739,23 @@ fn every_wire_answer_carries_the_host_time_under_the_counters_feature() {
 }
 
 /// A served connection over a real loopback socket, its bounds short, on a
-/// runtime of its own thread.
+/// runtime of its own thread. Dropping it ends the thread, and with it the
+/// connections still open and the case's scratch directory.
 pub(super) struct Socket {
     port: u16,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for Socket {
+    fn drop(&mut self) {
+        // The thread waits for this sender, sent on or dropped.
+        drop(self.stop.take());
+        let ended = self.thread.take().expect("the socket's thread").join();
+        if !std::thread::panicking() {
+            ended.expect("the socket's thread panicked");
+        }
+    }
 }
 
 pub(super) const SHORT: Bounds = Bounds {
@@ -758,7 +772,8 @@ pub(super) fn serving(case: Case) -> Socket {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let port = listener.local_addr().unwrap().port();
-    std::thread::spawn(move || {
+    let (stop, mut stopped) = tokio::sync::oneshot::channel();
+    let thread = std::thread::spawn(move || {
         let _scratch = scratch;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -767,12 +782,21 @@ pub(super) fn serving(case: Case) -> Socket {
         runtime.block_on(async move {
             let listener = tokio::net::TcpListener::from_std(listener).unwrap();
             loop {
-                let (stream, _) = listener.accept().await.unwrap();
-                tokio::spawn(answer(stream, Arc::clone(&context)));
+                tokio::select! {
+                    _ = &mut stopped => return,
+                    accepted = listener.accept() => {
+                        let (stream, _) = accepted.unwrap();
+                        tokio::spawn(answer(stream, Arc::clone(&context)));
+                    }
+                }
             }
         });
     });
-    Socket { port }
+    Socket {
+        port,
+        stop: Some(stop),
+        thread: Some(thread),
+    }
 }
 
 impl Socket {
@@ -991,6 +1015,9 @@ fn a_disconnect_while_a_mutation_runs_keeps_the_vaults_turn_until_its_call_retur
     });
     let wire = Arc::clone(&case.context.wire);
     let socket = serving(case);
+    // Dropped before the socket and the pools, which wait for the held call to
+    // end, so a failed assertion below is reported and does not hang.
+    let release = release;
     let notes = r#"{"vault":{"by":"name","name":"notes"}}"#;
 
     let first = post(&socket, "init", notes);
