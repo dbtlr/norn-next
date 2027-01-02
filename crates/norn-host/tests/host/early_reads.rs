@@ -341,6 +341,19 @@ fn waits(host: &Host<ProductionEntryOps>, at_least: u64) {
     })
     .unwrap();
 }
+/// Wait until waiting Gets have queued exactly `count` targets for pull-ahead.
+#[track_caller]
+fn joined(host: &Host<ProductionEntryOps>, count: u64) {
+    wait_until("interests joined", BUDGET, || {
+        let seen = host.read_evidence().pull_ahead_requests;
+        if seen == count {
+            Observed::Met(())
+        } else {
+            Observed::pending(format!("{seen} != {count}"))
+        }
+    })
+    .unwrap();
+}
 /// Assert that an early read answered, naming its refusal, what the build's
 /// watcher authority holds, and any watcher report that reached a changed root
 /// after the probe's change settled.
@@ -1043,8 +1056,10 @@ impl Readers {
         self.state.lock().unwrap_or_else(|p| p.into_inner()).0 = false;
         self.moved.notify_all();
     }
-    fn wait(&self, count: usize) {
+    /// Wait until `count` reads are held, doing `meanwhile` before each look.
+    fn wait(&self, count: usize, mut meanwhile: impl FnMut()) {
         wait_until("early reads established", BUDGET, || {
+            meanwhile();
             let now = self.state.lock().unwrap().1;
             if now >= count {
                 Observed::Met(())
@@ -1126,15 +1141,55 @@ fn early_capacity_waits_keep_the_deadline_and_reselect_after_promotion_or_withdr
             let _release_reads = ReleaseReaders(&readers);
             let _demand = host.demand(&name()).unwrap();
             construction.wait(LoadingBoundary::StepComplete(Step::Structure));
-            let initial = get_while_held(scope, &host, get("first")).unwrap();
+            // The deadline arm's bound is short, so a stalled machine can run it
+            // out before a read has begun to acquire its connection. Such a read
+            // says nothing about waiting for capacity, and is asked again.
+            let lapsed = |answer: &GetAnswer| {
+                transition == "deadline"
+                    && answer
+                        .as_ref()
+                        .is_err_and(|refused| refused.code() == &ReasonCode::HostReaderUnavailable)
+            };
+            let asked = Instant::now();
+            let initial = loop {
+                let answer = get_while_held(scope, &host, get("first"));
+                if !lapsed(&answer) || asked.elapsed() >= BUDGET.work() {
+                    break answer.unwrap();
+                }
+            };
             readers.arm();
-            let held_one = spawn_get(scope, &host, get("first"));
-            let held_two = spawn_get(scope, &host, get("first"));
-            readers.wait(2);
+            let mut held = [(); 2].map(|()| spawn_get(scope, &host, get("first")));
+            readers.wait(2, || {
+                if transition == "deadline" {
+                    for read in &mut held {
+                        if let Ok(answer) = read.try_recv() {
+                            assert!(lapsed(&answer), "{answer:?}");
+                            *read = spawn_get(scope, &host, get("first"));
+                        }
+                    }
+                }
+            });
+            let [held_one, held_two] = held;
             assert_eq!(host.read_budget_census().live_connections, 2);
-            let waiting = spawn_get(scope, &host, get("first"));
+            let waits_before = host.read_budget_census().waits;
+            let mut waiting = spawn_get(scope, &host, get("first"));
+            let mut ended = None;
             wait_until("a third early read waits for capacity", BUDGET, || {
-                if host.read_budget_census().waiting_reads == 1 {
+                if transition == "deadline" && ended.is_none() {
+                    ended = waiting.try_recv().ok();
+                }
+                let census = host.read_budget_census();
+                if let Some(answer) = &ended {
+                    assert!(lapsed(answer), "{answer:?}");
+                    if census.waits == waits_before {
+                        ended = None;
+                        waiting = spawn_get(scope, &host, get("first"));
+                    }
+                }
+                // The deadline arm's read may already have expired. Its ended
+                // wait stays counted, and shows that it queued.
+                let expired = transition == "deadline" && census.waits > waits_before;
+                if census.waiting_reads == 1 || expired {
                     Observed::Met(())
                 } else {
                     Observed::pending("the third read has not queued")
@@ -1143,12 +1198,10 @@ fn early_capacity_waits_keep_the_deadline_and_reselect_after_promotion_or_withdr
             .unwrap();
             match transition {
                 "deadline" => {
+                    let answer =
+                        ended.unwrap_or_else(|| waiting.recv_timeout(BUDGET.work()).unwrap());
                     assert_eq!(
-                        waiting
-                            .recv_timeout(BUDGET.work())
-                            .unwrap()
-                            .unwrap_err()
-                            .code(),
+                        answer.unwrap_err().code(),
                         &ReasonCode::HostReaderUnavailable
                     );
                     assert_eq!(host.read_budget_census().live_connections, 2);
@@ -1897,49 +1950,70 @@ fn an_unreadable_documents_early_answer_equals_ready() {
     assert_ne!(early_id, ready_id, "the case did not exercise a new row ID");
 }
 
+/// One Get of each of `count` distinct targets named under `prefix`.
+fn spawn_gets<'scope>(
+    scope: &'scope std::thread::Scope<'scope, '_>,
+    host: &'scope Host<ProductionEntryOps>,
+    prefix: &str,
+    count: usize,
+) -> Vec<mpsc::Receiver<GetAnswer>> {
+    (0..count)
+        .map(|n| spawn_get(scope, host, get(&format!("{prefix}-{n:03}"))))
+        .collect()
+}
+
 /// Contract item 10: at most 256 distinct live targets are queued; duplicates
 /// share a slot; an expired interest frees its slot; the 257th distinct
 /// target gets no pull-ahead and still answers after vault-wide Structure.
+///
+/// Expiry and the queue's bound each have their own host: the first needs a
+/// read bound short enough to run out, and the second one that a slow test
+/// cannot reach.
 #[test]
 fn pending_requests_are_bounded_and_duplicates_share_a_slot() {
     const BOUND: usize = 256;
+    // Interests that expire release their slots, ready or not.
+    {
+        let fixture = Fixture::new("early-expired-interests");
+        let probe = Probe::new([LoadingBoundary::StepComplete(Step::Names)]);
+        let host = fixture.host_bound(probe.clone(), Duration::from_secs(6));
+        std::thread::scope(|scope| {
+            let _release = Release(&probe);
+            let _demand = host.demand(&name()).unwrap();
+            probe.wait(LoadingBoundary::StepComplete(Step::Names));
+            let gone = spawn_gets(scope, &host, "gone", BOUND);
+            joined(&host, BOUND as u64);
+            for answer in gone {
+                assert_still_indexing(&answer.recv_timeout(BUDGET.work()).unwrap().unwrap_err());
+            }
+            // The count is cumulative, so it holds even if these expire too.
+            let _next = spawn_gets(scope, &host, "next", BOUND);
+            joined(&host, 2 * BOUND as u64);
+        });
+    }
     let fixture = Fixture::new("early-bounded-queue");
     let probe = Probe::new([
         LoadingBoundary::StepComplete(Step::Names),
         LoadingBoundary::RequestsDrained,
     ]);
-    let host = fixture.host_bound(probe.clone(), Duration::from_secs(6));
-    let joined = |count: u64| {
-        wait_until("interests joined", BUDGET, || {
-            let seen = host.read_evidence().pull_ahead_requests;
-            if seen == count {
-                Observed::Met(())
-            } else {
-                Observed::pending(format!("{seen} != {count}"))
-            }
-        })
-        .unwrap();
-    };
+    // A kept read spans the joins, the settle waits, the request past the
+    // bound, the first drain and its own answer.
+    let host = fixture.host_bound(probe.clone(), BUDGET.dominating(5).work());
     std::thread::scope(|scope| {
         let _release = Release(&probe);
         let _demand = host.demand(&name()).unwrap();
         probe.wait(LoadingBoundary::StepComplete(Step::Names));
-        // Interests that expire release their slots, ready or not.
-        let gone: Vec<_> = (0..BOUND)
-            .map(|n| spawn_get(scope, &host, get(&format!("gone-{n:03}"))))
-            .collect();
-        joined(BOUND as u64);
-        for answer in gone {
-            assert_still_indexing(&answer.recv_timeout(BUDGET.work()).unwrap().unwrap_err());
-        }
-        let waited = host.read_evidence().settle_waits;
-        let mut kept: Vec<_> = (0..BOUND)
-            .map(|n| spawn_get(scope, &host, get(&format!("kept-{n:03}"))))
-            .collect();
+        let mut kept = spawn_gets(scope, &host, "kept", BOUND);
         // Duplicates share their target's slot.
         kept.extend((0..2).map(|_| spawn_get(scope, &host, get("kept-000"))));
-        joined(2 * BOUND as u64);
-        waits(&host, waited + BOUND as u64 + 2);
+        joined(&host, BOUND as u64);
+        waits(&host, BOUND as u64 + 2);
+        let reads = host.read_evidence();
+        assert_eq!(
+            (reads.pull_ahead_requests, reads.requests_past_bound),
+            (BOUND as u64, 0),
+            "a duplicate took a slot of its own"
+        );
         let extra = spawn_get(scope, &host, get("extra"));
         wait_until("a request past the bound", BUDGET, || {
             match host.read_evidence().requests_past_bound {
@@ -1974,7 +2048,7 @@ fn pending_requests_are_bounded_and_duplicates_share_a_slot() {
     // Once the answered reads release their slots, the 257th may join.
     let reads = host.read_evidence();
     assert!(
-        (2 * BOUND as u64..=2 * BOUND as u64 + 1).contains(&reads.pull_ahead_requests),
+        (BOUND as u64..=BOUND as u64 + 1).contains(&reads.pull_ahead_requests),
         "{reads:?}"
     );
     assert_eq!(reads.requests_past_bound, 1);

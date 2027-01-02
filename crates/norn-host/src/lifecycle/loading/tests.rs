@@ -887,3 +887,24 @@ fn a_cold_build_shows_progress_through_every_step_under_one_run() {
         "too little movement between samples: {readings:?}"
     );
 }
+
+/// A queue whose every interest has ended starts afresh: the targets that take
+/// the freed slots are pending, and the bound still turns away the next one.
+#[test]
+fn released_slots_keep_the_bound_and_drain() {
+    let mut requests = Requests::default();
+    for round in ["gone", "kept"] {
+        let held: Vec<_> = (0..MAX_PENDING)
+            .map(|n| match requests.join(&format!("{round}-{n}")) {
+                Joined::New(interest) => interest,
+                _ => panic!("{round}-{n} found no free slot"),
+            })
+            .collect();
+        assert!(
+            matches!(requests.join("extra"), Joined::PastBound),
+            "{round}"
+        );
+        assert_eq!(requests.pending().len(), MAX_PENDING, "{round}");
+        drop(held);
+    }
+}
