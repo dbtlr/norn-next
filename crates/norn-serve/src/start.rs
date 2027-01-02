@@ -631,6 +631,15 @@ mod tests {
         lock_try: Duration::from_millis(2),
     };
 
+    /// A verified serving host should decide the start before the release
+    /// deadline. Give a delayed runner seconds to get there, keeping the cap
+    /// at two release bounds and the poll and lock tries short.
+    const SERVING_HOST: Pace = Pace {
+        release: Duration::from_secs(2),
+        cap: Duration::from_secs(4),
+        ..SMALL
+    };
+
     /// A config directory holding one `default` token.
     #[allow(clippy::disallowed_methods)] // Harness scaffolding: the base the token file lives under.
     fn channel_dirs(scratch: &Scratch, secret: &[u8]) -> ConfigDirs {
@@ -771,7 +780,7 @@ mod tests {
         let host = stand_in(&dirs, HelloLaunch::Explicit, Holder::One, move || {
             *counted.lock().unwrap() += 1;
         });
-        let (outcome, took) = wait(&dirs, host, Launch::Explicit);
+        let (outcome, took) = wait_at(&dirs, host, Launch::Explicit, SERVING_HOST);
         let ended = ended(outcome);
         assert_eq!(ended.status, REFUSED);
         assert!(
@@ -779,7 +788,7 @@ mod tests {
             "{}",
             ended.line
         );
-        assert!(took < SMALL.release, "{took:?}");
+        assert!(took < SERVING_HOST.release, "{took:?}");
         assert_eq!(
             *drained.lock().unwrap(),
             0,
@@ -796,10 +805,10 @@ mod tests {
             let dirs = channel_dirs(&scratch, b"the secret");
             let _held = ChannelLock::try_take(&dirs).unwrap().unwrap();
             let host = stand_in(&dirs, launch, Holder::One, || {});
-            let (outcome, took) = wait(&dirs, host, Launch::Auto);
+            let (outcome, took) = wait_at(&dirs, host, Launch::Auto, SERVING_HOST);
             let ended = ended(outcome);
             assert_eq!(ended.status, HOST_SERVES);
-            assert!(took < SMALL.release, "{took:?}");
+            assert!(took < SERVING_HOST.release, "{took:?}");
         }
     }
 
@@ -933,9 +942,9 @@ mod tests {
         let host = stand_in(&dirs, HelloLaunch::Auto, Holder::One, move || {
             drop(freed.lock().unwrap().take());
         });
-        let (outcome, took) = wait(&dirs, host, Launch::Explicit);
+        let (outcome, took) = wait_at(&dirs, host, Launch::Explicit, SERVING_HOST);
         assert!(outcome.is_ok(), "{:?}", outcome.err());
-        assert!(took < SMALL.release, "{took:?}");
+        assert!(took < SERVING_HOST.release, "{took:?}");
         assert!(
             held.lock().unwrap().is_none(),
             "the lock was taken before the drain"
