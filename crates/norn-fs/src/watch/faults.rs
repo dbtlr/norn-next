@@ -20,6 +20,10 @@
 //! backend flags for rescan, a boundary that is never reached. It never names
 //! what the watcher does next, which is the code under test.
 //!
+//! The guarded-write wire test also needs the failure at a precise point
+//! after its wait succeeds. Under `induced-failure` the host can inject that
+//! one delivery directly and hold the worker on either side of its send.
+//!
 //! # The three stages
 //!
 //! - [`Stage::Install`] answers at the registration call, before any edge is
@@ -154,12 +158,66 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(feature = "induced-failure")]
+use std::sync::mpsc;
 use std::time::Duration;
 
 use notify::Event;
 use notify::event::{EventKind, Flag};
 
 use super::{WatchError, backend};
+
+/// Order a consumer's last check against the real coalescer's terminal send.
+#[cfg(feature = "induced-failure")]
+pub(super) struct DeliveryPause {
+    hold: bool,
+    reached: mpsc::Sender<()>,
+    resume: mpsc::Receiver<()>,
+}
+
+#[cfg(feature = "induced-failure")]
+impl DeliveryPause {
+    pub(super) fn before_send(&self) {
+        if self.hold {
+            let _ = self.reached.send(());
+            let _ = self.resume.recv();
+        }
+    }
+
+    pub(super) fn after_send(&self) {
+        if !self.hold {
+            let _ = self.reached.send(());
+        }
+    }
+}
+
+#[cfg(feature = "induced-failure")]
+impl super::Subscription {
+    /// Inject a backend failure and wait until the worker has taken it.
+    /// Hold its send until the returned guard drops, or wait for the send
+    /// itself when testing ordinary delivery.
+    #[must_use]
+    pub fn fail_stream_at_delivery(&self, hold: bool) -> mpsc::Sender<()> {
+        let (reached, ready) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        self.state.lock().unwrap().delivery_pause = Some(DeliveryPause {
+            hold,
+            reached,
+            resume,
+        });
+        let cause = super::ingest(
+            &self.state,
+            Err(notify::Error::generic("injected stream failure")),
+        )
+        .expect("a failed stream ends coverage");
+        super::publish_control(&self.control, super::SubscriptionState::Terminal(cause));
+        self.wake_coalescer();
+        ready
+            .recv_timeout(Duration::from_secs(5))
+            .expect("worker to reach terminal send");
+        release
+    }
+}
 
 /// The environment variable naming the watcher stages this process is armed at.
 #[cfg(feature = "induced-failure")]

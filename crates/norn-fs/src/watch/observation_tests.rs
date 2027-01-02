@@ -279,11 +279,8 @@ fn capture_refuses_terminal_rootless_taken_failure_and_dead_coalescer() {
     assert!(watch.capture_build_authority(&[]).is_none());
     watch.state.lock().unwrap().coalescer_died = false;
 
-    // A heal window holds the coalescer off the failure, which leaves the take
-    // to this case.
-    watch.begin_heal();
     ingest(&watch.state, Err(notify::Error::generic("backend failure")));
-    assert!(watch.state.lock().unwrap().take_terminal().is_some());
+    tests::wake_and_wait_for_terminal_send(&watch);
     assert!(watch.capture_build_authority(&[]).is_none());
     watch.close_owned().unwrap();
     drop(watch);
@@ -642,12 +639,7 @@ fn a_wait_begun_after_a_failure_is_taken_and_before_it_is_published_answers_its_
     )
     .expect("a failure is terminal");
     // The handler's wake, without its publication: the gap stays open.
-    let _ = watch.wake.as_ref().unwrap().try_send(());
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while watch.state.lock().unwrap().terminal.is_some() {
-        assert!(Instant::now() < deadline, "the coalescer takes no failure");
-        std::thread::yield_now();
-    }
+    tests::wake_and_wait_for_terminal_send(&watch);
     assert_eq!(watch.state(), SubscriptionState::Live);
 
     assert_eq!(
@@ -655,14 +647,172 @@ fn a_wait_begun_after_a_failure_is_taken_and_before_it_is_published_answers_its_
         Err(Unreceived::Lost(cause.clone()))
     );
     assert_eq!(watch.state(), SubscriptionState::Terminal(cause.clone()));
-    let streamed = loop {
-        match watch.try_recv() {
-            Ok(_) => assert!(Instant::now() < deadline, "the stream carries no failure"),
-            Err(error) => break error,
+    assert_eq!(watch.try_recv(), Err(cause));
+}
+
+/// A root lifecycle report establishes loss even if the directory stands
+/// again when a caller looks. The queued error can predate that report.
+#[test]
+fn confirmed_loss_outranks_a_backend_symptom_in_either_order_across_publication() {
+    for loss_first in [true, false] {
+        for published in [false, true] {
+            let (_lease, _scratch, mut watch) = fixture();
+            end_polling(&mut watch);
+            let root = watch.covered_root().to_owned();
+            let loss = WatchError::CoverageLost(root.clone());
+            let symptom = Err(notify::Error::generic("backend symptom"));
+            let removed =
+                Ok(Event::new(EventKind::Remove(notify::event::RemoveKind::Folder)).add_path(root));
+            let (first, later) = if loss_first {
+                (removed, symptom)
+            } else {
+                (symptom, removed)
+            };
+            let taken = ingest(&watch.state, first).unwrap();
+            tests::wake_and_wait_for_terminal_send(&watch);
+            if published {
+                publish_control(&watch.control, SubscriptionState::Terminal(taken.clone()));
+            }
+            assert_eq!(ingest(&watch.state, later), Some(loss.clone()));
+            assert_eq!(
+                watch.receive_all(Duration::from_secs(5), &|| false),
+                Err(Unreceived::Lost(loss.clone()))
+            );
+            publish_control(&watch.control, SubscriptionState::Terminal(taken));
+            assert_eq!(watch.state(), SubscriptionState::Terminal(loss.clone()));
+            // Even a real accumulation cannot make a failed watch complete.
+            ingest(
+                &watch.state,
+                Ok(Event::new(EventKind::Create(CreateKind::File))
+                    .add_path(watch.covered_root().join("pending.md"))),
+            );
+            assert_eq!(watch.take_observed(), Err(loss.clone()));
+            assert_eq!(watch.try_recv(), Err(loss));
+            assert_eq!(watch.finish_heal(), Ok(Batch::default()));
+            assert_eq!(
+                watch.try_recv(),
+                Err(WatchError::Backend("watcher stopped".into()))
+            );
         }
-        std::thread::yield_now();
-    };
-    assert_eq!(streamed, cause);
+    }
+}
+
+#[test]
+fn receiving_a_backend_error_does_not_acknowledge_a_later_root_loss() {
+    let (_lease, scratch, mut watch) = fixture();
+    let proof = watch.capture_build_authority(&[]).unwrap();
+    end_polling(&mut watch);
+    let cause = ingest(&watch.state, Err(notify::Error::generic("backend error"))).unwrap();
+    tests::wake_and_wait_for_terminal_send(&watch);
+    assert_eq!(watch.try_recv(), Err(cause));
+    assert_eq!(watch.finish_heal(), Ok(Batch::default()));
+
+    let root = watch.covered_root();
+    let moved = scratch.join("moved");
+    std::fs::rename(root, &moved).unwrap();
+    assert!(!proof.check_root());
+    std::fs::rename(&moved, root).unwrap();
+    let loss = WatchError::CoverageLost(root.to_owned());
+    assert_eq!(watch.state(), SubscriptionState::Terminal(loss.clone()));
+    assert_eq!(watch.take_observed(), Err(loss));
+    assert_eq!(
+        watch.try_recv(),
+        Err(WatchError::Backend("watcher stopped".into()))
+    );
+}
+
+#[test]
+fn an_unreadable_anchor_cannot_hide_an_unpublished_failure() {
+    let (_lease, scratch, first) = fixture();
+    drop(first);
+    let parent = scratch.join("registered-parent");
+    let moved = scratch.join("moved-parent");
+    std::fs::create_dir(&parent).unwrap();
+    std::os::unix::fs::symlink(scratch.join("vault"), parent.join("vault")).unwrap();
+    let (mut watch, _) = watch_polling(
+        &parent.join("vault"),
+        &scratch.join("vault/schema.yaml"),
+        &[],
+    )
+    .unwrap();
+    watch.synchronize(Duration::from_secs(5)).unwrap();
+    end_polling(&mut watch);
+    let cause = ingest(
+        &watch.state,
+        Err(notify::Error::generic("first backend error")),
+    )
+    .unwrap();
+    tests::wake_and_wait_for_terminal_send(&watch);
+    assert_eq!(watch.state(), SubscriptionState::Live);
+    std::fs::rename(&parent, &moved).unwrap();
+    std::fs::write(&parent, "no directory").unwrap();
+    assert!(matches!(
+        watch.root_anchor.check(),
+        Err(WatchError::Backend(_))
+    ));
+    assert_eq!(watch.take_observed(), Err(cause.clone()));
+    assert_eq!(
+        watch.receive_all(Duration::from_secs(5), &|| false),
+        Err(Unreceived::Lost(cause.clone()))
+    );
+    std::fs::remove_file(&parent).unwrap();
+    std::fs::rename(&moved, &parent).unwrap();
+    publish_control(&watch.control, SubscriptionState::Terminal(cause.clone()));
+    assert_eq!(watch.state(), SubscriptionState::Terminal(cause.clone()));
+    assert_eq!(watch.try_recv(), Err(cause));
+    assert_eq!(watch.finish_heal(), Ok(Batch::default()));
+}
+
+#[test]
+fn synchronization_sends_root_loss_even_without_a_backend_report() {
+    let (_lease, scratch, mut watch) = fixture();
+    end_polling(&mut watch);
+    let root = watch.covered_root();
+    std::fs::rename(root, scratch.join("moved")).unwrap();
+    let loss = WatchError::CoverageLost(root.to_owned());
+    assert_eq!(watch.synchronize(Duration::ZERO), Err(loss.clone()));
+    tests::wait_for_terminal_send(&watch);
+    assert_eq!(watch.try_recv(), Err(loss));
+}
+
+#[test]
+fn synchronization_and_stream_keep_the_first_failure_across_expiry() {
+    use super::faults::{Answer, Stage};
+
+    let (_lease, scratch, first) = fixture();
+    drop(first);
+    let root = scratch.join("vault");
+    for expired_first in [false, true] {
+        let (mut watch, _) = establish(
+            &root,
+            &root.join("schema.yaml"),
+            &[],
+            true,
+            WatchFaults::at(&[(Stage::Barrier, Answer::Expires)]),
+        )
+        .unwrap();
+        end_polling(&mut watch);
+        let failure =
+            || ingest(&watch.state, Err(notify::Error::generic("stream failed"))).unwrap();
+        let expected = if expired_first {
+            assert_eq!(
+                watch.synchronize(Duration::ZERO),
+                Err(WatchError::SynchronizationExpired)
+            );
+            WatchError::SynchronizationExpired
+        } else {
+            failure()
+        };
+        tests::wake_and_wait_for_terminal_send(&watch);
+        if expired_first {
+            assert_eq!(failure(), expected);
+        }
+        assert_eq!(watch.synchronize(Duration::ZERO), Err(expected.clone()));
+        assert_eq!(watch.state(), SubscriptionState::Terminal(expected.clone()));
+        assert_eq!(watch.take_observed(), Err(expected.clone()));
+        assert_eq!(watch.try_recv(), Err(expected));
+        assert_eq!(watch.finish_heal(), Ok(Batch::default()));
+    }
 }
 
 /// A coalescer that died with no failure recorded leaves no cause to answer, so

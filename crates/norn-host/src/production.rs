@@ -869,6 +869,16 @@ fn applied_over(
             let Some(subscription) = &attachment.subscription else {
                 return true;
             };
+            #[cfg(feature = "induced-failure")]
+            let _delivery = std::env::var("NORN_TEST_WATCH_FAILURE_AT_LAST_CHECK")
+                .ok()
+                .map(|when| {
+                    subscription.fail_stream_at_delivery(match when.as_str() {
+                        "held" => true,
+                        "sent" => false,
+                        _ => panic!("unknown watcher delivery point: {when}"),
+                    })
+                });
             // A claimant saved a while ago waits settled in the delivery slot,
             // so the slot is drained behind an open window, and what the
             // window held, which is newer, is merged last.
