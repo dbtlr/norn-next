@@ -483,13 +483,30 @@ pub fn exchange_with(
     let _ = stream.write_all(body);
     let mut answer = Vec::new();
     let read = stream.read_to_end(&mut answer);
-    parse(&answer).unwrap_or_else(|| {
+    let Some(reply) = parse(&answer) else {
         panic!(
             "no HTTP head in {:?}: {}",
             String::from_utf8_lossy(&answer),
             how_the_read_ended(read, within)
         )
-    })
+    };
+    // A read that failed after the whole reply is not a failure: a host that
+    // refuses before it reads the body can reset the connection behind its
+    // answer.
+    let declared = reply
+        .header("content-length")
+        .and_then(|length| length.parse::<usize>().ok());
+    if let Some(declared) = declared
+        && reply.body.len() < declared
+    {
+        panic!(
+            "{} of the {declared} body bytes of a {} reply arrived: {}",
+            reply.body.len(),
+            reply.status,
+            how_the_read_ended(read, within)
+        );
+    }
+    reply
 }
 
 /// Why a read of an answer stopped: the peer's close, `within` passing, or

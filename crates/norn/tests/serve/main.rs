@@ -12,6 +12,7 @@ mod support;
 mod cli_launch;
 mod lifecycle;
 mod regression_identity;
+mod reply_helper;
 mod serve_drain;
 mod serve_hello;
 mod serve_kill;
