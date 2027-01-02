@@ -649,7 +649,7 @@ impl SkippedCandidates {
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SkippedFinding {
-    /// The finding's identity in the vault's findings.
+    /// The ID of the finding row in the snapshot the repair read.
     pub finding: u64,
     /// Why the plan left it alone.
     pub reason: SkipReason,
@@ -797,7 +797,7 @@ impl SkippedFinding {
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct CitedFinding {
-    /// The finding's identity in the vault's findings.
+    /// The ID of the finding row in the snapshot the repair read.
     pub finding: u64,
     /// The finding's actual (offending) value, as its bounded head, and
     /// absent where the finding is about none: a missing required field.

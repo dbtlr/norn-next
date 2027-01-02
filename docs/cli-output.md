@@ -47,9 +47,10 @@ Two layers have different promises:
 
 ### What records leaves out
 
-- The read's `epoch` and `generation`, and the numbers that tie a finding to
-  them: a finding's `id`, `generation` and `rule_set`, and the `rule_sets`
-  list.
+- The read's `epoch` and `generation`.
+- A finding's `id`, `generation` and `rule_set`, and the `rule_sets` list.
+  The `id` identifies the stored row in that snapshot. A recheck can give
+  the same issue a different ID.
 - The read's trust state. `vault status` shows the vault's state.
 - A span's `byte_offset`. Its line and column are shown.
 - In a plan: the file hashes of its transitions, the conditions it must

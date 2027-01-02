@@ -1436,9 +1436,8 @@ fn an_empty_store_recovery_over_damage_an_early_read_met_rebuilds() {
 /// targets null beside `health: loading`, and a findings column or page
 /// `unknown(loading)`. A page cursor names its snapshot, so either both pages
 /// continue or neither does. A finding's generation names the write that filed
-/// it, and a build that takes a report at its path files it again, so it can
-/// move forward with nothing else about the finding changed. Every other part
-/// is equal.
+/// it. Only a later filing can have a different row ID. Every other part is
+/// equal.
 fn modulo_loading(early: &serde_json::Value, ready: &serde_json::Value) -> bool {
     use serde_json::Value;
     let loading = serde_json::json!({"state": "unknown", "reason": "loading"});
@@ -1447,25 +1446,27 @@ fn modulo_loading(early: &serde_json::Value, ready: &serde_json::Value) -> bool 
             let link = early_object.get("health") == Some(&Value::from("loading"))
                 && early_object.get("targets") == Some(&Value::Null)
                 && ready_object.contains_key("targets");
-            let finding = ["kind", "severity", "message"]
-                .iter()
-                .all(|key| early_object.contains_key(*key));
+            // Check both row shapes, including the unsigned IDs, before
+            // allowing a refile. Other objects can carry IDs too.
+            let finding =
+                |row: &Value| serde_json::from_value::<norn_wire::FindingRow>(row.clone());
+            let refiled = early_object.contains_key("generation")
+                && matches!(
+                    (finding(early), finding(ready)),
+                    (Ok(before), Ok(after)) if before.generation < after.generation
+                );
             early_object.len() == ready_object.len()
                 && early_object.iter().all(|(key, value)| {
                     let Some(standing) = ready_object.get(key) else {
                         return false;
                     };
+                    if matches!(key.as_str(), "id" | "generation") {
+                        return value == standing || refiled;
+                    }
                     (link && (key == "health" || key == "targets"))
                         || (*value == loading && standing.get("state").is_some())
                         // A cursor names its snapshot's generation.
                         || (key == "next" && value.is_string() && standing.is_string())
-                        // A finding's names the write that filed it.
-                        || (finding
-                            && key == "generation"
-                            && matches!(
-                                (value.as_u64(), standing.as_u64()),
-                                (Some(early), Some(ready)) if early <= ready
-                            ))
                         || modulo_loading(value, standing)
                 })
         }
@@ -1478,6 +1479,41 @@ fn modulo_loading(early: &serde_json::Value, ready: &serde_json::Value) -> bool 
         }
         _ => early == ready,
     }
+}
+
+#[test]
+fn only_a_refiled_finding_can_change_its_row_id() {
+    let early = serde_json::json!({
+        "kind": "document/unreadable", "severity": "error", "path": "broken.md",
+        "message": "unreadable", "head": {"candidates": [], "total": 0},
+        "generation": 4, "id": 1
+    });
+    let mut ready = early.clone();
+    ready["generation"] = json!(16);
+    assert!(modulo_loading(&early, &ready));
+    assert!(!modulo_loading(&ready, &early), "generation went backwards");
+
+    ready["id"] = json!(5);
+    assert!(modulo_loading(&early, &ready));
+    for (key, value) in [
+        ("generation", json!(4)),
+        ("id", json!("5")),
+        ("id", json!(-1)),
+        ("message", json!("different detail")),
+    ] {
+        let mut changed = ready.clone();
+        changed[key] = value;
+        assert!(!modulo_loading(&early, &changed), "accepted {changed}");
+    }
+
+    // A diagnostic with the same labels but no finding row.
+    let diagnostic = |id, generation| {
+        serde_json::json!({
+            "kind": "other", "severity": "error", "message": "unreadable",
+            "id": id, "generation": generation
+        })
+    };
+    assert!(!modulo_loading(&diagnostic(1, 4), &diagnostic(5, 16)));
 }
 
 /// A whole answer, or its refusal, for a failed comparison to print.
@@ -1778,8 +1814,8 @@ fn a_provisional_ambiguity_waits_for_its_candidates() {
 /// pulled ahead during content, equals its Ready answer, though a report at it
 /// makes the build file its finding again in between.
 ///
-/// The report lands while the document's finding is the only one filed, so the
-/// finding filed again takes the same id and its generation alone moves.
+/// By the end of Structure, another finding has been filed. Filing the
+/// unreadable document again can change both its row ID and generation.
 ///
 /// **The case claims an order, not a speed.** The host bounds a read for
 /// longer than the case's own three waits together, so a stalled runner ends
@@ -1797,6 +1833,7 @@ fn an_unreadable_documents_early_answer_equals_ready() {
     let probe = Probe::new([
         LoadingBoundary::StepComplete(Step::Names),
         LoadingBoundary::RequestsDrained,
+        LoadingBoundary::StepComplete(Step::Structure),
     ]);
     let host = fixture.host_bound(probe.clone(), BUDGET.work() * 3);
     let early = std::thread::scope(|scope| {
@@ -1808,6 +1845,8 @@ fn an_unreadable_documents_early_answer_equals_ready() {
         probe.release();
         probe.wait(LoadingBoundary::RequestsDrained);
         let early = early.recv_timeout(BUDGET.work()).unwrap();
+        probe.release();
+        probe.wait(LoadingBoundary::StepComplete(Step::Structure));
         // Still unreadable: the report changes nothing an answer says of it.
         probe.change(&["broken.md"], || withhold(0o200));
         probe.release();
@@ -1816,16 +1855,22 @@ fn an_unreadable_documents_early_answer_equals_ready() {
     ready(&host);
     let settled = host.get(&get("broken"));
     assert_exact!("an unreadable document", &early, &settled);
-    let filed_at = |answer: &GetAnswer| {
+    let filing = |answer: &GetAnswer| {
         let report = json!(&answer.as_ref().unwrap().answer.report);
         let finding = &report["document"]["findings"]["value"]["items"][0];
         assert_eq!(finding["kind"], "document/unreadable", "{report:#}");
-        finding["generation"].as_u64().unwrap()
+        (
+            finding["generation"].as_u64().unwrap(),
+            finding["id"].as_u64().unwrap(),
+        )
     };
+    let (early_generation, early_id) = filing(&early);
+    let (ready_generation, ready_id) = filing(&settled);
     assert!(
-        filed_at(&early) < filed_at(&settled),
+        early_generation < ready_generation,
         "the report never made the build file the finding again"
     );
+    assert_ne!(early_id, ready_id, "the case did not exercise a new row ID");
 }
 
 /// Contract item 10: at most 256 distinct live targets are queued; duplicates
