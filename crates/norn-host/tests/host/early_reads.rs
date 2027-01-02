@@ -1,5 +1,10 @@
 //! Early reads of the canonical store a from-zero build fills, over the public
 //! Host path, held at the build's own step boundaries.
+//!
+//! In publication-order tests, the read deadline must cover the combined
+//! waits before admission. `BUDGET.dominating(n)` adds one spare wait to
+//! those n waits. A shorter deadline can drop the target before the build
+//! resumes. Expiry tests keep their own deadlines.
 
 #[path = "../support/accepted_roots.rs"]
 mod accepted_roots;
@@ -359,6 +364,17 @@ fn spawn_get<'scope>(
     });
     receive
 }
+/// A missing admission must fail at the test's wait while the build is held.
+#[track_caller]
+fn get_while_held<'scope>(
+    scope: &'scope std::thread::Scope<'scope, '_>,
+    host: &'scope Host<ProductionEntryOps>,
+    params: GetParams,
+) -> GetAnswer {
+    spawn_get(scope, host, params)
+        .recv_timeout(BUDGET.work())
+        .expect("Get to answer before the build is released")
+}
 fn spawn_find<'scope>(
     scope: &'scope std::thread::Scope<'scope, '_>,
     host: &'scope Host<ProductionEntryOps>,
@@ -505,10 +521,8 @@ fn damage_every_table(database: &Path) {
 
 /// Contract item 25, second half.
 ///
-/// **The case claims an order, not a speed.** The host bounds a read for
-/// longer than the three waits the case makes while its read is held, so a
-/// stalled runner ends the case at one of those waits and never at the host's
-/// bound on the read.
+/// The host's read bound equals the combined budgets of the three waits
+/// that the read can span. The assertions check publication order.
 #[test]
 fn an_open_time_rebuild_refuses_before_its_construction_begins_and_waits_after() {
     let fixture = Fixture::new("early-open-time-rebuild");
@@ -626,8 +640,9 @@ fn a_list_of_targets_waits_until_every_target_is_admitted() {
         LoadingBoundary::RequestsDrained,
         LoadingBoundary::StepComplete(Step::Structure),
     ]);
-    let ops = fixture.ops(probe.clone());
-    let host = fixture.host_over(ops, norn_host::READ_SETTLE_BOUND);
+    // The list spans the callers queuing, the drain, the single Get,
+    // Structure and finally its own answer.
+    let host = fixture.host_bound(probe.clone(), BUDGET.dominating(5).work());
     let several = GetParams::several(address(), ["first", "doc01", "absent"].map(target));
     let early = std::thread::scope(|scope| {
         let _release = Release(&probe);
@@ -675,7 +690,9 @@ fn a_fact_at_a_ready_target_withdraws_it_and_one_elsewhere_does_not() {
         construction: construction.clone(),
         read: first.clone(),
     }));
-    let host = fixture.host_over(ops, norn_host::READ_SETTLE_BOUND);
+    // The first Get spans queuing, TargetReady and snapshot establishment.
+    // The next spans queuing, the stale refusal and its own answer.
+    let host = fixture.host_over(ops, BUDGET.dominating(3).work());
     std::thread::scope(|scope| {
         let _release = Release(&construction);
         let _release_read = ReleaseFirstRead(&first);
@@ -690,7 +707,7 @@ fn a_fact_at_a_ready_target_withdraws_it_and_one_elsewhere_does_not() {
         // admitted holds its interest in that target at its snapshot.
         construction.wait(LoadingBoundary::TargetReady);
         first.wait();
-        let admitted = host.get(&get("/first")).unwrap();
+        let admitted = get_while_held(scope, &host, get("/first")).unwrap();
         assert!(
             warming(&admitted.answer.reading.trust),
             "the ready target admits a Get before the content step ends"
@@ -699,7 +716,7 @@ fn a_fact_at_a_ready_target_withdraws_it_and_one_elsewhere_does_not() {
             std::fs::write(fixture.root.join("late.md"), "---\nrank: 40\n---\n# Late\n").unwrap();
         });
         // Rooted reads stay independent even when a backend reports a broad fact.
-        let untouched = host.get(&get("/first")).unwrap();
+        let untouched = get_while_held(scope, &host, get("/first")).unwrap();
         for column in ["body", "headings"] {
             assert_eq!(
                 json!(&untouched.answer.report)["document"][column],
@@ -708,7 +725,7 @@ fn a_fact_at_a_ready_target_withdraws_it_and_one_elsewhere_does_not() {
         }
         construction.release();
         construction.wait(LoadingBoundary::StepComplete(Step::Content));
-        let untouched = host.get(&get("/first")).unwrap();
+        let untouched = get_while_held(scope, &host, get("/first")).unwrap();
         for column in ["body", "headings"] {
             assert_eq!(
                 json!(&untouched.answer.report)["document"][column],
@@ -763,7 +780,9 @@ fn a_requeued_pulled_ahead_target_waits_for_its_new_structure() {
         construction: construction.clone(),
         read: first.clone(),
     }));
-    let host = fixture.host_over(ops, norn_host::READ_SETTLE_BOUND);
+    // The first Get spans queuing, TargetReady and snapshot establishment.
+    // The second only waits to queue and receive its new structure.
+    let host = fixture.host_over(ops, BUDGET.dominating(3).work());
     std::thread::scope(|scope| {
         let _release = Release(&construction);
         let _release_read = ReleaseFirstRead(&first);
@@ -985,7 +1004,9 @@ fn a_root_lost_before_the_build_begins_refuses_its_waiter() {
             idle_after: Duration::from_secs(7200),
             worker_slots: 1,
             watch_poll_interval: Duration::from_millis(25),
-            read_settle_bound: norn_host::READ_SETTLE_BOUND,
+            // The Get starts the attach and spans authority capture, queuing,
+            // the first page and the refusal on losing the registered root.
+            read_settle_bound: BUDGET.dominating(4).work(),
             background_threads: norn_host::BACKGROUND_THREADS,
             background_turn_budget: norn_host::BACKGROUND_TURN_BUDGET,
         },
@@ -1082,13 +1103,13 @@ fn early_capacity_waits_keep_the_deadline_and_reselect_after_promotion_or_withdr
         let readers = Arc::new(Readers::default());
         let mut policy = ProductionPolicy::new(2, 2).unwrap();
         policy.read_budget = norn_store::ReadBudgetPolicy::new(2, Duration::ZERO).unwrap();
-        // The closing checkpoint waits out the held reads' snapshots before
-        // Ready, so a promotion is given the room to outlast that wait.
+        // The promoted read spans queuing for capacity, Ready, both held
+        // answers and its own answer.
         // A withdrawal's bound outlasts the work budget the waiting read is
         // given to answer, so only the withdrawal can refuse it in time.
         let bound = match transition {
             "deadline" => Duration::from_millis(500),
-            "promotion" => Duration::from_secs(30),
+            "promotion" => BUDGET.dominating(5).work(),
             _ => Duration::from_secs(60),
         };
         let host = fixture.host_over(
@@ -1105,7 +1126,7 @@ fn early_capacity_waits_keep_the_deadline_and_reselect_after_promotion_or_withdr
             let _release_reads = ReleaseReaders(&readers);
             let _demand = host.demand(&name()).unwrap();
             construction.wait(LoadingBoundary::StepComplete(Step::Structure));
-            let initial = host.get(&get("first")).unwrap();
+            let initial = get_while_held(scope, &host, get("first")).unwrap();
             readers.arm();
             let held_one = spawn_get(scope, &host, get("first"));
             let held_two = spawn_get(scope, &host, get("first"));
@@ -1240,7 +1261,8 @@ fn a_rebuild_under_a_damage_verdict_serves_early_reads_once_its_construction_beg
     let probe = Probe::new([]);
     let ops = fixture.ops(probe.clone());
     let account = ops.account();
-    let host = fixture.host_over(ops, norn_host::READ_SETTLE_BOUND);
+    // The Get spans queuing, the rebuild's drain and its answer.
+    let host = fixture.host_over(ops, BUDGET.dominating(3).work());
     let _demand = host.demand(&name()).unwrap();
     ready(&host);
     {
@@ -1591,7 +1613,8 @@ fn a_requested_document_answers_before_content_ends() {
     ]);
     let ops = fixture.ops(probe.clone());
     let account = ops.account();
-    let host = fixture.host_over(ops, norn_host::READ_SETTLE_BOUND);
+    // The page spans queuing, the shared drain and both answers.
+    let host = fixture.host_over(ops, BUDGET.dominating(4).work());
     let tags = get("first")
         .with_collection(norn_wire::CollectionSelector::Tags)
         .with_limit(1);
@@ -1629,7 +1652,11 @@ fn a_requested_document_answers_before_content_ends() {
         // A ready target lives only while an interest holds it: the
         // continuation queues again and is answered at a later drain.
         let cursor = next_cursor(&json!(&page.answer.report));
-        let continued = cursor.map(|cursor| host.get(&tags.clone().with_after(cursor)));
+        let continued = cursor.map(|cursor| {
+            spawn_get(scope, &host, tags.clone().with_after(cursor))
+                .recv_timeout(BUDGET.work())
+                .expect("the tag page continuation to answer after the build resumes")
+        });
         (early, page, continued)
     });
     ready(&host);
@@ -1692,8 +1719,8 @@ fn a_get_of_named_sections_is_admitted_as_an_anchored_get_is() {
         LoadingBoundary::CanonicalPage,
         LoadingBoundary::RequestsDrained,
     ]);
-    let ops = fixture.ops(probe.clone());
-    let host = fixture.host_over(ops, norn_host::READ_SETTLE_BOUND);
+    // The section Get spans queuing, the drain and its answer.
+    let host = fixture.host_bound(probe.clone(), BUDGET.dominating(3).work());
     let sectioned = get("first").with_sections(["First", "Gone"]);
     let early = std::thread::scope(|scope| {
         let _release = Release(&probe);
@@ -1733,10 +1760,8 @@ fn a_get_of_named_sections_is_admitted_as_an_anchored_get_is() {
 /// candidate leaves a unique answer; a class over one chunk, and a Get naming
 /// an undeclared field, wait for vault-wide Structure.
 ///
-/// **The case claims an order, not a speed.** The host bounds a read for
-/// longer than the seven waits the case makes while its reads are held, so a
-/// stalled runner ends the case at one of those waits and never at the host's
-/// bound on the read.
+/// The host's read bound equals the combined budgets of the seven waits
+/// that the read can span. The assertions check publication order.
 #[test]
 fn a_provisional_ambiguity_waits_for_its_candidates() {
     let fixture = Fixture::new("early-provisional-ambiguity");
@@ -1817,9 +1842,8 @@ fn a_provisional_ambiguity_waits_for_its_candidates() {
 /// By the end of Structure, another finding has been filed. Filing the
 /// unreadable document again can change both its row ID and generation.
 ///
-/// **The case claims an order, not a speed.** The host bounds a read for
-/// longer than the case's own three waits together, so a stalled runner ends
-/// the case at one of those waits and never at the host's bound on the read.
+/// The host's read bound equals the combined budgets of the three waits
+/// that the read can span. The assertions check publication order.
 #[test]
 fn an_unreadable_documents_early_answer_equals_ready() {
     use std::os::unix::fs::PermissionsExt;
@@ -2020,12 +2044,14 @@ fn a_pulled_ahead_build_equals_an_ordinary_build() {
     let probe = Probe::new([LoadingBoundary::StepComplete(Step::Names)]);
     let ops = fixture.ops(probe.clone());
     let account = ops.account();
-    let host = fixture.host_over(ops, norn_host::READ_SETTLE_BOUND);
     let targets: Vec<String> = (0..12)
         .rev()
         .map(|n| format!("doc{n:02}"))
         .chain(["first", "dup", "alpha", "folder/alpha"].map(String::from))
         .collect();
+    // All targets queue together, then each answer has its own wait.
+    let answer_waits = u32::try_from(targets.len()).unwrap();
+    let host = fixture.host_over(ops, BUDGET.dominating(1 + answer_waits).work());
     std::thread::scope(|scope| {
         let _release = Release(&probe);
         let _demand = host.demand(&name()).unwrap();
@@ -2065,8 +2091,9 @@ fn a_pulled_ahead_build_equals_an_ordinary_build() {
 fn untouched_gets_answer_through_the_pre_ready_reconcile() {
     let fixture = Fixture::new("reconcile-build-get");
     let probe = Probe::new([LoadingBoundary::FullTextBatch, LoadingBoundary::Reconciling]);
-    let ops = fixture.ops(probe.clone());
-    let host = fixture.host_over(ops, norn_host::READ_SETTLE_BOUND);
+    // The Find spans queuing, the reconcile boundary, the untouched Get
+    // and its own answer.
+    let host = fixture.host_bound(probe.clone(), BUDGET.dominating(4).work());
     std::thread::scope(|scope| {
         let _release = Release(&probe);
         let _demand = host.demand(&name()).unwrap();
@@ -2079,7 +2106,7 @@ fn untouched_gets_answer_through_the_pre_ready_reconcile() {
         waits(&host, start + 1);
         probe.release();
         probe.wait(LoadingBoundary::Reconciling);
-        assert_answered(host.get(&get("/first")), &probe);
+        assert_answered(get_while_held(scope, &host, get("/first")), &probe);
         assert!(waiting.try_recv().is_err());
         probe.release();
         assert_answered(waiting.recv_timeout(BUDGET.work()).unwrap(), &probe);
@@ -2632,8 +2659,9 @@ fn a_rename_after_a_takes_read_waits_for_ready() {
         LoadingBoundary::Published(Step::Relations),
         LoadingBoundary::Reconciling,
     ]);
-    let ops = fixture.ops(probe.clone());
-    let host = fixture.host_over(ops, norn_host::READ_SETTLE_BOUND);
+    // Count the early-answer check, queuing, the untouched Get,
+    // the reconcile boundary and the three answers received in turn.
+    let host = fixture.host_bound(probe.clone(), BUDGET.dominating(7).work());
     std::thread::scope(|scope| {
         let _release = Release(&probe);
         let _demand = host.demand(&name()).unwrap();
@@ -2676,7 +2704,7 @@ fn a_rename_after_a_takes_read_waits_for_ready() {
         );
         assert!(all.try_recv().is_err(), "a Find answered early");
         // An untouched Get does not wait.
-        assert_answered(host.get(&get("/doc02")), &probe);
+        assert_answered(get_while_held(scope, &host, get("/doc02")), &probe);
         probe.release();
         probe.wait(LoadingBoundary::Reconciling);
         assert!(first.try_recv().is_err());
@@ -2702,9 +2730,8 @@ fn a_rename_after_a_takes_read_waits_for_ready() {
 /// A field Find that waits from Names is woken and answered by the end of
 /// Content, equal to its Ready answer.
 ///
-/// **The case claims an order, not a speed.** The host bounds a read for
-/// longer than the case's own three waits together, so a stalled runner ends
-/// the case at one of those waits and never at the host's bound on the read.
+/// The host's read bound equals the combined budgets of the three waits
+/// that the read can span. The assertions check publication order.
 #[test]
 fn a_field_find_waiting_from_names_is_answered_at_content() {
     let fixture = Fixture::new("early-waiting-field-find");
@@ -3063,7 +3090,8 @@ fn early_answers_carry_the_version_transition_until_ready() {
         LoadingBoundary::CanonicalPage,
         LoadingBoundary::TargetReady,
     ]);
-    let host = fixture.host(construction.clone());
+    // The early Get spans queuing, TargetReady and its answer.
+    let host = fixture.host_bound(construction.clone(), BUDGET.dominating(3).work());
     let notice = norn_wire::AnswerAdvisory::version_transition(
         previous,
         norn_host::UNNAMED_BUILD,
