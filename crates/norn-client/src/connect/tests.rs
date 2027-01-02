@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::os::fd::AsFd;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use hmac::{Hmac, KeyInit, Mac};
 use http_body_util::BodyExt;
@@ -509,11 +509,19 @@ fn a_cases_port_refuses_connections_until_it_listens() {
 
 #[test]
 fn a_ready_host_costs_one_dial_one_hello_one_dispatch_and_no_check() {
+    // No check is due until long after the answer, however late a slow machine
+    // delivers it.
+    let pace = Pace {
+        probe_after: Duration::from_secs(10),
+        ..PATIENT
+    };
     let case = Case::new("norn-connect-ready");
     runtime().block_on(async {
         let fake = Arc::new(Fake::new(|_, _| Reply::Answer(200, json!({"ok":true}))));
         let _serving = serve(Arc::clone(&fake), &case.port);
-        let mut connection = Connection::open(case.service(Reach::Launch, never(), None))
+        let mut service = case.service(Reach::Launch, never(), None);
+        service.pace = pace;
+        let mut connection = Connection::open(service)
             .await
             .map_err(|(_, unreached)| unreached)
             .unwrap();
@@ -1238,6 +1246,11 @@ fn an_expired_budget_sends_no_new_request_on_an_open_connection() {
 
 /// A short host window can return Warming before the first probe. Its
 /// count is only a baseline. A second observation must justify a resend.
+///
+/// A first reply slower than the client's first check would let that check set
+/// the baseline instead. So the fake leaves unanswered every check that reaches
+/// it before it has sent the refusal. The client drops that check when the
+/// refusal arrives and asks again.
 #[test]
 fn an_early_warming_refusal_waits_for_evidence_before_resending() {
     for (label, next, retry) in [
@@ -1256,18 +1269,27 @@ fn an_early_warming_refusal_waits_for_evidence_before_resending() {
     ] {
         let case = Case::new(&format!("norn-short-window-{label}"));
         runtime().block_on(async {
+            let refused = AtomicBool::new(false);
+            let answered = Arc::new(AtomicUsize::new(0));
+            let checks = Arc::clone(&answered);
             let fake = Arc::new(Fake::new(move |verb, call| match verb {
-                "count" if call == 1 => Reply::Answer(503, not_ready(reading(7, 10))),
+                "count" if call == 1 => {
+                    refused.store(true, Ordering::SeqCst);
+                    Reply::Answer(503, not_ready(reading(7, 10)))
+                }
                 "count" => Reply::Answer(200, json!({})),
-                _ => Reply::Answer(200, next.clone()),
+                _ if !refused.load(Ordering::SeqCst) => Reply::Hang,
+                _ => {
+                    checks.fetch_add(1, Ordering::SeqCst);
+                    Reply::Answer(200, next.clone())
+                }
             }));
             let _serving = serve(Arc::clone(&fake), &case.port);
-            let mut connection = Connection::open(case.service(Reach::Launch, never(), None))
-                .await
-                .map_err(|(_, u)| u)
-                .unwrap();
+            let mut service = case.service(Reach::Launch, never(), None);
+            service.pace = PATIENT;
+            let mut connection = Connection::open(service).await.map_err(|(_, u)| u).unwrap();
             let result = exchange(&mut connection).await;
-            assert!(fake.calls("vault_status") >= 1, "{label}: {result:?}");
+            assert!(answered.load(Ordering::SeqCst) >= 1, "{label}: {result:?}");
             assert_eq!(
                 fake.calls("count"),
                 if retry { 2 } else { 1 },
