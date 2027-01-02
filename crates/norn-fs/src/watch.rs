@@ -831,8 +831,10 @@ impl Subscription {
     /// A recorded failure closes the window and discards its held batch and
     /// accumulation. Until [`Self::try_recv`] delivers the error, this call
     /// refuses even if the worker has yet to send it. This leaves the stream's
-    /// one delivery intact. After that receive, closing the window returns an
-    /// empty batch unless another failure intervenes. Coverage remains lost.
+    /// one delivery intact. After receipt, a heal whose root check succeeds
+    /// returns an empty batch unless the backend has reported another failure
+    /// or the recorded cause has changed. A direct root check that leaves the
+    /// cause unchanged refuses only while the check fails. Coverage stays lost.
     /// A coalescer that died is reported as a stopped watcher, so a heal
     /// never waits on a batch no coalescer is left to hand over.
     ///
@@ -1934,7 +1936,8 @@ struct State {
     /// One cause survives the worker's send and the consumer's receive. A
     /// queued error can already be stale when a root loss explains it.
     terminal: Option<WatchError>,
-    /// The consumer received this cause and no new failure intervened.
+    /// The consumer received this cause. A change of cause or a fresh
+    /// failure report from the backend clears the receipt.
     terminal_received: bool,
     healing: bool,
     /// The coalescer has taken the accumulation and is suppressing the batch
