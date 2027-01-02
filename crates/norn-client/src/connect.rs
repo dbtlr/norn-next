@@ -33,6 +33,19 @@
 //! replace it. An explicit host is never displaced. A bridge can outlive
 //! its executable, so only its startup connection may request a drain.
 //!
+//! **Who is waited out.** A verified host says it is draining in its hello, in
+//! a `serve/draining` refusal or in its answer to a drain request. A drain
+//! request with no answer counts as well, because the drain may have begun.
+//! The host's listener may still be open then, so a dial can connect and lose
+//! its connection unanswered. While this dialing waits such a host out, a
+//! connection lost within the release bound is dialed again. That dial starts
+//! one poll later and keeps its own connect-and-verify bound, so it can end
+//! after the release bound. The wait ends when a dial finds nothing listening,
+//! and a draining host met after that has a bound of its own. One that takes
+//! the port between two dials shares the bound of the host before it. Outside
+//! the wait, a listener that accepts a connection and fails its hello is a
+//! failure at once.
+//!
 //! **What is sent again.** A request is sent once, unless its answer is
 //! explicit evidence it did not run: `serve/draining` (dial again and send it
 //! to the next host), or a `Warming` refusal after the request's vault showed
@@ -61,7 +74,7 @@ use norn_config::machine::host_log::HostLog;
 use norn_config::machine::tokens;
 use norn_config::{ConfigDirs, StateDir};
 use norn_wire::{
-    BuildIdentity, DrainRequest, ErrorDetail, ErrorEnvelope, HelloChannel, HelloFacts,
+    BuildIdentity, DrainReply, DrainRequest, ErrorDetail, ErrorEnvelope, HelloChannel, HelloFacts,
     HelloFailure, HelloLaunch, HelloState, NotReady, Published, ReasonCode, StatusParams,
     StatusReport, TrustState, VaultAddress, Verb,
 };
@@ -381,7 +394,16 @@ impl Service {
     /// A verified connection to a host of this build, launching or waiting
     /// where this invocation may.
     pub(crate) async fn verified(&mut self) -> Result<Verified, Unreached> {
-        let mut draining_since: Option<Instant> = None;
+        self.verified_after(None).await
+    }
+
+    /// [`Self::verified`], where a verified host may already have said, at
+    /// `waiting_since`, that it is draining. The value is set for as long as
+    /// that host is waited out.
+    async fn verified_after(
+        &mut self,
+        mut waiting_since: Option<Instant>,
+    ) -> Result<Verified, Unreached> {
         loop {
             let now = Instant::now();
             let mut bound = self
@@ -414,7 +436,7 @@ impl Service {
                         if !self.reach.may_launch() {
                             return Err(Unreached::Draining);
                         }
-                        let since = *draining_since.get_or_insert(now);
+                        let since = *waiting_since.get_or_insert(now);
                         if now >= since + self.pace.release {
                             return Err(Unreached::Draining);
                         }
@@ -431,7 +453,7 @@ impl Service {
                                 .budget
                                 .bound(Instant::now(), bound)
                                 .ok_or(Unreached::Deadline)?;
-                            drain(&mut verified, remaining).await;
+                            waiting_since = drain(&mut verified, remaining).await.then_some(now);
                             continue;
                         }
                         return Err(Unreached::Mismatch { build, explicit });
@@ -446,7 +468,16 @@ impl Service {
                     if !self.reach.may_launch() {
                         return Err(Unreached::Absent(failure));
                     }
+                    waiting_since = None;
                     self.await_launch().await?;
+                }
+                // The draining host's listener closed under this connection,
+                // or is about to close.
+                Dialed::Failed(HelloFailure::Exchange { .. })
+                    if waiting_since
+                        .is_some_and(|since| Instant::now() < since + self.pace.release) =>
+                {
+                    self.pause().await?;
                 }
                 Dialed::Failed(failure) => return Err(Unreached::Failed(failure)),
                 Dialed::TimedOut if self.budget.expired(Instant::now()) => {
@@ -618,7 +649,10 @@ impl Service {
 
 /// Only a connect the endpoint refused, or reset as a stopping host's
 /// listener closed under it, or no token to dial with, is no host. A
-/// listener that accepted and then failed the hello is never absence.
+/// listener that accepted and then failed the hello is never absence. While a
+/// draining host is waited out, a dial that loses its connection within the
+/// release bound is repeated, and only a later one that finds nothing listening
+/// may launch.
 fn is_absence(failure: &HelloFailure) -> bool {
     match failure {
         HelloFailure::NoToken => true,
@@ -634,15 +668,24 @@ fn nanos(elapsed: Duration) -> u64 {
     u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX)
 }
 
-/// Ask a stale auto-launched host to drain, on its verified connection. Its
-/// answer is not needed: the next dial sees it draining or gone.
-async fn drain(verified: &mut Verified, bound: Duration) {
+/// Ask a stale auto-launched host to drain, on its verified connection.
+/// Answers whether to wait the host out: it accepted, its drain had already
+/// begun, or it gave no answer, since a drain that began may answer late or
+/// not at all. Any other answer leaves a host that is not draining, and the
+/// next dial sees it.
+async fn drain(verified: &mut Verified, bound: Duration) -> bool {
     let body = serde_json::to_vec(&DrainRequest::new()).expect("a drain request serializes");
     let request = Request::post(DRAIN_PATH)
         .header(CONTENT_TYPE, "application/json")
         .body(Full::new(Bytes::from(body)))
         .expect("the drain request is well formed");
-    let _ = timeout(bound, verified.send(request)).await;
+    match timeout(bound, verified.send(request)).await {
+        Ok(Ok(reply)) => matches!(
+            DrainReply::read(reply.status().as_u16(), reply.body()),
+            DrainReply::Draining | DrainReply::AlreadyDraining
+        ),
+        Ok(Err(_)) | Err(_) => true,
+    }
 }
 
 /// A verified connection and the service it re-dials through.
@@ -747,7 +790,8 @@ impl Connection {
                     self.service.count(|c| c.draining_redials += 1);
                     checking = None;
                     let stalls = progress.stalls_at(pace.stall);
-                    self.verified = tokio::time::timeout_at(stalls.into(), self.service.verified())
+                    let next = self.service.verified_after(Some(now));
+                    self.verified = tokio::time::timeout_at(stalls.into(), next)
                         .await
                         .unwrap_or_else(|_| {
                             Err(Unreached::Stalled(progress.last_reading().cloned()))
