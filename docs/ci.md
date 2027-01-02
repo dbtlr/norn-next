@@ -179,8 +179,11 @@ part of what it measures, the first Get after an observed idle detach. It is
 not shortened: the idle clock starts while a from-zero build can still be
 running, so a shorter wait could detach the vault before the warm calls.
 
-Every suite runs through the flake tripwire, which records ledger matches without
-retrying or changing verdicts. Ignored targets use `lane-suite.sh`, whose shared
+Every Cargo suite in the pull request and regression workflows runs through the
+flake tripwire, which records matches with the [flake ledger](../.github/flake-ledger)
+without retrying or changing verdicts.
+Once a failure is diagnosed, [Fix an intermittent test](#fix-an-intermittent-test)
+says what its fix must prove. Ignored targets use `lane-suite.sh`, whose shared
 `test-suite.sh` rejects an empty successful run and preserves command failure.
 Whole-workspace invocations may legitimately contain empty binaries and do not use
 that single-target guard.
@@ -550,6 +553,26 @@ The `main` ruleset requires these checks:
 
 Full-run names stay distinct so a manual regression run cannot alias a
 PR-required context.
+
+### Fix an intermittent test
+
+First find out whether the product can cause the failure. If it can, fix the
+product. Otherwise the test fails on a correct tree because its fixture, or the
+order in which the test arranges events, leaves something to chance. A fix to the
+test removes that chance and must still catch the defect that the test is for.
+
+- **Fix the fixture or the arrangement.** Never relax an asserted count or bound
+  to make the test pass.
+- **Prove a suspected race with a delay.** Put a delay where the race is, and show
+  that the old arrangement fails. Then show that the new arrangement passes under
+  the same delay. Repeated passing runs do not prove that a race is gone.
+- **Give a control for each case that the test asserts.** A control breaks the
+  behavior that one case asserts and shows that the new arrangement fails. One
+  control that breaks every case at once is not enough, because a single case can
+  stop working while the others still fail.
+
+Before the merge, remove the delays and controls that serve only as this proof,
+and describe them in the pull request.
 
 ## Review bots
 
