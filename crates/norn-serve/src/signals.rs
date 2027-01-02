@@ -5,10 +5,15 @@
 //! process does, on the main thread, before any other thread exists, so every
 //! thread spawned after it — the runtime, the log and timer threads, the
 //! pools, the host's workers — inherits the mask, and a handled signal is
-//! never delivered to its default action. What remains is the moment from
-//! exec to that first statement, which no code in the process can reach: a
-//! launcher that must close it starts the process with the signals already
-//! blocked, a mask the process keeps.
+//! never delivered to its default action.
+//!
+//! **Launcher contract.** To cover the gap between exec and [`block`], a
+//! launcher must block the handled signals across exec and direct the stop
+//! to the process (for example, with `kill(pid, SIGTERM)`). The host keeps
+//! the mask so its dedicated signal thread can use `sigwait` to take a
+//! signal pending for the process. A launcher cannot rely on that thread
+//! receiving a signal pending specifically on the initial thread, as can
+//! happen with `raise(SIGTERM)` on Linux.
 //!
 //! **What each signal does:**
 //!

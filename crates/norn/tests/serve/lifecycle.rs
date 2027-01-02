@@ -802,38 +802,49 @@ fn a_late_log_thread_still_writes_the_signal_that_ended_a_start() {
     );
 }
 
-/// **A start whose signal is being answered serves nothing.** The signal is
-/// pending when the process starts, so the signal thread takes it before the
-/// start has built its lifecycle. The suite holds that thread at its exit, and
-/// in the second it is held there the start answers no request: it cannot go
-/// on to listen and serve under an exit that will drain nothing.
+/// **A start whose signal is being answered serves nothing.** The launcher
+/// blocks SIGTERM across exec and sends it to the process with `kill`, so the
+/// host's signal thread can take the pending stop. Reaching the exit gate
+/// proves it took SIGTERM before listening. The host must answer no request
+/// during the second we hold it there, then name SIGTERM and exit 1.
 #[cfg(feature = "induced-failure")]
 #[test]
 fn a_start_whose_signal_is_being_answered_serves_nothing() {
     use std::io::{Read, Write};
     use std::os::unix::process::CommandExt;
+    use support::Observed;
     let fixture = Fixture::new("serve-pending-signal");
     let port = free_port();
     let gate = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    gate.set_nonblocking(true).unwrap();
     let gate_port = gate.local_addr().unwrap().port().to_string();
     let served = fixture.start_with(&["serve", "--port", &port.to_string()], |command| {
         command.env("NORN_TEST_EARLY_SIGNAL_GATE", &gate_port);
-        // SAFETY: each call is async-signal-safe, and the closure neither
-        // allocates nor locks. The signal is sent to the process and not to
-        // this thread, so the host's signal thread can take it.
+        // SAFETY: the libc calls are async-signal-safe. Returning the raw
+        // OS error to spawn requires no allocation or lock in the child.
         unsafe {
             command.pre_exec(|| {
                 let mut set: libc::sigset_t = std::mem::zeroed();
-                libc::sigemptyset(&mut set);
-                libc::sigaddset(&mut set, libc::SIGTERM);
-                libc::sigprocmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
-                libc::kill(libc::getpid(), libc::SIGTERM);
+                if libc::sigemptyset(&mut set) != 0
+                    || libc::sigaddset(&mut set, libc::SIGTERM) != 0
+                    || libc::sigprocmask(libc::SIG_BLOCK, &set, std::ptr::null_mut()) != 0
+                    || libc::kill(libc::getpid(), libc::SIGTERM) != 0
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
                 Ok(())
             });
         }
     });
-    // The signal thread is at its exit once it reaches the gate.
-    let (mut held, _) = gate.accept().expect("the signalled exit reaching its gate");
+    let mut held = support::observed("the signal thread to reach its exit gate", || {
+        match gate.accept() {
+            Ok((stream, _)) => Observed::Met(stream),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                Observed::pending("no connection to the exit gate")
+            }
+            Err(error) => panic!("accepting the signal thread's connection failed with {error}"),
+        }
+    });
     let began = std::time::Instant::now();
     let mut answered = None;
     while answered.is_none() && began.elapsed() < Duration::from_secs(1) {
