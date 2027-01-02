@@ -159,12 +159,10 @@ impl State {
         }
     }
 
-    /// Why no report will come any more, where none will. A failure answers its
-    /// own cause, whether it is still recorded here or was taken for delivery
-    /// and may not be in control yet. Only an end without one is answered from
-    /// control, or as a stopped watcher.
+    /// Why no report will come any more. The recorded cause survives stream
+    /// delivery and can precede control publication.
     fn ended(&self, control: &Mutex<SubscriptionState>) -> Option<WatchError> {
-        if let Some(error) = self.terminal.as_ref().or(self.terminal_taken.as_ref()) {
+        if let Some(error) = &self.terminal {
             return Some(error.clone());
         }
         if !(self.unsubscribed || self.coalescer_died) {
@@ -311,10 +309,17 @@ fn recorded(
     control: &Arc<(Mutex<SubscriptionState>, Condvar)>,
     unreceived: Unreceived,
 ) -> Unreceived {
-    match unreceived {
-        Unreceived::Lost(error) => Unreceived::Lost(record_terminal(state, control, error)),
-        unreceived => unreceived,
-    }
+    let error = match unreceived {
+        Unreceived::Lost(error) => error,
+        // Making the marker can fail before poll gets to read the watcher.
+        // An unreadable root on its own proves no loss.
+        Unreceived::NoMarker(_) => match lock(state).ended(&control.0) {
+            Some(error) => error,
+            None => return unreceived,
+        },
+        Unreceived::Late => return unreceived,
+    };
+    Unreceived::Lost(record_terminal(state, control, error))
 }
 
 fn lock(state: &Mutex<State>) -> std::sync::MutexGuard<'_, State> {

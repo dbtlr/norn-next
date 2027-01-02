@@ -747,9 +747,7 @@ impl Subscription {
         let should_wake = {
             let mut locked = self.state.lock().expect("watch state poisoned");
             locked.batch_waker = Some(waker.clone());
-            locked.settled_in_slot > 0
-                || locked.unplaced.is_some()
-                || locked.terminal_taken.is_some()
+            locked.settled_in_slot > 0 || locked.unplaced.is_some() || locked.terminal.is_some()
         };
         if should_wake {
             waker.wake();
@@ -785,37 +783,32 @@ impl Subscription {
     /// Expiry is returned as a typed terminal watcher error. It does not
     /// synthesize a filesystem rescan or alter the backend selection.
     ///
-    /// A failure here is the whole subscription's terminal fact, not just this
-    /// caller's: it is recorded so the batch stream and [`Self::finish_heal`]
-    /// refuse too. Coverage that could not prove itself never yields batches a
-    /// consumer may treat as a complete account of the tree, whether or not
-    /// that consumer read the error returned here.
+    /// A failure ends coverage for the whole subscription. The stream
+    /// delivers it once. Until that receive, even a heal that finds an
+    /// empty delivery slot must refuse. No later heal restores coverage.
     pub fn synchronize(&self, deadline: Duration) -> Result<(), WatchError> {
-        // An armed barrier withheld the publication this wait is for, so it
-        // ends the wait at once instead of holding the caller's authored
-        // deadline against a boundary that is not coming. Everything below is
-        // reached the way an expiry on a real machine reaches it.
-        let outcome =
-            wait_for_synchronization(&self.control, self.faults.synchronization_wait(deadline));
-        if let Err(error) = &outcome {
-            let mut state = self.state.lock().expect("watch state poisoned");
-            state.build_authority.invalidate();
-            state.terminal.get_or_insert_with(|| error.clone());
-            drop(state);
-            // The coalescer is parked with nothing pending, so the recorded
-            // failure reaches the stream on this wake rather than behind
-            // whatever the backend reports next.
-            let _ = self
-                .wake
-                .as_ref()
-                .expect("subscription wake sender present")
-                .try_send(());
+        let outcome = wait_for_synchronization(
+            &self.state,
+            &self.control,
+            self.faults.synchronization_wait(deadline),
+        );
+        let outcome = match outcome {
+            Ok(()) | Err(WatchError::Backend(_)) => self.check_root_anchor().and(outcome),
+            other => other,
+        };
+        if outcome.is_err() {
+            // An expiry or a root check can fail without any backend report.
+            self.wake_coalescer();
         }
-        if matches!(outcome, Err(WatchError::Backend(_))) {
-            self.check_root_anchor()?;
-        }
-        outcome?;
-        self.check_root_anchor()
+        outcome
+    }
+
+    fn wake_coalescer(&self) {
+        let _ = self
+            .wake
+            .as_ref()
+            .expect("subscription wake sender present")
+            .try_send(());
     }
 
     /// Hold settled output while a hash-authoritative heal is in flight.
@@ -827,7 +820,7 @@ impl Subscription {
     /// any batch the coalescer closed before the window opened and did not
     /// place in the delivery slot.
     ///
-    /// Everything the backend reported across the window is handed back here,
+    /// Under live coverage, everything reported across the window comes back here,
     /// so the first delivery this consumer meets as a change of its own is the
     /// next one. That is what the fault seam's stream stage stands in place of,
     /// and closing the first window is what makes its arm eligible.
@@ -835,11 +828,15 @@ impl Subscription {
     /// Called with no window open, it takes the accumulation and nothing the
     /// slot is owed: a batch waiting for room in the slot stays there.
     ///
-    /// A terminal error found under the state lock closes the window too, and
-    /// is returned in place of the batch: the held batch and the accumulation
-    /// are discarded with it, and the error calls for a rescan of the vault. A
-    /// coalescer that died is reported as a stopped watcher, so a heal never
-    /// waits on a batch no coalescer is left to hand over.
+    /// A recorded failure closes the window and discards its held batch and
+    /// accumulation. Until [`Self::try_recv`] delivers the error, this call
+    /// refuses even if the worker has yet to send it. This leaves the stream's
+    /// one delivery intact. After receipt, a heal whose root check succeeds
+    /// returns an empty batch unless the backend has reported another failure
+    /// or the recorded cause has changed. A direct root check that leaves the
+    /// cause unchanged refuses only while the check fails. Coverage stays lost.
+    /// A coalescer that died is reported as a stopped watcher, so a heal
+    /// never waits on a batch no coalescer is left to hand over.
     ///
     /// A vault root that moved is refused before the state lock is taken. That
     /// refusal leaves the window open, with any batch held for it still held;
@@ -869,14 +866,20 @@ impl Subscription {
             // The coalescer waits on a batch held for the window, and goes on
             // once the window has taken it.
             self.handoff.notify_all();
-            let terminal = state.take_terminal().or_else(|| {
-                state
-                    .coalescer_died
-                    .then(|| WatchError::Backend("watcher stopped".into()))
-            });
-            if let Some(error) = terminal {
+            // The worker may have parked on the open window with a
+            // terminal error still to send.
+            self.wake_coalescer();
+            if let Some(error) = state.terminal.clone() {
                 state.pending.take();
-                return Err(self.recorded_terminal_cause(error));
+                if state.terminal_received {
+                    return Ok(Batch::default());
+                }
+                publish_control(&self.control, SubscriptionState::Terminal(error.clone()));
+                return Err(error);
+            }
+            if state.coalescer_died {
+                state.pending.take();
+                return Err(WatchError::Backend("watcher stopped".into()));
             }
             let root = state.root.clone();
             let ledger = state.ledger.clone();
@@ -886,11 +889,6 @@ impl Subscription {
                 .map(|pending| (root, ledger, pending.into_batch()));
             (closed_before, work)
         };
-        let _ = self
-            .wake
-            .as_ref()
-            .expect("subscription wake sender present")
-            .try_send(());
         let mut batch = closed_before.unwrap_or_default();
         if let Some((root, ledger, accumulated)) = work {
             batch.merge(suppress(&root, &ledger, accumulated));
@@ -986,29 +984,24 @@ impl Subscription {
         match received {
             Ok(Ok(batch)) => Ok(Some(batch)),
             Ok(Err(error)) => {
-                let error = self.recorded_terminal_cause(error);
-                // An unreadable anchor proves no coverage loss and must not
-                // replace the queued backend error.
-                if matches!(error, WatchError::Backend(_))
-                    && let Err(detected @ WatchError::CoverageLost(_)) = self.root_anchor.check()
-                {
-                    return Err(self.record_terminal(detected));
-                }
-                Err(error)
+                // The queued cause can predate a confirmed loss. Check the
+                // anchor without holding the lock, then acknowledge exactly
+                // the cause returned to this consumer.
+                let detected = if matches!(error, WatchError::Backend(_)) {
+                    self.root_anchor.check().err().unwrap_or(error)
+                } else {
+                    error
+                };
+                let mut state = self.state.lock().expect("watch state poisoned");
+                let cause = state.note_terminal(detected);
+                state.terminal_received = true;
+                publish_control(&self.control, SubscriptionState::Terminal(cause.clone()));
+                Err(cause)
             }
             Err(mpsc::TryRecvError::Empty) => Ok(None),
             Err(mpsc::TryRecvError::Disconnected) => {
                 Err(WatchError::Backend("watcher stopped".into()))
             }
-        }
-    }
-
-    /// The control state retains the terminal cause after its delivery has
-    /// consumed the pending error, so later symptoms cannot replace it.
-    fn recorded_terminal_cause(&self, detected: WatchError) -> WatchError {
-        match self.state() {
-            SubscriptionState::Terminal(existing) => preferred_terminal(Some(&existing), detected),
-            _ => detected,
         }
     }
 
@@ -1019,11 +1012,7 @@ impl Subscription {
         let Err(detected) = self.root_anchor.check() else {
             return Ok(());
         };
-        Err(self.record_terminal(detected))
-    }
-
-    fn record_terminal(&self, detected: WatchError) -> WatchError {
-        record_terminal(&self.state, &self.control, detected)
+        Err(record_terminal(&self.state, &self.control, detected))
     }
 }
 
@@ -1036,18 +1025,8 @@ fn record_terminal(
 ) -> WatchError {
     let error = {
         let mut state = shared.lock().expect("watch state poisoned");
-        let detected = preferred_terminal(state.terminal.as_ref(), detected);
-        let error = match &*control.0.lock().expect("watch control state poisoned") {
-            SubscriptionState::Terminal(existing) => preferred_terminal(Some(existing), detected),
-            _ => detected,
-        };
-        state.terminal = Some(error.clone());
-        state.build_authority.invalidate();
+        let error = state.note_terminal(detected);
         state.handoff.notify_all();
-        #[cfg(any(test, feature = "induced-failure"))]
-        {
-            state.observation_revision = None;
-        }
         error
     };
     publish_control(control, SubscriptionState::Terminal(error.clone()));
@@ -1055,26 +1034,31 @@ fn record_terminal(
 }
 
 fn wait_for_synchronization(
+    shared: &Arc<Mutex<State>>,
     control: &Arc<(Mutex<SubscriptionState>, Condvar)>,
     deadline: Duration,
 ) -> Result<(), WatchError> {
     let (state, changed) = &**control;
     let state = state.lock().expect("watch control state poisoned");
-    let (mut state, _) = changed
+    let (state, _) = changed
         .wait_timeout_while(state, deadline, |state| {
             matches!(state, SubscriptionState::Synchronizing)
         })
         .expect("watch control state poisoned");
-    match &*state {
-        SubscriptionState::Live => Ok(()),
-        SubscriptionState::Terminal(error) => Err(error.clone()),
-        SubscriptionState::Synchronizing => {
-            let error = WatchError::SynchronizationExpired;
-            *state = SubscriptionState::Terminal(error.clone());
-            changed.notify_all();
-            Err(error)
-        }
-    }
+    let outcome = state.clone();
+    drop(state);
+    // The callback records a failure before publishing it. Order expiry
+    // against that record under the same lock, never under control alone.
+    let error = match outcome {
+        SubscriptionState::Live => shared
+            .lock()
+            .expect("watch state poisoned")
+            .terminal
+            .clone(),
+        SubscriptionState::Terminal(error) => Some(error),
+        SubscriptionState::Synchronizing => Some(WatchError::SynchronizationExpired),
+    };
+    error.map_or(Ok(()), |error| Err(record_terminal(shared, control, error)))
 }
 
 fn publish_control(control: &Arc<(Mutex<SubscriptionState>, Condvar)>, next: SubscriptionState) {
@@ -1949,7 +1933,12 @@ struct State {
     backend: Weak<Backend>,
     /// Signalled under this state's lock: see [`Subscription::handoff`].
     handoff: Arc<Condvar>,
+    /// One cause survives the worker's send and the consumer's receive. A
+    /// queued error can already be stale when a root loss explains it.
     terminal: Option<WatchError>,
+    /// The consumer received this cause. A change of cause or a fresh
+    /// failure report from the backend clears the receipt.
+    terminal_received: bool,
     healing: bool,
     /// The coalescer has taken the accumulation and is suppressing the batch
     /// it closes, which it hands over under this lock. Suppression never waits
@@ -1972,30 +1961,36 @@ struct State {
     /// over, and no terminal error follows it into the delivery slot, so the
     /// subscription carries no fact past this one.
     coalescer_died: bool,
-    /// The terminal cause that was taken for delivery. Control publishes it
-    /// only after the lock is released, and the subscription never recovers,
-    /// so in that gap a capture must refuse as it does once control is
-    /// terminal, and a wait answers this cause unless another has been
-    /// recorded since.
-    terminal_taken: Option<WatchError>,
+    #[cfg(feature = "induced-failure")]
+    delivery_pause: Option<faults::DeliveryPause>,
     /// Optional waker signalled whenever a closed batch or terminal error is
     /// placed into the delivery slot so consumers do not wait on a poll tick.
     batch_waker: Option<std::task::Waker>,
 }
 
 impl State {
-    /// Take the terminal cause for delivery, and keep it in
-    /// [`State::terminal_taken`]. One taken later replaces it only where
-    /// control would let it.
-    fn take_terminal(&mut self) -> Option<WatchError> {
-        let terminal = self.terminal.take();
-        if let Some(taken) = &terminal {
-            self.terminal_taken = Some(preferred_terminal(
-                self.terminal_taken.as_ref(),
-                taken.clone(),
-            ));
+    /// Keep the first cause unless confirmed loss explains a symptom.
+    /// A receipt for the symptom cannot acknowledge a later discovery.
+    fn note_terminal(&mut self, detected: WatchError) -> WatchError {
+        let error = preferred_terminal(self.terminal.as_ref(), detected);
+        if self.terminal.as_ref() != Some(&error) {
+            self.terminal = Some(error.clone());
+            self.terminal_received = false;
         }
-        terminal
+        self.build_authority.invalidate();
+        #[cfg(any(test, feature = "induced-failure"))]
+        {
+            self.observation_revision = None;
+        }
+        error
+    }
+
+    /// A fresh backend report must also refuse a heal when the first
+    /// cause still stands, e.g. a root loss after synchronization expired.
+    fn backend_failed(&mut self, detected: WatchError) {
+        self.note_terminal(detected);
+        self.terminal_received = false;
+        self.tell_waits();
     }
 
     fn new(
@@ -2028,13 +2023,15 @@ impl State {
             backend: Weak::new(),
             handoff: Arc::new(Condvar::new()),
             terminal: None,
+            terminal_received: false,
             healing: false,
             closing: false,
             unplaced: None,
             settled_in_slot: 0,
             unsubscribed: false,
             coalescer_died: false,
-            terminal_taken: None,
+            #[cfg(feature = "induced-failure")]
+            delivery_pause: None,
             batch_waker: None,
         }
     }
@@ -2117,7 +2114,7 @@ fn ingest(shared: &Arc<Mutex<State>>, result: notify::Result<Event>) -> Option<W
     let mut state = shared.lock().expect("watch state poisoned");
     match result {
         Err(error) => {
-            state.terminal.get_or_insert_with(|| backend(error));
+            state.backend_failed(backend(error));
         }
         Ok(event) if is_an_access(&event) => {}
         Ok(event) => {
@@ -2154,15 +2151,6 @@ fn ingest(shared: &Arc<Mutex<State>>, result: notify::Result<Event>) -> Option<W
                 };
                 ingest_effect(&mut state, event.kind, effect, root_error.as_ref());
             }
-        }
-    }
-    if state.terminal.is_some() {
-        state.build_authority.invalidate();
-        // No report follows, so whoever waits for a marker is told now.
-        state.tell_waits();
-        #[cfg(any(test, feature = "induced-failure"))]
-        {
-            state.observation_revision = None;
         }
     }
     state.terminal.clone()
@@ -2356,16 +2344,13 @@ fn ingest_effect(
     } = effect;
     if root_recheck {
         if let Some(error) = root_error {
-            state.terminal = Some(preferred_terminal(state.terminal.as_ref(), error.clone()));
+            state.backend_failed(error.clone());
         }
         return;
     }
     if coverage_lost {
         let root = state.root.clone();
-        state.terminal = Some(preferred_terminal(
-            state.terminal.as_ref(),
-            WatchError::CoverageLost(root),
-        ));
+        state.backend_failed(WatchError::CoverageLost(root));
         return;
     }
     if schema_rescan {
@@ -2435,8 +2420,8 @@ fn run_coalescer(
             let mut locked = state.lock().expect("watch state poisoned");
             if locked.healing {
                 Ok(None)
-            } else if let Some(error) = locked.take_terminal() {
-                Err(error)
+            } else if let Some(error) = &locked.terminal {
+                Err(error.clone())
             } else {
                 let root = locked.root.clone();
                 let ledger = locked.ledger.clone();
@@ -2450,7 +2435,17 @@ fn run_coalescer(
         };
         match work {
             Err(error) => {
+                #[cfg(feature = "induced-failure")]
+                let pause = state.lock().unwrap().delivery_pause.take();
+                #[cfg(feature = "induced-failure")]
+                if let Some(pause) = &pause {
+                    pause.before_send();
+                }
                 let _ = output.send(Err(error));
+                #[cfg(feature = "induced-failure")]
+                if let Some(pause) = &pause {
+                    pause.after_send();
+                }
                 let waker = state
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
@@ -3249,12 +3244,16 @@ mod tests {
         std::fs::write(&schema, "version: 1\n").unwrap();
         let (subscription, _) = watch_polling(&vault, &schema, &[]).unwrap();
         subscription.begin_heal();
-        subscription.state.lock().unwrap().terminal =
-            Some(WatchError::Backend("lost during heal".into()));
-        assert_eq!(
-            subscription.finish_heal(),
-            Err(WatchError::Backend("lost during heal".into()))
-        );
+        reported(&subscription, "pending.md");
+        let lost = ingest(
+            &subscription.state,
+            Err(notify::Error::generic("lost during heal")),
+        )
+        .unwrap();
+        assert_eq!(subscription.finish_heal(), Err(lost.clone()));
+        wait_for_terminal_send(&subscription);
+        assert_eq!(subscription.try_recv(), Err(lost));
+        assert_eq!(subscription.finish_heal(), Ok(Batch::default()));
 
         // Once delivered, a subsequent heal reports no second failure.
         let scratch = Scratch::new("heal-window-after-terminal");
@@ -3264,7 +3263,7 @@ mod tests {
         std::fs::write(&schema, "version: 1\n").unwrap();
         let (subscription, _) = watch_polling(&vault, &schema, &[]).unwrap();
         subscription.state.lock().unwrap().terminal = Some(WatchError::CoverageLost(vault.clone()));
-        wait_for_terminal_delivery(&subscription);
+        wake_and_wait_for_terminal_send(&subscription);
         subscription.begin_heal();
         assert_eq!(
             subscription.try_recv(),
@@ -3293,12 +3292,16 @@ mod tests {
             &subscription.control,
             SubscriptionState::Terminal(error.clone()),
         );
-        wait_for_terminal_delivery(&subscription);
+        wake_and_wait_for_terminal_send(&subscription);
         (scratch, subscription, error)
     }
 
-    fn wait_for_terminal_delivery(subscription: &Subscription) {
-        let _ = subscription.wake.as_ref().unwrap().try_send(());
+    pub(super) fn wake_and_wait_for_terminal_send(subscription: &Subscription) {
+        subscription.wake_coalescer();
+        wait_for_terminal_send(subscription);
+    }
+
+    pub(super) fn wait_for_terminal_send(subscription: &Subscription) {
         norn_testkit::wait::wait_until("the queued terminal error", watch_budget(), || {
             if subscription.worker.as_ref().unwrap().is_finished() {
                 norn_testkit::wait::Observed::Met(())
@@ -3399,6 +3402,18 @@ mod tests {
         assert_eq!(subscription.try_recv(), Err(error.clone()));
         assert_eq!(subscription.state(), SubscriptionState::Terminal(error));
         dropped_within_the_budget(subscription);
+
+        // The queued symptom is stale before control learns of the loss.
+        let (_scratch, subscription, _) = a_queued_backend_error("loss-before-control");
+        let covered = subscription.covered_root().to_owned();
+        ingest(
+            &subscription.state,
+            Ok(Event::new(EventKind::Remove(RemoveKind::Folder)).add_path(covered.clone())),
+        );
+        let loss = WatchError::CoverageLost(covered);
+        assert_eq!(subscription.try_recv(), Err(loss.clone()));
+        assert_eq!(subscription.state(), SubscriptionState::Terminal(loss));
+        assert_eq!(subscription.finish_heal(), Ok(Batch::default()));
     }
 
     #[test]
@@ -3494,7 +3509,7 @@ mod tests {
             &subscription.control,
             SubscriptionState::Terminal(backend.clone()),
         );
-        wait_for_terminal_delivery(&subscription);
+        wake_and_wait_for_terminal_send(&subscription);
         subscription.watcher.take();
         std::fs::rename(&parent, &moved).unwrap();
         std::fs::write(&parent, "a file cannot be traversed").unwrap();
@@ -3552,7 +3567,7 @@ mod tests {
                 &subscription.control,
                 SubscriptionState::Terminal(WatchError::SynchronizationExpired),
             );
-            wait_for_terminal_delivery(&subscription);
+            wake_and_wait_for_terminal_send(&subscription);
             subscription.watcher.take();
             assert_eq!(
                 subscription.try_recv(),
@@ -3612,7 +3627,7 @@ mod tests {
         let control = Arc::new((Mutex::new(SubscriptionState::Synchronizing), Condvar::new()));
         let marker = history_barrier(&control, &WatchFaults::default(), Boundary::default());
         assert_eq!(
-            wait_for_synchronization(&control, Duration::ZERO),
+            wait_for_synchronization(&state(), &control, Duration::ZERO),
             Err(WatchError::SynchronizationExpired)
         );
         marker();
@@ -3672,7 +3687,7 @@ mod tests {
             .expect("terminal failure");
         publish_control(&control, SubscriptionState::Terminal(reported.clone()));
         assert_eq!(
-            wait_for_synchronization(&control, Duration::from_secs(3600)),
+            wait_for_synchronization(&replay, &control, Duration::from_secs(3600)),
             Err(reported.clone())
         );
         publish_control(&control, SubscriptionState::Live);
@@ -3684,7 +3699,7 @@ mod tests {
         // Synchronization expiry is terminal and cannot be revived by Live.
         let control = Arc::new((Mutex::new(SubscriptionState::Synchronizing), Condvar::new()));
         assert_eq!(
-            wait_for_synchronization(&control, Duration::ZERO),
+            wait_for_synchronization(&state(), &control, Duration::ZERO),
             Err(WatchError::SynchronizationExpired)
         );
         publish_control(&control, SubscriptionState::Live);

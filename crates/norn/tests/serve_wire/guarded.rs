@@ -695,6 +695,44 @@ fn a_root_lost_during_the_wait_ends_it_at_once() {
     }
 }
 
+/// The wait succeeded. The worker then took a failure, and the last check
+/// before publication runs either side of the worker's send.
+#[cfg(feature = "induced-failure")]
+#[test]
+fn a_guarded_apply_refuses_a_known_watcher_failure_before_publication() {
+    for delivery in ["healthy", "sent", "held"] {
+        let mut case = a_case(&format!("guarded-last-check-{delivery}"));
+        if delivery != "healthy" {
+            case.stop();
+            case.start(&[("NORN_TEST_WATCH_FAILURE_AT_LAST_CHECK", delivery)]);
+        }
+        polled(&case);
+        await_standing(case.port, &case.bearer, "notes");
+        let answer = send(&case, Surface::Wire, &guarded("done"));
+        let after = std::fs::read_to_string(case.root.join("a.md")).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(case.root.join("tasks/b.md")).unwrap(),
+            "# B\n\nfirst\n"
+        );
+        if delivery == "healthy" {
+            assert_eq!(answer["report"]["outcome"], "applied", "{answer}");
+            assert_eq!(after, TASK.replace("todo", "done"));
+            continue;
+        }
+        assert_eq!(after, TASK, "{delivery}: {answer}");
+        let detail = &answer["error"]["detail"];
+        assert_eq!(detail["code"], "host/apply-not-run", "{delivery}: {answer}");
+        let cause = &detail["cause"]["detail"];
+        assert_eq!(cause["code"], "host/entry-untrusted", "{answer}");
+        assert_eq!(cause["reason"]["kind"], "watcher_lost", "{answer}");
+        assert_eq!(cause["reason"]["cause"], "backend", "{answer}");
+        assert_eq!(
+            cause["reason"]["detail"], "filesystem watcher failed: injected stream failure",
+            "{answer}"
+        );
+    }
+}
+
 /// **A watcher that fails answers with its own refusal**, and the next write
 /// finds the vault watched again.
 #[cfg(feature = "induced-failure")]
